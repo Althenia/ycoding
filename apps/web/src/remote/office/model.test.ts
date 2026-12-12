@@ -14,47 +14,60 @@ test('empty is empty, never demo data', () => assert.deepEqual(model('empty').ac
 for (const [input, expected] of [['tool','tool'],['thinking','thinking'],['attention','attention'],['compacting','compacting'],['idle','idle'],['failed','failed'],['interrupted','interrupted'],['offline','offline'],['reconnecting','reconnecting']] as const) {
   test(`selected ${input} projects as ${expected}`, () => assert.equal(selected(input).status, expected))
 }
-test('missing summary activity is unknown, not idle', () => assert.equal(model().actors.find((a) => a.sessionID === 'session-b')!.status, 'unknown'))
-test('summary activity is labelled as a report', () => assert.equal(model().actors.find((a) => a.sessionID === 'session-c')!.bubble, 'Last reported: idle'))
+test('a family activity read keeps the root tool visible without the selected transcript', () => assert.equal(projectOffice({ ...scenario('tool'), selected: undefined }, preferences).actors[0]!.status, 'tool'))
+test('a member absent from the family read does not infer activity from a listed Session', () => assert.equal(projectOffice({ ...scenario('tool'), activeSessionID: 'session-c', selected: undefined }, preferences).actors[0]!.bubble, undefined))
 test('stale view for another session is ignored', () => {
   const result = projectOffice({ ...scenario('attention'), selected: { ...scenario('attention').selected!, id: 'not-selected' } }, preferences)
-  assert.equal(result.actors[0]!.source, 'summary')
-  assert.notEqual(result.actors[0]!.status, 'attention')
+  assert.equal(result.actors[0]!.source, 'projection')
+  assert.equal(result.actors[0]!.status, 'tool')
 })
 test('a selected detail cannot affect an unselected session', () => {
   const result = projectOffice({ ...scenario('attention'), activeSessionID: 'session-b' }, preferences)
-  assert.equal(result.actors.find((a) => a.sessionID === 'session-a')!.source, 'summary')
+  assert.equal(result.actors.some((a) => a.sessionID === 'session-a'), false)
+  assert.equal(result.actors[0]!.source, 'summary')
 })
 test('historical tool activity does not make an idle session busy', () => {
   const input = scenario('tool')
-  assert.equal(projectOffice({ ...input, selected: { ...input.selected!, status: 'idle' as const } }, preferences).actors[0]!.status, 'idle')
+  assert.equal(projectOffice({ ...input, sessions: input.sessions.map((session) => session.id === 'session-a' ? { ...session, running: false } : session), selected: { ...input.selected!, status: 'idle' as const }, familyActivity: { status: 'ready', members: [{ sessionID: 'session-a', executing: false }] } }, preferences).actors[0]!.status, 'idle')
+})
+test('family-level running and an old thinking part cannot make an idle root busy', () => {
+  const input = scenario('idle')
+  const root = projectOffice({ ...input, sessions: input.sessions.map((session) => session.id === 'session-a' ? { ...session, running: true } : session), selected: { ...input.selected!, thinking: true } }, preferences).actors[0]!
+  assert.equal(root.status, 'idle')
+  assert.equal(root.statusText, '')
+  assert.equal(root.bubble, undefined)
 })
 test('unknown mutation remains explicit', () => assert.equal(selected('unknown-outcome').unknownOutcome, true))
 test('offline state cannot display an old transcript excerpt', () => {
   const input = { ...scenario('idle'), connection: 'offline' as const }
   assert.equal(projectOffice(input, { ...preferences, bubbles: 'excerpt' }).actors[0]!.bubble, 'Machine offline')
 })
-test('default bubbles do not expose completed text', () => assert.equal(selected('idle').bubble, 'Idle'))
-test('completed text is explicit opt-in', () => assert.match(projectOffice(scenario('idle'), { ...preferences, bubbles: 'excerpt' }).actors[0]!.bubble!, /synthetic text/))
+test('idle never shows a status or completed-text bubble', () => {
+  assert.equal(selected('idle').bubble, undefined)
+  assert.equal(projectOffice(scenario('idle'), { ...preferences, bubbles: 'excerpt' }).actors[0]!.bubble, undefined)
+})
 test('bubbles off suppresses status and text', () => assert.equal(projectOffice(scenario('idle'), { ...preferences, bubbles: 'off' }).actors[0]!.bubble, undefined))
 test('bounded text preserves Unicode code points and removes controls', () => {
   assert.equal(shortText('😀😀😀😀', 3), '😀😀…')
   assert.equal(shortText('a\u202eb\nc', 20), 'a b c')
 })
-test('canvas bound counts overflow, selected always visible', () => {
-  const input = { ...scenario('overflow'), activeSessionID: 'session-39' }
+test('family actor bound counts only reported children and preserves selected child', () => {
+  const base = scenario('tool')
+  const members = Array.from({ length: 40 }, (_, index) => ({ sessionID: `session-${index}`, parentID: 'session-a', description: `Task ${index}`, state: 'running' as const }))
+  const input = { ...base, activeSessionID: 'session-39', selected: undefined, team: { rootID: 'session-a', status: 'ready' as const, members, cues: [], more: false } }
   const output = projectOffice(input, preferences)
   assert.equal(output.actors.length, maxOfficeActors)
-  assert.equal(output.overflow, 24)
+  assert.equal(output.overflow, 41 - maxOfficeActors)
   assert.ok(output.actors.some((actor) => actor.sessionID === 'session-39'))
+  assert.ok(output.actors.some((actor) => actor.sessionID === 'session-a'))
 })
-test('duplicate sessions never create duplicate avatars', () => {
+test('duplicate listed Sessions never create extra family avatars', () => {
   const input = scenario('tool')
-  assert.equal(projectOffice({ ...input, sessions: [...input.sessions, input.sessions[0]!] }, preferences).actors.length, 3)
+  assert.equal(projectOffice({ ...input, sessions: [...input.sessions, input.sessions[0]!] }, preferences).actors.length, 1)
 })
-test('archived sessions stay outside the canvas roster', () => {
+test('archived unrelated Sessions stay outside the selected Office', () => {
   const input = scenario('tool')
-  assert.equal(projectOffice({ ...input, sessions: input.sessions.map((s) => ({ ...s, archived: true })) }, preferences).actors.length, 0)
+  assert.deepEqual(projectOffice({ ...input, sessions: input.sessions.map((s) => ({ ...s, archived: true })) }, preferences).actors.map((actor) => actor.sessionID), ['session-a'])
 })
 test('owner or device changes have different scene scopes', () => {
   assert.notEqual(model().scope, projectOffice({ ...scenario('tool'), ownerID: 'other-owner' }, preferences).scope)

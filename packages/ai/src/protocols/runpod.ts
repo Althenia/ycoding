@@ -6,7 +6,7 @@ import { Endpoint } from "../route/endpoint"
 import { Protocol } from "../route/protocol"
 import { HttpTransport } from "../route/transport"
 import { RequestExecutor } from "../route/executor"
-import { LLMEvent, Usage, type LLMError, type LLMRequest, type Message } from "../schema"
+import { LLMEvent, LLMRequest, Message, Usage, type LLMError, type ToolContent } from "../schema"
 import { Lifecycle } from "./utils/lifecycle"
 import { ProviderShared } from "./shared"
 import { protocol as openAIChat } from "./openai-chat"
@@ -41,7 +41,8 @@ const VLLMBody = Schema.Struct({ input: Schema.Struct({
 
 const ToolCall = Schema.Struct({ function: Schema.Struct({ name: Schema.String, arguments: Schema.Record(Schema.String, Schema.Unknown) }) })
 const OllamaResponse = Schema.Struct({
-  message: Schema.Struct({ role: Schema.Literal("assistant"), content: Schema.String, tool_calls: Schema.optional(Schema.Array(ToolCall)) }),
+  message: Schema.Struct({ role: Schema.Literal("assistant"), content: Schema.String,
+    thinking: Schema.optional(Schema.String), tool_calls: Schema.optional(Schema.Array(ToolCall)) }),
   done: Schema.Literal(true),
   done_reason: Schema.optional(Schema.String),
   prompt_eval_count: Schema.optional(Schema.Number),
@@ -56,6 +57,7 @@ const VLLMResponse = Schema.Struct({
     message: Schema.Struct({
       role: Schema.Literal("assistant"),
       content: Schema.NullOr(Schema.String),
+      reasoning_content: Schema.optional(Schema.NullOr(Schema.String)),
       tool_calls: Schema.optional(Schema.Array(Schema.Struct({
         id: Schema.String,
         type: Schema.Literal("function"),
@@ -86,13 +88,21 @@ const lowerMessage = (message: Message) => Effect.gen(function* () {
   if (message.role === "tool") {
     if (message.content.length !== 1 || message.content[0]?.type !== "tool-result")
       return yield* ProviderShared.invalidRequest("Runpod Ollama tool messages require one tool result")
-    return { role: "tool", content: ProviderShared.toolResultText(message.content[0]) }
+    const result = message.content[0]
+    const content: ReadonlyArray<ToolContent> = result.result.type === "content" ? result.result.value : []
+    return { role: "tool", content: result.result.type === "content"
+      ? (yield* Effect.forEach(content, (item) => item.type === "text"
+        ? Effect.succeed(item.text)
+        : ProviderShared.textOnlyMedia(OLLAMA, { type: "media", mediaType: item.mime, data: item.uri, filename: item.name }))).join("\n")
+      : ProviderShared.toolResultText(result) }
   }
-  if (message.content.some((part) => part.type !== "text" && (message.role !== "assistant" || part.type !== "tool-call")))
+  if (message.content.some((part) => part.type !== "text" && part.type !== "media" && (message.role !== "assistant" || part.type !== "tool-call")))
     return yield* ProviderShared.invalidRequest("Runpod Ollama supports text and assistant tool calls only")
   return {
     role: message.role,
-    content: message.content.filter((part) => part.type === "text").map((part) => part.text).join(""),
+    content: (yield* Effect.forEach(message.content, (part) => part.type === "text"
+      ? Effect.succeed(part.text)
+      : part.type === "media" ? ProviderShared.textOnlyMedia(OLLAMA, part) : Effect.succeed(""))).join(""),
     ...(message.role === "assistant" ? {
       tool_calls: message.content.filter((part) => part.type === "tool-call").map((part) => ({
         function: { name: part.name, arguments: part.input },
@@ -132,10 +142,30 @@ const fromOllamaRequest = Effect.fn("RunpodOllama.fromRequest")(function* (reque
 const fromVLLMRequest = Effect.fn("RunpodVLLM.fromRequest")(function* (request: LLMRequest) {
   if (request.responseFormat && request.responseFormat.type !== "text")
     return yield* ProviderShared.invalidRequest("Runpod vLLM chat proxy does not support structured response format")
-  if (request.messages.some((message) => message.content.some((part) =>
-    part.type === "media" || part.type === "tool-result" && part.result.type === "content" && part.result.value.some((item: { readonly type: string }) => item.type === "file"),
-  ))) return yield* ProviderShared.invalidRequest("Runpod vLLM chat proxy supports text media only")
-  const chat = yield* openAIChat.body.from(request)
+  const messages = yield* Effect.forEach(request.messages, (message) => Effect.gen(function* () {
+    if (message.role === "user") {
+      const content: Array<typeof message.content[number]> = []
+      for (const part of message.content) content.push(part.type === "media"
+        ? { type: "text", text: yield* ProviderShared.textOnlyMedia(VLLM, part) } : part)
+      return new Message({ id: message.id, role: message.role, content, volatile: message.volatile, metadata: message.metadata, native: message.native })
+    }
+    if (message.role !== "tool") return message
+    const content: Array<typeof message.content[number]> = []
+    for (const part of message.content) {
+      if (part.type !== "tool-result" || part.result.type !== "content") {
+        content.push(part)
+        continue
+      }
+      const value: ToolContent[] = []
+      for (const item of part.result.value) value.push(item.type === "text"
+        ? item : { type: "text", text: yield* ProviderShared.textOnlyMedia(VLLM, {
+          type: "media", mediaType: item.mime, data: item.uri, filename: item.name,
+        }) })
+      content.push({ ...part, result: { type: "content", value } })
+    }
+    return new Message({ id: message.id, role: message.role, content, volatile: message.volatile, metadata: message.metadata, native: message.native })
+  }))
+  const chat = yield* openAIChat.body.from(LLMRequest.update(request, { messages }))
   return { input: {
     route: "/v1/chat/completions" as const,
     method: "POST" as const,
@@ -189,6 +219,7 @@ const stepOllama = (state: { readonly lifecycle: Lifecycle.State; readonly reque
       semantics: "inclusive-total", total: response.prompt_eval_count, cacheRead: response.prompt_eval_cached_count,
     }),
     outputTokens: response.eval_count,
+    ...(response.message.thinking ? { outputMayIncludeUnreportedReasoning: true } : {}),
     ...(response.prompt_eval_duration !== undefined && Number.isSafeInteger(response.prompt_eval_duration) && response.prompt_eval_duration >= 0
       ? { promptEvalDurationNs: response.prompt_eval_duration } : {}),
     ...(response.eval_duration !== undefined && Number.isSafeInteger(response.eval_duration) && response.eval_duration >= 0
@@ -238,6 +269,7 @@ const stepVLLM = (state: Lifecycle.State, envelope: Schema.Schema.Type<typeof En
     ...ProviderShared.normalizeInputUsage({ semantics: "inclusive-total", total: response.usage?.prompt_tokens,
       cacheRead: response.usage?.prompt_tokens_details?.cached_tokens }),
     outputTokens: response.usage?.completion_tokens,
+    ...(choice.message.reasoning_content ? { outputMayIncludeUnreportedReasoning: true } : {}),
     totalTokens: response.usage?.total_tokens,
   }) }), events] as const
 })

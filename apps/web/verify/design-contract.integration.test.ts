@@ -40,6 +40,7 @@ describe("web design contract inventory", () => {
     const page = await requireBrowser().openPage()
     for (const path of SITEMAP_PATHS) {
       await page.navigate(url(path))
+      for (let attempt = 0; attempt < 50 && !(await page.evaluate<boolean>(`document.querySelector("#main") instanceof HTMLElement`)); attempt += 1) await Bun.sleep(100)
       const rendered = await page.evaluate<{ readonly title: string; readonly notFound: boolean; readonly overflow: boolean; readonly activeNav: string }>(`(() => {
         const main = document.querySelector("#main")
         if (!(main instanceof HTMLElement)) throw new Error("public route has no main landmark")
@@ -68,7 +69,11 @@ describe("web design contract inventory", () => {
   test("renders every live remote fixture state within its route and viewport", async () => {
     const routeSource = await Bun.file(new URL("../src/app.tsx", import.meta.url)).text()
     const routerPaths = [...routeSource.matchAll(/path:\s*"([^"]+)"/g)].map((match) => match[1]!)
-    const remoteRoutes = routerPaths.filter((path) => path.startsWith("/remote"))
+    const remoteRouteList = routeSource.match(/const remoteRoutes = \[([^\]]*)\] as const/)?.[1]
+    expect(remoteRouteList).toBeDefined()
+    expect(routeSource).toContain("remoteRoutes.some((route) => route === router.path())")
+    const listedRoutes = [...(remoteRouteList ?? "").matchAll(/"(\/remote(?:\/[^"]*)?)"/g)].map((match) => match[1]!)
+    const remoteRoutes = [...new Set([...routerPaths, ...listedRoutes].filter((path) => path.startsWith("/remote")))]
     const fixtureViews = new Set(REMOTE_SCENARIOS.map((scenario) => fixturePath(scenario.view)))
     expect([...fixtureViews].filter((path) => !remoteRoutes.includes(path))).toEqual([])
     expect(remoteRoutes.filter((path) => !fixtureViews.has(path))).toEqual([])
@@ -77,6 +82,7 @@ describe("web design contract inventory", () => {
     for (const scenario of REMOTE_SCENARIOS) {
       await page.setViewport(scenario.viewport, 900)
       await page.navigate(`${url("/verify/remote.html")}?scenario=${scenario.name}-${scenario.viewport}`)
+      for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.documentElement.dataset.theme === ${JSON.stringify(scenario.theme)} && (document.querySelector('.app') !== null || document.querySelector('main.sign-in') !== null)`); attempt += 1) await Bun.sleep(50)
       const state = await page.evaluate<{ readonly theme: string; readonly background: string; readonly ink: string; readonly overflow: boolean; readonly path: string; readonly signIn: boolean }>(`(() => ({
         theme: document.documentElement.dataset.theme ?? "",
         background: getComputedStyle(document.documentElement).getPropertyValue("--yc-bg").trim(),
@@ -94,9 +100,11 @@ describe("web design contract inventory", () => {
       if (!state.signIn) expect(state.path).toContain(`app--${scenario.view === "chat" ? "conversation" : scenario.view}`)
       if (!state.signIn && scenario.view !== "chat") {
         expect(await page.evaluate<string>(`document.querySelector('.remote-nav a[aria-current="page"]')?.textContent?.trim() ?? ""`)).toBe(
-          scenario.view === "sessions" ? "Sessions" : scenario.view === "activity" ? "Activity" : "Settings",
+          scenario.view === "sessions" ? "Sessions" : scenario.view === "activity" ? "Activity" : scenario.view === "usage" ? "Usage" : "Settings",
         )
       }
+      const settled = `${JSON.stringify(scenario.expectedText)}.every((text) => document.body.innerText.includes(text))`
+      for (let attempt = 0; attempt < 50 && !(await page.evaluate<boolean>(settled)); attempt += 1) await Bun.sleep(100)
       const visibleText = await page.evaluate<string>("document.body.innerText")
       for (const expected of scenario.expectedText) {
         expect({ id: scenario.id, missing: visibleText.includes(expected) ? undefined : expected }).toEqual({ id: scenario.id, missing: undefined })
@@ -186,6 +194,10 @@ describe("web design contract inventory", () => {
     expect(ownership.edges.every((edge) => Math.abs(edge.left - ownership.edges[0]!.left) <= 1 && Math.abs(edge.right - ownership.edges[0]!.right) <= 1)).toBe(true)
 
     await page.navigate(`${url("/verify/remote.html")}?scenario=conversation-workspace-390`)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+    for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
+    await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
     const dropdown = await page.evaluate<{ readonly expanded: boolean; readonly withinViewport: boolean }>(`(() => {
       const trigger = document.querySelector('[aria-label="Machine"]')
       const list = document.querySelector('[role="listbox"]')
@@ -211,6 +223,8 @@ describe("web design contract inventory", () => {
     })()`)
     expect({ open: modal.open, focused: modal.focused, withinViewport: modal.withinViewport }, JSON.stringify(modal)).toEqual({ open: true, focused: true, withinViewport: true })
     await page.pressEscape()
+    expect(await page.evaluate<boolean>(`(() => { const dialog = document.querySelector('dialog[aria-label="Activity"]'); return dialog === null || (!dialog.open && dialog.inert) })()`)).toBe(true)
+    for (let attempt = 0; attempt < 20 && await page.evaluate<boolean>(`document.querySelector('dialog[aria-label="Activity"]') !== null`); attempt += 1) await Bun.sleep(50)
     expect(await page.evaluate<boolean>(`document.querySelector('dialog[aria-label="Activity"]') === null`)).toBe(true)
     await page.close()
   }, 30_000)
@@ -222,6 +236,7 @@ describe("web design contract inventory", () => {
         await page.setViewport(width, height)
         for (const path of ["/", "/docs/quickstart", "/changelog", "/verify/remote.html?view=chat", "/verify/remote.html?view=activity", "/verify/remote.html?view=settings"]) {
           await page.navigate(url(path))
+          if (path.includes("view=chat")) for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('.composer') !== null`); attempt += 1) await Bun.sleep(50)
           const layout = await page.evaluate<{ readonly overflow: boolean; readonly escaped: readonly string[]; readonly undersizedTabs: readonly string[]; readonly composer: boolean }>(`(() => {
             document.documentElement.dataset.theme = ${JSON.stringify(theme)}
             const visible = (element) => element instanceof HTMLElement && getComputedStyle(element).visibility !== 'hidden' && getComputedStyle(element).display !== 'none' && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0

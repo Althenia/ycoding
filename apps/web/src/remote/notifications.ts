@@ -1,19 +1,14 @@
 import { readNotificationPreferences, type NotificationCategory, type NotificationPreferences } from "./preferences"
 
-/**
- * In-app and desktop alerts for live remote events.
- *
- * Alerts are derived from the events the relay forwards while a session is
- * subscribed. Snapshots, history reads, and reconnect reloads never raise one, so
- * reopening a workspace cannot replay alerts for work that already happened.
- */
-
 export type RemoteNotificationView = {
   readonly id: string
   readonly category: NotificationCategory
   readonly title: string
   readonly body: string
   readonly at: number
+  readonly sessionID?: string
+  readonly sessionTitle?: string
+  readonly read: boolean
 }
 
 /**
@@ -21,9 +16,9 @@ export type RemoteNotificationView = {
  * never carries a session title, tool name, path, command, or error message.
  */
 export const NOTIFICATION_TEXT: Record<NotificationCategory, { readonly title: string; readonly body: string }> = {
-  "agent-completed": { title: "YCoding — work finished", body: "The active session finished its work." },
+  "agent-completed": { title: "YCoding — work stopped", body: "A session stopped running." },
   "approval-requested": { title: "YCoding — approval needed", body: "A session is waiting for your decision." },
-  "guardrail-blocked": { title: "YCoding — guardrail review", body: "A guardrail review or denial stopped an action." },
+  "guardrail-blocked": { title: "YCoding — guardrail blocked", body: "A guardrail decision blocked an action." },
   error: { title: "YCoding — session failure", body: "A session step failed." },
   "device-disconnected": { title: "YCoding — device disconnected", body: "The connected machine stopped reporting." },
 }
@@ -38,16 +33,9 @@ export function notificationCategory(payload: unknown): NotificationCategory | u
   const type = stringField(payload.type)
   if (type === undefined) return undefined
   switch (type) {
-    case "session.execution.succeeded":
-      return "agent-completed"
     case "session.execution.failed":
     case "session.step.failed":
       return "error"
-    case "permission.v2.asked":
-    case "form.created":
-      return "approval-requested"
-    case "guardrail.asked":
-      return "guardrail-blocked"
     case "guardrail.decided":
       return isRecord(payload.data) && isBlockingDecision(payload.data.decision) ? "guardrail-blocked" : undefined
     default:
@@ -55,49 +43,52 @@ export function notificationCategory(payload: unknown): NotificationCategory | u
   }
 }
 
-export type DesktopAlert = { readonly title: string; readonly body: string; readonly tag: string }
+export type DesktopAlert = { readonly title: string; readonly body: string; readonly tag: string; readonly sessionID?: string }
 
 export type DesktopNotifier = {
   readonly show: (alert: DesktopAlert) => void
-  readonly dispose: () => void
+  readonly dispose: (retainMachineOffline?: boolean) => void
+}
+
+export type DesktopRegistration = {
+  readonly showNotification: (title: string, options?: NotificationOptions) => Promise<void>
+  readonly getNotifications: () => Promise<readonly { readonly tag: string; close: () => void }[]>
 }
 
 /**
- * Wraps the browser notification API. It never requests permission: the settings
- * page asks explicitly, and an ungranted or unavailable browser stays silent.
+ * Shows alerts through the service worker registration, the notification path that
+ * installed phone apps support too, so the worker's click handler opens the Session.
+ * It never requests permission: the settings page asks explicitly, and an ungranted
+ * browser or a page without a registered worker stays silent.
  */
-export function createDesktopNotifier(): DesktopNotifier {
-  const open = new Map<string, Notification>()
-  const release = (tag: string, notification: Notification) => {
-    if (open.get(tag) === notification) open.delete(tag)
-    notification.onclose = null
-    notification.onerror = null
-  }
+export function createDesktopNotifier(registration: () => Promise<DesktopRegistration | undefined> = workerRegistration): DesktopNotifier {
+  const raised = new Set<string>()
   return {
     show: (alert) => {
       if (typeof Notification === "undefined" || Notification.permission !== "granted") return
-      // One alert per category: the same tag replaces the previous one on screen.
-      const previous = open.get(alert.tag)
-      if (previous !== undefined) previous.close()
-      try {
-        const notification = new Notification(alert.title, { body: alert.body, tag: alert.tag })
-        open.set(alert.tag, notification)
-        notification.onclose = () => release(alert.tag, notification)
-        notification.onerror = () => release(alert.tag, notification)
-      } catch {
-        // A browser that refuses to construct an alert must not break the event stream.
-      }
+      raised.add(alert.tag)
+      void registration().then((worker) => worker?.showNotification(alert.title, {
+        body: alert.body, tag: alert.tag, icon: "/icons/icon-256.png", badge: "/icons/icon-256.png",
+        ...(alert.sessionID === undefined ? {} : { data: { sessionID: alert.sessionID } }),
+      })).catch(() => undefined)
     },
-    dispose: () => {
-      const closing = [...open]
-      open.clear()
-      for (const [, notification] of closing) {
-        notification.onclose = null
-        notification.onerror = null
-        notification.close()
-      }
+    dispose: (retainMachineOffline = false) => {
+      const tags = new Set([...raised].filter((tag) => !retainMachineOffline || tag !== "ycoding-remote-device-disconnected"))
+      for (const tag of tags) raised.delete(tag)
+      if (tags.size === 0) return
+      void registration().then((worker) => worker?.getNotifications()).then((open) => {
+        for (const notification of open ?? []) if (tags.has(notification.tag)) notification.close()
+      }).catch(() => undefined)
     },
   }
+}
+
+async function workerRegistration(): Promise<DesktopRegistration | undefined> {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return undefined
+  const registration = await navigator.serviceWorker.getRegistration()
+  if (registration?.active) return registration
+  if (!registration) await navigator.serviceWorker.register("/sw.js", { type: "module" })
+  return navigator.serviceWorker.ready
 }
 
 export type NotificationDeliveryOptions = {
@@ -107,10 +98,13 @@ export type NotificationDeliveryOptions = {
 }
 
 export type NotificationDelivery = {
-  readonly deliver: (category: NotificationCategory) => void
+  readonly deliver: (category: NotificationCategory, context?: { readonly sessionID?: string; readonly sessionTitle?: string }) => void
   readonly entries: () => readonly RemoteNotificationView[]
+  readonly setSessionTitle: (sessionID: string, title: string) => boolean
   readonly dismiss: (id: string) => void
-  readonly dispose: () => void
+  readonly markRead: () => void
+  readonly clear: () => void
+  readonly dispose: (retainMachineOffline?: boolean) => void
 }
 
 export function createNotificationDelivery(options: NotificationDeliveryOptions = {}): NotificationDelivery {
@@ -118,26 +112,38 @@ export function createNotificationDelivery(options: NotificationDeliveryOptions 
   const desktop = options.desktop ?? createDesktopNotifier()
   const now = options.now ?? (() => Date.now())
   let entries: readonly RemoteNotificationView[] = []
+  let nextID = 0
 
   return {
-    deliver: (category) => {
+    deliver: (category, context) => {
       const preference = preferences()[category]
-      if (preference.desktop) desktop.show({ ...NOTIFICATION_TEXT[category], tag: `ycoding-remote-${category}` })
+      if (preference.desktop) desktop.show({ ...NOTIFICATION_TEXT[category],
+        ...(context?.sessionID === undefined
+          ? { tag: `ycoding-remote-${category}` }
+          : { tag: `ycoding-${context.sessionID}-${category}`, sessionID: context.sessionID }) })
       if (!preference["in-app"]) return
       const text = NOTIFICATION_TEXT[category]
-      // One notice per category bounds the in-app list at the configured categories.
       entries = [
-        ...entries.filter((entry) => entry.category !== category),
-        { id: category, category, title: text.title, body: text.body, at: now() },
-      ]
+        { id: `notice_${++nextID}`, category, title: text.title, body: text.body, at: now(), read: false,
+          ...(context?.sessionID === undefined ? {} : { sessionID: context.sessionID }),
+          ...(context?.sessionTitle === undefined ? {} : { sessionTitle: context.sessionTitle }) },
+        ...entries,
+      ].slice(0, 50)
     },
     entries: () => entries,
+    setSessionTitle: (sessionID, title) => {
+      if (!entries.some((entry) => entry.sessionID === sessionID && entry.sessionTitle === undefined)) return false
+      entries = entries.map((entry) => entry.sessionID === sessionID && entry.sessionTitle === undefined ? { ...entry, sessionTitle: title } : entry)
+      return true
+    },
     dismiss: (id) => {
       entries = entries.filter((entry) => entry.id !== id)
     },
-    dispose: () => {
-      desktop.dispose()
-      entries = []
+    markRead: () => { entries = entries.map((entry) => entry.read ? entry : { ...entry, read: true }) },
+    clear: () => { entries = [] },
+    dispose: (retainMachineOffline = false) => {
+      desktop.dispose(retainMachineOffline)
+      entries = retainMachineOffline ? entries.filter((entry) => entry.category === "device-disconnected") : []
     },
   }
 }

@@ -78,6 +78,7 @@ import { Tool } from "@ycoding-ai/core/tool/tool"
 import {
   InstructionStateTable,
   SessionPendingTable,
+  SessionCompactionJobTable,
   SessionContextStateTable,
   SessionMessageTable,
   SessionProviderContinuationTable,
@@ -102,6 +103,8 @@ import { ProviderV2 } from "@ycoding-ai/core/provider"
 import { Cause, Clock, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, lte } from "drizzle-orm"
+import { chmod, writeFile } from "fs/promises"
+import { AttachmentStore } from "@ycoding-ai/core/attachment-store"
 import { testEffect } from "./lib/effect"
 import { agentHost, catalogHost, host } from "./plugin/host"
 import PROMPT_DEFAULT from "../src/session/runner/prompt/base.txt"
@@ -541,6 +544,7 @@ let compactionSummary = false
 const config = Layer.succeed(
   Config.Service,
   Config.Service.of({
+    reload: () => Effect.void,
     entries: () =>
       Effect.succeed([
         new Config.Document({
@@ -783,6 +787,7 @@ const it = testEffect(
       SessionCompactionExecution.node,
       SessionExecution.node,
       SessionV2.node,
+      AttachmentStore.node,
     ]),
     [
       [LayerNodePlatform.llmClient, client],
@@ -2479,6 +2484,10 @@ describe("SessionRunnerLLM", () => {
         },
       })
       const diagnostics = yield* session.diagnostics(sessionID)
+      expect(diagnostics?.generationSpeed?.latest).toMatchObject({
+        tokens: 20, durationNs: 5_000_000, tokensPerSecond: 4_000,
+      })
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(diagnostics?.generationSpeed)
       expect(diagnostics).toMatchObject({
         contextBreakdown: assistant.diagnostics?.contextBreakdown,
         context: { total: 1_030, limit: 20_000, remaining: 18_970, percent: 5 },
@@ -2508,6 +2517,82 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
+  it.effect("times observed generation from the first counted reasoning delta and hides unreported hidden reasoning", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      currentModel = Model.make({ id: "speed-model", provider: "openai", route: OpenAIChat.route })
+      responseStream = Stream.concat(
+        Stream.fromIterable([
+          LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.reasoningStart({ id: "speed-reasoning" }),
+          LLMEvent.reasoningDelta({ id: "speed-reasoning", text: "Think" }),
+          LLMEvent.reasoningEnd({ id: "speed-reasoning" }),
+        ]),
+        Stream.fromEffect(TestClock.adjust("2 seconds")).pipe(Stream.flatMap(() => Stream.fromIterable([
+          LLMEvent.textStart({ id: "speed-text" }),
+          LLMEvent.textDelta({ id: "speed-text", text: "Done" }),
+          LLMEvent.textEnd({ id: "speed-text" }),
+          LLMEvent.stepFinish({ index: 0, reason: "stop", usage: {
+            outputTokens: 12, outputMayIncludeUnreportedReasoning: true,
+          } }),
+          LLMEvent.finish({ reason: "stop" }),
+        ]))),
+      )
+      responses = [reply.text("Title", "speed-title")]
+      yield* admit(session, "Measure generation")
+      yield* session.resume(sessionID)
+      const measured = yield* session.diagnostics(sessionID)
+      expect(measured?.generationSpeed?.latest).toMatchObject({
+        tokens: 12, durationNs: 2_000_000_000, tokensPerSecond: 6,
+      })
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(measured?.generationSpeed)
+      const requests = yield* SessionProviderRequest.Service
+      expect((yield* requests.recentSteps(sessionID)).at(-1)?.timing).toMatchObject({
+        generatedTokens: 12, observedGenerationDurationNs: 2_000_000_000,
+      })
+
+      responses = [[
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "speed-hidden-text" }),
+        LLMEvent.textDelta({ id: "speed-hidden-text", text: "Answer" }),
+        LLMEvent.textEnd({ id: "speed-hidden-text" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop", usage: {
+          outputTokens: 15, outputMayIncludeUnreportedReasoning: true,
+        } }),
+        LLMEvent.finish({ reason: "stop" }),
+      ]]
+      yield* admit(session, "Hidden thinking")
+      yield* session.resume(sessionID)
+      const hidden = yield* session.diagnostics(sessionID)
+      expect(hidden?.generationSpeed?.latest).toBeUndefined()
+      expect(hidden?.generationSpeed?.recent).toHaveLength(1)
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toEqual(hidden?.generationSpeed)
+      responses = [[
+        LLMEvent.stepStart({ index: 0 }),
+        LLMEvent.textStart({ id: "speed-openai-text" }),
+        LLMEvent.textDelta({ id: "speed-openai-text", text: "Visible" }),
+        LLMEvent.textEnd({ id: "speed-openai-text" }),
+        LLMEvent.stepFinish({ index: 0, reason: "stop", usage: {
+          outputTokens: 12, reasoningTokens: 4, generationDurationNs: 2_000_000_000,
+        } }),
+        LLMEvent.finish({ reason: "stop" }),
+      ]]
+      yield* admit(session, "Unstreamed separate reasoning")
+      yield* session.resume(sessionID)
+      const separate = yield* session.diagnostics(sessionID)
+      expect(separate?.generationSpeed?.latest).toMatchObject({ tokens: 8, durationNs: 2_000_000_000,
+        tokensPerSecond: 4 })
+      expect(separate?.generationSpeed?.recent).toHaveLength(2)
+      const events = yield* EventV2.Service
+      yield* events.publish(SessionEvent.Compaction.StartedV1, { sessionID, reason: "manual", recent: "" })
+      yield* events.publish(SessionEvent.Compaction.EndedV1, {
+        sessionID, reason: "manual", text: "summary", recent: "",
+      })
+      expect(yield* session.diagnostics(sessionID)).toBeUndefined()
+      expect((yield* session.snapshot(sessionID)).generationSpeed).toBeUndefined()
+    }),
+  )
+
   it.effect("publishes live cache diagnostics before settled local tools finish", () =>
     Effect.gen(function* () {
       const session = yield* setup
@@ -2523,6 +2608,9 @@ describe("SessionRunnerLLM", () => {
       responses = [
         [
           LLMEvent.stepStart({ index: 0 }),
+          LLMEvent.textStart({ id: "live-speed-text" }),
+          LLMEvent.textDelta({ id: "live-speed-text", text: "Working" }),
+          LLMEvent.textEnd({ id: "live-speed-text" }),
           LLMEvent.toolCall({ id: "call-diagnostics", name: "echo", input: { text: "blocked" } }),
           LLMEvent.stepFinish({
             index: 0,
@@ -2533,6 +2621,7 @@ describe("SessionRunnerLLM", () => {
               cacheReadInputTokens: 900,
               outputTokens: 30,
               reasoningTokens: 10,
+              generationDurationNs: 5_000_000,
             },
           }),
           LLMEvent.finish({ reason: "tool-calls" }),
@@ -2559,6 +2648,7 @@ describe("SessionRunnerLLM", () => {
               context: { total: 1_030, limit: 20_000, remaining: 18_970, percent: 5 },
               tokens: { uncachedInput: 100, output: 20, reasoning: 10, cacheRead: 900, cacheWrite: 0 },
               cache: { eligible: 1_000, hitRatio: 0.9, readReported: true, writeReported: false },
+              generationSpeed: { latest: { tokens: 20, durationNs: 5_000_000, tokensPerSecond: 4_000 } },
             },
           },
         },
@@ -2805,6 +2895,38 @@ describe("SessionRunnerLLM", () => {
       })
       yield* session.wait(sessionID)
       expect(admitted.id).toBe(messageID)
+    }),
+  )
+
+  it.effect("keeps running Steps after a stored attachment is modified outside YCoding", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const store = yield* AttachmentStore.Service
+      const attached = yield* session.prompt({
+        sessionID,
+        text: "Update the attached notes",
+        files: [{ uri: `data:text/plain;base64,${Buffer.from("original notes\n").toString("base64")}`, name: "notes.txt" }],
+        resume: false,
+      })
+      const file = attached.data.files?.[0]
+      expect(file).toBeDefined()
+      if (!file) return
+      const stored = store.absolutePath(file.content)
+      yield* Effect.promise(() => chmod(stored, 0o600))
+      yield* Effect.promise(() => writeFile(stored, "notes edited by a tool\n"))
+
+      yield* session.resume(sessionID)
+      yield* admit(session, "continue")
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      for (const request of requests) {
+        const text = userTexts(request).join("\n")
+        expect(text).toContain(`Attached file unavailable: notes.txt\nMIME: text/plain\nSHA-256: ${file.content.digest}`)
+        expect(text).not.toContain(stored)
+        expect(text).not.toContain("notes edited by a tool")
+      }
+      expect(userTexts(requests[1]!)).toContain("continue")
     }),
   )
 
@@ -6087,6 +6209,74 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(1)
+    }),
+  )
+
+  it.effect("does not admit mandatory compaction when fixed request input alone exceeds its target", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      currentModel = recoveryModel
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => { event.system = [SystemPart.make("S".repeat(120_000))] }),
+      )
+      yield* admit(session, "Current request")
+      yield* session.resume(sessionID)
+
+      const db = (yield* Database.Service).db
+      expect(requests).toHaveLength(1)
+      expect(yield* db.select({ id: SessionCompactionJobTable.id }).from(SessionCompactionJobTable).all()).toEqual([])
+      expect(yield* db.select({ id: SessionTable.id }).from(SessionTable).where(eq(SessionTable.parent_id, sessionID)).all()).toEqual([])
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.compaction.admitted.2")
+    }),
+  )
+
+  it.effect("surfaces provider overflow without futile compaction or retry", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      currentModel = recoveryModel
+      const hooks = yield* PluginHooks.Service
+      yield* hooks.register("session", "context", (event) =>
+        Effect.sync(() => { event.system = [SystemPart.make("S".repeat(120_000))] }),
+      )
+      response = [LLMEvent.providerError({ message: "Prompt too long", classification: "context-overflow" })]
+      yield* admit(session, "Current request")
+      expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toContain("Prompt too long")
+
+      expect(requests).toHaveLength(1)
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.compaction.admitted.2")
+      expect((yield* session.context(sessionID)).findLast((message) => message.type === "assistant")).toMatchObject({
+        finish: "error", error: { type: "provider.unknown" },
+      })
+    }),
+  )
+
+  it.effect("does not recover provider overflow when there is no compactable history", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      currentModel = recoveryModel
+      response = [LLMEvent.providerError({ message: "Prompt too long", classification: "context-overflow" })]
+      yield* admit(session, "First prompt")
+      expect((yield* session.resume(sessionID).pipe(Effect.flip)).message).toContain("Prompt too long")
+      expect(requests).toHaveLength(1)
+      expect(yield* recordedEventTypes(sessionID)).not.toContain("session.compaction.admitted.2")
+    }),
+  )
+
+  it.effect("admits mandatory compaction when earlier conversation history can reduce the request", () =>
+    Effect.gen(function* () {
+      const session = yield* setupOverflowRecovery
+      currentModel = Model.make({
+        id: "history-recovery", provider: "fake",
+        route: OpenAIChat.route.with({ limits: { context: 7_000, output: 500 } }),
+      })
+      compactionSummary = true
+      yield* admit(session, "Continue after history")
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(1)
+      expect(yield* recordedEventTypes(sessionID)).toContain("session.compaction.admitted.2")
+      expect((yield* session.context(sessionID)).some((message) => message.type === "compaction" && message.status === "completed")).toBe(true)
     }),
   )
 

@@ -12,6 +12,8 @@ import {
   parseEnrollRequest,
   parseChunkedValue,
   parsePublicKey,
+  parsePushSubscription,
+  parsePushRemoval,
   parseRelayToAgentMessage,
   remoteError,
   remoteOperations,
@@ -24,6 +26,118 @@ import {
   type RemoteOperation,
 } from "../src/index"
 
+test("scoped attachment chunks stay within the client frame and require ordered upload fields", () => {
+  const input = { uploadID: "4ab94d33-6e6b-41a3-a638-f0a6596854a9", index: 0, last: false, data: "AAAA" }
+  const frame = { type: "request", id: "req_1", operation: "session.attachment.upload", sessionID: "ses_1", input }
+  expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  expect(parseRelayToAgentMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  for (const change of [{ index: -1 }, { data: "!" }, { data: "YQ==" }, { uploadID: "../other" }, { last: "true" }, { extra: true }])
+    expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...input, ...change } })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...input, data: "A".repeat(28_001) } })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...input, data: "A".repeat(28_000) } })).ok).toBe(true)
+  expect(parseClientMessage(JSON.stringify({ ...frame, sessionID: undefined })).ok).toBe(false)
+})
+
+test("windowed snapshot and managed attachment reads admit only scoped bounded inputs", () => {
+  const snapshot = { type: "request", id: "req_window", operation: "session.snapshot", sessionID: "ses_1", input: { limit: 200, before: "cursor_1" } }
+  expect(parseClientMessage(JSON.stringify(snapshot))).toMatchObject({ ok: true, value: snapshot })
+  for (const input of [{ limit: 0 }, { limit: 201 }, { limit: 1.5 }, { before: "cursor" }, { limit: 1, before: "x".repeat(257) }, { limit: 1, extra: true }])
+    expect(parseClientMessage(JSON.stringify({ ...snapshot, input })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...snapshot, input: undefined })).ok).toBe(true)
+  const attachment = { ...snapshot, operation: "session.attachment.read", input: { digest: "a".repeat(64) } }
+  expect(parseClientMessage(JSON.stringify(attachment))).toMatchObject({ ok: true, value: attachment })
+  for (const input of [{ digest: "A".repeat(64) }, { digest: "../x" }, { digest: "a".repeat(64), path: "file:///secret" }, {}])
+    expect(parseClientMessage(JSON.stringify({ ...attachment, input })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...attachment, sessionID: undefined })).ok).toBe(false)
+  expect(requireSession("session.attachment.read" as typeof remoteOperations[number])).toBe(true)
+})
+
+test("one-message stream requests accept only an indexed Session message ID", () => {
+  const frame = { type: "request", id: "req_message", operation: "session.message.stream", sessionID: "ses_1", input: { messageID: "msg_1" } }
+  expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  for (const input of [{ messageID: "../x" }, { messageID: "msg_1", offset: 1 }, { messageID: "msg_1", path: "/private" }])
+    expect(parseClientMessage(JSON.stringify({ ...frame, input })).ok).toBe(false)
+})
+
+test("compaction history is a read-only Session-scoped operation with no caller placement or paging fields", () => {
+  const request = { type: "request", id: "req_compactions", operation: "session.compaction.list", sessionID: "ses_1" }
+  expect(parseClientMessage(JSON.stringify(request))).toMatchObject({ ok: true, value: request })
+  expect(parseRelayToAgentMessage(JSON.stringify(request))).toMatchObject({ ok: true, value: request })
+  expect(parseClientMessage(JSON.stringify({ ...request, sessionID: undefined }))).toMatchObject({ ok: false, error: { code: "session_required" } })
+  for (const input of [{ limit: 1 }, { directory: "/tmp" }, { workspaceID: "wsp_1" }, {}])
+    expect(parseClientMessage(JSON.stringify({ ...request, input })).ok).toBe(false)
+})
+
+test("Team operations stay root-scoped with bounded child, shell, side-chat, and economics inputs", () => {
+  const request = (operation: string, input?: unknown) => ({ type: "request", id: "team_1", sessionID: "ses_root", operation,
+    ...(input === undefined ? {} : { input }) })
+  for (const [operation, input] of [
+    ["session.subagent.cancel", { childID: "ses_child" }],
+    ["session.subagent.answer", { childID: "ses_child", questionID: "qst_1", text: "staging" }],
+    ["session.team.shell.list", undefined],
+    ["session.team.shell.kill", { shellID: "sh_1" }],
+    ["session.side-chat.list", undefined],
+    ["session.side-chat.list", { cursor: "opaque" }],
+    ["session.side-chat.create", { id: "ses_btw_new" }],
+    ["session.team.economics", { sessionIDs: ["ses_child"] }],
+  ] as const) {
+    expect(parseClientMessage(JSON.stringify(request(operation, input)))).toMatchObject({ ok: true })
+    expect(parseClientMessage(JSON.stringify({ ...request(operation, input), sessionID: undefined })).ok).toBe(false)
+  }
+  for (const [operation, input] of [
+    ["session.subagent.cancel", { childID: "../foreign" }],
+    ["session.subagent.answer", { childID: "ses_child", questionID: "qst_1", text: "" }],
+    ["session.subagent.answer", { childID: "ses_child", questionID: "bad", text: "answer" }],
+    ["session.team.shell.list", { directory: "/private" }],
+    ["session.team.shell.kill", { shellID: "sh_1", sessionID: "ses_foreign" }],
+    ["session.side-chat.list", { cursor: "x".repeat(1_025) }],
+    ["session.side-chat.create", { id: "ses_btw_new", agent: "god" }],
+    ["session.team.economics", { sessionIDs: [] }],
+    ["session.team.economics", { sessionIDs: ["ses_child", "ses_child"] }],
+    ["session.team.economics", { sessionIDs: Array.from({ length: 16 }, (_, index) => `ses_${index}`) }],
+  ] as const) expect(parseClientMessage(JSON.stringify(request(operation, input))).ok).toBe(false)
+})
+
+test("relay-only cancel frames cannot be forged by a browser", () => {
+  const frame = JSON.stringify({ type: "cancel", id: "req_message" })
+  expect(parseRelayToAgentMessage(frame)).toMatchObject({ ok: true, value: { type: "cancel", id: "req_message" } })
+  expect(parseClientMessage(frame).ok).toBe(false)
+  expect(parseRelayToAgentMessage(JSON.stringify({ type: "cancel", id: "bad!" })).ok).toBe(false)
+})
+
+test("push subscription input admits only bounded known push services and key shapes", () => {
+  const input = { endpoint: "https://fcm.googleapis.com/fcm/send/abc", keys: { p256dh: "BA" + "A".repeat(85), auth: "A".repeat(22) } }
+  expect(parsePushSubscription(input)).toMatchObject({ ok: true, value: input })
+  expect(parsePushRemoval({ endpoint: input.endpoint })).toMatchObject({ ok: true, value: { endpoint: input.endpoint } })
+  for (const endpoint of ["https://updates.push.services.mozilla.com/wpush/abc", "https://web.push.apple.com/Q", "https://foo.push.apple.com/Q", "https://foo.notify.windows.com/WNS"])
+    expect(parsePushSubscription({ ...input, endpoint }).ok).toBe(true)
+  for (const endpoint of ["http://fcm.googleapis.com/send", "https://fcm.googleapis.com.evil.example/send",
+    "https://evil.example/send", "https://user@fcm.googleapis.com/send", "https://fcm.googleapis.com:8443/send"])
+    expect(parsePushSubscription({ ...input, endpoint }).ok).toBe(false)
+  for (const invalid of [
+    { ...input, keys: { ...input.keys, auth: "short" } },
+    { ...input, keys: { ...input.keys, p256dh: "short" } },
+    { ...input, extra: "untrusted" },
+  ]) expect(parsePushSubscription(invalid).ok).toBe(false)
+})
+
+test("usage operations are global and validate refresh and bounded ReportInput", () => {
+  for (const [operation, input] of [
+    ["usage.providers", { refresh: true }], ["usage.providers", {}], ["usage.providers", undefined],
+    ["usage.summary", undefined],
+    ["usage.report", { group: "model", from: 0, to: 100, offset: 0, limit: 200, sort: "cost", order: "desc" }],
+    ["usage.report", { group: "day", timeZone: "America/New_York" }],
+  ] as const) expect(parseClientMessage(JSON.stringify({ type: "request", id: "r", operation, ...(input === undefined ? {} : { input }) }))).toMatchObject({ ok: true })
+  for (const [operation, input] of [
+    ["usage.providers", { refresh: "true" }], ["usage.providers", { refresh: true, raw: true }],
+    ["usage.summary", {}], ["usage.report", {}], ["usage.report", { group: "model", limit: 201 }],
+    ["usage.report", { group: "hour", from: 10, to: 10 }], ["usage.report", { group: "model", sort: "secret" }],
+    ["usage.report", { group: "day", timeZone: "" }], ["usage.report", { group: "day", timeZone: 42 }],
+  ] as const) expect(parseClientMessage(JSON.stringify({ type: "request", id: "r", operation, input }))).toMatchObject({ ok: false, error: { code: "invalid_message" } })
+  for (const operation of ["usage.providers", "usage.summary", "usage.report"])
+    expect(parseClientMessage(JSON.stringify({ type: "request", id: "r", operation, sessionID: "ses_1", input: operation === "usage.report" ? { group: "model" } : undefined })).ok).toBe(false)
+})
+
 const jwk = {
   kty: "EC",
   crv: "P-256",
@@ -32,6 +146,15 @@ const jwk = {
 } as const
 
 describe("remote envelope: request", () => {
+  test("requires a Session and no input for the todo read", () => {
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"session.todo.list","sessionID":"ses_1"}')).toMatchObject({ ok: true })
+    for (const request of [
+      { operation: "session.todo.list" },
+      { operation: "session.todo.list", sessionID: "ses_1", input: {} },
+      { operation: "session.todo.list", sessionID: "ses_1", input: { directory: "/other" } },
+    ]) expect(parseClientMessage(JSON.stringify({ type: "request", id: "a", ...request })).ok).toBe(false)
+    expect(requireSession("session.todo.list" as RemoteOperation)).toBe(true)
+  })
   test("round-trips a bounded session operation", () => {
     const encoded = serializeRequest({
       type: "request",
@@ -80,9 +203,39 @@ describe("remote envelope: request", () => {
     ]) expect(parseClientMessage(frame)).toMatchObject({ ok: false, error: { code: "invalid_message" } })
   })
 
+  test("validates catalog, file find, model and agent operation inputs", () => {
+    for (const [operation, input, sessionID] of [
+      ["workspace.catalog", { workspace: "wsp_1" }],
+      ["workspace.file.find", { workspace: "wsp_1", query: "src", limit: 50 }],
+      ["session.catalog", undefined, "ses_1"],
+      ["session.file.find", { query: "src", limit: 1 }, "ses_1"],
+      ["session.switchModel", { model: { providerID: "openai", id: "gpt", variant: "high" } }, "ses_1"],
+      ["session.switchAgent", { agent: "build" }, "ses_1"],
+      ["session.command", { command: "test", files: [{ uri: "file:///work/a.ts" }] }, "ses_1"],
+      ["session.skill", { skill: "test", resume: false }, "ses_1"],
+      ["session.create", { id: "ses_new", workspace: "wsp_1", agent: "build", model: { providerID: "openai", id: "gpt" } }],
+      ["session.prompt", { text: "test", files: [{ uri: "file:///work/a.ts" }], agents: [{ name: "build" }], resume: false }, "ses_1"],
+    ] as const) {
+      const request = { type: "request", id: "a", operation, ...(sessionID === undefined ? {} : { sessionID }), ...(input === undefined ? {} : { input }) }
+      expect(parseClientMessage(JSON.stringify(request))).toMatchObject({ ok: true })
+    }
+    for (const [operation, input] of [
+      ["workspace.catalog", { workspace: "" }],
+      ["workspace.catalog", { workspace: "wsp_1", directory: "/work" }],
+      ["workspace.file.find", { workspace: "wsp_1", query: "" }],
+      ["workspace.file.find", { workspace: "wsp_1", query: "x", limit: 51 }],
+      ["session.create", { id: "ses_new", workspace: "wsp_1", model: { providerID: "a", id: "b", secret: "x" } }],
+    ] as const) expect(parseClientMessage(JSON.stringify({ type: "request", id: "a", operation, input }))).toMatchObject({ ok: false, error: { code: "invalid_message" } })
+  })
+
   test("admits only bounded parent-scoped subagent page inputs", () => {
     expect(parseClientMessage('{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent"}')).toMatchObject({ ok: true })
     expect(parseClientMessage('{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"cursor":"page_2"}}')).toMatchObject({ ok: true })
+    expect(parseClientMessage('{"type":"request","id":"a","operation":"session.family.activity","sessionID":"ses_parent","input":{"sessionIDs":["ses_child"]}}')).toMatchObject({ ok: true })
+    for (const input of [undefined, { sessionIDs: ["ses_child", "ses_child"] }, { sessionIDs: ["ses_parent"] }, { sessionIDs: Array.from({ length: 16 }, (_, i) => `ses_${i}`) }, { sessionIDs: ["../../etc/passwd"] }]) {
+      const frame = { type: "request", id: "a", operation: "session.family.activity", sessionID: "ses_parent", ...(input === undefined ? {} : { input }) }
+      expect(parseClientMessage(JSON.stringify(frame)).ok).toBe(false)
+    }
     for (const raw of [
       '{"type":"request","id":"a","operation":"session.subagent.list"}',
       '{"type":"request","id":"a","operation":"session.subagent.list","sessionID":"ses_parent","input":{"limit":11}}',
@@ -286,12 +439,25 @@ describe("remote operations", () => {
       "session.active",
       "session.get",
       "session.messages",
+      "session.compaction.list",
       "session.snapshot",
+      "session.attachment.read",
+      "session.message.stream",
+      "session.todo.list",
       "session.subagent.list",
+      "session.subagent.cancel",
+      "session.subagent.answer",
+      "session.team.economics",
+      "session.team.shell.list",
+      "session.team.shell.kill",
+      "session.side-chat.list",
+      "session.side-chat.create",
+      "session.family.activity",
       "session.log",
       "session.subscribe",
       "session.unsubscribe",
       "session.prompt",
+      "session.attachment.upload",
       "session.interrupt",
       "session.permission.list",
       "session.permission.reply",
@@ -308,18 +474,45 @@ describe("remote operations", () => {
       "session.goal.set",
       "session.goal.stop",
       "session.create",
+      "session.status",
+      "session.catalog",
+      "workspace.catalog",
+      "session.file.find",
+      "workspace.file.find",
+      "session.switchModel",
+      "session.switchAgent",
+      "session.command",
+      "session.skill",
+      "usage.providers",
+      "usage.summary",
+      "usage.report",
     ])
-    expect(remoteOperations).toEqual(["workspace.list", "session.list", "session.active", ...remoteSessionOperations, "session.create"])
+    expect(remoteOperations.filter(requireSession)).toEqual([...remoteSessionOperations])
     expect(requireSession("workspace.list")).toBe(false)
     expect(requireSession("session.create")).toBe(false)
     expect(requireSession("session.list")).toBe(false)
     expect(requireSession("session.active")).toBe(false)
     expect(requireSession("session.prompt")).toBe(true)
     expect(requireSession("session.subagent.list")).toBe(true)
+    expect(requireSession("session.family.activity")).toBe(true)
+    expect(parseAgentMessage('{"type":"response","id":"r","ok":false,"error":{"code":"subagent_read_only","message":"Managed subagent"}}')).toMatchObject({ ok: true })
     expect(requireSession("session.goal.stop")).toBe(true)
     expect(RemoteProtocolVersion).toBe(3)
     expect(RemoteWebSocketPath).toEqual({ client: "/ws/v3/client", agent: "/ws/v3/agent" })
     expect(parseClientMessage('{"type":"request","id":"r","operation":"session.question.list","sessionID":"ses_1"}').ok).toBe(false)
+  })
+
+  test("validates a complete bounded unique status frame on the agent surface", () => {
+    expect(RemoteLimits.maxStatusSessions).toBe(500)
+    const status = { type: "status" as const, running: ["ses_a"], attention: ["ses_b"] }
+    expect(parseAgentMessage(JSON.stringify(status))).toEqual({ ok: true, value: status })
+    expect(parseClientMessage(JSON.stringify(status)).ok).toBe(false)
+    for (const frame of [
+      { type: "status", running: ["ses_a", "ses_a"], attention: [] },
+      { type: "status", running: ["ses_a"], attention: ["not-session"] },
+      { type: "status", running: [], attention: [], secret: "x" },
+      { type: "status", running: Array.from({ length: 501 }, (_, index) => `ses_${index}`), attention: [] },
+    ]) expect(parseAgentMessage(JSON.stringify(frame)).ok).toBe(false)
   })
 
   test("admits every reconnect read operation and requires a session for it", () => {
@@ -334,6 +527,7 @@ describe("remote operations", () => {
 
     const reads: readonly RemoteOperation[] = [
       "session.snapshot",
+      "session.compaction.list",
       "session.permission.list",
       "session.guardrail.status",
       "session.guardrail.request.list",

@@ -94,15 +94,20 @@ async function openPublic(scenarioName: (typeof publicFamilies)[number], viewpor
 }
 
 describe("remote and public product interactions", () => {
-  test("updates navigation, reviews, enrollment, autonomy, search, and release filters through user input", async () => {
+  test("updates navigation, reviews, enrollment, settings, search, and release filters through user input", async () => {
     const remote = async (scenarioName: RemoteScenario["name"], width: RemoteScenario["viewport"]) =>
       openRemote(REMOTE_SCENARIOS.find((scene) => scene.name === scenarioName && scene.viewport === width)!)
 
     const workspace = await remote("conversation-workspace", 390)
     try {
+      await workspace.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await workspace.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
+      await workspace.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
       expect(await workspace.evaluate<number>(`document.querySelectorAll('[role="listbox"]').length`)).toBe(1)
       expect(await workspace.evaluate<boolean>(`document.querySelector('dialog[aria-label="Select Active Machine"]')?.contains(document.activeElement) === true`)).toBe(true)
       await workspace.pressEscape()
+      expect(await workspace.evaluate<number>(`[...document.querySelectorAll('[role="listbox"]')].filter((listbox) => listbox.closest('[inert]') === null).length`)).toBe(0)
+      for (let attempt = 0; attempt < 20 && await workspace.evaluate<number>(`document.querySelectorAll('[role="listbox"]').length`) !== 0; attempt += 1) await Bun.sleep(50)
       expect(await workspace.evaluate<number>(`document.querySelectorAll('[role="listbox"]').length`)).toBe(0)
       expect(await workspace.evaluate<string>(`document.activeElement?.getAttribute('aria-label') ?? ''`)).toBe("Machine")
     } finally { await workspace.close() }
@@ -111,7 +116,7 @@ describe("remote and public product interactions", () => {
     try {
       const titles = ["Async Auth Token Revocation Migration", "Telemetry Event Buffer Flush Daemon", "Redis Cache Cluster Rebalancing Spec", "Postgres Partition Pruning Worker"]
       for (const [index, title] of titles.entries()) {
-        await sessions.evaluate(`(() => { const select = document.querySelector('.sessions-page select'); select.selectedIndex = ${index}; select.dispatchEvent(new Event('change', { bubbles: true })); })()`)
+        await sessions.evaluate(`document.querySelectorAll('.workspace-nav__item')[${index}]?.click()`)
         for (let attempt = 0; attempt < 40; attempt += 1) {
           if (await sessions.evaluate<boolean>(`document.querySelector('.sessions-table__select')?.textContent?.includes(${JSON.stringify(title)}) ?? false`)) break
           await Bun.sleep(50)
@@ -119,7 +124,7 @@ describe("remote and public product interactions", () => {
         expect(await sessions.evaluate<string>(`document.querySelector('.sessions-table__select')?.textContent ?? ''`)).toContain(title)
         expect(await sessions.evaluate<number>(`document.querySelectorAll('.sessions-table__select').length`)).toBe(1)
       }
-      await sessions.evaluate(`(() => { const select = document.querySelector('.sessions-page select'); select.selectedIndex = 0; select.dispatchEvent(new Event('change', { bubbles: true })); })()`)
+      await sessions.evaluate(`document.querySelectorAll('.workspace-nav__item')[0]?.click()`)
       for (let attempt = 0; attempt < 40; attempt += 1) {
         if (await sessions.evaluate<boolean>(`document.querySelector('.sessions-table__select')?.textContent?.includes('Async Auth Token Revocation Migration') ?? false`)) break
         await Bun.sleep(50)
@@ -141,12 +146,12 @@ describe("remote and public product interactions", () => {
 
     const conversation = await remote("conversation-tool-terminal-output", 390)
     try {
-      expect(await conversation.evaluate<string>(`document.querySelector('.tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("true")
-      await conversation.evaluate(`document.querySelector('.tool__toggle')?.click()`)
-      expect(await conversation.evaluate<string>(`document.querySelector('.tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("false")
-      await conversation.evaluate(`document.querySelector('.tool__toggle')?.click()`)
-      expect(await conversation.evaluate<string>(`document.querySelector('.tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("true")
-      expect(await conversation.evaluate<boolean>(`[...document.querySelectorAll('.tool pre.output')].some(output => output.textContent?.includes('pool_spin_ok'))`)).toBe(true)
+      expect(await conversation.evaluate<string>(`document.querySelector('.transcript-tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("false")
+      await conversation.evaluate(`document.querySelectorAll('.transcript-tool__toggle').forEach((toggle) => toggle.click())`)
+      expect(await conversation.evaluate<string>(`document.querySelector('.transcript-tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("true")
+      expect(await conversation.evaluate<boolean>(`[...document.querySelectorAll('.transcript-tool pre.output')].some(output => output.textContent?.includes('pool_spin_ok'))`)).toBe(true)
+      await conversation.evaluate(`document.querySelector('.transcript-tool__toggle')?.click()`)
+      expect(await conversation.evaluate<string>(`document.querySelector('.transcript-tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("false")
     } finally { await conversation.close() }
 
     const activity = await remote("activity-pending-decisions", 1440)
@@ -186,11 +191,8 @@ describe("remote and public product interactions", () => {
 
     const settings = await remote("autonomy-goal-notification-settings", 768)
     try {
-      expect(await settings.evaluate<string>(`document.querySelector('#autonomy-settings + .settings__hint')?.textContent?.trim() ?? ''`)).toContain("Goal active: Refactor telemetry UI")
-      await settings.evaluate(`[...document.querySelectorAll('.autonomy-choices button')].find(button => button.textContent?.includes('YOLO 3'))?.focus()`)
-      await settings.pressKey(" ", "Space", 32)
-      expect(await settings.evaluate<boolean>(`[...document.querySelectorAll('.autonomy-choices button')].some(button => button.textContent?.includes('YOLO 3') && button.getAttribute('aria-checked') === 'true')`)).toBe(true)
-      expect(await settings.evaluate<string>(`document.querySelector('#autonomy-settings + .settings__hint')?.textContent?.trim() ?? ''`)).toContain("YOLO 3: levels 1-3 answer questions")
+      expect(await settings.evaluate<boolean>(`document.querySelector('#autonomy-settings, .autonomy-choices, input[aria-label="Goal"]') === null`)).toBe(true)
+      expect(await settings.evaluate<boolean>(`document.querySelector('#notification-settings') !== null`)).toBe(true)
     } finally { await settings.close() }
 
     const mobile = viewports[2]

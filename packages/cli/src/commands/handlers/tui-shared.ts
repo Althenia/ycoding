@@ -48,6 +48,17 @@ export const runTui = Effect.fnUntraced(function* (input: Input) {
   const context = yield* Effect.context<FileSystem.FileSystem>()
   const runFork = Effect.runForkWith(context)
   const runPromise = Effect.runPromiseWith(context)
+  const log = (level: "debug" | "info" | "warn" | "error", message: string, tags: Record<string, unknown>) => {
+    const effect =
+      level === "debug"
+        ? Effect.logDebug(message, tags)
+        : level === "warn"
+          ? Effect.logWarning(message, tags)
+          : level === "error"
+            ? Effect.logError(message, tags)
+            : Effect.logInfo(message, tags)
+    runFork(effect)
+  }
   const service = server.service
   yield* run({
     server: {
@@ -70,16 +81,6 @@ export const runTui = Effect.fnUntraced(function* (input: Input) {
       resolve: (spec) => runPromise(npm.add(spec, { subpaths: ["tui"] }).pipe(Effect.map((result) => result.entrypoint))),
     },
     terminalHandoff: () => preflight.finish(),
-    log: (level, message, tags) => {
-      const effect =
-        level === "debug"
-          ? Effect.logDebug(message, tags)
-          : level === "warn"
-            ? Effect.logWarning(message, tags)
-            : level === "error"
-              ? Effect.logError(message, tags)
-              : Effect.logInfo(message, tags)
-      runFork(effect)
-    },
+    log,
   }).pipe(Effect.provide(LayerNode.compile(Global.node)))
 })

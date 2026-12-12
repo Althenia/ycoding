@@ -13,6 +13,7 @@ import { declarationsWhere, readStylesheet, widthThreshold, type Stylesheet } fr
  */
 
 const BREAKPOINTS = [360, 480, 640, 768, 1024, 1280, 1600] as const
+const PHONE_LAYOUT_QUERY = "@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)"
 
 const SURFACE_FILES = ["base.css", "site.css", "docs.css", "remote.css"] as const
 
@@ -57,6 +58,10 @@ describe("responsive contract", () => {
           // A keyframes prelude is not a condition on width; only media queries carry
           // a breakpoint that must be declared.
           if (!condition.startsWith("@media")) continue
+          if (condition === PHONE_LAYOUT_QUERY) {
+            expect(name).toBe("remote.css")
+            continue
+          }
           for (const feature of condition.replace(/^@media\s+/, "").split(" and ")) {
             if (feature.startsWith("(pointer:") || feature.startsWith("(prefers-")) continue
             const width = feature.match(/^\((min|max)-width: (\d+)px\)$/)
@@ -76,6 +81,12 @@ describe("responsive contract", () => {
         }
       }
     }
+  })
+
+  test("shares one portrait-or-landscape phone condition with Office visibility", async () => {
+    const remote = await readStylesheet("remote.css")
+    expect(remote.rules.some((rule) => rule.header === ":root" && rule.conditions.includes(PHONE_LAYOUT_QUERY) && rule.declarations["--yc-phone-layout"] === "1")).toBe(true)
+    expect(remote.rules.some((rule) => rule.header === "#office-settings" && rule.conditions.includes(PHONE_LAYOUT_QUERY) && rule.declarations.display === "none")).toBe(true)
   })
 
   test("declares the inline gutter step in one place", async () => {
@@ -135,20 +146,19 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".defs__row")).toEqual([{ min: 1024, tracks: 2 }])
   })
 
-  test("keeps compact navigation as the approved grid with item padding and a bottom safe area", async () => {
+  test("keeps compact navigation to one row of five centered icon targets above the bottom safe area", async () => {
     const remote = await readStylesheet("remote.css")
     const nav = base(remote, ".bottom-nav")
     const item = base(remote, ".bottom-nav__item")
     expect(nav).toMatchObject({
       display: "grid",
-      "grid-template-columns": "repeat(4, 1fr)",
+      "grid-template-columns": "repeat(5, minmax(0, 1fr))",
       "padding-block-end": "env(safe-area-inset-bottom)",
     })
     expect(item).toMatchObject({
       display: "grid",
-      "justify-items": "center",
+      "place-items": "center",
       "min-height": "var(--yc-bottom-nav-h)",
-      "padding-block": "8px",
     })
   })
 
@@ -158,14 +168,12 @@ describe("responsive contract", () => {
     expect(app["grid-template-columns"]).toBe("minmax(0, 1fr)")
   })
 
-  test("gives the remote workspace terminal geometry and monospace labels", async () => {
+  test("gives the remote workspace the shared rounded geometry and monospace labels", async () => {
     const remote = await readStylesheet("remote.css")
-    expect(base(remote, ".app")).toMatchObject({
-      "--yc-radius-sm": "2px",
-      "--yc-radius-md": "4px",
-      "--yc-radius-lg": "6px",
-    })
-    for (const selector of [".app .pane__title", ".app .chip", ".remote-nav__link", ".tool__header", ".request__header"]) {
+    for (const token of ["--yc-radius-sm", "--yc-radius-md", "--yc-radius-lg", "--yc-radius-xl", "--yc-radius-pill"]) {
+      expect({ token, override: remote.rules.some((rule) => token in rule.declarations) }).toEqual({ token, override: false })
+    }
+    for (const selector of [".app .pane__title", ".app .chip", ".remote-nav__link", ".request__header"]) {
       expect({ selector, font: base(remote, selector)["font-family"] }).toEqual({ selector, font: "var(--yc-font-mono)" })
     }
     expect(base(remote, ".app .pane__title")["text-transform"]).toBe("uppercase")
@@ -196,7 +204,7 @@ describe("motion contract", () => {
     })
   })
 
-  test("runs the content entrance only after the first paint and only when motion is accepted", async () => {
+  test("runs the content entrance only with the JS motion gate and accepted preference", async () => {
     const base = await readStylesheet("base.css")
     const entrances = base.rules.filter(
       (rule) => rule.header.includes(".enter") && rule.declarations["animation"] !== undefined,
@@ -207,27 +215,43 @@ describe("motion contract", () => {
         header: rule.header,
         conditions: ["@media (prefers-reduced-motion: no-preference)"],
       })
-      expect(rule.header).toContain(':root[data-hydrated="true"]')
+      expect(rule.header).toContain(':root[data-motion="on"]')
     }
   })
 
-  test("moves content in without fading it", async () => {
+  test("fades and rises content into place", async () => {
     const base = await readStylesheet("base.css")
     const step = base.rules.filter((rule) => rule.header === "from" && rule.conditions.includes("@keyframes yc-enter"))
-    expect(step.map((rule) => Object.keys(rule.declarations))).toEqual([["translate"]])
+    expect(step.map((rule) => Object.keys(rule.declarations))).toEqual([["opacity", "translate", "filter", "scale"]])
   })
 
-  test("never hides content to prepare an animation", async () => {
-    // Only an open overlay and its scrim may fade, because an open overlay creates a
-    // layer that did not exist before the interaction.
-    const overlayFades = ["@keyframes yc-fade-in", "@keyframes yc-dialog-in"]
+  test("gates hidden reveal states and keeps interactive motion on composited properties", async () => {
+    const site = await readStylesheet("site.css")
+    const docs = await readStylesheet("docs.css")
+    const publicRules = [...site.rules, ...docs.rules]
+    const hidden = publicRules.filter((rule) => rule.declarations.opacity === "0" && rule.header.includes(".motion-reveal"))
+    expect(hidden.length).toBeGreaterThan(0)
+    for (const rule of hidden) {
+      expect(rule.header).toContain(':root[data-motion="on"]')
+      expect(rule.header).toContain(":not(.motion-reveal--visible)")
+      expect(rule.conditions).toContain("@media (prefers-reduced-motion: no-preference)")
+    }
+    expect(publicRules.some((rule) => rule.header.includes(".motion-reveal--visible") && rule.conditions.includes("@media (prefers-reduced-motion: no-preference)") && rule.declarations["animation"]?.includes("yc-enter"))).toBe(true)
+    expect(publicRules.some((rule) => rule.declarations["transition"]?.includes("transform") || rule.declarations["transition"]?.includes("translate"))).toBe(true)
+  })
+
+  test("never hides content without the motion gate", async () => {
+    const overlayFades = ["@keyframes yc-fade-in", "@keyframes yc-dialog-in", "@keyframes yc-sheet-out", "@keyframes yc-fade-out", "@keyframes yc-slide-out", "@keyframes yc-dialog-out"]
     for (const name of SURFACE_FILES) {
       const sheet = await readStylesheet(name)
       const zeroOpacity = sheet.rules
         .filter(
           (rule) =>
             rule.declarations["opacity"] === "0" &&
-            !rule.conditions.some((condition) => overlayFades.includes(condition)),
+            !rule.conditions.some((condition) => overlayFades.includes(condition)) &&
+            !rule.conditions.includes("@keyframes yc-enter") &&
+            !rule.header.includes(':root[data-motion="on"]') &&
+            rule.header !== ".docs-toc__list::before",
         )
         .map((rule) => `${name} ${rule.header}`)
       expect(zeroOpacity).toEqual([])

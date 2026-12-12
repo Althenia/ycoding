@@ -37,7 +37,10 @@ async function harness(options: { readonly handler?: RequestHandler } = {}): Pro
   })
   const timers: (() => void)[] = []
   const schedule = (callback: () => void, ms = 0) => {
-    if (ms >= 1_000) return () => {}
+    if (ms >= 1_000) {
+      const timer = setTimeout(callback, ms)
+      return () => clearTimeout(timer)
+    }
     timers.push(callback)
     return () => {
       const index = timers.indexOf(callback)
@@ -334,8 +337,14 @@ describe("paged shell output", () => {
 
       const reading = test.store.loadShellOutputPage("sh_page")
       await test.runUntil(() => shellRequests(test).length === 1)
-      await test.store.selectSession("ses_b")
-      await test.store.selectSession("ses_a")
+      let returned = false
+      const returning = test.store.selectSession("ses_b")
+        .then(() => test.store.selectSession("ses_a"))
+        .finally(() => {
+          returned = true
+        })
+      await test.runUntil(() => returned, 1_000)
+      await returning
       gate.release()
       await reading
       await test.flush()
@@ -355,7 +364,7 @@ describe("paged shell output", () => {
       gate.release()
       await test.stop()
     }
-  })
+  }, 30_000)
 
   test("does not write a page that settles after the connection was replaced", async () => {
     const gate = deferred()

@@ -9,22 +9,28 @@
 
 import {
   RemoteWebSocketPath,
+  isSessionID,
   parseBearerToken,
   parseChallengeRequest,
   parseDeviceRefreshRequest,
   parseDeviceTokenRequest,
   parseEnrollRequest,
+  parsePushSubscription,
+  parsePushRemoval,
   type ChallengeResponse,
   type CreateEnrollmentResponse,
   type DeviceTokenResponse,
   type DevicesResponse,
   type EnrollResponse,
   type MeResponse,
+  type PushKeyResponse,
 } from "../../../packages/remote/src/index"
+import type { PushStore } from "./push/store"
 import type { AuthRejection, AuthService } from "./auth/service"
 import { browserSessionTtlMs, oauthTransactionTtlMs } from "./auth/service"
 import type { GoogleEndpoints } from "./auth/google"
 import { isIdentityAllowed } from "./auth/allowlist"
+import { base64UrlDecode } from "./auth/crypto"
 import { authorizationUrl, exchangeCode, verifyIdToken } from "./auth/google"
 import { createJwksCache, type JwksCache } from "./auth/jwks"
 import {
@@ -63,6 +69,7 @@ export type RouterDeps = {
   readonly cleanupEveryMs?: number
   /** Static asset binding for landing, docs, and SPA routes owned by the web lane. */
   readonly assets?: { readonly fetch: (request: Request) => Promise<Response> }
+  readonly push?: { readonly store: PushStore; readonly publicKey?: string; readonly privateKey?: string; readonly subject?: string }
 }
 
 /** Expired authentication metadata is swept at most once per hour per isolate. */
@@ -137,6 +144,19 @@ export function createRouter(deps: RouterDeps) {
       if (request.method !== "GET") return methodNotAllowed()
       return listDevices(deps, request)
     }
+    if (url.pathname === "/api/devices/revoked") {
+      if (request.method !== "DELETE") return methodNotAllowed()
+      return deleteRevokedDevices(deps, request)
+    }
+    if (url.pathname === "/api/push/key") {
+      if (request.method !== "GET") return methodNotAllowed()
+      return pushKey(deps, request)
+    }
+    if (url.pathname === "/api/push/subscriptions") {
+      if (request.method === "POST") return subscribePush(deps, request, now())
+      if (request.method === "DELETE") return unsubscribePush(deps, request)
+      return methodNotAllowed()
+    }
     if (url.pathname === "/api/devices/enrollments") {
       if (request.method !== "POST") return methodNotAllowed()
       return createEnrollment(deps, request)
@@ -161,6 +181,16 @@ export function createRouter(deps: RouterDeps) {
     if (revoke) {
       if (request.method !== "POST") return methodNotAllowed()
       return revokeDevice(deps, request, revoke[1] ?? "")
+    }
+    const remove = /^\/api\/devices\/([A-Za-z0-9_-]{1,64})$/.exec(url.pathname)
+    if (remove) {
+      if (request.method !== "DELETE") return methodNotAllowed()
+      return deleteRevokedDevices(deps, request, remove[1])
+    }
+    const contentStream = /^\/api\/remote\/devices\/([A-Za-z0-9_-]{1,64})\/sessions\/([^/]+)\/(messages|attachments)\/([^/]+)$/.exec(url.pathname)
+    if (contentStream) {
+      if (request.method !== "GET") return methodNotAllowed()
+      return streamSessionContent(deps, request, contentStream[1] ?? "", contentStream[2] ?? "", contentStream[4] ?? "", contentStream[3] === "messages")
     }
     if (url.pathname === RemoteWebSocketPath.client) {
       if (request.method !== "GET") return methodNotAllowed()
@@ -314,6 +344,51 @@ async function listDevices(deps: RouterDeps, request: Request): Promise<Response
   return jsonResponse(body)
 }
 
+function pushAvailable(push: RouterDeps["push"]): push is NonNullable<RouterDeps["push"]> & { publicKey: string; privateKey: string; subject: string } {
+  if (push === undefined || typeof push.publicKey !== "string" || typeof push.privateKey !== "string" || typeof push.subject !== "string") return false
+  const point = base64UrlDecode(push.publicKey)
+  const scalar = base64UrlDecode(push.privateKey)
+  return point?.length === 65 && point[0] === 4 && scalar?.length === 32 &&
+    (push.subject.startsWith("mailto:") || push.subject.startsWith("https:"))
+}
+
+async function pushKey(deps: RouterDeps, request: Request): Promise<Response> {
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  if (!pushAvailable(deps.push)) return apiError(503, "internal_error", "Web Push is unavailable")
+  const body: PushKeyResponse = { publicKey: deps.push.publicKey }
+  return jsonResponse(body)
+}
+
+async function subscribePush(deps: RouterDeps, request: Request, now: number): Promise<Response> {
+  const guarded = requireMutationGuard(request)
+  if (guarded) return guarded
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  if (!pushAvailable(deps.push)) return apiError(503, "internal_error", "Web Push is unavailable")
+  const parsed = parsePushSubscription(await readJsonBody(request))
+  if (!parsed.ok) return apiError(400, parsed.error.code, parsed.error.message)
+  try {
+    await crypto.subtle.importKey("raw", Uint8Array.from(atob(parsed.value.keys.p256dh.replaceAll("-", "+").replaceAll("_", "/")), (character) => character.charCodeAt(0)),
+      { name: "ECDH", namedCurve: "P-256" }, false, [])
+  } catch {
+    return apiError(400, "invalid_message", "Push subscription key is invalid")
+  }
+  await deps.push.store.upsert(authenticated.session.userID, parsed.value, now)
+  return jsonResponse({ subscribed: true })
+}
+
+async function unsubscribePush(deps: RouterDeps, request: Request): Promise<Response> {
+  const guarded = requireMutationGuard(request)
+  if (guarded) return guarded
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  const parsed = parsePushRemoval(await readJsonBody(request))
+  if (!parsed.ok) return apiError(400, parsed.error.code, parsed.error.message)
+  if (deps.push) await deps.push.store.remove(authenticated.session.userID, parsed.value.endpoint)
+  return jsonResponse({ removed: true })
+}
+
 async function createEnrollment(deps: RouterDeps, request: Request): Promise<Response> {
   const guarded = requireMutationGuard(request)
   if (guarded) return guarded
@@ -377,6 +452,16 @@ async function revokeDevice(deps: RouterDeps, request: Request, deviceID: string
   return jsonResponse({ deviceID })
 }
 
+async function deleteRevokedDevices(deps: RouterDeps, request: Request, deviceID?: string): Promise<Response> {
+  const guarded = requireMutationGuard(request)
+  if (guarded) return guarded
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  const result = await deps.service.deleteRevokedDevices(authenticated.session.userID, deviceID)
+  if (result.active) return apiError(409, "invalid_message", "Revoke this device before removing it")
+  return new Response(null, { status: 204 })
+}
+
 async function connectClient(deps: RouterDeps, request: Request, url: URL): Promise<Response> {
   if (!isWebSocketUpgrade(request)) return apiError(426, "invalid_message", "WebSocket upgrade required")
   if (isCrossSiteRequest(request) || !isSameOrigin(request))
@@ -402,6 +487,34 @@ async function connectClient(deps: RouterDeps, request: Request, url: URL): Prom
     browserSessionID: session.value.sessionID,
     credentialExpiresAt: session.value.expiresAt,
   })
+}
+
+async function streamSessionContent(deps: RouterDeps, request: Request, deviceID: string, sessionID: string, item: string, message: boolean): Promise<Response> {
+  if (isCrossSiteRequest(request) || (request.headers.has("origin") ? !isSameOrigin(request) : request.headers.get("sec-fetch-site") !== "same-origin"))
+    return apiError(403, "forbidden", "Message reads require a same-origin request")
+  const authenticated = await requireSession(deps, request)
+  if (!authenticated.ok) return authenticated.response
+  if (!isSessionID(sessionID) || sessionID.length > 128 ||
+    (message ? !/^msg_[A-Za-z0-9_-]+$/.test(item) || item.length > 128 : !/^[0-9a-f]{64}$/.test(item)))
+    return apiError(400, "invalid_message", "Invalid Session content ID")
+  const authorized = await deps.service.authorizeClientCommand(authenticated.session.sessionID, deviceID)
+  if (!authorized.ok) {
+    if (authorized.reason === "not_owner") return apiError(403, "forbidden", "Device belongs to another owner")
+    if (authorized.reason === "unknown_device") return apiError(404, "not_found", "Unknown device")
+    return apiError(401, "unauthorized", "Browser session or device is no longer authorized")
+  }
+  return withSecurityHeaders(await deps.relay.getByName(`${authorized.value.userID}:${deviceID}`).fetch(new Request(
+    `https://relay.internal/_ycoding/stream-${message ? "message" : "attachment"}`,
+    { method: "POST", signal: request.signal, headers: {
+      "x-ycoding-internal": "1",
+      "x-ycoding-owner": authorized.value.userID,
+      "x-ycoding-device": deviceID,
+      "x-ycoding-browser-session": authenticated.session.sessionID,
+      "x-ycoding-credential-expires-at": String(authenticated.session.expiresAt),
+      "x-ycoding-target-session": sessionID,
+      [message ? "x-ycoding-target-message" : "x-ycoding-target-digest"]: item,
+    } },
+  )))
 }
 
 async function connectAgent(deps: RouterDeps, request: Request): Promise<Response> {

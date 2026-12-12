@@ -405,9 +405,9 @@ describe("Anthropic Messages route", () => {
     }),
   )
 
-  it.effect("rejects non-image media in tool-result content with a clear error", () =>
+  it.effect("makes unsupported tool-result media visible without failing request preparation", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(
         LLM.request({
           id: "req_tool_result_unsupported_media",
           model,
@@ -417,15 +417,38 @@ describe("Anthropic Messages route", () => {
               id: "call_1",
               name: "fetch",
               resultType: "content",
-              result: [{ type: "file", uri: "data:audio/mpeg;base64,AAECAw==", mime: "audio/mpeg" }],
+              result: [{ type: "file", uri: "data:audio/mpeg;base64,AAECAw==", mime: "audio/mpeg", name: "voice.mp3" }],
             }),
           ],
           cache: "none",
         }),
-      ).pipe(Effect.flip)
+      )
 
-      expect(error.message).toContain("Anthropic Messages")
-      expect(error.message).toContain("audio/mpeg")
+      expect(expectToolResult(prepared.body).content).toEqual([
+        { type: "text", text: "File voice.mp3 (audio/mpeg) omitted: Anthropic Messages does not support media type audio/mpeg" },
+      ])
+    }),
+  )
+
+  it.effect("describes malformed tool-result bytes while retaining adjacent text", () =>
+    Effect.gen(function* () {
+      const prepared = yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(LLM.request({
+        model,
+        messages: [
+          Message.assistant([ToolCallPart.make({ id: "call_1", name: "read", input: {} })]),
+          Message.tool({ id: "call_1", name: "read", resultType: "content", result: [
+            { type: "text", text: "before" },
+            { type: "file", uri: "data:image/png;base64,%%%", mime: "image/png", name: "bad.png" },
+            { type: "text", text: "after" },
+          ] }),
+        ],
+        cache: "none",
+      }))
+      expect(expectToolResult(prepared.body).content).toEqual([
+        { type: "text", text: "before" },
+        { type: "text", text: "File bad.png (image/png) omitted: Anthropic Messages media data URL must contain valid base64" },
+        { type: "text", text: "after" },
+      ])
     }),
   )
 
@@ -511,10 +534,13 @@ describe("Anthropic Messages route", () => {
         },
         { type: "message_stop" },
       )
-      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+      const response = yield* LLMClient.generate(LLM.updateRequest(request, {
+        providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 1_024 } } },
+      })).pipe(Effect.provide(fixedResponse(body)))
 
       expect(response.text).toBe("Hello!")
       expect(response.reasoning).toBe("thinking")
+      expect(response.usage?.outputMayIncludeUnreportedReasoning).toBe(true)
       expect(response.usage).toMatchObject({
         inputTokens: 6,
         outputTokens: 2,
@@ -576,6 +602,26 @@ describe("Anthropic Messages route", () => {
           ],
         },
       ])
+    }),
+  )
+
+  it.effect("marks inclusive hidden thinking only when effective Anthropic thinking is enabled", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        { type: "message_start", message: { usage: { input_tokens: 5 } } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Answer" } },
+        { type: "content_block_stop", index: 0 },
+        { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 12 } },
+      )
+      const enabled = LLM.updateRequest(request, { providerOptions: { anthropic: { thinking: { type: "enabled", budgetTokens: 1_024 } } } })
+      const disabled = LLM.updateRequest(request, { providerOptions: { anthropic: { thinking: { type: "disabled" } } } })
+      expect((yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(enabled)).body.thinking).toEqual({ type: "enabled", budget_tokens: 1_024 })
+      expect((yield* LLMClient.prepare<AnthropicMessages.AnthropicMessagesBody>(disabled)).body.thinking).toEqual({ type: "disabled" })
+      expect((yield* LLMClient.generate(enabled).pipe(Effect.provide(fixedResponse(body)))).usage?.outputMayIncludeUnreportedReasoning).toBe(true)
+      expect((yield* LLMClient.generate(disabled).pipe(Effect.provide(fixedResponse(body)))).usage?.outputMayIncludeUnreportedReasoning).toBeUndefined()
+      expect((yield* LLMClient.generate(LLM.request({ model: opus5, prompt: "Answer" })).pipe(Effect.provide(fixedResponse(body))))
+        .usage?.outputMayIncludeUnreportedReasoning).toBe(true)
     }),
   )
 

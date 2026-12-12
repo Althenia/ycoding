@@ -137,9 +137,13 @@ export type SessionCompactionMetrics = {
 
 export type EventLogSynced = { type: "log.synced"; aggregateID: string; seq?: number }
 
+export type PromptBase64 = string
+
 export type ProviderRequestTiming = {
   promptEvalDurationNs?: number
   generationDurationNs?: number
+  observedGenerationDurationNs?: number
+  generatedTokens?: number
   loadDurationNs?: number
 }
 
@@ -334,6 +338,17 @@ export type ProjectCommands = { start?: string }
 
 export type ProjectTime = { created: number; updated: number; initialized?: number }
 
+export type ProjectInventoryEntry = {
+  projectID: string
+  projectName?: string
+  projectWorktree: string
+  directory: string
+  strategy?: string
+  sessions: number
+  timeActive: number
+  available: boolean
+}
+
 export type ProjectCurrent = { id: string; directory: string }
 
 export type ProjectDirectory = { directory: string; strategy?: string }
@@ -496,6 +511,8 @@ export type SessionMessageModelSelected = {
   model: ModelRef
   previous?: ModelRef
 }
+
+export type SessionGenerationSpeed = { model: ModelRef; tokens: number; durationNs: number; tokensPerSecond: number }
 
 export type CommandInfo = {
   name: string
@@ -1807,6 +1824,8 @@ export type Project = {
   sandboxes: Array<string>
 }
 
+export type ProjectInventoryResponse = { data: Array<ProjectInventoryEntry>; cursor: { next?: string | null } }
+
 export type ProjectDirectories = Array<ProjectDirectory>
 
 export type FormNumberField = {
@@ -2156,6 +2175,8 @@ export type BrowserElement = {
   destination?: BrowserPage
 }
 
+export type SessionGenerationSpeedHistory = { latest?: SessionGenerationSpeed; recent: Array<SessionGenerationSpeed> }
+
 export type PermissionV2Ruleset = Array<PermissionV2Rule>
 
 export type SessionRevertStaged = {
@@ -2290,24 +2311,6 @@ export type SessionMessageCompaction =
   | SessionMessageCompactionCompleted
   | SessionMessageCompactionFailedV1
   | SessionMessageCompactionFailed
-
-export type SessionCacheDiagnostics = {
-  model: ModelRef
-  contextBreakdown?: SessionContextBreakdown
-  context: { total: number; limit?: number; remaining?: number; percent?: number }
-  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
-  cache: {
-    eligible: number
-    hitRatio?: number
-    mechanism: SessionCacheMechanism
-    readReported: boolean
-    writeReported: boolean
-    minimumTokens?: number
-    belowMinimum?: boolean
-  }
-  estimatedCost?: MoneyUSD
-  requests?: ProviderRequestSummary
-}
 
 export type SessionAutonomyState = {
   mode: SessionAutonomyMode
@@ -2534,6 +2537,25 @@ export type IsolatedBrowserObservation = {
   instanceID: string
 }
 
+export type SessionCacheDiagnostics = {
+  model: ModelRef
+  contextBreakdown?: SessionContextBreakdown
+  context: { total: number; limit?: number; remaining?: number; percent?: number }
+  tokens: { uncachedInput: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number }
+  cache: {
+    eligible: number
+    hitRatio?: number
+    mechanism: SessionCacheMechanism
+    readReported: boolean
+    writeReported: boolean
+    minimumTokens?: number
+    belowMinimum?: boolean
+  }
+  estimatedCost?: MoneyUSD
+  requests?: ProviderRequestSummary
+  generationSpeed?: SessionGenerationSpeedHistory
+}
+
 export type AgentInfo = {
   id: string
   name: string
@@ -2637,16 +2659,6 @@ export type SessionMessageAssistantTool = {
   time: { created: number; ran?: number; completed?: number }
 }
 
-export type SessionDiagnosticsUpdated = {
-  id: string
-  created: number
-  metadata?: { [x: string]: any }
-  sourceEpoch?: string
-  type: "session.diagnostics.updated"
-  location?: LocationRef
-  data: { sessionID: string; diagnostics: SessionCacheDiagnostics }
-}
-
 export type GuardrailStatus = GuardrailStatus1
 
 export type IntegrationMethod =
@@ -2668,6 +2680,16 @@ export type ProjectArtifactPromotionPreview = {
   collision?: ProjectArtifactCollisionDiagnostic
   token: ProjectArtifactConfirmationToken
   expiresAt: ProjectArtifactTimestampMillis
+}
+
+export type SessionDiagnosticsUpdated = {
+  id: string
+  created: number
+  metadata?: { [x: string]: any }
+  sourceEpoch?: string
+  type: "session.diagnostics.updated"
+  location?: LocationRef
+  data: { sessionID: string; diagnostics: SessionCacheDiagnostics }
 }
 
 export type SessionsResponse = { data: Array<SessionInfo>; cursor: { previous?: string | null; next?: string | null } }
@@ -3427,6 +3449,8 @@ export type SessionProjection = {
   session: SessionInfo
   messages: Array<SessionMessageInfo>
   watermark: EventLogSynced
+  generationSpeed?: SessionGenerationSpeedHistory | null
+  before?: string | null
 }
 
 export type SessionMessagesResponse = { data: Array<SessionMessageInfo> }
@@ -3557,6 +3581,14 @@ export type SessionNotFoundError = {
 }
 export const isSessionNotFoundError = (value: unknown): value is SessionNotFoundError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "SessionNotFoundError"
+
+export type AttachmentNotFoundError = { readonly _tag: "AttachmentNotFoundError"; readonly message: string }
+export const isAttachmentNotFoundError = (value: unknown): value is AttachmentNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "AttachmentNotFoundError"
+
+export type AttachmentTooLargeError = { readonly _tag: "AttachmentTooLargeError"; readonly message: string }
+export const isAttachmentTooLargeError = (value: unknown): value is AttachmentTooLargeError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "AttachmentTooLargeError"
 
 export type UnknownError = {
   readonly _tag: "UnknownError"
@@ -3984,9 +4016,20 @@ export type SessionGetInput = { readonly sessionID: { readonly sessionID: string
 
 export type SessionGetOutput = { data: SessionInfo }["data"]
 
-export type SessionSnapshotInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
+export type SessionSnapshotInput = {
+  readonly sessionID: { readonly sessionID: string }["sessionID"]
+  readonly limit?: { readonly limit?: number | undefined; readonly before?: string | undefined }["limit"]
+  readonly before?: { readonly limit?: number | undefined; readonly before?: string | undefined }["before"]
+}
 
 export type SessionSnapshotOutput = SessionProjection
+
+export type SessionAttachmentReadInput = {
+  readonly sessionID: { readonly sessionID: string; readonly digest: string }["sessionID"]
+  readonly digest: { readonly sessionID: string; readonly digest: string }["digest"]
+}
+
+export type SessionAttachmentReadOutput = { mime: string; bytes: number; data: PromptBase64 }
 
 export type SessionDiagnosticsInput = { readonly sessionID: { readonly sessionID: string }["sessionID"] }
 
@@ -4545,6 +4588,7 @@ export type SessionUsageReportInput = {
   readonly sessionID: { readonly sessionID: string }["sessionID"]
   readonly group: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4562,8 +4606,29 @@ export type SessionUsageReportInput = {
       | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
+  readonly timeZone?: {
+    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["timeZone"]
   readonly from?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4583,6 +4648,7 @@ export type SessionUsageReportInput = {
   }["from"]
   readonly to?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4602,6 +4668,7 @@ export type SessionUsageReportInput = {
   }["to"]
   readonly offset?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4621,6 +4688,7 @@ export type SessionUsageReportInput = {
   }["offset"]
   readonly limit?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4640,6 +4708,7 @@ export type SessionUsageReportInput = {
   }["limit"]
   readonly sort?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4659,6 +4728,7 @@ export type SessionUsageReportInput = {
   }["sort"]
   readonly order?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -4948,6 +5018,14 @@ export type ProviderListOutput = {
   location: { directory: string; workspaceID?: string; project: { id: string; directory: string } }
   data: Array<ProviderV2Info>
 }
+
+export type ProviderRefreshInput = {
+  readonly location?: {
+    readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
+  }["location"]
+}
+
+export type ProviderRefreshOutput = void
 
 export type ProviderGetInput = {
   readonly providerID: { readonly providerID: string }["providerID"]
@@ -5311,6 +5389,26 @@ export type CredentialRemoveOutput = void
 
 export type ProjectListOutput = Array<Project>
 
+export type ProjectInventoryInput = {
+  readonly limit?: {
+    readonly limit?: number | undefined
+    readonly search?: string | undefined
+    readonly cursor?: string | undefined
+  }["limit"]
+  readonly search?: {
+    readonly limit?: number | undefined
+    readonly search?: string | undefined
+    readonly cursor?: string | undefined
+  }["search"]
+  readonly cursor?: {
+    readonly limit?: number | undefined
+    readonly search?: string | undefined
+    readonly cursor?: string | undefined
+  }["cursor"]
+}
+
+export type ProjectInventoryOutput = ProjectInventoryResponse
+
 export type ProjectCurrentInput = {
   readonly location?: {
     readonly location?: { readonly directory?: string | undefined; readonly workspace?: string | undefined } | undefined
@@ -5327,6 +5425,13 @@ export type ProjectDirectoriesInput = {
 }
 
 export type ProjectDirectoriesOutput = ProjectDirectories
+
+export type ProjectForgetInput = {
+  readonly projectID: { readonly projectID: string }["projectID"]
+  readonly directory: { readonly directory: string }["directory"]
+}
+
+export type ProjectForgetOutput = void
 
 export type FormRequestListInput = {
   readonly location?: {
@@ -7862,6 +7967,7 @@ export type UsageGetOutput = { data: ProviderRequestSummary }["data"]
 export type UsageReportInput = {
   readonly group: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7879,8 +7985,29 @@ export type UsageReportInput = {
       | undefined
     readonly order?: "asc" | "desc" | undefined
   }["group"]
+  readonly timeZone?: {
+    readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
+    readonly from?: number | undefined
+    readonly to?: number | undefined
+    readonly offset?: number | undefined
+    readonly limit?: number | undefined
+    readonly sort?:
+      | "key"
+      | "tokens"
+      | "cost"
+      | "steps"
+      | "input"
+      | "output"
+      | "reasoning"
+      | "cacheRead"
+      | "cacheWrite"
+      | undefined
+    readonly order?: "asc" | "desc" | undefined
+  }["timeZone"]
   readonly from?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7900,6 +8027,7 @@ export type UsageReportInput = {
   }["from"]
   readonly to?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7919,6 +8047,7 @@ export type UsageReportInput = {
   }["to"]
   readonly offset?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7938,6 +8067,7 @@ export type UsageReportInput = {
   }["offset"]
   readonly limit?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7957,6 +8087,7 @@ export type UsageReportInput = {
   }["limit"]
   readonly sort?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7976,6 +8107,7 @@ export type UsageReportInput = {
   }["sort"]
   readonly order?: {
     readonly group: "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+    readonly timeZone?: string | undefined
     readonly from?: number | undefined
     readonly to?: number | undefined
     readonly offset?: number | undefined
@@ -7996,3 +8128,13 @@ export type UsageReportInput = {
 }
 
 export type UsageReportOutput = { data: ProviderRequestReport }["data"]
+
+export type RemoteGetOutput = {
+  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined }
+}["data"]
+
+export type RemoteSetInput = { readonly enabled: { readonly enabled: boolean }["enabled"] }
+
+export type RemoteSetOutput = {
+  data: { state: "off" | "connecting" | "on" | "error"; message?: string | undefined }
+}["data"]

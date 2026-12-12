@@ -29,6 +29,8 @@ function remoteState(patch: Partial<RemoteStoreState> = {}): RemoteStoreState {
     sessionHasNext: false,
     sessionHasPrevious: false,
     drafts: {},
+    catalogs: {},
+    usage: { providers: { status: "idle" }, summary: { status: "idle" }, reports: {} },
     workspaces: [],
     workspaceStatus: "idle",
     transport: { kind: "open" },
@@ -99,6 +101,22 @@ describe("office adapter", () => {
     expect(selected({ view: selectedView("ses_a", [{ kind: "compaction", id: "cmp_1", status: "failed" }]) })?.compacting).toBe(false)
   })
 
+  test("classifies the projected running tool and shell command without inferring from transcript text", () => {
+    const activity = (name: string, command?: string) => selected({
+      view: selectedView("ses_a", [assistant("msg_tool", [{ ...tool(name, "running"), ...(command === undefined ? {} : { input: { command } }) }])]),
+    })?.activity
+    expect(activity("read")).toBe("research")
+    expect(activity("grep")).toBe("research")
+    expect(activity("subagent_control")).toBe("coordinate")
+    expect(activity("todowrite")).toBe("coordinate")
+    expect(activity("patch")).toBe("implement")
+    expect(activity("shell", "bun test ./src")).toBe("verify")
+    expect(activity("shell", "bun run typecheck && bun run lint")).toBe("verify")
+    expect(activity("shell", "rg -n foo src")).toBe("research")
+    expect(activity("shell", "bun run build")).toBe("implement")
+    expect(activity("shell")).toBe("implement")
+  })
+
   test("takes the excerpt from the latest completed assistant text only", () => {
     const messages = [
       assistant("msg_1", [{ kind: "reasoning", ordinal: 0, text: "private chain" }, tool("bash", "completed"), { kind: "text", ordinal: 2, text: "Tests pass." }], 5),
@@ -122,13 +140,14 @@ describe("office adapter", () => {
     expect(listed.sessions.map((item) => item.id)).toEqual(["ses_a", "ses_b"])
   })
 
-  test("carries a listed child Session's recorded parent so the office treats it as a subagent", () => {
+  test("does not turn listed child Sessions into Office actors without a team report", () => {
     const input = officeInputFromRemote(remoteState({
+      activeSessionID: "ses_a",
       sessions: [session("ses_a", { agent: "build" }), session("ses_c", { parentID: "ses_a", agent: "code-reviewer" })],
     }))
     expect(input.sessions.map((item) => [item.id, item.parentID])).toEqual([["ses_a", undefined], ["ses_c", "ses_a"]])
     expect(projectOffice(input, defaultOfficePreferences).actors.map((actor) => [actor.sessionID, actor.homeRoom]))
-      .toEqual([["ses_a", "ceo"], ["ses_c", "qa"]])
+      .toEqual([["ses_a", "developer"]])
   })
 
   test("maps connection state without claiming readiness it does not have", () => {
@@ -147,6 +166,7 @@ describe("office adapter", () => {
       total: 3,
       next: "cursor_2",
       pageLoading: false,
+      shells: [], shellStatus: "loading", sideChats: [], sideChatStatus: "loading", sideChatLoading: false,
     }
     const input = officeInputFromRemote(remoteState({ activeSessionID: "ses_a", team, teamCues: [{ id: "cue_1", kind: "delegated", childID: "ses_c" }] }))
     expect(input.team).toEqual({
@@ -161,14 +181,14 @@ describe("office adapter", () => {
     expect(officeInputFromRemote(remoteState()).team).toBeUndefined()
   })
 
-  test("drives the selected actor from current state while other Sessions stay reported summaries", () => {
+  test("drives only the selected family actor from current state", () => {
     const snapshot = projectOffice(
-      officeInputFromRemote(remoteState({ activeSessionID: "ses_a", view: selectedView("ses_a", [assistant("msg_1", [tool("bash", "running")])]) })),
+      officeInputFromRemote(remoteState({ activeSessionID: "ses_a", view: selectedView("ses_a", [assistant("msg_1", [tool("bash", "running")])]),
+        familyActivity: { rootID: "ses_a", status: "ready", members: [{ sessionID: "ses_a", executing: true, activity: { kind: "tool", room: "developer", text: "Editing app.ts" } }] } })),
       defaultOfficePreferences,
     )
     expect(snapshot.actors.map((actor) => [actor.sessionID, actor.status, actor.source, actor.bubble])).toEqual([
-      ["ses_a", "tool", "projection", "Running a tool"],
-      ["ses_b", "idle", "summary", "Last reported: idle"],
+      ["ses_a", "tool", "projection", "Editing app.ts"],
     ])
   })
 })

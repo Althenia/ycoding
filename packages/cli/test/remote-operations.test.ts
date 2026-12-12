@@ -1,30 +1,195 @@
-import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { describe, expect, test } from "bun:test"
 import type { SessionInfo } from "@ycoding-ai/client/promise"
+import { Project } from "@ycoding-ai/schema/project"
 import { RemoteLimits, parseChunkedValue, requireSession, type RemoteRequest } from "@ycoding-ai/remote"
-import { assertPrivateEndpoint, type LocalServer } from "../src/remote-local"
+import { assertPrivateEndpoint, type LocalLocation, type LocalServer } from "../src/remote-local"
 import { LocalFailure as LocalFailureClass } from "../src/remote-local"
 import {
   createSessionRegistry,
+  createAttachmentUploads,
   createSubscriptions,
   executeRemoteOperation,
   listPage,
   parseListQuery,
+  sessionStatus,
   successFrames,
 } from "../src/remote-operations"
 
-function sessionInfo(id: string, table: { updated: number; title?: string; directory?: string; parentID?: string }): SessionInfo {
+test("uploaded chunks resolve only for their Session and reach the local prompt as a canonical data URL", async () => {
+  const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1 }), sessionInfo("ses_2", { updated: 1 })], results: { prompt: { id: "msg_1" }, command: { id: "msg_2" } } })
+  const uploads = createAttachmentUploads()
+  const uploadID = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+  const send = (index: number, last: boolean, data: string, sessionID = "ses_1") => executeRemoteOperation({ request: { ...request("session.attachment.upload", { uploadID, index, last, data }), sessionID }, uploads, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+  expect(valueOf(await send(0, false, "aGVs"))).toMatchObject({ received: 3 })
+  const uri = `ycoding-upload://${uploadID}`
+  const prompt = (sessionID: string) => executeRemoteOperation({ request: { ...request("session.prompt", { text: "Review", files: [{ uri, name: "hello.txt" }] }), sessionID }, uploads, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+  expect(errorOf(await prompt("ses_1")).code).toBe("invalid_message")
+  expect(errorOf(await send(2, true, "bG8=")).code).toBe("invalid_message")
+  expect(errorOf(await send(0, true, "bG8=")).code).toBe("invalid_message")
+  expect(errorOf(await send(1, true, "bG8=", "ses_2")).code).toBe("invalid_message")
+  expect(valueOf(await send(1, true, "bG8="))).toEqual({ uri })
+  expect(errorOf(await prompt("ses_2")).code).toBe("invalid_message")
+  expect(valueOf(await prompt("ses_1"))).toEqual({ data: { id: "msg_1" } })
+  expect(test.calls.find((call) => call.method === "prompt")?.args[2]).toMatchObject({ files: [{ uri: "data:application/octet-stream;base64,aGVsbG8=", name: "hello.txt" }] })
+  const command = await executeRemoteOperation({ request: request("session.command", { command: "test", files: [{ uri }] }), uploads, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+  expect(valueOf(command)).toEqual({ data: { id: "msg_2" } })
+  expect(test.calls.find((call) => call.method === "command")?.args[2]).toMatchObject({ files: [{ uri: "data:application/octet-stream;base64,aGVsbG8=" }] })
+  uploads.clear()
+  expect(errorOf(await prompt("ses_1")).code).toBe("invalid_message")
+})
+
+test("upload storage rejects oversize, expires idle buffers and clears on disconnect", () => {
+  let now = 0
+  const uploads = createAttachmentUploads({ now: () => now })
+  const id = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+  expect(uploads.append("ses_1", id, 0, false, "AAAA")).toEqual({ received: 3 })
+  now = RemoteLimits.attachmentTtlMs + 1
+  expect(() => uploads.resolve("ses_1", `ycoding-upload://${id}`)).toThrow()
+  expect(() => uploads.append("ses_1", id, 1, true, "AAAA")).toThrow()
+  const huge = Buffer.alloc(RemoteLimits.maxAttachmentBytes + 1).toString("base64")
+  for (let offset = 0, index = 0; offset < huge.length; offset += RemoteLimits.maxAttachmentChunkChars, index++) {
+    const chunk = huge.slice(offset, offset + RemoteLimits.maxAttachmentChunkChars)
+    if (offset + RemoteLimits.maxAttachmentChunkChars >= huge.length) expect(() => uploads.append("ses_1", id, index, true, chunk)).toThrow()
+    else uploads.append("ses_1", id, index, false, chunk)
+  }
+  expect(() => uploads.resolve("ses_1", `ycoding-upload://${id}`)).toThrow()
+  uploads.append("ses_1", id, 0, true, "AAAA")
+  uploads.clear()
+  expect(() => uploads.resolve("ses_1", `ycoding-upload://${id}`)).toThrow()
+})
+
+test("two maximum-size uploads exhaust the bounded connection buffer", () => {
+  const uploads = createAttachmentUploads()
+  const encoded = Buffer.alloc(RemoteLimits.maxAttachmentBytes).toString("base64")
+  try {
+    expect(() => uploads.append("ses_1", "4ab94d33-6e6b-41a3-a638-000000000000", 0, false, "YQ==")).toThrow()
+    for (const id of ["4ab94d33-6e6b-41a3-a638-f0a6596854a9", "4ab94d33-6e6b-41a3-a638-f0a6596854aa"]) {
+      for (let offset = 0, index = 0; offset < encoded.length; offset += RemoteLimits.maxAttachmentChunkChars, index++)
+        uploads.append("ses_1", id, index, offset + RemoteLimits.maxAttachmentChunkChars >= encoded.length, encoded.slice(offset, offset + RemoteLimits.maxAttachmentChunkChars))
+    }
+    expect(() => uploads.append("ses_1", "4ab94d33-6e6b-41a3-a638-f0a6596854ab", 0, true, "AAAA")).toThrow()
+  } finally { uploads.clear() }
+})
+
+test("small uploads cannot exhaust the agent through unbounded buffer entries", () => {
+  const uploads = createAttachmentUploads()
+  try {
+    for (let index = 0; index < 64; index++)
+      uploads.append("ses_1", `4ab94d33-6e6b-41a3-a638-${index.toString(16).padStart(12, "0")}`, 0, true, "AAAA")
+    expect(() => uploads.append("ses_1", "4ab94d33-6e6b-41a3-a638-000000000040", 0, true, "AAAA")).toThrow()
+  } finally { uploads.clear() }
+})
+
+test("window snapshots forward the opaque cursor and managed reads retain scoped not-found and size errors", async () => {
+  const digest = "a".repeat(64)
+  const test = await harness({ results: {
+    snapshot: async (_id: string, _location: LocalLocation, options?: { limit?: number; before?: string }) => ({ sourceEpoch: "epoch_1", session: sessionInfo("ses_1", { updated: 1 }), messages: [], watermark: { seq: 4 }, before: options?.before }),
+    attachmentRead: async (_id: string, _location: LocalLocation, value: string) => {
+      if (value === "b".repeat(64)) throw new LocalFailureClass("not_found", "unreferenced")
+      if (value === "c".repeat(64)) throw new LocalFailureClass("too_large", "oversized")
+      return { mime: "image/png", bytes: 3, data: "YWJj" }
+    },
+  } })
+  const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, input), local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+  expect(valueOf(await run("session.snapshot", { limit: 2, before: "opaque_cursor" }))).toMatchObject({ before: "opaque_cursor", watermark: { seq: 4 } })
+  expect(test.calls.at(-1)).toEqual({ method: "snapshot", args: ["ses_1", { directory: "/work" }, { limit: 2, before: "opaque_cursor" }] })
+  expect(errorOf(await run("session.snapshot", { before: "opaque_cursor" })).code).toBe("invalid_message")
+  expect(valueOf(await run("session.attachment.read", { digest }))).toEqual({ mime: "image/png", bytes: 3, data: "YWJj" })
+  expect(test.calls.at(-1)).toEqual({ method: "attachmentRead", args: ["ses_1", { directory: "/work" }, digest] })
+  expect(errorOf(await run("session.attachment.read", { digest: "../wrong" })).code).toBe("invalid_message")
+  expect(errorOf(await run("session.attachment.read", { digest: "b".repeat(64) })).code).toBe("not_found")
+  expect(errorOf(await run("session.attachment.read", { digest: "c".repeat(64) })).code).toBe("message_too_large")
+})
+
+test("windowed snapshots shrink under the relay chunk cap and fail a single oversized message", async () => {
+  const messages = [{ id: "msg_old", text: "x".repeat(9 * 1024 * 1024) }, { id: "msg_new", text: "y".repeat(9 * 1024 * 1024) }]
+  const test = await harness({ results: { snapshot: async (_id: string, _location: LocalLocation, options?: { limit?: number }) => ({
+    sourceEpoch: "epoch_1", session: sessionInfo("ses_1", { updated: 1 }), messages: messages.slice(-(options?.limit ?? 2)),
+    watermark: { seq: 4 }, ...(options?.limit === 1 ? { before: "older" } : {}),
+  }) } })
+  const frames = await executeRemoteOperation({ request: request("session.snapshot", { limit: 2 }), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+  expect(frames.length).toBeGreaterThan(1)
+  expect(frames.length).toBeLessThanOrEqual(RemoteLimits.maxChunksPerResponse)
+  const value = parseChunkedValue(frames.map((frame) => frame.ok ? String(frame.value) : ""))
+  expect(value).toMatchObject({ ok: true, value: { before: "older", messages: [{ id: "msg_new" }] } })
+  expect(test.calls.filter((call) => call.method === "snapshot").map((call) => call.args[2])).toEqual([{ limit: 2 }, { limit: 1 }])
+
+  const oversized = await harness({ results: { snapshot: async () => ({ messages: [{ id: "msg_large", text: "z".repeat(17 * 1024 * 1024) }] }) } })
+  expect(errorOf(await executeRemoteOperation({ request: request("session.snapshot", { limit: 1 }), sessions: oversized.registry, subscriptions: oversized.subscriptions, local: oversized.local })).code).toBe("message_too_large")
+})
+
+test("a 10 MiB managed attachment fits the bounded relay response without wasting half of each frame", () => {
+  const frames = successFrames("req_attachment", { mime: "image/png", bytes: 10 * 1024 * 1024, data: Buffer.alloc(10 * 1024 * 1024).toString("base64") })
+  expect(frames.length).toBeGreaterThan(1)
+  expect(frames.length).toBeLessThanOrEqual(RemoteLimits.maxChunksPerResponse)
+  expect(frames.every((frame) => frame.ok)).toBe(true)
+})
+
+test("streamed JSON chunks preserve Unicode across their UTF-8 byte boundary", () => {
+  for (const prefix of ["", "p", "pp", "ppp"]) {
+    const message = { id: "msg_emoji", text: prefix + "😀".repeat(180_000) }
+    const frames = successFrames("req_emoji", message)
+    expect(frames.length).toBeGreaterThan(1)
+    const bytes = Buffer.concat(frames.map((frame) => Buffer.from(new TextEncoder().encode(String(frame.ok ? frame.value : "")))))
+    expect(JSON.parse(bytes.toString("utf8"))).toEqual(message)
+  }
+})
+
+test("one-message stream carries a large indexed projection in bounded frames", async () => {
+  const message = { id: "msg_long", type: "user", text: "long result ".repeat(200_000) }
+  const test = await harness({ results: { messageRead: async () => message } })
+  const run = (input: Record<string, unknown>) => executeRemoteOperation({ request: request("session.message.stream", input), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+  const frames = await run({ messageID: "msg_long" })
+  expect(frames.length).toBeGreaterThan(1)
+  expect(frames.length).toBeLessThanOrEqual(RemoteLimits.maxChunksPerResponse)
+  expect(parseChunkedValue(frames.map((frame) => frame.ok ? String(frame.value) : ""))).toMatchObject({ ok: true, value: message })
+  expect(errorOf(await run({ messageID: "msg_long", offset: 1 })).code).toBe("invalid_message")
+  expect(test.calls.filter((call) => call.method === "messageRead").every((call) => call.args[0] === "ses_1" && recordOf(call.args[1]).directory === "/work")).toBe(true)
+})
+
+test("repeated references cannot expand one upload beyond the local admission byte budget", async () => {
+  const test = await harness({ results: { prompt: { id: "msg_1" } } })
+  const uploads = createAttachmentUploads()
+  const uploadID = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+  const encoded = Buffer.alloc(RemoteLimits.maxAttachmentBytes).toString("base64")
+  try {
+    for (let offset = 0, index = 0; offset < encoded.length; offset += RemoteLimits.maxAttachmentChunkChars, index++)
+      uploads.append("ses_1", uploadID, index, offset + RemoteLimits.maxAttachmentChunkChars >= encoded.length, encoded.slice(offset, offset + RemoteLimits.maxAttachmentChunkChars))
+    const uri = `ycoding-upload://${uploadID}`
+    const outcome = await executeRemoteOperation({ request: request("session.prompt", { text: "Review", files: [{ uri }, { uri }, { uri }] }), uploads,
+      local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+    expect(errorOf(outcome).code).toBe("message_too_large")
+    expect(test.calls.some((call) => call.method === "prompt")).toBe(false)
+  } finally { uploads.clear() }
+})
+
+test("existing global Sessions appear in read-only workspace groups without enabling global creation", async () => {
+  const directory = process.cwd()
+  const session = { ...sessionInfo("ses_global", { updated: 1, directory }), projectID: Project.ID.global }
+  const test = await harness({ sessions: [session], results: { projectList: [] } })
+  const requestGroup = (sessionsOnly: boolean) => executeRemoteOperation({ request: request("workspace.list", { sessionsOnly }),
+    local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+  expect(valueOf(await requestGroup(true))).toMatchObject({ data: [{ projectID: Project.ID.global, directory }] })
+  expect(valueOf(await requestGroup(false))).toEqual({ data: [] })
+})
+
+const scratch = join(import.meta.dir, "../../../.cache/tmp")
+await mkdir(scratch, { recursive: true })
+
+function sessionInfo(id: string, table: { updated: number; title?: string; directory?: string; parentID?: string; agent?: string }): SessionInfo {
   const directory = table.directory ?? "/work"
   return {
     id,
     ...(table.parentID === undefined ? {} : { parentID: table.parentID }),
+    ...(table.agent === undefined ? {} : { agent: table.agent }),
     projectID: "prj_1",
     // The contract carries a Model.Ref object, never a provider/model string.
     model: { providerID: "test", id: "model" },
-    cost: { amount: 0, currency: "USD" },
-    tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: { created: table.updated, updated: table.updated },
     title: table.title ?? id,
     location: { directory, workspaceID: undefined },
@@ -93,7 +258,9 @@ function request(operation: RemoteRequest["operation"], input?: Record<string, u
 const readOperations = [
   "session.get",
   "session.messages",
+  "session.compaction.list",
   "session.snapshot",
+  "session.todo.list",
   "session.active",
   "session.log",
   "session.autonomy.get",
@@ -178,6 +345,69 @@ describe("backend Session authorization", () => {
     expect(calls.map((call) => call.method)).toEqual(["listPage"])
   })
 
+  test("lists bounded pre-boundary compactions with exact full-history totals at the verified Location", async () => {
+    const messages = [
+      { id: "msg_user", type: "user", text: "private", time: { created: 0 } },
+      ...Array.from({ length: 103 }, (_, index) => ({
+        id: `msg_${index}`, type: "compaction", jobID: `cmp_${index}`, trigger: "manual", status: "completed",
+        metrics: { excludedMessages: 3, excludedParts: 1, inputTokens: 100, retainedTokens: 40 },
+        time: { created: index + 1 },
+      })),
+    ]
+    const { local, registry, subscriptions, calls } = await harness({
+      sessions: [sessionInfo("ses_1", { updated: 1, directory: "/bound" })],
+      results: { messages: async () => messages },
+    })
+    const run = (sessionID = "ses_1") => executeRemoteOperation({ request: { ...request("session.compaction.list"), sessionID }, sessions: registry, subscriptions, local })
+    expect(errorOf(await run("ses_foreign")).code).toBe("session_not_allowed")
+    expect(calls.some((call) => call.method === "messages")).toBe(false)
+    const history = valueOf(await run()) as { data: Array<Record<string, unknown>>; truncated: boolean; completedBefore: number; completedCount: number; totalSavedTokens: number }
+    expect(history).toMatchObject({ truncated: true, completedBefore: 3, completedCount: 103, totalSavedTokens: 6_180 })
+    expect(history.data).toHaveLength(100)
+    expect(history.data[0]).toEqual({ jobID: "cmp_3", trigger: "manual", status: "completed", metrics: { excludedMessages: 3, excludedParts: 1, inputTokens: 100, retainedTokens: 40 }, created: 4 })
+    expect(history.data.at(-1)?.jobID).toBe("cmp_102")
+    expect(JSON.stringify(history)).not.toContain("private")
+    expect(calls.filter((call) => call.method === "messages")).toEqual([{ method: "messages", args: ["ses_1", { directory: "/bound" }] }])
+  })
+
+  test("includes running and failed compactions without treating their tokens as saved", async () => {
+    const { local, registry, subscriptions } = await harness({ results: { messages: async () => [
+      { id: "msg_a", type: "compaction", jobID: "cmp_a", trigger: "auto", status: "running", time: { created: 1 } },
+      { id: "msg_b", type: "compaction", jobID: "cmp_b", trigger: "manual", status: "failed", code: "cancelled", error: { message: "private" }, time: { created: 2 } },
+    ] } })
+    expect(valueOf(await executeRemoteOperation({ request: request("session.compaction.list"), sessions: registry, subscriptions, local }))).toEqual({
+      data: [{ jobID: "cmp_a", trigger: "auto", status: "running", created: 1 }, { jobID: "cmp_b", trigger: "manual", status: "failed", code: "cancelled", created: 2 }],
+      truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0,
+    })
+  })
+
+  test("orders compaction history by creation time and job ID like the TUI", async () => {
+    const { local, registry, subscriptions } = await harness({ results: { messages: async () => [
+      { id: "msg_late", type: "compaction", jobID: "cmp_late", trigger: "manual", status: "running", time: { created: 9 } },
+      { id: "msg_b", type: "compaction", jobID: "cmp_b", trigger: "manual", status: "running", time: { created: 1 } },
+      { id: "msg_a", type: "compaction", jobID: "cmp_a", trigger: "manual", status: "running", time: { created: 1 } },
+    ] } })
+    const history = valueOf(await executeRemoteOperation({ request: request("session.compaction.list"), sessions: registry, subscriptions, local })) as { data: Array<{ jobID: string }> }
+    expect(history.data.map((entry) => entry.jobID)).toEqual(["cmp_a", "cmp_b", "cmp_late"])
+  })
+
+  test("measures connector projection of a 5000-message Session without relaying message content", async () => {
+    const messages = [...Array.from({ length: 5_000 }, (_, index) => ({ id: `msg_${index}`, type: "user", text: "synthetic content ".repeat(30), time: { created: index } })),
+      { id: "msg_compact", type: "compaction", time: { created: 5_001 }, jobID: "cmp_1", trigger: "manual", status: "completed", metrics: { excludedMessages: 4, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 } }]
+    const localResponse = JSON.stringify(messages)
+    const test = await harness({ results: { messages: async () => JSON.parse(localResponse) } })
+    const localBytes = Buffer.byteLength(localResponse)
+    const started = performance.now()
+    const frames = await executeRemoteOperation({ request: request("session.compaction.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    const projectionMs = performance.now() - started
+    const relayBytes = frames.reduce((total, frame) => total + Buffer.byteLength(JSON.stringify(frame)), 0)
+    expect(frames).toHaveLength(1)
+    expect(valueOf(frames)).toMatchObject({ data: [{ jobID: "cmp_1" }], completedCount: 1, totalSavedTokens: 600 })
+    expect(localBytes).toBeGreaterThan(2_000_000)
+    expect(relayBytes).toBeLessThan(RemoteLimits.maxAgentMessageChars)
+    console.info(JSON.stringify({ scenario: "connector compaction projection, synthetic local messages", messages: messages.length, localBytes, relayBytes, projectionMs: Number(projectionMs.toFixed(2)) }))
+  })
+
   test("serves every backend session from the global list", async () => {
     const sessions = [sessionInfo("ses_1", { updated: 2 }), sessionInfo("ses_2", { updated: 1, directory: "/work/two" })]
     const { local, registry, subscriptions } = await harness({
@@ -217,9 +447,61 @@ describe("backend Session authorization", () => {
 })
 
 describe("workspace inventory and Session creation", () => {
+  test("passes explicit agent and model choices to the local Session create", async () => {
+    const directory = process.cwd()
+    const sessions = [sessionInfo("ses_seed", { updated: 1, directory })]
+    const test = await harness({ sessions, results: {
+      projectList: [{ id: "prj_1", worktree: directory }], projectDirectories: [], projectCurrent: { id: "prj_1", directory },
+      createSession: (id: string) => {
+        const created = sessionInfo(id, { updated: 2, directory })
+        sessions.push(created)
+        return created
+      },
+    } })
+    const workspaces = arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list"), local: test.local,
+      sessions: test.registry, subscriptions: test.subscriptions }))).data)
+    const model = { providerID: "test", id: "model", variant: "high" }
+    const outcome = await executeRemoteOperation({ request: request("session.create", { id: "ses_chosen", workspace: recordOf(workspaces[0]).id,
+      agent: "build", model }), local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+    expect(valueOf(outcome)).toMatchObject({ data: { id: "ses_chosen" } })
+    expect(test.calls.find((call) => call.method === "createSession")?.args).toEqual(["ses_chosen", { directory }, "build", model])
+  })
+
+  test("hides temporary and global creation workspaces while listing existing global Sessions read-only", async () => {
+    const directory = process.cwd()
+    const sessions = [sessionInfo("ses_allowed", { updated: 1, directory }),
+      { ...sessionInfo("ses_global", { updated: 2, directory }), projectID: "global" },
+      sessionInfo("ses_temp", { updated: 3, directory: "/tmp" })]
+    const test = await harness({ sessions, results: {
+      projectList: [{ id: "global", worktree: directory }, { id: "prj_1", worktree: directory }],
+      projectDirectories: async () => [{ directory }, { directory: "/tmp" }],
+    } })
+    for (const input of [undefined, { sessionsOnly: true }]) {
+      const value = arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list", input), local: test.local,
+        sessions: test.registry, subscriptions: test.subscriptions }))).data)
+      expect(value).toHaveLength(input?.sessionsOnly ? 2 : 1)
+      expect(value.find((item) => recordOf(item).projectID === "prj_1")).toMatchObject({ projectID: "prj_1", directory, name: "cli" })
+      if (input?.sessionsOnly) expect(value.find((item) => recordOf(item).projectID === "global")).toMatchObject({ projectID: "global", directory })
+    }
+  })
+
+  test("resolves dot segments so a recorded directory joins and names its workspace", async () => {
+    const directory = process.cwd()
+    const sessions = [sessionInfo("ses_plain", { updated: 1, directory }), sessionInfo("ses_dotted", { updated: 2, directory: `${directory}/test/..` })]
+    const test = await harness({ sessions, results: { projectList: [{ id: "prj_1", worktree: directory }], projectDirectories: async () => [] } })
+    for (const input of [undefined, { sessionsOnly: true }]) {
+      const value = arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list", input), local: test.local,
+        sessions: test.registry, subscriptions: test.subscriptions }))).data)
+      expect(value).toHaveLength(1)
+      expect(value[0]).toMatchObject({ projectID: "prj_1", directory, name: "cli" })
+      const id = String(recordOf(value[0]).id)
+      expect(listPage(sessions, parseListQuery({ workspace: id, limit: 10 })).data.map((session) => session.id)).toEqual(["ses_dotted", "ses_plain"])
+    }
+  })
+
   test("uses backend inventory only, rejects changed project and child-ID reuse, and verifies a root create", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-workspace-unit-"))
-    const globalWorktree = await mkdtemp(join(tmpdir(), "ycoding-global-project-worktree-"))
+    const directory = await mkdtemp(join(scratch, "ycoding-remote-workspace-unit-"))
+    const globalWorktree = await mkdtemp(join(scratch, "ycoding-global-project-worktree-"))
     try {
       let sessions = [sessionInfo("ses_seed", { updated: 1, directory })]
       let currentProjectID = "prj_changed"
@@ -307,6 +589,172 @@ describe("workspace inventory and Session creation", () => {
 })
 
 describe("operation mapping", () => {
+  test("maps global usage reads to their exact local Protocol bodies without a browser Location", async () => {
+    const providers = { location: { directory: "/work", project: { id: "prj_1", directory: "/work" } }, data: [{ providerID: "test", status: "available", source: "provider_api", stability: "stable", windows: [] }] }
+    const summary = { logical: 1, physical: 1, tokens: { input: 2, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } }
+    const report = { group: "model", rows: [], total: summary, rowCount: 0 }
+    const test = await harness({ results: { providerUsageList: providers, usageSummary: summary, usageReport: report } })
+    const runUsage = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({
+      request: request(operation, input), local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    expect(valueOf(await runUsage("usage.providers", { refresh: true }))).toEqual({ data: providers.data })
+    expect(valueOf(await runUsage("usage.summary"))).toEqual({ data: summary })
+    expect(valueOf(await runUsage("usage.report", { group: "model", from: 0, to: 10, limit: 2, sort: "cost", order: "desc" }))).toEqual({ data: report })
+    expect(valueOf(await runUsage("usage.report", { group: "day", timeZone: "Asia/Kathmandu" }))).toEqual({ data: report })
+    expect(test.calls.filter((call) => ["providerUsageList", "usageSummary", "usageReport"].includes(call.method))).toEqual([
+      { method: "providerUsageList", args: [true] }, { method: "usageSummary", args: [] },
+      { method: "usageReport", args: [{ group: "model", from: 0, to: 10, limit: 2, sort: "cost", order: "desc" }] },
+      { method: "usageReport", args: [{ group: "day", timeZone: "Asia/Kathmandu" }] },
+    ])
+    test.calls.length = 0
+    expect(errorOf(await runUsage("usage.report", { group: "model", limit: 201 })).code).toBe("invalid_message")
+    expect(errorOf(await runUsage("usage.report", { group: "day", timeZone: "" })).code).toBe("invalid_message")
+    expect(test.calls.some((call) => call.method === "usageReport")).toBe(false)
+  })
+
+  test("a cached-attention status still refuses more than 500 running roots", async () => {
+    const sessions = Array.from({ length: RemoteLimits.maxStatusSessions + 1 }, (_, index) => sessionInfo(`ses_${index}`, { updated: index }))
+    const { local } = fakeLocal({ activeSessions: Object.fromEntries(sessions.map((session) => [session.id, { type: "running" }])) })
+    const failure = await sessionStatus(local, sessions, []).then(() => undefined, (cause: unknown) => cause)
+    expect(failure instanceof Error ? failure.message : undefined).toBe("Session status exceeds the bounded root count")
+  })
+
+  test("status reads pending requests only at Locations with an executing Session", async () => {
+    const directory = process.cwd()
+    const idleLocation = join(directory, "src")
+    const sessions = [
+      sessionInfo("ses_root", { updated: 1, directory }),
+      sessionInfo("ses_child", { updated: 2, directory, parentID: "ses_root" }),
+      sessionInfo("ses_idle", { updated: 3, directory }),
+      sessionInfo("ses_elsewhere", { updated: 4, directory: idleLocation }),
+      sessionInfo("ses_gone", { updated: 5, directory: "/nonexistent/ycoding-removed-workspace" }),
+    ]
+    const idleRead = new Error("an idle Location was read for status")
+    const { local, calls } = fakeLocal({
+      activeSessions: { ses_child: { type: "running" } },
+      permissionRequests: async (location: LocalLocation) => location.directory === directory ? [{ id: "per_1", sessionID: "ses_child" }] : Promise.reject(idleRead),
+      formRequests: async (location: LocalLocation) => location.directory === directory ? [formInfo("frm_1", "ses_idle")] : Promise.reject(idleRead),
+      guardrailRequestList: async () => [],
+    })
+    expect(await sessionStatus(local, sessions)).toEqual({ running: ["ses_root"], attention: ["ses_idle", "ses_root"] })
+    expect(calls.filter((call) => call.method === "permissionRequests").map((call) => call.args[0])).toEqual([{ directory }])
+    expect(calls.filter((call) => call.method === "formRequests").map((call) => call.args[0])).toEqual([{ directory }])
+    expect(calls.filter((call) => call.method === "guardrailRequestList").map((call) => call.args[0])).toEqual(["ses_root"])
+    expect(calls.some((call) => call.method === "permissionList" || call.method === "formList")).toBe(false)
+  })
+
+  test("status folds active descendants and unresolved requests to unique root IDs", async () => {
+    const directory = process.cwd()
+    const sessions = [sessionInfo("ses_root", { updated: 1, directory }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", directory }), sessionInfo("ses_other", { updated: 3, directory })]
+    const { local, registry, subscriptions } = await harness({ sessions, results: {
+      activeSessions: { ses_child: { type: "running" } },
+      permissionRequests: async () => [{ id: "per_1", sessionID: "ses_child" }],
+      formRequests: async () => [formInfo("frm_1", "ses_other")],
+      guardrailRequestList: async (id: string) => id === "ses_root" ? [{ id: "grq_1", sessionID: "ses_child", rootSessionID: id }] : [],
+    } })
+    const outcome = await executeRemoteOperation({ request: request("session.status"), local, sessions: registry, subscriptions })
+    expect(valueOf(outcome)).toEqual({ running: ["ses_root"], attention: ["ses_other", "ses_root"] })
+  })
+
+  test("catalog and file finder read only the verified Location and project workspace", async () => {
+    const directory = process.cwd()
+    const session = sessionInfo("ses_1", { updated: 1, directory })
+    const results: Partial<Record<keyof LocalServer, unknown>> = {
+      projectList: [{ id: "prj_1", worktree: directory, name: "Project", time: { created: 1, updated: 1 }, sandboxes: [] }],
+      projectDirectories: [],
+      projectCurrent: { id: "prj_1", directory },
+      agentList: [{ id: "build", name: "Builder", mode: "primary", hidden: false, description: "Build", model: { providerID: "test", id: "model" }, permissions: [], request: {} }],
+      providerList: [{ id: "test", name: "Test", package: "test" }, { id: "off", name: "Off", disabled: true, package: "off" }],
+      modelList: [{ providerID: "test", id: "model", name: "Model", enabled: true, variants: [{ id: "high" }] }, { providerID: "off", id: "hidden", name: "Hidden", enabled: true, variants: [] }],
+      modelDefault: { providerID: "test", id: "model" },
+      commandList: [{ name: "test", template: "example", description: "Test" }],
+      skillList: [{ id: "skill", name: "Skill", description: "Help", slash: true, content: "secret" }],
+      referenceList: [{ name: "Readme", path: join(directory, "README.md"), source: { type: "file" } }],
+      resourceCatalog: { resources: [{ name: "Docs", uri: "mcp://docs" }], templates: [] },
+      fileFind: [{ path: "package.json", type: "file" }],
+    }
+    const { local, registry, subscriptions, calls } = await harness({ sessions: [session], results })
+    const catalog = valueOf(await executeRemoteOperation({ request: request("session.catalog"), local, sessions: registry, subscriptions }))
+    expect(catalog).toEqual({ agents: [{ id: "build", name: "Builder", mode: "primary", hidden: false, description: "Build", model: { providerID: "test", id: "model" } }],
+      models: [{ providerID: "test", providerName: "Test", id: "model", name: "Model", variants: ["high"] }],
+      defaultModel: { providerID: "test", id: "model" }, commands: [{ name: "test", description: "Test" }],
+      skills: [{ id: "skill", name: "Skill", description: "Help", slash: true }],
+      references: [{ name: "Readme", uri: pathToFileURL(join(directory, "README.md")).href }], resources: [{ name: "Docs", uri: "mcp://docs" }] })
+    const workspace = recordOf(arrayOf(recordOf(valueOf(await executeRemoteOperation({ request: request("workspace.list"), local, sessions: registry, subscriptions }))).data)[0]).id
+    expect(workspace).toBeDefined()
+    const same = valueOf(await executeRemoteOperation({ request: request("workspace.catalog", { workspace }), local, sessions: registry, subscriptions }))
+    expect(same).toEqual(catalog)
+    const files = valueOf(await executeRemoteOperation({ request: request("session.file.find", { query: "package", limit: 1 }), local, sessions: registry, subscriptions }))
+    expect(files).toEqual({ files: [{ path: "package.json", uri: pathToFileURL(join(directory, "package.json")).href, kind: "file" }] })
+    expect(calls.filter((call) => call.method === "fileFind").at(-1)?.args).toEqual([{ directory }, "package", 1])
+    expect(errorOf(await executeRemoteOperation({ request: request("workspace.catalog", { workspace: "wsp_missing" }), local, sessions: registry, subscriptions })).code).toBe("invalid_message")
+  })
+
+  test("fails a catalog read on a missing source or oversized list instead of publishing partial or sensitive data", async () => {
+    const results: Partial<Record<keyof LocalServer, unknown>> = {
+      agentList: [], modelList: [], modelDefault: null, providerList: [], commandList: [], skillList: [],
+      referenceList: [], resourceCatalog: { resources: [], templates: [] },
+    }
+    const test = await harness({ results })
+    results.modelList = new LocalFailureClass("server", "Provider unavailable")
+    expect(errorOf(await executeRemoteOperation({ request: request("session.catalog"), local: test.local,
+      sessions: test.registry, subscriptions: test.subscriptions })).code).toBe("internal_error")
+    results.modelList = Array.from({ length: 501 }, (_, index) => ({ id: `m${index}`, providerID: "test", name: "Model", variants: [] }))
+    expect(errorOf(await executeRemoteOperation({ request: request("session.catalog"), local: test.local,
+      sessions: test.registry, subscriptions: test.subscriptions })).code).toBe("message_too_large")
+  })
+
+  test("switches model and agent, admits commands and skills, and passes explicit create choices", async () => {
+    const { local, registry, subscriptions, calls } = await harness({ results: {
+      switchModel: undefined, switchAgent: undefined, command: { id: "msg_command" }, skill: undefined,
+    } })
+    const invoke = (operation: RemoteRequest["operation"], payload: Record<string, unknown>) => executeRemoteOperation({ request: request(operation, payload), local, sessions: registry, subscriptions })
+    expect(valueOf(await invoke("session.switchModel", { model: { providerID: "test", id: "model" } }))).toBeNull()
+    expect(valueOf(await invoke("session.switchAgent", { agent: "build" }))).toBeNull()
+    expect(valueOf(await invoke("session.command", { command: "test", arguments: "--x" }))).toEqual({ data: { id: "msg_command" } })
+    expect(valueOf(await invoke("session.skill", { skill: "skill" }))).toBeNull()
+    expect(calls.filter((call) => ["switchModel", "switchAgent", "command", "skill"].includes(call.method))).toEqual([
+      { method: "switchModel", args: ["ses_1", { directory: "/work" }, { providerID: "test", id: "model" }] },
+      { method: "switchAgent", args: ["ses_1", { directory: "/work" }, "build"] },
+      { method: "command", args: ["ses_1", { directory: "/work" }, { command: "test", arguments: "--x" }] },
+      { method: "skill", args: ["ses_1", { directory: "/work" }, { skill: "skill" }] },
+    ])
+  })
+
+  test("refuses file attachments outside the real Session root before a mutation", async () => {
+    const directory = process.cwd()
+    const session = sessionInfo("ses_1", { updated: 1, directory })
+    const { local, registry, subscriptions, calls } = await harness({ sessions: [session], results: {
+      prompt: { id: "msg_1" }, command: { id: "msg_2" }, referenceList: [{ name: "Shared", path: "/shared/ref.md" }], resourceCatalog: { resources: [], templates: [] },
+      agentList: [], modelList: [], modelDefault: null, providerList: [], commandList: [], skillList: [],
+    } })
+    const invoke = (operation: "session.prompt" | "session.command", uri: string) => executeRemoteOperation({
+      request: request(operation, { ...(operation === "session.prompt" ? { text: "hi" } : { command: "test" }), files: [{ uri }] }),
+      local, sessions: registry, subscriptions,
+    })
+    expect(valueOf(await invoke("session.prompt", pathToFileURL(join(directory, "package.json")).href))).toEqual({ data: { id: "msg_1" } })
+    expect(valueOf(await invoke("session.command", "file:///shared/ref.md"))).toEqual({ data: { id: "msg_2" } })
+    calls.length = 0
+    expect(errorOf(await invoke("session.prompt", "file:///etc/passwd")).code).toBe("invalid_message")
+    expect(calls.some((call) => call.method === "prompt")).toBe(false)
+    for (const uri of ["https://example.com/a", "file:///etc/passwd", "file:///work/../etc/passwd", "mcp://unknown"])
+      expect(errorOf(await invoke("session.command", uri)).code).toBe("invalid_message")
+    expect(calls.filter((call) => call.method === "command")).toEqual([])
+  })
+
+  test("refuses a file URL whose symlink escapes the Session Location", async () => {
+    const directory = await mkdtemp(join(scratch, "ycoding-attachment-"))
+    try {
+      await symlink("/etc/passwd", join(directory, "escape.txt"))
+      const test = await harness({ sessions: [sessionInfo("ses_1", { updated: 1, directory })], results: { prompt: { id: "msg_1" },
+        agentList: [], modelList: [], modelDefault: null, providerList: [], commandList: [], skillList: [], referenceList: [],
+        resourceCatalog: { resources: [], templates: [] } } })
+      const outcome = await executeRemoteOperation({ request: request("session.prompt", { text: "Read it", files: [{ uri: pathToFileURL(join(directory, "escape.txt")).href }] }),
+        sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+      expect(errorOf(outcome).code).toBe("invalid_message")
+      expect(test.calls.some((call) => call.method === "prompt")).toBe(false)
+    } finally { await rm(directory, { recursive: true, force: true }) }
+  })
   test("reads the bounded direct-child task page at the verified parent Location", async () => {
     const page = { data: [{ sessionID: "ses_child", parentID: "ses_1", state: "running", revision: 1 }], summary: { total: 1, active: 1, running: 1, waiting: 0 }, cursor: { next: "opaque" } }
     const { local, registry, subscriptions, calls } = await harness({ results: { subagentPage: async () => page } })
@@ -320,6 +768,175 @@ describe("operation mapping", () => {
     expect(errorOf(missing).code).toBe("session_not_allowed")
     expect(calls.some((call) => call.method === "subagentPage")).toBe(false)
   })
+  test("Team cancel and answer authorize a direct managed child before local mutation", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }),
+      sessionInfo("ses_foreign", { updated: 3, parentID: "ses_other", agent: "general" }), sessionInfo("ses_btw", { updated: 4, parentID: "ses_root", agent: "btw" })]
+    const test = await harness({ sessions, results: {
+      subagentCancel: async () => ({ sessionID: "ses_child", state: "cancelling" }),
+      subagentAnswer: async () => ({ sessionID: "ses_child", state: "running" }),
+    } })
+    const run = (operation: RemoteRequest["operation"], input: Record<string, unknown>) => executeRemoteOperation({
+      request: { ...request(operation, input), sessionID: "ses_root" }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
+    })
+    expect(valueOf(await run("session.subagent.cancel", { childID: "ses_child" }))).toMatchObject({ data: { state: "cancelling" } })
+    expect(valueOf(await run("session.subagent.answer", { childID: "ses_child", questionID: "qst_1", text: "staging" }))).toMatchObject({ data: { state: "running" } })
+    expect(test.calls.filter((call) => call.method === "subagentCancel" || call.method === "subagentAnswer")).toEqual([
+      { method: "subagentCancel", args: ["ses_root", "ses_child", { directory: "/work" }] },
+      { method: "subagentAnswer", args: ["ses_root", "ses_child", "qst_1", "staging", { directory: "/work" }] },
+    ])
+    test.calls.length = 0
+    for (const childID of ["ses_foreign", "ses_btw", "ses_missing"])
+      expect(errorOf(await run("session.subagent.cancel", { childID })).code).toBe("forbidden")
+    expect(test.calls.some((call) => call.method === "subagentCancel")).toBe(false)
+  })
+
+  test("Team shells expose only root-family owners and kill no foreign or ownerless shell", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }),
+      sessionInfo("ses_foreign", { updated: 3 })]
+    const shells = [
+      { id: "sh_root", command: "bun test", status: "running", metadata: { sessionID: "ses_root" }, time: { started: 1 } },
+      { id: "sh_child", command: "bun lint", status: "running", metadata: { sessionID: "ses_child" }, time: { started: 2 } },
+      { id: "sh_foreign", command: "private", status: "running", metadata: { sessionID: "ses_foreign" }, time: { started: 3 } },
+      { id: "sh_unknown", command: "unknown", status: "running", metadata: {}, time: { started: 4 } },
+    ]
+    const test = await harness({ sessions, results: { shellList: async () => shells, shellGet: async (id: string) => shells.find((shell) => shell.id === id), shellRemove: async () => undefined } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({
+      request: { ...request(operation, input), sessionID: "ses_root" }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
+    })
+    expect(valueOf(await run("session.team.shell.list"))).toMatchObject({ data: [{ id: "sh_root" }, { id: "sh_child" }] })
+    expect(valueOf(await run("session.team.shell.kill", { shellID: "sh_child" }))).toEqual(null)
+    for (const shellID of ["sh_foreign", "sh_unknown"])
+      expect(errorOf(await run("session.team.shell.kill", { shellID })).code).toBe("forbidden")
+    expect(test.calls.filter((call) => call.method === "shellRemove")).toEqual([{ method: "shellRemove", args: ["sh_child", { directory: "/work" }] }])
+  })
+  test("Team shells resolve a moved direct child's recorded Location instead of borrowing the root header", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general", directory: "/other-work" })]
+    const test = await harness({ sessions, results: {
+      shellList: async (location: LocalLocation) => location.directory === "/other-work" ? [{ id: "sh_moved", command: "bun test", status: "running", metadata: { sessionID: "ses_child" }, time: { started: 1 } }] : [],
+      shellGet: async (id: string, location: LocalLocation) => location.directory === "/other-work" ? { id, metadata: { sessionID: "ses_child" } } : undefined,
+      shellRemove: async () => undefined,
+    } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({ request: { ...request(operation, input), sessionID: "ses_root" },
+      sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    expect(valueOf(await run("session.team.shell.list"))).toMatchObject({ data: [{ id: "sh_moved" }] })
+    expect(valueOf(await run("session.team.shell.kill", { shellID: "sh_moved" }))).toBeNull()
+    expect(test.calls.filter((call) => call.method === "shellRemove")).toEqual([{ method: "shellRemove", args: ["sh_moved", { directory: "/other-work" }] }])
+  })
+  test("Team shell listing discloses its 50-row boundary rather than silently dropping family shells", async () => {
+    const test = await harness({ results: { shellList: async () => Array.from({ length: 51 }, (_, index) => ({ id: `sh_${index}`, command: "sleep 10", status: "running", metadata: { sessionID: "ses_1" }, time: { started: 1 } })) } })
+    const result = valueOf(await executeRemoteOperation({ request: request("session.team.shell.list"), sessions: test.registry, subscriptions: test.subscriptions, local: test.local }))
+    expect(isRecord(result) && Array.isArray(result.data) && result.data.length === 50 && result.truncated === true).toBe(true)
+  })
+
+  test("side chats page only BTW children and create one parent-linked BTW Session", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_btw", { updated: 2, parentID: "ses_root", agent: "btw" }),
+      sessionInfo("ses_child", { updated: 3, parentID: "ses_root", agent: "general" })]
+    const test = await harness({ sessions, results: {
+      listChildren: async () => ({ data: sessions.slice(1), cursor: { next: "older" } }),
+      createSideChat: async (id: string, rootID: string) => ({ ...sessionInfo(id, { updated: 4, parentID: rootID, agent: "btw" }) }),
+    } })
+    const run = (operation: RemoteRequest["operation"], input?: Record<string, unknown>) => executeRemoteOperation({
+      request: { ...request(operation, input), sessionID: "ses_root" }, sessions: test.registry, subscriptions: test.subscriptions, local: test.local,
+    })
+    expect(valueOf(await run("session.side-chat.list", { cursor: "opaque" }))).toMatchObject({ data: [{ id: "ses_btw" }] })
+    expect(valueOf(await run("session.side-chat.create", { id: "ses_btw_new" }))).toMatchObject({ data: { id: "ses_btw_new", parentID: "ses_root", agent: "btw" } })
+    expect(test.calls.find((call) => call.method === "createSideChat")?.args).toEqual(["ses_btw_new", "ses_root", { directory: "/work" }])
+  })
+
+  test("Team economics reads a bounded verified page without leaking unrelated Sessions", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }),
+      sessionInfo("ses_foreign", { updated: 3 })]
+    const test = await harness({ sessions, results: { diagnostics: async () => ({ data: { cache: { hitRatio: 0.75, readReported: true, writeReported: false }, context: { total: 1_000, limit: 2_000 }, tokens: { cacheRead: 12, cacheWrite: 0 } } }) } })
+    const run = (ids: string[]) => executeRemoteOperation({ request: { ...request("session.team.economics", { sessionIDs: ids }), sessionID: "ses_root" },
+      sessions: test.registry, subscriptions: test.subscriptions, local: test.local })
+    const reported = valueOf(await run(["ses_child"]))
+    expect(reported).toMatchObject({ data: [{ sessionID: "ses_child", cost: 0, tokens: { cache: { read: 0 } }, cacheRead: 12, cacheHitRatio: 0.75, contextTotal: 1_000, contextLimit: 2_000 }] })
+    expect(isRecord(reported) && Array.isArray(reported.data) && isRecord(reported.data[0]) && reported.data[0].cacheWrite === undefined).toBe(true)
+    test.calls.length = 0
+    expect(errorOf(await run(["ses_foreign"])).code).toBe("forbidden")
+    expect(test.calls.some((call) => call.method === "diagnostics")).toBe(false)
+  })
+  test("managed subagents reject remote input and configuration but BTW children can prompt", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root", agent: "general" }), sessionInfo("ses_btw", { updated: 3, parentID: "ses_root", agent: "btw" })]
+    const test = await harness({ sessions, results: { prompt: { id: "msg_1" }, interrupt: undefined } })
+    const send = (operation: RemoteRequest["operation"], fields?: Readonly<Record<string, unknown>>, sessionID = "ses_child") => executeRemoteOperation({
+      request: { ...request(operation, fields), sessionID }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions,
+    })
+    for (const [operation, fields] of [
+      ["session.prompt", { text: "Hello" }], ["session.command", { command: "test" }], ["session.skill", { skill: "review" }],
+      ["session.switchModel", { model: { providerID: "test", id: "model" } }], ["session.switchAgent", { agent: "general" }],
+      ["session.autonomy.set", { yolo: 2 }], ["session.goal.set", { goal: "Write code" }], ["session.goal.stop", { goal: null }],
+    ] as const) expect(errorOf(await send(operation, fields)).code).toBe("subagent_read_only")
+    expect(test.calls.some((call) => ["prompt", "command", "skill", "switchModel", "switchAgent", "autonomySet"].includes(call.method))).toBe(false)
+    expect(valueOf(await send("session.get"))).toMatchObject({ data: { id: "ses_child" } })
+    expect(valueOf(await send("session.interrupt"))).toBeNull()
+    expect(valueOf(await send("session.prompt", { text: "Side chat" }, "ses_btw"))).toEqual({ data: { id: "msg_1" } })
+  })
+  test("reads own executing family activity and never snapshots idle members", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_read", { updated: 2, parentID: "ses_root" }), sessionInfo("ses_shell", { updated: 3, parentID: "ses_root" }), sessionInfo("ses_idle", { updated: 4, parentID: "ses_root" }), sessionInfo("ses_foreign", { updated: 5 })]
+    const test = await harness({ sessions, results: {
+      activeSessions: { ses_read: { type: "running" }, ses_shell: { type: "running" } },
+      snapshot: async (id: string) => ({ messages: [{ id: "msg_1", type: "assistant", time: { created: 1 }, content: [
+        { type: "tool", name: id === "ses_read" ? "read" : "shell", state: { status: "running", input: id === "ses_read" ? { path: "/work/src/store.ts" } : { command: "bun test ./src/remote" } } },
+      ] }] }),
+    } })
+    const run = (sessionIDs: readonly string[]) => executeRemoteOperation({ request: { ...request("session.family.activity", { sessionIDs }), sessionID: "ses_root" }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions })
+    const outcome = await run(["ses_read", "ses_shell", "ses_idle"])
+    expect(valueOf(outcome)).toEqual({ data: [
+      { sessionID: "ses_root", executing: false },
+      { sessionID: "ses_read", executing: true, activity: { kind: "tool", room: "research", text: "Reading store.ts" } },
+      { sessionID: "ses_shell", executing: true, activity: { kind: "tool", room: "qa", text: "Running bun test ./src/remote" } },
+      { sessionID: "ses_idle", executing: false },
+    ] })
+    expect(test.calls.filter((call) => call.method === "snapshot").map((call) => call.args[0])).toEqual(["ses_read", "ses_shell"])
+    expect(test.calls.filter((call) => call.method === "snapshot").every((call) => recordOf(call.args[1]).directory === "/work" && recordOf(call.args[2]).limit === 8)).toBe(true)
+    test.calls.length = 0
+    expect(errorOf(await run(["ses_foreign"])).code).toBe("session_not_allowed")
+    expect(test.calls.some((call) => call.method === "snapshot")).toBe(false)
+    expect(errorOf(await executeRemoteOperation({ request: { ...request("session.family.activity", { sessionIDs: [] }), sessionID: "ses_read" },
+      local: test.local, sessions: test.registry, subscriptions: test.subscriptions })).code).toBe("session_not_allowed")
+  })
+  test("summarizes reasoning and editing without leaking raw inputs", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_think", { updated: 2, parentID: "ses_root" }), sessionInfo("ses_edit", { updated: 3, parentID: "ses_root" })]
+    const test = await harness({ sessions, results: { activeSessions: { ses_think: { type: "running" }, ses_edit: { type: "running" } },
+      snapshot: async (id: string) => ({ messages: [{ type: "assistant", time: { created: 1 }, content: id === "ses_think" ? [{ type: "reasoning", text: "private chain" }]
+        : [{ type: "tool", name: "patch", state: { status: "running", input: { patchText: "*** Update File: src/usage.css\n+TOP_SECRET=" + "x".repeat(300) } } }] }] }),
+    } })
+    const output = valueOf(await executeRemoteOperation({ request: { ...request("session.family.activity", { sessionIDs: ["ses_think", "ses_edit"] }), sessionID: "ses_root" }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions }))
+    expect(output).toEqual({ data: [
+      { sessionID: "ses_root", executing: false },
+      { sessionID: "ses_think", executing: true, activity: { kind: "thinking", room: "hold", text: "Thinking" } },
+      { sessionID: "ses_edit", executing: true, activity: { kind: "tool", room: "developer", text: "Editing usage.css" } },
+    ] })
+    expect(JSON.stringify(output)).not.toContain("TOP_SECRET")
+  })
+  test("bounds search and fetch subjects and never relays a URL path", async () => {
+    const sessions = [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_search", { updated: 2, parentID: "ses_root" }), sessionInfo("ses_fetch", { updated: 3, parentID: "ses_root" })]
+    const test = await harness({ sessions, results: { activeSessions: { ses_search: { type: "running" }, ses_fetch: { type: "running" } },
+      snapshot: async (id: string) => ({ messages: [{ type: "assistant", time: { created: 1 }, content: [{ type: "tool", name: id === "ses_search" ? "websearch" : "webfetch", state: { status: "running",
+        input: id === "ses_search" ? { query: "a".repeat(200) } : { url: "https://example.org/private/token" } } }] }] }),
+    } })
+    const output = valueOf(await executeRemoteOperation({ request: { ...request("session.family.activity", { sessionIDs: ["ses_search", "ses_fetch"] }), sessionID: "ses_root" }, local: test.local, sessions: test.registry, subscriptions: test.subscriptions }))
+    expect(output).toMatchObject({ data: [
+      { sessionID: "ses_root", executing: false },
+      { sessionID: "ses_search", activity: { room: "research" } },
+      { sessionID: "ses_fetch", activity: { text: "Fetching example.org" } },
+    ] })
+    const text = recordOf(recordOf(arrayOf(recordOf(output).data)[1]).activity).text
+    expect(typeof text).toBe("string")
+    expect(Array.from(String(text)).length).toBeLessThanOrEqual(80)
+    expect(JSON.stringify(output)).not.toContain("private/token")
+  })
+  test("redacts credential-shaped search subjects rather than forwarding tool input", async () => {
+    const test = await harness({ sessions: [sessionInfo("ses_root", { updated: 1 }), sessionInfo("ses_child", { updated: 2, parentID: "ses_root" })], results: {
+      activeSessions: { ses_child: { type: "running" } },
+      snapshot: { messages: [{ type: "assistant", time: { created: 1 }, content: [{ type: "tool", name: "websearch", state: { status: "running", input: { query: "api_key=sk-sensitive-value" } } }] }] },
+    } })
+    const output = valueOf(await executeRemoteOperation({ request: { ...request("session.family.activity", { sessionIDs: ["ses_child"] }), sessionID: "ses_root" },
+      local: test.local, sessions: test.registry, subscriptions: test.subscriptions }))
+    expect(output).toMatchObject({ data: [{ sessionID: "ses_root", executing: false }, { sessionID: "ses_child", activity: { text: "Searching" } }] })
+    expect(JSON.stringify(output)).not.toContain("sensitive-value")
+  })
   test("maps each mutation onto its exact Protocol call and payload", async () => {
     const { local, registry, subscriptions, calls } = await harness({
       results: {
@@ -332,6 +949,8 @@ describe("operation mapping", () => {
         formCancel: async () => undefined,
         autonomySet: async () => ({ mode: "yolo" }),
         guardrailRequestList: async () => [{ id: "grq_1", sessionID: "ses_1", rootSessionID: "ses_1" }],
+        agentList: [], modelList: [], modelDefault: null, providerList: [], commandList: [], skillList: [], referenceList: [],
+        resourceCatalog: { resources: [{ name: "Accepted", uri: "mcp://accepted" }], templates: [] },
       },
     })
 
@@ -339,7 +958,7 @@ describe("operation mapping", () => {
       request: request("session.prompt", {
         id: "msg_1",
         text: "hello",
-        files: [{ uri: "file:///a.ts", name: "a.ts" }],
+        files: [{ uri: "mcp://accepted", name: "a.ts" }],
         agents: [{ name: "build" }],
         delivery: "queue",
         resume: false,
@@ -357,7 +976,7 @@ describe("operation mapping", () => {
         {
           id: "msg_1",
           text: "hello",
-          files: [{ uri: "file:///a.ts", name: "a.ts" }],
+          files: [{ uri: "mcp://accepted", name: "a.ts" }],
           agents: [{ name: "build" }],
           delivery: "queue",
           resume: false,
@@ -439,6 +1058,7 @@ describe("operation mapping", () => {
     const { local, registry, subscriptions, calls } = await harness({
       results: {
         snapshot: async () => snapshot,
+        todoList: async () => [{ content: "Run tests", status: "in_progress", priority: "high" }],
         messages: async () => [{ id: "msg_1" }],
         log: async () => [{ id: "evt_1" }],
         autonomyGet: async () => ({ mode: "normal" }),
@@ -451,6 +1071,8 @@ describe("operation mapping", () => {
     })
 
     expect(valueOf(await executeRemoteOperation({ request: request("session.snapshot"), sessions: registry, subscriptions, local }))).toEqual(snapshot)
+    expect(valueOf(await executeRemoteOperation({ request: request("session.todo.list"), sessions: registry, subscriptions, local }))).toEqual({ data: [{ content: "Run tests", status: "in_progress", priority: "high" }] })
+    expect(calls.at(-1)).toEqual({ method: "todoList", args: ["ses_1", { directory: "/work" }] })
     expect(valueOf(await executeRemoteOperation({ request: request("session.messages"), sessions: registry, subscriptions, local }))).toEqual({ data: [{ id: "msg_1" }] })
     expect(valueOf(await executeRemoteOperation({ request: request("session.log", { after: 4 }), sessions: registry, subscriptions, local }))).toEqual({ data: [{ id: "evt_1" }] })
     expect(valueOf(await executeRemoteOperation({ request: request("session.autonomy.get"), sessions: registry, subscriptions, local }))).toEqual({ data: { mode: "normal" } })
@@ -558,7 +1180,9 @@ function readMethod(operation: (typeof readOperations)[number]) {
   const method: Record<(typeof readOperations)[number], keyof LocalServer> = {
     "session.get": "getSession",
     "session.messages": "messages",
+    "session.compaction.list": "messages",
     "session.snapshot": "snapshot",
+    "session.todo.list": "todoList",
     "session.active": "activeSessions",
     "session.log": "log",
     "session.autonomy.get": "autonomyGet",
@@ -944,19 +1568,49 @@ describe("local endpoint scope", () => {
 })
 
 describe("session list paging", () => {
+  test("active order ranks running families before pins and pages both directions when running membership changes", () => {
+    const root = { ...sessionInfo("ses_root", { updated: 2 }), time: { created: 2, updated: 2 } }
+    const child = sessionInfo("ses_child", { updated: 5, parentID: "ses_root" })
+    const pinned = { ...sessionInfo("ses_pinned", { updated: 3 }), time: { created: 3, updated: 3, pinned: 9 } }
+    const recent = sessionInfo("ses_recent", { updated: 4 })
+    const sessions = [root, child, pinned, recent]
+    const running = new Set(["ses_child"])
+    const page = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 1 }), running)
+    expect(page.data.map((session) => session.id)).toEqual(["ses_root"])
+    const after = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 2, cursor: page.cursor.next }), new Set(["ses_child", "ses_recent"]))
+    expect(after.data.map((session) => session.id)).toEqual(["ses_pinned"])
+    const previous = listPage(sessions, parseListQuery({ order: "active", parentID: null, limit: 1, cursor: after.cursor.previous }), running)
+    expect(previous.data.map((session) => session.id)).toEqual(["ses_root"])
+    expect(() => parseListQuery({ order: "active", cursor: Buffer.from(JSON.stringify({ id: "ses_root", time: 2, direction: "next" })).toString("base64url") })).toThrow()
+  })
+
+  test("status filters classify a root by its family, so an idle root with a running subagent is running", () => {
+    const root = sessionInfo("ses_root", { updated: 2 })
+    const child = sessionInfo("ses_child", { updated: 5, parentID: "ses_root" })
+    const busy = sessionInfo("ses_busy", { updated: 3 })
+    const idle = sessionInfo("ses_idle", { updated: 4 })
+    const sessions = [root, child, busy, idle]
+    const running = new Set(["ses_child", "ses_busy"])
+    const ids = (status: "running" | "idle") =>
+      listPage(sessions, parseListQuery({ status, parentID: null, limit: 10 }), running).data.map((session) => session.id)
+    expect(ids("running")).toEqual(["ses_busy", "ses_root"])
+    expect(ids("idle")).toEqual(["ses_idle"])
+    expect(listPage(sessions, parseListQuery({ status: "running", parentID: "ses_root", limit: 10 }), running).data.map((session) => session.id)).toEqual(["ses_child"])
+  })
+
   test("distinguishes recorded workspace identities in the same directory", async () => {
-    const first = { ...sessionInfo("ses_one", { updated: 1, directory: "/gone" }), location: { directory: "/gone", workspaceID: "one" } }
-    const second = { ...sessionInfo("ses_two", { updated: 2, directory: "/gone" }), location: { directory: "/gone", workspaceID: "two" } }
+    const first = { ...sessionInfo("ses_one", { updated: 1, directory: process.cwd() }), location: { directory: process.cwd(), workspaceID: "one" } }
+    const second = { ...sessionInfo("ses_two", { updated: 2, directory: process.cwd() }), location: { directory: process.cwd(), workspaceID: "two" } }
     const test = await harness({ sessions: [first, second], results: { projectList: [] } })
     const response = valueOf(await executeRemoteOperation({ request: request("workspace.list", { sessionsOnly: true }),
       local: test.local, sessions: test.registry, subscriptions: test.subscriptions })) as { data: { id: string; workspaceID?: string }[] }
-    expect(response.data.map((group) => group.workspaceID)).toEqual(["one", "two"])
+    expect(response.data.map((group) => group.workspaceID).toSorted((a, b) => (a ?? "").localeCompare(b ?? ""))).toEqual(["one", "two"])
     expect(response.data[0]?.id).not.toBe(response.data[1]?.id)
-    expect(listPage([first, second], parseListQuery({ workspace: response.data[0]?.id, limit: 10 })).data.map((session) => session.id)).toEqual(["ses_one"])
+    expect(listPage([first, second], parseListQuery({ workspace: response.data.find((group) => group.workspaceID === "one")?.id, limit: 10 })).data.map((session) => session.id)).toEqual(["ses_one"])
   })
 
   test("pages a selected recorded workspace with summary search, status, and stable pinned order", async () => {
-    const directory = await mkdtemp(join(tmpdir(), "ycoding-inventory-"))
+    const directory = await mkdtemp(join(scratch, "ycoding-inventory-"))
     try {
       const first = { ...sessionInfo("ses_first", { updated: 1, title: "First", directory }), agent: "builder",
         model: { providerID: "test", id: "model", variant: "high" }, time: { created: 1, updated: 1, pinned: 2 } }

@@ -8,13 +8,16 @@ import {
   type RemoteRequest,
   serializeResponse,
   serializeSessions,
+  serializeStatus,
 } from "@ycoding-ai/remote"
 import { DeviceAuthorizationError } from "./remote-credentials"
 import { agentURL } from "./remote-config"
 import {
   createSessionRegistry,
+  createAttachmentUploads,
   createSubscriptions,
   executeRemoteOperation,
+  sessionStatus,
   type SessionRegistry,
   type SubscriptionRegistry,
 } from "./remote-operations"
@@ -86,6 +89,7 @@ type PendingEvent = {
 export class RemoteAgent {
   private readonly registry: SessionRegistry
   private readonly subscriptions: SubscriptionRegistry
+  private uploads = createAttachmentUploads()
   private readonly now: () => number
   private readonly refreshIntervalMs: number
   private readonly eventRetryInitialMs: number
@@ -98,10 +102,17 @@ export class RemoteAgent {
   private lastAuthAttempt = Number.NEGATIVE_INFINITY
   private refreshTimer?: ReturnType<typeof setTimeout>
   private retryTimer?: ReturnType<typeof setTimeout>
+  private statusTimer?: ReturnType<typeof setTimeout>
+  private statusReading?: RelayConnection
+  private statusDirty = false
+  private lastStatus?: string
+  private attentionStatus?: readonly string[]
+  private attentionGeneration = 0
   private eventStop?: () => Promise<void>
   private eventStarting = false
   private eventStreamGeneration = 0
   private readonly pendingEvents: PendingEvent[] = []
+  private readonly inFlight = new Map<string, AbortController>()
   private eventDraining = false
   private eventRetryAttempt = 0
   private terminalReason?: string
@@ -114,7 +125,7 @@ export class RemoteAgent {
     this.authRetryWindowMs = options.authRetryWindowMs ?? defaults.authRetryWindowMs
     this.registry = createSessionRegistry({
       local: options.local,
-      onChange: () => void this.advertise(),
+      onChange: () => { void this.advertise(); this.attentionStatus = undefined; this.attentionGeneration++; this.scheduleStatus() },
     })
     this.subscriptions = createSubscriptions()
   }
@@ -144,6 +155,8 @@ export class RemoteAgent {
     this.state = "closed"
     this.clearTimers()
     this.pendingEvents.splice(0)
+    this.abortRequests()
+    this.uploads.clear()
     await this.stopEventStream()
     await this.connection?.disconnect(code, reason)
     this.connection = undefined
@@ -162,14 +175,25 @@ export class RemoteAgent {
       url: agentURL(this.options.relayURL),
       accessToken: credentials.accessToken,
       onOpen: () => {
+        if (this.connection !== connection) return
         this.subscriptions.clear()
+        this.uploads.clear()
+        this.uploads = createAttachmentUploads()
         void this.advertise()
+        this.lastStatus = undefined
+        this.attentionStatus = undefined
+        this.attentionGeneration++
+        if (this.statusTimer !== undefined) clearTimeout(this.statusTimer)
+        this.statusTimer = undefined
+        this.statusReading = undefined
+        this.statusDirty = false
+        void this.sendStatus()
         this.syncEventStream()
       },
-      onClose: (code) => this.onConnectionClosed(code),
+      onClose: (code) => { if (this.connection === connection) this.onConnectionClosed(code) },
     })
     this.connection = connection
-    connection.onMessage((frame) => this.onFrame(frame))
+    connection.onMessage((frame) => { if (this.connection === connection) this.onFrame(frame) })
     // The invalidation is sent from the open callback, so the bridge is live
     // before the connection settles.
     this.state = "live"
@@ -187,25 +211,46 @@ export class RemoteAgent {
     // so no frame reaches the local server without contract validation.
     const parsed = parseRelayToAgentMessage(typeof frame === "string" ? frame : JSON.stringify(frame))
     if (!parsed.ok) {
-      this.diagnostic(`ignored an inbound frame: ${parsed.error.code}`)
+      if (parsed.id !== undefined)
+        void this.send(serializeResponse({ type: "response", id: parsed.id, ok: false, error: parsed.error }), this.connection)
+      this.diagnostic(`${parsed.id === undefined ? "ignored an inbound frame" : "rejected an inbound request"}: ${parsed.error.code}`)
       return
     }
     if (parsed.value.type === "subscriptions") {
       this.subscriptions.apply(parsed.value.clientID, parsed.value.sessionIDs)
       return
     }
+    if (parsed.value.type === "cancel") { this.inFlight.get(parsed.value.id)?.abort(); return }
     if (parsed.value.type !== "request") return
-    void this.handleRequest(parsed.value)
+    const controller = new AbortController()
+    this.inFlight.set(parsed.value.id, controller)
+    void this.handleRequest(parsed.value, controller)
   }
 
-  private async handleRequest(request: RemoteRequest) {
-    const frames = await executeRemoteOperation({
-      request,
-      sessions: this.registry,
-      subscriptions: this.subscriptions,
-      local: this.options.local,
-    })
-    for (const frame of frames) await this.send(serializeResponse(frame))
+  private async handleRequest(request: RemoteRequest, controller: AbortController) {
+    const owner = this.connection
+    try {
+      const frames = await executeRemoteOperation({
+        request,
+        signal: controller.signal,
+        uploads: this.uploads,
+        sessions: this.registry,
+        subscriptions: this.subscriptions,
+        local: this.options.local,
+      })
+      if (this.connection !== owner || controller.signal.aborted) return
+      for (const frame of frames) {
+        if (controller.signal.aborted) return
+        await this.send(serializeResponse(frame), owner)
+      }
+    } finally {
+      if (this.inFlight.get(request.id) === controller) this.inFlight.delete(request.id)
+    }
+  }
+
+  private abortRequests() {
+    for (const controller of this.inFlight.values()) controller.abort()
+    this.inFlight.clear()
   }
 
   private async send(frame: string, connection = this.connection) {
@@ -222,6 +267,50 @@ export class RemoteAgent {
   private async advertise() {
     if (this.state !== "live") return
     await this.send(serializeSessions({ type: "sessions" }))
+  }
+
+  private scheduleStatus() {
+    if (this.state !== "live") return
+    if (this.statusReading === this.connection) {
+      this.statusDirty = true
+      return
+    }
+    if (this.statusTimer !== undefined) return
+    this.statusTimer = setTimeout(() => {
+      this.statusTimer = undefined
+      void this.sendStatus()
+    }, 250)
+  }
+
+  private async sendStatus() {
+    const connection = this.connection
+    if (connection === undefined || this.state !== "live") return
+    if (this.statusReading === connection) {
+      this.statusDirty = true
+      return
+    }
+    this.statusReading = connection
+    const generation = this.attentionGeneration
+    try {
+      const status = await sessionStatus(this.options.local, this.registry.snapshot(), this.attentionStatus)
+      if (this.connection !== connection || this.state !== "live") return
+      if (generation === this.attentionGeneration) this.attentionStatus = status.attention
+      const frame = serializeStatus({ type: "status", ...status })
+      if (frame !== this.lastStatus) {
+        await this.send(frame, connection)
+        this.lastStatus = frame
+      }
+    } catch (error) {
+      this.diagnostic(`could not read remote Session status: ${describe(error)}`)
+    } finally {
+      if (this.statusReading === connection) {
+        this.statusReading = undefined
+        if (this.statusDirty) {
+          this.statusDirty = false
+          this.scheduleStatus()
+        }
+      }
+    }
   }
 
   private syncEventStream() {
@@ -281,15 +370,20 @@ export class RemoteAgent {
     }, delay)
   }
 
-  /**
-   * One event frame per local event, in arrival order. Events for sessions that
-   * are not subscribed are never forwarded, and a frame that
-   * cannot fit the agent bound closes the connection so the client reconciles
-   * instead of silently losing a projection update.
-   */
   private forwardEvent(event: unknown, streamGeneration: number) {
     const connection = this.connection
     if (connection === undefined || this.state !== "live") return
+    if (typeof event === "object" && event !== null) {
+      const type = Reflect.get(event, "type")
+      if (typeof type === "string" && (type.startsWith("session.step.") || type.startsWith("session.execution.") ||
+        type.startsWith("permission.v2.") || type.startsWith("form.") || type.startsWith("guardrail."))) {
+        if (type.startsWith("permission.v2.") || type.startsWith("form.") || type.startsWith("guardrail.")) {
+          this.attentionStatus = undefined
+          this.attentionGeneration++
+        }
+        this.scheduleStatus()
+      }
+    }
     if (isSessionInventoryEvent(event)) {
       void this.registry.refresh().catch((error) =>
         this.diagnostic(`could not refresh remote Sessions: ${describe(error)}`),
@@ -333,8 +427,24 @@ export class RemoteAgent {
       return
     const frame = serializeEvent({ type: "event", sessionID, event: pending.event })
     if (frame.length > RemoteLimits.maxAgentMessageChars) {
-      this.diagnostic(`refusing to send an oversized ${sessionID} event frame; closing for client reconciliation`)
-      await this.recycleConnection("Remote event exceeded the agent frame bound")
+      const data = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "data") : undefined
+      const originalID = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "id") : undefined
+      const eventID = typeof originalID === "string" && /^evt_[A-Za-z0-9_-]+$/.test(originalID) && originalID.length <= 128 ? originalID : undefined
+      const candidates = data && typeof data === "object" ? [Reflect.get(data, "messageID"), Reflect.get(data, "assistantMessageID"), Reflect.get(data, "inputID")] : []
+      const messageID = candidates.find((value): value is string => typeof value === "string" && /^msg_[A-Za-z0-9_-]+$/.test(value) && value.length <= 128)
+      const durable = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "durable") : undefined
+      const seq: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "seq") : undefined
+      const version: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "version") : undefined
+      const markerDurable = durable && typeof durable === "object" && Reflect.get(durable, "aggregateID") === sessionID &&
+        typeof seq === "number" && Number.isSafeInteger(seq) && typeof version === "number" && Number.isSafeInteger(version)
+        ? { aggregateID: sessionID, seq, version }
+        : undefined
+      this.diagnostic(`forwarding a bounded invalidation for an oversized ${sessionID} event frame`)
+      await this.send(serializeEvent({ type: "event", sessionID, event: {
+        type: "session.remote.oversized", ...(eventID === undefined ? {} : { id: eventID }),
+        ...(markerDurable === undefined ? {} : { durable: markerDurable }),
+        data: { sessionID, ...(messageID === undefined ? {} : { messageID }), truncated: true, omittedChars: frame.length },
+      } }), pending.connection)
       return
     }
     await this.send(frame, pending.connection)
@@ -351,7 +461,12 @@ export class RemoteAgent {
 
   private onConnectionClosed(code: number | undefined) {
     if (this.state !== "live") return
+    const reconnect = code === undefined || !terminalCloseCodes.includes(code) ||
+      this.now() - this.lastAuthAttempt >= this.authRetryWindowMs
+    this.diagnostic(`relay connection closed (code ${code ?? "unreported"}); ${reconnect ? "reconnecting" : "not reconnecting"}`)
     this.subscriptions.clear()
+    this.uploads.clear()
+    this.abortRequests()
     if (code !== undefined && terminalCloseCodes.includes(code)) void this.rotateConnection()
   }
 
@@ -364,7 +479,9 @@ export class RemoteAgent {
     if (this.state !== "live") return
     const previous = this.connection
     this.connection = undefined
+    this.uploads.clear()
     this.pendingEvents.splice(0)
+    this.abortRequests()
     try {
       await previous?.disconnect(RemoteCloseCode.tooLarge, reason)
     } catch (error) {
@@ -392,7 +509,9 @@ export class RemoteAgent {
     this.lastAuthAttempt = attempt
     const previous = this.connection
     this.connection = undefined
+    this.uploads.clear()
     this.pendingEvents.splice(0)
+    this.abortRequests()
     try {
       await previous?.disconnect(RemoteCloseCode.normal, "Rotating the device credential")
     } catch (error) {
@@ -411,6 +530,8 @@ export class RemoteAgent {
     this.terminalReason = message
     this.clearTimers()
     this.pendingEvents.splice(0)
+    this.uploads.clear()
+    this.abortRequests()
     void this.stopEventStream().catch((error) =>
       this.diagnostic(`could not stop the local event stream: ${describe(error)}`),
     )
@@ -432,8 +553,10 @@ export class RemoteAgent {
   private clearTimers() {
     if (this.refreshTimer) clearTimeout(this.refreshTimer)
     if (this.retryTimer) clearTimeout(this.retryTimer)
+    if (this.statusTimer) clearTimeout(this.statusTimer)
     this.refreshTimer = undefined
     this.retryTimer = undefined
+    this.statusTimer = undefined
   }
 
   private diagnostic(message: string) {
@@ -470,7 +593,5 @@ function isSessionInventoryEvent(event: unknown) {
 }
 
 function describe(error: unknown) {
-  if (error instanceof Error) return error.message
-  if (typeof error === "string") return error
-  return "unknown error"
+  return error instanceof Error || typeof error === "string" ? "operation failed" : "unknown error"
 }

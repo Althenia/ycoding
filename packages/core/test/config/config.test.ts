@@ -6,7 +6,6 @@ import { Config } from "@ycoding-ai/core/config"
 import { ConfigCompaction } from "@ycoding-ai/core/config/compaction"
 import { ConfigEfficiency } from "@ycoding-ai/core/config/efficiency"
 import { ConfigModel } from "@ycoding-ai/core/config/model"
-import { ConfigNtfy } from "@ycoding-ai/core/config/ntfy"
 import { Config as ConfigSchema } from "@ycoding-ai/schema/config"
 import { ConfigProvider } from "@ycoding-ai/core/config/provider"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
@@ -397,6 +396,45 @@ describe("Config", () => {
     ),
   )
 
+  it.live("reload discovers unwatched project config and publishes an update on every request", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const project = path.join(tmp.path, "project")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.mkdir(project, { recursive: true })
+            await fs.writeFile(path.join(global, "ycoding.json"), JSON.stringify({ shell: "global" }))
+          })
+          const watcher = Layer.succeed(Watcher.Service, Watcher.Service.of({ subscribe: () => Stream.never }))
+
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const events = yield* EventV2.Service
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("global")
+            const changed = yield* events
+              .subscribe(ConfigSchema.Event.Updated)
+              .pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
+            yield* Effect.sleep("10 millis")
+
+            yield* Effect.promise(() =>
+              fs.writeFile(path.join(project, "ycoding.json"), JSON.stringify({ shell: "project" })),
+            )
+            yield* config.reload()
+            expect(Config.latest(yield* config.entries(), "shell")).toBe("project")
+            yield* config.reload()
+
+            expect(yield* Fiber.join(changed).pipe(Effect.timeout("2 seconds"))).toHaveLength(2)
+          }).pipe(Effect.provide(testLayer(project, global, project, undefined, watcher)))
+        }),
+      ),
+    ),
+  )
+
   it.effect("returns the latest defined scalar from priority-ordered documents", () =>
     Effect.sync(() => {
       const entries = [
@@ -519,32 +557,24 @@ describe("Config", () => {
     }),
   )
 
-  it.effect("decodes optional ntfy attention-notification settings", () =>
-    Effect.sync(() => {
-      const decode = Schema.decodeUnknownSync(Config.Info)
-
-      expect(decode({}).ntfy).toBeUndefined()
-      expect(decode({ ntfy: { enabled: true, topic: "attention" } }).ntfy).toEqual({
-        enabled: true,
-        topic: "attention",
-      })
-      expect(decode({ ntfy: { enabled: false } }).ntfy).toEqual({ enabled: false })
-      expect(
-        Config.latest(
-          [
-            new Config.Document({
-              type: "document",
-              info: new Config.Info({ ntfy: new ConfigNtfy.Info({ enabled: false, topic: "lower" }) }),
-            }),
-            new Config.Document({
-              type: "document",
-              info: new Config.Info({ ntfy: new ConfigNtfy.Info({ enabled: true, topic: "higher" }) }),
-            }),
-          ],
-          "ntfy",
-        ),
-      ).toEqual({ enabled: true, topic: "higher" })
-    }),
+  it.live("ignores an unknown ntfy key while loading other valid config fields", () =>
+    Effect.acquireRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+    ).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => fs.writeFile(path.join(tmp.path, "ycoding.jsonc"),
+            JSON.stringify({ ntfy: { enabled: true, topic: "old-topic" }, shell: "/bin/zsh" })))
+          return yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const document = (yield* config.entries()).find((entry) => entry.type === "document")
+            expect(document?.info.shell).toBe("/bin/zsh")
+            expect(document?.info).not.toHaveProperty("ntfy")
+          }).pipe(Effect.provide(testLayer(tmp.path)))
+        }),
+      ),
+    ),
   )
 
   it.live("returns an empty configuration when directory files do not exist", () =>

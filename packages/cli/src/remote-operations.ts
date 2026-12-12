@@ -1,7 +1,10 @@
 export * as RemoteOperations from "./remote-operations"
 
 import { createHash } from "node:crypto"
-import { stat } from "node:fs/promises"
+import { realpath, stat } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, relative, resolve, sep } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 import { Project } from "@ycoding-ai/schema/project"
 import type { FormAnswer, SessionInfo } from "@ycoding-ai/client/promise"
 import {
@@ -15,6 +18,8 @@ import {
   type RemoteRequest,
   type RemoteResponse,
   type RemoteWorkspaceInfo,
+  type RemoteFamilyActivity,
+  type RemoteUsageReportInput,
 } from "@ycoding-ai/remote"
 import {
   LocalFailure,
@@ -29,8 +34,14 @@ import {
 /** Operations the relay proxies without addressing one session. */
 export const unscopedOperations: ReadonlySet<RemoteOperation> = new Set([
   "workspace.list",
+  "workspace.catalog",
+  "workspace.file.find",
   "session.list",
   "session.active",
+  "session.status",
+  "usage.providers",
+  "usage.summary",
+  "usage.report",
   "session.create",
 ])
 
@@ -43,6 +54,78 @@ const maxLogReadItems = 2_000
 // One shell-output request returns one page at most: the local default page, so a
 // remote reader pages explicitly instead of asking the device for unbounded output.
 const maxShellOutputPage = 65_536
+
+const catalogLimit = { agents: 100, models: 500, commands: 200, skills: 200, references: 200, resources: 200 }
+type ModelSelection = NonNullable<Parameters<LocalServer["createSession"]>[3]>
+type CommandInput = Parameters<LocalServer["command"]>[2]
+
+export function createAttachmentUploads(options: { readonly now?: () => number } = {}) {
+  const now = options.now ?? Date.now
+  const entries = new Map<string, { readonly sessionID: string; readonly chunks: string[]; bytes: number; complete: boolean; expiresAt: number; timer?: ReturnType<typeof setTimeout> }>()
+  let total = 0
+  let closed = false
+  const remove = (id: string) => {
+    const entry = entries.get(id)
+    if (!entry) return
+    clearTimeout(entry.timer)
+    total -= entry.bytes
+    entries.delete(id)
+  }
+  const prune = () => { for (const [id, entry] of entries) if (entry.expiresAt <= now()) remove(id) }
+  const touch = (id: string, entry: NonNullable<ReturnType<typeof entries.get>>) => {
+    clearTimeout(entry.timer)
+    entry.expiresAt = now() + RemoteLimits.attachmentTtlMs
+    entry.timer = setTimeout(() => remove(id), RemoteLimits.attachmentTtlMs)
+    entry.timer.unref?.()
+  }
+  return {
+    append(sessionID: string, id: string, index: number, last: boolean, data: string) {
+      if (closed) throw new OperationError("invalid_message", "Attachment upload connection is closed")
+      prune()
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id) ||
+        !Number.isSafeInteger(index) || index < 0 || index >= RemoteLimits.maxAttachmentChunks ||
+        typeof last !== "boolean" || data.length === 0 || data.length > RemoteLimits.maxAttachmentChunkChars ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data) || (!last && data.endsWith("=")))
+        throw new OperationError("invalid_message", "Invalid attachment upload chunk")
+      const existing = entries.get(id)
+      if ((existing && (existing.sessionID !== sessionID || existing.complete || existing.chunks.length !== index)) || (!existing && index !== 0))
+        throw new OperationError("invalid_message", "Attachment chunks must arrive once, in order, for one Session")
+      if (!existing && entries.size >= RemoteLimits.maxAttachmentUploads)
+        throw new OperationError("message_too_large", "Too many attachment uploads are retained on this connection")
+      const bytes = Buffer.from(data, "base64").byteLength
+      if (bytes === 0 || bytes + (existing?.bytes ?? 0) > RemoteLimits.maxAttachmentBytes || bytes + total > RemoteLimits.maxConnectionAttachmentBytes) {
+        remove(id)
+        throw new OperationError("message_too_large", "Attachment exceeds the upload size limit")
+      }
+      const entry = existing ?? { sessionID, chunks: [], bytes: 0, complete: false, expiresAt: 0, timer: undefined }
+      entry.chunks.push(data)
+      entry.bytes += bytes
+      total += bytes
+      entries.set(id, entry)
+      if (last) {
+        const combined = entry.chunks.join("")
+        if (Buffer.from(combined, "base64").toString("base64") !== combined) {
+          remove(id)
+          throw new OperationError("invalid_message", "Attachment data is not canonical base64")
+        }
+        entry.complete = true
+      }
+      touch(id, entry)
+      return last ? { uri: `ycoding-upload://${id}` } : { received: entry.bytes }
+    },
+    resolve(sessionID: string, uri: string) {
+      if (closed) throw new OperationError("invalid_message", "Attachment upload connection is closed")
+      prune()
+      const id = uri.startsWith("ycoding-upload://") ? uri.slice("ycoding-upload://".length) : ""
+      const entry = entries.get(id)
+      if (!entry || entry.sessionID !== sessionID || !entry.complete)
+        throw new OperationError("invalid_message", "Attachment upload is unavailable or incomplete")
+      touch(id, entry)
+      return `data:application/octet-stream;base64,${entry.chunks.join("")}`
+    },
+    clear() { closed = true; for (const id of entries.keys()) remove(id) },
+  }
+}
 
 /** A response too large for one agent frame is chunked, never truncated. */
 export function successFrames(id: string, value: unknown): readonly RemoteResponse[] {
@@ -66,9 +149,13 @@ export function successFrames(id: string, value: unknown): readonly RemoteRespon
         value: text.slice(offset, offset + take),
         chunk: { index, last: offset + take >= text.length },
       }
-      if (take === 1 || serializeResponse(candidate).length <= RemoteLimits.maxAgentMessageChars) break
-      take = Math.max(1, Math.floor(take / 2))
+      const length = serializeResponse(candidate).length
+      if (take === 1 || length <= RemoteLimits.maxAgentMessageChars) break
+      take = Math.max(1, take - (length - RemoteLimits.maxAgentMessageChars))
     }
+    if (offset + take < text.length && text.charCodeAt(offset + take - 1) >= 0xd800 && text.charCodeAt(offset + take - 1) <= 0xdbff &&
+      text.charCodeAt(offset + take) >= 0xdc00 && text.charCodeAt(offset + take) <= 0xdfff)
+      take = take === 1 ? 2 : take - 1
     const last = offset + take >= text.length
     frames.push({ type: "response", id, ok: true, value: text.slice(offset, offset + take), chunk: { index, last } })
     offset += take
@@ -217,7 +304,9 @@ async function workspaceInventory(local: LocalServer): Promise<WorkspaceCandidat
   const [sessions, projects] = await Promise.all([listSessions(local), local.projectList()])
   const projectsByID = new Map(projects.map((project) => [project.id, project]))
   const candidates = new Map<string, WorkspaceCandidate>()
-  const add = (projectID: string, directory: string, workspaceID?: string) => {
+  const add = (projectID: string, recorded: string, workspaceID?: string) => {
+    if (projectID === Project.ID.global) return
+    const directory = resolve(recorded)
     const location = { directory, ...(workspaceID === undefined ? {} : { workspaceID }) }
     const tuple = [projectID, directory, workspaceID ?? null] as const
     const project = projectsByID.get(projectID)
@@ -228,7 +317,7 @@ async function workspaceInventory(local: LocalServer): Promise<WorkspaceCandidat
         projectID,
         directory,
         ...(workspaceID === undefined ? {} : { workspaceID }),
-        ...(project?.name === undefined ? {} : { name: project.name }),
+        name: project?.name ?? basename(directory),
       },
     })
   }
@@ -245,8 +334,11 @@ async function workspaceInventory(local: LocalServer): Promise<WorkspaceCandidat
     add(session.projectID, session.location.directory, session.location.workspaceID)
 
   const existing: WorkspaceCandidate[] = []
+  const allowed = new Map<string, boolean>()
   for (const candidate of candidates.values()) {
-    if (await stat(candidate.location.directory).then((value) => value.isDirectory(), () => false)) existing.push(candidate)
+    const directory = candidate.location.directory
+    if (!allowed.has(directory)) allowed.set(directory, await allowedWorkspaceDirectory(directory))
+    if (allowed.get(directory)) existing.push(candidate)
   }
   return existing.toSorted((left, right) =>
     left.info.projectID.localeCompare(right.info.projectID) ||
@@ -261,18 +353,126 @@ async function workspaceList(local: LocalServer): Promise<readonly RemoteWorkspa
 
 async function sessionWorkspaces(local: LocalServer, sessions: readonly SessionInfo[]): Promise<readonly RemoteWorkspaceInfo[]> {
   const projects = new Map((await local.projectList()).map((project) => [project.id, project]))
-  return [...new Map(sessions.map((session) => {
+  const directories = [...new Set(sessions.map((session) => resolve(session.location.directory)))]
+  const permitted = new Set((await Promise.all(directories.map(async (directory) => await allowedWorkspaceDirectory(directory) ? directory : undefined)))
+    .filter((directory): directory is string => directory !== undefined))
+  return [...new Map(sessions.filter((session) => permitted.has(resolve(session.location.directory))).map((session) => {
     const projectID = session.projectID
-    const directory = session.location.directory
+    const directory = resolve(session.location.directory)
     const id = workspaceKey(projectID, directory, session.location.workspaceID)
-    const name = projects.get(projectID)?.name
+    const name = projects.get(projectID)?.name ?? basename(directory)
     return [id, { id, projectID, directory,
       ...(session.location.workspaceID === undefined ? {} : { workspaceID: session.location.workspaceID }),
-      ...(name === undefined ? {} : { name }) } as RemoteWorkspaceInfo] as const
+      name } as RemoteWorkspaceInfo] as const
   })).values()].toSorted((left, right) => left.projectID.localeCompare(right.projectID) || left.directory.localeCompare(right.directory) || left.id.localeCompare(right.id))
 }
 
-async function createRootSession(input: OperationInput, id: string, workspaceID: string): Promise<SessionInfo> {
+async function allowedWorkspaceDirectory(directory: string): Promise<boolean> {
+  const canonical = await realpath(directory).catch(() => undefined)
+  if (canonical === undefined || !(await stat(canonical).then((value) => value.isDirectory(), () => false))) return false
+  const temporary = await realpath(tmpdir()).catch(() => tmpdir())
+  if ([temporary, "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"].some((root) => contained(root, canonical))) return false
+  return !/^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T(?:\/|$)/.test(canonical)
+}
+
+function contained(root: string, target: string): boolean {
+  const path = relative(root, target)
+  return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !path.startsWith(sep) && !path.startsWith("/"))
+}
+
+async function catalog(local: LocalServer, location: LocalLocation) {
+  const [agents, models, model, providers, commands, skills, references, resources] = await Promise.all([
+    local.agentList(location), local.modelList(location), local.modelDefault(location), local.providerList(location),
+    local.commandList(location), local.skillList(location), local.referenceList(location), local.resourceCatalog(location),
+  ])
+  for (const [items, limit] of [
+    [agents, catalogLimit.agents], [models, catalogLimit.models], [commands, catalogLimit.commands],
+    [skills, catalogLimit.skills], [references, catalogLimit.references], [resources.resources, catalogLimit.resources],
+  ] as const) if (items.length > limit) throw new OperationError("message_too_large", "Catalog exceeds its bounded list size")
+  if (providers.length > 500 || models.some((item) => item.variants.length > 50))
+    throw new OperationError("message_too_large", "Catalog exceeds its bounded list size")
+  const connected = new Map(providers.filter((provider) => provider.disabled !== true).map((provider) => [provider.id, provider.name]))
+  return {
+    agents: agents.map((agent) => ({ id: agent.id, name: agent.name, ...(agent.description === undefined ? {} : { description: agent.description }),
+      mode: agent.mode, hidden: agent.hidden, ...(agent.model === undefined ? {} : { model: agent.model }) })),
+    models: models.filter((item) => connected.has(item.providerID) && item.enabled).map((item) => ({
+      providerID: item.providerID, providerName: connected.get(item.providerID), id: item.id, name: item.name,
+      variants: item.variants.map((variant) => variant.id),
+    })),
+    ...(model === null ? {} : { defaultModel: { providerID: model.providerID, id: model.id } }),
+    commands: commands.map((command) => ({ name: command.name, ...(command.description === undefined ? {} : { description: command.description }) })),
+    skills: skills.map((skill) => ({ id: skill.id, name: skill.name,
+      ...(skill.description === undefined ? {} : { description: skill.description }), slash: skill.slash === true })),
+    references: references.filter((reference) => reference.hidden !== true).map((reference) => ({ name: reference.name,
+      uri: pathToFileURL(reference.path).href, ...(reference.description === undefined ? {} : { description: reference.description }) })),
+    resources: resources.resources.map((resource) => ({ name: resource.name, uri: resource.uri,
+      ...(resource.description === undefined ? {} : { description: resource.description }) })),
+  }
+}
+
+async function findFiles(local: LocalServer, location: LocalLocation, query: string, limit: number) {
+  const entries = await local.fileFind(location, query, limit)
+  if (entries.length > limit) throw new OperationError("message_too_large", "File search exceeded the requested limit")
+  return { files: entries.map((entry) => {
+    const target = resolve(location.directory, entry.path)
+    if (!contained(location.directory, target) || target === location.directory)
+      throw new OperationError("invalid_message", "File search returned an invalid relative path")
+    return { path: entry.path.split(sep).join("/"), uri: pathToFileURL(target).href, kind: entry.type }
+  }) }
+}
+
+async function requireFileAttachments(local: LocalServer, location: LocalLocation, files: LocalPrompt["files"], uploads: ReturnType<typeof createAttachmentUploads> | undefined, sessionID: string) {
+  if (files === undefined || files.length === 0) return files
+  const fileURIs = files.map((file) => typeof file === "object" && file !== null ? Reflect.get(file, "uri") : undefined)
+  const root = fileURIs.some((uri) => typeof uri === "string" && uri.startsWith("file:"))
+    ? await realpath(location.directory).catch(() => undefined) : undefined
+  const catalogRequired: string[] = []
+  const resolvedUploads = new Map<string, string>()
+  let uploadedBytes = 0
+  for (const uri of fileURIs) {
+    if (typeof uri !== "string") throw new OperationError("invalid_message", "Invalid attachment URI")
+    if (uri.startsWith("ycoding-upload://")) {
+      if (!uploads) throw new OperationError("invalid_message", "Attachment upload is unavailable")
+      const resolved = resolvedUploads.get(uri) ?? uploads.resolve(sessionID, uri)
+      resolvedUploads.set(uri, resolved)
+      const encoded = resolved.slice("data:application/octet-stream;base64,".length)
+      uploadedBytes += encoded.length / 4 * 3 - (encoded.endsWith("==") ? 2 : encoded.endsWith("=") ? 1 : 0)
+      if (uploadedBytes > RemoteLimits.maxConnectionAttachmentBytes)
+        throw new OperationError("message_too_large", "Expanded attachments exceed the local admission byte limit")
+      continue
+    }
+    if (!uri.startsWith("file:")) {
+      catalogRequired.push(uri)
+      continue
+    }
+    const target = await Promise.resolve().then(() => fileURLToPath(uri)).then((path) => realpath(path), () => undefined).catch(() => undefined)
+    if (root === undefined || target === undefined || !contained(root, target)) catalogRequired.push(uri)
+  }
+  if (catalogRequired.length) {
+    const available = await catalog(local, location)
+    const permitted = new Set([...available.references, ...available.resources].map((resource) => resource.uri))
+    if (catalogRequired.some((uri) => !permitted.has(uri))) throw new OperationError("invalid_message", "Attachment is outside the Session Location and current catalog")
+  }
+  return files.map((file) => {
+    if (typeof file !== "object" || file === null) throw new OperationError("invalid_message", "Invalid attachment")
+    const uri = Reflect.get(file, "uri")
+    return typeof uri === "string" && uri.startsWith("ycoding-upload://")
+      ? { ...file, uri: resolvedUploads.get(uri)! }
+      : file
+  })
+}
+
+function modelSelection(value: unknown): ModelSelection {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new OperationError("invalid_message", "Invalid model")
+  if (Object.keys(value).some((key) => !["providerID", "id", "variant"].includes(key))) throw new OperationError("invalid_message", "Invalid model")
+  const providerID = Reflect.get(value, "providerID")
+  const id = Reflect.get(value, "id")
+  const variant = Reflect.get(value, "variant")
+  return { providerID: requireString(providerID, "providerID", 128), id: requireString(id, "model.id", 128),
+    ...(variant === undefined ? {} : { variant: requireString(variant, "variant", 128) }) }
+}
+
+async function createRootSession(input: OperationInput, id: string, workspaceID: string, agent?: string, model?: { readonly providerID: string; readonly id: string; readonly variant?: string }): Promise<SessionInfo> {
   const candidate = (await workspaceInventory(input.local)).find((item) => item.info.id === workspaceID)
   if (candidate === undefined) throw new OperationError("invalid_message", "Workspace is unavailable; refresh the workspace list and reopen it")
   if (!(await stat(candidate.location.directory).then((value) => value.isDirectory(), () => false)))
@@ -290,7 +490,7 @@ async function createRootSession(input: OperationInput, id: string, workspaceID:
     return current
   }
 
-  const created = await input.local.createSession(id, candidate.location)
+  const created = await input.local.createSession(id, candidate.location, agent, model)
   assertRootPlacement(created, id, candidate)
   await input.sessions.refresh()
   const verified = await input.sessions.verify(id)
@@ -321,6 +521,8 @@ class OperationError extends Error {
 
 export type OperationInput = {
   readonly request: RemoteRequest
+  readonly signal?: AbortSignal
+  readonly uploads?: ReturnType<typeof createAttachmentUploads>
   readonly sessions: SessionRegistry
   readonly subscriptions: SubscriptionRegistry
   readonly local: LocalServer
@@ -346,15 +548,26 @@ async function run(input: OperationInput) {
   if (validated.kind === "workspace.list") return { data: validated.sessionsOnly
     ? await sessionWorkspaces(input.local, input.sessions.snapshot())
     : await workspaceList(input.local) }
+  if (validated.kind === "workspace.catalog" || validated.kind === "workspace.file.find") {
+    const candidate = (await workspaceInventory(input.local)).find((item) => item.info.id === validated.workspace)
+    if (candidate === undefined) throw new OperationError("invalid_message", "Workspace is unavailable")
+    const current = await input.local.projectCurrent(candidate.location)
+    if (current.id !== candidate.info.projectID) throw new OperationError("invalid_message", "Workspace project changed")
+    return validated.kind === "workspace.catalog" ? catalog(input.local, candidate.location) : findFiles(input.local, candidate.location, validated.query, validated.limit)
+  }
   if (validated.kind === "session.create")
-    return { data: await createRootSession(input, validated.id, validated.workspace) }
+    return { data: await createRootSession(input, validated.id, validated.workspace, validated.agent, validated.model) }
   if (validated.kind === "list") return listPage(input.sessions.snapshot(), validated.query,
-    validated.query.status === undefined ? undefined : activeIDs(await input.local.activeSessions()))
+    validated.query.status === undefined && validated.query.order !== "active" ? undefined : activeIDs(await input.local.activeSessions()))
   if (validated.kind === "active") {
     const allowed = new Set(input.sessions.ids())
     const active = await input.local.activeSessions()
     return { data: filterActiveSessions(active, allowed) }
   }
+  if (validated.kind === "status") return sessionStatus(input.local, input.sessions.snapshot())
+  if (validated.kind === "usage.providers") return { data: (await input.local.providerUsageList(validated.refresh)).data }
+  if (validated.kind === "usage.summary") return { data: await input.local.usageSummary() }
+  if (validated.kind === "usage.report") return { data: await input.local.usageReport(validated.input) }
   if (!scopedOperation(request.operation)) return unknownOperation()
   const sessionID = request.sessionID
   if (sessionID === undefined) throw new OperationError("session_required", "Operation requires a session")
@@ -363,16 +576,144 @@ async function run(input: OperationInput) {
   const verified = await input.sessions.verify(sessionID)
   if (verified === undefined)
     throw new OperationError("session_not_allowed", "Session is not available at its recorded location")
+  if (verified.parentID !== undefined && verified.agent !== "btw" && [
+    "session.prompt", "session.command", "session.skill", "session.attachment.upload",
+    "session.switchModel", "session.switchAgent", "session.autonomy.set", "session.goal.set", "session.goal.stop",
+  ].includes(request.operation))
+    throw new OperationError("subagent_read_only", "Managed subagents accept input only from their parent Session")
   const location = locationInfo(verified)
+  if (validated.kind === "upload") {
+    if (!input.uploads) throw new OperationError("invalid_message", "Attachment uploads are unavailable")
+    return input.uploads.append(sessionID, validated.uploadID, validated.index, validated.last, validated.data)
+  }
   switch (validated.kind) {
     case "get":
       return { data: verified }
-    case "snapshot":
-      return await input.local.snapshot(sessionID, location)
+    case "snapshot": {
+      if (validated.limit === undefined) return await input.local.snapshot(sessionID, location)
+      for (let limit = validated.limit;; limit = Math.max(1, Math.floor(limit / 2))) {
+        const page = await input.local.snapshot(sessionID, location, { limit, ...(validated.before === undefined ? {} : { before: validated.before }) })
+        const frames = successFrames(request.id, page)
+        const first = frames[0]
+        if (!first || first.ok || first.error.code !== "message_too_large") return page
+        if (limit === 1) throw new OperationError("message_too_large", "A single projected message exceeds the response bound")
+      }
+    }
+    case "attachment.read":
+      return await input.local.attachmentRead(sessionID, location, validated.digest)
+    case "message.stream":
+      return await input.local.messageRead(sessionID, location, validated.messageID, input.signal)
     case "subagent.list":
       return await input.local.subagentPage(sessionID, location, validated.cursor)
+    case "subagent.cancel": {
+      await requireFamilyMember(input, verified, validated.childID, true)
+      return { data: await input.local.subagentCancel(sessionID, validated.childID, location) }
+    }
+    case "subagent.answer": {
+      await requireFamilyMember(input, verified, validated.childID, true)
+      return { data: await input.local.subagentAnswer(sessionID, validated.childID, validated.questionID, validated.text, location) }
+    }
+    case "team.economics": {
+      const members = await Promise.all(validated.sessionIDs.map((id) => requireFamilyMember(input, verified, id, true)))
+      return { data: await Promise.all(members.map(async (member) => {
+        const raw = await input.local.diagnostics(member.id, locationInfo(member))
+        const data = raw && typeof raw === "object" && "data" in raw ? raw.data : raw
+        const details = data && typeof data === "object" ? data as { context?: { total?: number; limit?: number }; cache?: { hitRatio?: number; readReported?: boolean; writeReported?: boolean }; tokens?: { cacheRead?: number; cacheWrite?: number } } : undefined
+        return { sessionID: member.id, cost: member.cost, tokens: member.tokens,
+          ...(details?.context?.total === undefined ? {} : { contextTotal: details.context.total }),
+          ...(details?.context?.limit === undefined ? {} : { contextLimit: details.context.limit }),
+          ...(details?.cache?.hitRatio === undefined ? {} : { cacheHitRatio: details.cache.hitRatio }),
+          ...(details?.cache?.readReported !== true || details.tokens?.cacheRead === undefined ? {} : { cacheRead: details.tokens.cacheRead }),
+          ...(details?.cache?.writeReported !== true || details.tokens?.cacheWrite === undefined ? {} : { cacheWrite: details.tokens.cacheWrite }) }
+      })) }
+    }
+    case "team.shell.list": {
+      if (verified.parentID !== undefined) throw new OperationError("forbidden", "Team requires a root Session")
+      const locations = await familyLocations(input, verified)
+      const shells = (await Promise.all(locations.map(async (memberLocation) => ({ location: memberLocation, items: await input.local.shellList(memberLocation) })))).flatMap((entry) => entry.items.map((item) => ({ item, location: entry.location })))
+      const owners = new Map<string, SessionInfo>()
+      const visible: { id: string; ownerID: string; command: string; status: string; startedAt: number; completedAt?: number }[] = []
+      for (const { item, location: shellLocation } of shells) {
+        if (!item || typeof item !== "object" || !("metadata" in item) || !("id" in item)) continue
+        const shell = item as { id: unknown; command?: unknown; status?: unknown; metadata: unknown; time?: { started?: number; completed?: number } }
+        const ownerID = shell.metadata && typeof shell.metadata === "object" && "sessionID" in shell.metadata ? shell.metadata.sessionID : undefined
+        if (typeof ownerID !== "string" || typeof shell.id !== "string") continue
+        const owner = owners.get(ownerID) ?? await input.sessions.verify(ownerID)
+        if (!owner || owner.id !== verified.id && owner.parentID !== verified.id || JSON.stringify(locationInfo(owner)) !== JSON.stringify(shellLocation)) continue
+        owners.set(ownerID, owner)
+        if (visible.length === 50) return { data: visible, truncated: true }
+        visible.push({ id: shell.id, ownerID, command: typeof shell.command === "string" ? shell.command.slice(0, 256) : "", status: typeof shell.status === "string" ? shell.status : "exited", startedAt: shell.time?.started ?? 0,
+          ...(shell.time?.completed === undefined ? {} : { completedAt: shell.time.completed }) })
+      }
+      return { data: visible, truncated: false }
+    }
+    case "team.shell.kill": {
+      if (verified.parentID !== undefined) throw new OperationError("forbidden", "Team requires a root Session")
+      for (const memberLocation of await familyLocations(input, verified)) {
+        const shell = await input.local.shellGet(validated.shellID, memberLocation).catch((cause: unknown) => {
+          if (cause instanceof LocalFailure && cause.kind === "not_found") return undefined
+          throw cause
+        })
+        if (shell === undefined) continue
+        const ownerID = typeof shell === "object" && shell !== null && "metadata" in shell && shell.metadata && typeof shell.metadata === "object" && "sessionID" in shell.metadata ? shell.metadata.sessionID : undefined
+        if (typeof ownerID !== "string") throw new OperationError("forbidden", "Shell has no verified family owner")
+        const member = await requireFamilyMember(input, verified, ownerID)
+        if (JSON.stringify(locationInfo(member)) !== JSON.stringify(memberLocation)) throw new OperationError("forbidden", "Shell Location does not match its family owner")
+        await input.local.shellRemove(validated.shellID, memberLocation)
+        return null
+      }
+      throw new OperationError("not_found", "Shell is not available in this family")
+    }
+    case "side-chat.list": {
+      if (verified.parentID !== undefined) throw new OperationError("forbidden", "Side chats require a root Session")
+      const page = await input.local.listChildren(sessionID, location, validated.cursor)
+      return { ...page, data: page.data.filter((child) => child.parentID === sessionID && child.agent === "btw").map((child) => ({ id: child.id, title: child.title, updatedAt: child.time.updated })) }
+    }
+    case "side-chat.create": {
+      if (verified.parentID !== undefined) throw new OperationError("forbidden", "Side chats require a root Session")
+      return { data: await input.local.createSideChat(validated.id, sessionID, location) }
+    }
+    case "family.activity":
+      return { data: await familyActivity(input, verified, validated.sessionIDs) }
+    case "catalog":
+      return catalog(input.local, location)
+    case "file.find":
+      return findFiles(input.local, location, validated.query, validated.limit)
+    case "switchModel":
+      await input.local.switchModel(sessionID, location, validated.model)
+      return null
+    case "switchAgent":
+      await input.local.switchAgent(sessionID, location, validated.agent)
+      return null
+    case "command":
+      return { data: await input.local.command(sessionID, location, { ...validated.input, ...(validated.input.files === undefined ? {} : { files: await requireFileAttachments(input.local, location, validated.input.files, input.uploads, sessionID) }) }) }
+    case "skill":
+      await input.local.skill(sessionID, location, validated.input)
+      return null
     case "messages":
       return { data: await input.local.messages(sessionID, location) }
+    case "compaction.list": {
+      const history = (await input.local.messages(sessionID, location)).filter((message) =>
+        message.type === "compaction" && "jobID" in message,
+      ).toSorted((a, b) => a.time.created - b.time.created || a.jobID.localeCompare(b.jobID))
+      const completed = history.filter((message) => message.status === "completed" && "metrics" in message)
+      return {
+        data: history.slice(-RemoteLimits.maxCompactionHistory).map((message) => ({
+          jobID: message.jobID,
+          trigger: message.trigger,
+          status: message.status,
+          created: message.time.created,
+          ...(message.status === "completed" ? { metrics: message.metrics } : {}),
+          ...(message.status === "failed" ? { code: message.code } : {}),
+        })),
+        truncated: history.length > RemoteLimits.maxCompactionHistory,
+        completedBefore: history.slice(0, -RemoteLimits.maxCompactionHistory).filter((message) => message.status === "completed").length,
+        completedCount: completed.length,
+        totalSavedTokens: completed.reduce((total, message) => total + message.metrics.inputTokens - message.metrics.retainedTokens, 0),
+      }
+    }
+    case "todo.list":
+      return { data: await input.local.todoList(sessionID, location) }
     case "autonomy.get":
       return { data: await input.local.autonomyGet(sessionID, location) }
     case "permission.list":
@@ -409,7 +750,7 @@ async function run(input: OperationInput) {
     case "unsubscribe":
       return null
     case "prompt":
-      return { data: await input.local.prompt(sessionID, location, validated.input) }
+      return { data: await input.local.prompt(sessionID, location, { ...validated.input, ...(validated.input.files === undefined ? {} : { files: await requireFileAttachments(input.local, location, validated.input.files, input.uploads, sessionID) }) }) }
     case "interrupt":
       await input.local.interrupt(sessionID, location)
       return null
@@ -455,11 +796,36 @@ type Validated =
   | { readonly kind: "workspace.list"; readonly sessionsOnly: boolean }
   | { readonly kind: "list"; readonly query: ListQuery }
   | { readonly kind: "active" }
-  | { readonly kind: "session.create"; readonly id: string; readonly workspace: string }
+  | { readonly kind: "status" }
+  | { readonly kind: "usage.providers"; readonly refresh?: boolean }
+  | { readonly kind: "usage.summary" }
+  | { readonly kind: "usage.report"; readonly input: RemoteUsageReportInput }
+  | { readonly kind: "session.create"; readonly id: string; readonly workspace: string; readonly agent?: string; readonly model?: ModelSelection }
+  | { readonly kind: "workspace.catalog"; readonly workspace: string }
+  | { readonly kind: "workspace.file.find"; readonly workspace: string; readonly query: string; readonly limit: number }
+  | { readonly kind: "catalog" }
+  | { readonly kind: "file.find"; readonly query: string; readonly limit: number }
+  | { readonly kind: "switchModel"; readonly model: ModelSelection }
+  | { readonly kind: "switchAgent"; readonly agent: string }
+  | { readonly kind: "upload"; readonly uploadID: string; readonly index: number; readonly last: boolean; readonly data: string }
+  | { readonly kind: "command"; readonly input: CommandInput }
+  | { readonly kind: "skill"; readonly input: { readonly id?: string; readonly skill: string; readonly resume?: boolean } }
   | { readonly kind: "get" }
-  | { readonly kind: "snapshot" }
+  | { readonly kind: "snapshot"; readonly limit?: number; readonly before?: string }
+  | { readonly kind: "attachment.read"; readonly digest: string }
+  | { readonly kind: "message.stream"; readonly messageID: string }
   | { readonly kind: "subagent.list"; readonly cursor?: string }
+  | { readonly kind: "subagent.cancel"; readonly childID: string }
+  | { readonly kind: "subagent.answer"; readonly childID: string; readonly questionID: string; readonly text: string }
+  | { readonly kind: "team.economics"; readonly sessionIDs: readonly string[] }
+  | { readonly kind: "team.shell.list" }
+  | { readonly kind: "team.shell.kill"; readonly shellID: string }
+  | { readonly kind: "side-chat.list"; readonly cursor?: string }
+  | { readonly kind: "side-chat.create"; readonly id: string }
+  | { readonly kind: "family.activity"; readonly sessionIDs: readonly string[] }
   | { readonly kind: "messages" }
+  | { readonly kind: "compaction.list" }
+  | { readonly kind: "todo.list" }
   | { readonly kind: "autonomy.get" }
   | { readonly kind: "permission.list" }
   | { readonly kind: "guardrail.status" }
@@ -482,8 +848,10 @@ type Validated =
 
 const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.get": "get",
-  "session.snapshot": "snapshot",
+  "session.catalog": "catalog",
   "session.messages": "messages",
+  "session.compaction.list": "compaction.list",
+  "session.todo.list": "todo.list",
   "session.autonomy.get": "autonomy.get",
   "session.permission.list": "permission.list",
   "session.guardrail.status": "guardrail.status",
@@ -493,23 +861,104 @@ const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
   "session.subscribe": "subscribe",
   "session.unsubscribe": "unsubscribe",
   "session.interrupt": "interrupt",
+  "session.team.shell.list": "team.shell.list",
 }
 
 function validate(request: RemoteRequest): Validated {
   const fields = validateFields(request)
+  if (request.operation === "session.attachment.upload") {
+    if (typeof fields.uploadID !== "string" || typeof fields.index !== "number" || typeof fields.last !== "boolean" || typeof fields.data !== "string")
+      throw new OperationError("invalid_message", "Invalid attachment upload")
+    return { kind: "upload", uploadID: fields.uploadID, index: fields.index, last: fields.last, data: fields.data }
+  }
+  if (request.operation === "session.snapshot") {
+    const limit = optionalInteger(fields.limit, "limit", 1, 200)
+    const before = fields.before === undefined ? undefined : requireString(fields.before, "before", 256)
+    if (before !== undefined && limit === undefined) throw new OperationError("invalid_message", "Snapshot cursor requires a limit")
+    return { kind: "snapshot", ...(limit === undefined ? {} : { limit }), ...(before === undefined ? {} : { before }) }
+  }
+  if (request.operation === "session.attachment.read") {
+    if (typeof fields.digest !== "string" || !/^[0-9a-f]{64}$/.test(fields.digest))
+      throw new OperationError("invalid_message", "Invalid managed attachment digest")
+    return { kind: "attachment.read", digest: fields.digest }
+  }
+  if (request.operation === "session.message.stream") return { kind: "message.stream", messageID: messageID(fields.messageID) }
   if (request.operation === "workspace.list") return { kind: "workspace.list", sessionsOnly: fields.sessionsOnly === true }
   if (request.operation === "session.list") return { kind: "list", query: parseListQuery(fields) }
   if (request.operation === "session.active") return { kind: "active" }
+  if (request.operation === "session.status") return { kind: "status" }
+  if (request.operation === "usage.providers") return { kind: "usage.providers",
+    ...(fields.refresh === undefined ? {} : { refresh: requireBoolean(fields.refresh, "refresh") }) }
+  if (request.operation === "usage.summary") return { kind: "usage.summary" }
+  if (request.operation === "usage.report") {
+    const group = literal(fields.group, ["model", "hour", "day", "month", "session", "project", "agent"], "group")
+    const from = optionalInteger(fields.from, "from", 0, Number.MAX_SAFE_INTEGER)
+    const to = optionalInteger(fields.to, "to", 0, Number.MAX_SAFE_INTEGER)
+    if (from !== undefined && to !== undefined && from >= to) throw new OperationError("invalid_message", "Usage report from must precede to")
+    return { kind: "usage.report", input: { group,
+      ...(fields.timeZone === undefined ? {} : { timeZone: requireString(fields.timeZone, "timeZone", 128) }),
+      ...(from === undefined ? {} : { from }), ...(to === undefined ? {} : { to }),
+      ...(fields.offset === undefined ? {} : { offset: optionalInteger(fields.offset, "offset", 0, Number.MAX_SAFE_INTEGER)! }),
+      ...(fields.limit === undefined ? {} : { limit: optionalInteger(fields.limit, "limit", 1, 200)! }),
+      ...(fields.sort === undefined ? {} : { sort: literal(fields.sort, ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"], "sort") }),
+      ...(fields.order === undefined ? {} : { order: literal(fields.order, ["asc", "desc"], "order") }),
+    } }
+  }
+  if (request.operation === "workspace.catalog") return { kind: "workspace.catalog", workspace: requireString(fields.workspace, "workspace", 128) }
+  if (request.operation === "workspace.file.find" || request.operation === "session.file.find") {
+    const query = requireString(fields.query, "query", 200)
+    const limit = optionalInteger(fields.limit, "limit", 1, 50) ?? 20
+    return request.operation === "workspace.file.find" ? { kind: "workspace.file.find", workspace: requireString(fields.workspace, "workspace", 128), query, limit } : { kind: "file.find", query, limit }
+  }
   if (request.operation === "session.subagent.list") return { kind: "subagent.list", cursor: fields.cursor === undefined ? undefined : requireString(fields.cursor, "cursor", 1_024) }
+  if (request.operation === "session.subagent.cancel") return { kind: "subagent.cancel", childID: sessionID(fields.childID, "childID") }
+  if (request.operation === "session.subagent.answer") {
+    const questionID = requireString(fields.questionID, "questionID", 128)
+    if (!/^qst_[A-Za-z0-9_-]+$/.test(questionID)) throw new OperationError("invalid_message", "Invalid question ID")
+    return { kind: "subagent.answer", childID: sessionID(fields.childID, "childID"), questionID, text: requireString(fields.text, "text", 8_192) }
+  }
+  if (request.operation === "session.team.economics") {
+    if (!Array.isArray(fields.sessionIDs) || fields.sessionIDs.length === 0 || fields.sessionIDs.length >= RemoteLimits.maxFamilyMembers ||
+      fields.sessionIDs.some((id) => typeof id !== "string" || !isSessionID(id)) || new Set(fields.sessionIDs).size !== fields.sessionIDs.length)
+      throw new OperationError("invalid_message", "Invalid economics member list")
+    return { kind: "team.economics", sessionIDs: fields.sessionIDs }
+  }
+  if (request.operation === "session.team.shell.kill") return { kind: "team.shell.kill", shellID: shellID(fields.shellID) }
+  if (request.operation === "session.side-chat.list") return { kind: "side-chat.list", cursor: fields.cursor === undefined ? undefined : requireString(fields.cursor, "cursor", 1_024) }
+  if (request.operation === "session.side-chat.create") return { kind: "side-chat.create", id: sessionID(fields.id, "id") }
+  if (request.operation === "session.family.activity") {
+    if (!Array.isArray(fields.sessionIDs) || fields.sessionIDs.length >= RemoteLimits.maxFamilyMembers ||
+      fields.sessionIDs.some((id) => typeof id !== "string" || !isSessionID(id) || id === request.sessionID) ||
+      new Set(fields.sessionIDs).size !== fields.sessionIDs.length)
+      throw new OperationError("invalid_message", "Invalid family member list")
+    return { kind: "family.activity", sessionIDs: fields.sessionIDs }
+  }
   if (request.operation === "session.create")
     return {
       kind: "session.create",
       id: sessionID(fields.id, "id"),
       workspace: requireString(fields.workspace, "workspace", 128),
+      ...(fields.agent === undefined ? {} : { agent: requireString(fields.agent, "agent", 128) }),
+      ...(fields.model === undefined ? {} : { model: modelSelection(fields.model) }),
     }
   const plain = plainKinds[request.operation]
   if (plain !== undefined) return { kind: plain } as Validated
   switch (request.operation) {
+    case "session.switchModel": return { kind: "switchModel", model: modelSelection(fields.model) }
+    case "session.switchAgent": return { kind: "switchAgent", agent: requireString(fields.agent, "agent", 128) }
+    case "session.command": return { kind: "command", input: {
+      ...(fields.id === undefined ? {} : { id: messageID(fields.id) }),
+      command: requireString(fields.command, "command", 256),
+      ...(fields.arguments === undefined ? {} : { arguments: requireString(fields.arguments, "arguments", 8_192, { allowEmpty: true }) }),
+      ...(fields.files === undefined ? {} : { files: fileAttachments(fields.files) }),
+      ...(fields.agents === undefined ? {} : { agents: agentAttachments(fields.agents) }),
+      ...(fields.delivery === undefined ? {} : { delivery: delivery(fields.delivery) }),
+    } }
+    case "session.skill": return { kind: "skill", input: {
+      ...(fields.id === undefined ? {} : { id: messageID(fields.id) }),
+      skill: requireString(fields.skill, "skill", 128),
+      ...(fields.resume === undefined ? {} : { resume: requireBoolean(fields.resume, "resume") }),
+    } }
     case "session.log":
       return { kind: "log", after: optionalInteger(fields.after, "after", 0, Number.MAX_SAFE_INTEGER) }
     case "session.shell.output": {
@@ -621,16 +1070,158 @@ function scopedOperation(operation: RemoteOperation) {
   return !unscopedOperations.has(operation) && requireSession(operation)
 }
 
+async function requireFamilyMember(input: OperationInput, root: SessionInfo, memberID: string, managed = false): Promise<SessionInfo> {
+  if (root.parentID !== undefined) throw new OperationError("forbidden", "Team requires a root Session")
+  if (memberID === root.id && !managed) return root
+  const member = await input.sessions.verify(memberID)
+  if (member?.parentID !== root.id || managed && member.agent === "btw") throw new OperationError("forbidden", "Session is not a direct family member")
+  return member
+}
+
+async function familyLocations(input: OperationInput, root: SessionInfo): Promise<readonly LocalLocation[]> {
+  const locations = new Map<string, LocalLocation>()
+  const add = (location: LocalLocation) => locations.set(JSON.stringify(location), location)
+  add(locationInfo(root))
+  for (const child of input.sessions.snapshot().filter((session) => session.parentID === root.id)) {
+    if (locations.has(JSON.stringify(locationInfo(child)))) continue
+    if (locations.size >= RemoteLimits.maxFamilyMembers) throw new OperationError("message_too_large", "Team spans too many Locations for one shell read")
+    const current = await input.sessions.verify(child.id)
+    if (current?.parentID === root.id) add(locationInfo(current))
+  }
+  return [...locations.values()]
+}
+
+async function familyActivity(input: OperationInput, root: SessionInfo, sessionIDs: readonly string[]): Promise<readonly RemoteFamilyActivity[]> {
+  if (root.parentID !== undefined) throw new OperationError("session_not_allowed", "Family activity requires a root Session")
+  const inventory = new Map(input.sessions.snapshot().map((session) => [session.id, session]))
+  const members = [root, ...sessionIDs.map((id) => {
+    const child = inventory.get(id)
+    if (child?.parentID !== root.id) throw new OperationError("session_not_allowed", "Session is not a direct member of this family")
+    return child
+  })]
+  const executing = activeIDs(await input.local.activeSessions())
+  const output: RemoteFamilyActivity[] = []
+  for (let offset = 0; offset < members.length; offset += 8) {
+    output.push(...await Promise.all(members.slice(offset, offset + 8).map(async (member): Promise<RemoteFamilyActivity> => {
+      if (!executing.has(member.id)) return { sessionID: member.id, executing: false }
+      const snapshot = await input.local.snapshot(member.id, locationInfo(member), { limit: 8 })
+      return { sessionID: member.id, executing: true, activity: summarizeActivity(snapshot) }
+    })))
+  }
+  return output
+}
+
+function summarizeActivity(snapshot: unknown): NonNullable<RemoteFamilyActivity["activity"]> {
+  const messages = field(snapshot, "messages")
+  const assistant = Array.isArray(messages) ? messages.findLast((message) => field(message, "type") === "assistant" && field(field(message, "time"), "completed") === undefined) : undefined
+  const content = field(assistant, "content")
+  const part = Array.isArray(content) ? content.at(-1) : undefined
+  if (field(part, "type") === "reasoning" && field(field(part, "time"), "completed") === undefined)
+    return { kind: "thinking", room: "hold", text: "Thinking" }
+  if (field(part, "type") !== "tool" || !["running", "streaming"].includes(String(field(field(part, "state"), "status"))))
+    return { kind: "replying", room: "developer", text: part === undefined ? "Preparing next step" : "Replying" }
+  const name = field(part, "name")
+  const tool = typeof name === "string" ? name : "tool"
+  const data = field(field(part, "state"), "input")
+  const value = (key: string) => { const result = field(data, key); return typeof result === "string" ? result : "" }
+  const leaf = (path: string) => path.split(/[\\/]/).at(-1)?.replace(/[^\p{L}\p{N}._-]/gu, "") ?? ""
+  const text = (label: string, subject = "") => boundedActivity(`${label}${subject ? ` ${subject}` : ""}`)
+  if (["read", "glob"].includes(tool)) return { kind: "tool", room: "research", text: text(tool === "read" ? "Reading" : "Finding files", leaf(value("path") || value("pattern"))) }
+  if (tool === "grep" || tool === "websearch") {
+    const query = value("query") || value("pattern")
+    const safe = /\b(?:api[_-]?key|token|secret|password|bearer)\b|sk-|[A-Za-z0-9_-]{32,}|@|:\/\//i.test(query) ? "" : boundedActivity(query, 42)
+    return { kind: "tool", room: "research", text: safe ? text("Searching:", safe) : "Searching" }
+  }
+  if (tool === "webfetch") {
+    const host = URL.canParse(value("url")) ? new URL(value("url")).hostname : ""
+    return { kind: "tool", room: "research", text: text("Fetching", host) }
+  }
+  if (["subagent", "subagent_control", "subagent_report", "todowrite"].includes(tool)) return { kind: "tool", room: "meeting", text: tool === "todowrite" ? "Planning tasks" : "Dispatching a subagent" }
+  if (["patch", "write", "edit_image"].includes(tool)) {
+    const patch = value("patchText").match(/^\*\*\* (?:Update|Add) File: ([^\r\n]+)/m)?.[1] ?? ""
+    return { kind: "tool", room: "developer", text: text("Editing", leaf(value("path") || patch)) }
+  }
+  if (tool === "shell") {
+    const command = value("command")
+    const check = command.match(/\b(?:bun|npm|pnpm|yarn) (?:test|run (?:typecheck|lint))\b(?: [./\w-]+)?/i)?.[0]
+    if (check) return { kind: "tool", room: "qa", text: text("Running", check) }
+    if (/\b(?:pytest|vitest|jest|tsc|eslint|oxlint)\b/i.test(command)) return { kind: "tool", room: "qa", text: "Running checks" }
+    if (/\b(?:rg|grep|find|ls|cat)\b/.test(command)) return { kind: "tool", room: "research", text: "Searching files" }
+    return { kind: "tool", room: "developer", text: "Running a command" }
+  }
+  return { kind: "tool", room: "developer", text: text("Using", tool.replace(/[^\p{L}\p{N}_-]/gu, "")) }
+}
+
+function field(value: unknown, key: string): unknown {
+  return typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined
+}
+
+function boundedActivity(value: string, limit = 80): string {
+  const clean = value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim()
+  const points = Array.from(clean)
+  return points.length <= limit ? clean : `${points.slice(0, limit - 1).join("")}…`
+}
+
+export async function sessionStatus(local: LocalServer, sessions: readonly SessionInfo[], knownAttention?: readonly string[]) {
+  const byID = new Map(sessions.map((session) => [session.id, session]))
+  const rootOf = (sessionID: unknown) => {
+    const session = typeof sessionID === "string" ? byID.get(sessionID) : undefined
+    return session === undefined ? undefined : rootSessionID(session, byID)
+  }
+  const executing = [...activeIDs(await local.activeSessions())].flatMap((id) => byID.get(id) ?? [])
+  const running = new Set(executing.flatMap((session) => rootSessionID(session, byID) ?? []))
+  if (running.size > RemoteLimits.maxStatusSessions || (knownAttention !== undefined && knownAttention.length > RemoteLimits.maxStatusSessions))
+    throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
+  if (knownAttention !== undefined) return { running: [...running].sort(), attention: knownAttention }
+  const executingLocations = [...new Map(executing.map((session) => [JSON.stringify([session.location.directory, session.location.workspaceID ?? null]), locationInfo(session)])).values()]
+  const attention = new Set<string>()
+  for (let offset = 0; offset < executingLocations.length; offset += 8) {
+    await Promise.all(executingLocations.slice(offset, offset + 8).map(async (location) => {
+      const [permissions, forms] = await Promise.all([local.permissionRequests(location), local.formRequests(location)])
+      if (!Array.isArray(permissions) || !Array.isArray(forms))
+        throw new OperationError("internal_error", "The local Session request listing was unreadable")
+      for (const item of [...permissions, ...forms]) {
+        const rootID = rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined)
+        if (rootID !== undefined) attention.add(rootID)
+      }
+    }))
+  }
+  const families = [...running].flatMap((id) => byID.get(id) ?? [])
+  for (let offset = 0; offset < families.length; offset += 8) {
+    await Promise.all(families.slice(offset, offset + 8).map(async (root) => {
+      const reviews = await local.guardrailRequestList(root.id, locationInfo(root))
+      if (!Array.isArray(reviews)) throw new OperationError("internal_error", "The local Session request listing was unreadable")
+      if (reviews.some((item) => rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined) === root.id))
+        attention.add(root.id)
+    }))
+  }
+  if (attention.size > RemoteLimits.maxStatusSessions)
+    throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
+  return { running: [...running].sort(), attention: [...attention].sort() }
+}
+
+function rootSessionID(session: SessionInfo, byID: ReadonlyMap<string, SessionInfo>): string | undefined {
+  const seen = new Set<string>()
+  let current = session
+  while (current.parentID !== undefined && !seen.has(current.id)) {
+    seen.add(current.id)
+    const parent = byID.get(current.parentID)
+    if (parent === undefined) return undefined
+    current = parent
+  }
+  return current.parentID === undefined ? current.id : undefined
+}
+
 /** Running status is only ever reported for Sessions the user shared. */
 export function filterActiveSessions(value: unknown, allowed: ReadonlySet<string>) {
   if (typeof value !== "object" || value === null) return {}
   return Object.fromEntries(Object.entries(value).filter(([sessionID]) => allowed.has(sessionID)))
 }
 
-type Cursor = { readonly id: string; readonly time: number; readonly direction: "next" | "previous"; readonly pinned?: number | null }
+type Cursor = { readonly id: string; readonly time: number; readonly direction: "next" | "previous"; readonly pinned?: number | null; readonly running?: boolean }
 
 export type ListQuery = {
-  readonly order: "asc" | "desc" | "pinned"
+  readonly order: "asc" | "desc" | "pinned" | "active"
   readonly search?: string
   readonly searchFields?: "summary"
   readonly workspace?: string
@@ -641,10 +1232,12 @@ export type ListQuery = {
 }
 
 export function parseListQuery(fields: Readonly<Record<string, unknown>>): ListQuery {
-  const order = fields.order === undefined ? "desc" : literal(fields.order, ["asc", "desc", "pinned"], "order")
+  const order = fields.order === undefined ? "desc" : literal(fields.order, ["asc", "desc", "pinned", "active"], "order")
   const anchor = fields.cursor === undefined ? undefined : cursor(fields.cursor)
   if (order === "pinned" && anchor !== undefined && anchor.pinned === undefined)
     throw new OperationError("invalid_message", "Pinned Session cursor is missing its sort key")
+  if (order === "active" && anchor !== undefined && (anchor.pinned === undefined || anchor.running === undefined))
+    throw new OperationError("invalid_message", "Active Session cursor is missing its sort key")
   return {
     order,
     search: fields.search === undefined ? undefined : requireString(fields.search, "search", 200, { allowEmpty: true }),
@@ -661,21 +1254,28 @@ export function parseListQuery(fields: Readonly<Record<string, unknown>>): ListQ
 export function listPage(sessions: readonly SessionInfo[], query: ListQuery, running?: ReadonlySet<string>) {
   const { order, search, parentID, limit, anchor } = query
   const direction = anchor?.direction ?? "next"
-  const effectiveOrder = order === "pinned" ? "pinned" : direction === "previous" ? (order === "asc" ? "desc" : "asc") : order
+  const effectiveOrder = order === "pinned" || order === "active" ? order : direction === "previous" ? (order === "asc" ? "desc" : "asc") : order
+  const byID = new Map(sessions.map((session) => [session.id, session]))
+  const runningRoots = new Set(sessions.filter((session) => running?.has(session.id)).map((session) => rootSessionID(session, byID)).filter((id): id is string => id !== undefined))
+  const isRunning = (session: SessionInfo) => session.parentID === undefined ? runningRoots.has(session.id) : running?.has(session.id) === true
+  const activeKey = (session: SessionInfo) => ({ id: session.id, time: session.time,
+    running: session.parentID === undefined && runningRoots.has(session.id) })
   const needle = search?.toLowerCase()
   const matching = sessions
-    .filter((session) => query.workspace === undefined || workspaceKey(session.projectID, session.location.directory, session.location.workspaceID) === query.workspace)
+    .filter((session) => query.workspace === undefined || workspaceKey(session.projectID, resolve(session.location.directory), session.location.workspaceID) === query.workspace)
     .filter((session) => needle === undefined || (query.searchFields === "summary"
       ? [session.title, session.agent ?? "", ...(session.model === undefined ? [] : [`${session.model.providerID}/${session.model.id}${session.model.variant === undefined ? "" : `#${session.model.variant}`}`])]
         .some((value) => value.toLowerCase().includes(needle))
       : session.title.toLowerCase().includes(needle)))
-    .filter((session) => query.status === undefined || (query.status === "running" ? running?.has(session.id) === true : running?.has(session.id) !== true && session.time.archived === undefined))
+    .filter((session) => query.status === undefined || (query.status === "running" ? isRunning(session) : !isRunning(session) && session.time.archived === undefined))
     .filter((session) => (parentID === undefined ? true : (session.parentID ?? null) === parentID))
-    .sort(order === "pinned" ? comparePinnedSessions : compareSessions)
-  const ordered = effectiveOrder === "asc" || (effectiveOrder === "pinned" && direction === "next") ? matching : matching.toReversed()
-  const anchored = anchor === undefined ? ordered : ordered.filter((session) => effectiveOrder === "pinned"
-    ? comparePinnedSessions(session, { id: anchor.id, time: { updated: anchor.time, pinned: anchor.pinned ?? undefined } }) * (direction === "next" ? 1 : -1) > 0
-    : afterAnchor(session, anchor, effectiveOrder))
+    .sort(order === "active" ? (left, right) => compareActiveSessions(activeKey(left), activeKey(right)) : order === "pinned" ? comparePinnedSessions : compareSessions)
+  const ordered = effectiveOrder === "asc" || ((effectiveOrder === "pinned" || effectiveOrder === "active") && direction === "next") ? matching : matching.toReversed()
+  const anchored = anchor === undefined ? ordered : ordered.filter((session) => effectiveOrder === "active"
+    ? compareActiveSessions(activeKey(session), { id: anchor.id, time: { updated: anchor.time, pinned: anchor.pinned ?? undefined }, running: anchor.running === true }) * (direction === "next" ? 1 : -1) > 0
+    : effectiveOrder === "pinned"
+      ? comparePinnedSessions(session, { id: anchor.id, time: { updated: anchor.time, pinned: anchor.pinned ?? undefined } }) * (direction === "next" ? 1 : -1) > 0
+      : afterAnchor(session, anchor, effectiveOrder))
   const page = anchored.slice(0, limit)
   const remaining = anchored.length - page.length
   const data = direction === "previous" ? page.toReversed() : page
@@ -685,10 +1285,10 @@ export function listPage(sessions: readonly SessionInfo[], query: ListQuery, run
     data,
     cursor: {
       previous: first && (direction === "next" ? anchor !== undefined : remaining > 0)
-        ? encodeCursor({ id: first.id, time: first.time.updated, direction: "previous", ...(order === "pinned" ? { pinned: first.time.pinned ?? null } : {}) })
+        ? encodeCursor({ id: first.id, time: first.time.updated, direction: "previous", ...(order === "pinned" || order === "active" ? { pinned: first.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(first).running } : {}) })
         : undefined,
       next: last && (direction === "previous" ? anchor !== undefined : remaining > 0)
-        ? encodeCursor({ id: last.id, time: last.time.updated, direction: "next", ...(order === "pinned" ? { pinned: last.time.pinned ?? null } : {}) })
+        ? encodeCursor({ id: last.id, time: last.time.updated, direction: "next", ...(order === "pinned" || order === "active" ? { pinned: last.time.pinned ?? null } : {}), ...(order === "active" ? { running: activeKey(last).running } : {}) })
         : undefined,
     },
   }
@@ -707,8 +1307,9 @@ function cursor(value: unknown): Cursor {
     const record = parsed as Record<string, unknown>
     if (typeof record.id !== "string" || typeof record.time !== "number") throw new Error("shape")
     if (record.pinned !== undefined && record.pinned !== null && typeof record.pinned !== "number") throw new Error("shape")
+    if (record.running !== undefined && typeof record.running !== "boolean") throw new Error("shape")
     return { id: record.id, time: record.time, direction: literal(record.direction, ["next", "previous"], "cursor"),
-      ...(record.pinned === undefined ? {} : { pinned: record.pinned }) }
+      ...(record.pinned === undefined ? {} : { pinned: record.pinned }), ...(record.running === undefined ? {} : { running: record.running }) }
   } catch {
     throw new OperationError("invalid_message", "Invalid cursor")
   }
@@ -730,6 +1331,16 @@ function comparePinnedSessions(left: SessionOrderKey, right: SessionOrderKey) {
   return -compareSessions(left, right)
 }
 
+function compareActiveSessions(left: SessionOrderKey & { readonly running: boolean }, right: SessionOrderKey & { readonly running: boolean }) {
+  if (left.running !== right.running) return left.running ? -1 : 1
+  const pinnedLeft = left.time.pinned
+  const pinnedRight = right.time.pinned
+  if (pinnedLeft !== undefined && pinnedRight === undefined) return -1
+  if (pinnedLeft === undefined && pinnedRight !== undefined) return 1
+  if (pinnedLeft !== undefined && pinnedRight !== undefined && pinnedLeft !== pinnedRight) return pinnedRight - pinnedLeft
+  return -compareSessions(left, right)
+}
+
 function activeIDs(value: unknown): ReadonlySet<string> {
   if (typeof value !== "object" || value === null) return new Set()
   return new Set(Object.entries(value).filter(([, state]) => typeof state === "object" && state !== null && Reflect.get(state, "type") === "running").map(([id]) => id))
@@ -745,10 +1356,35 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "workspace.list": ["sessionsOnly"],
   "session.list": ["limit", "order", "search", "searchFields", "parentID", "cursor", "workspace", "status"],
   "session.active": [],
+  "usage.providers": ["refresh"],
+  "usage.summary": [],
+  "usage.report": ["group", "timeZone", "from", "to", "offset", "limit", "sort", "order"],
+  "session.status": [],
+  "session.catalog": [],
+  "workspace.catalog": ["workspace"],
+  "session.file.find": ["query", "limit"],
+  "workspace.file.find": ["workspace", "query", "limit"],
+  "session.switchModel": ["model"],
+  "session.switchAgent": ["agent"],
+  "session.command": ["id", "command", "arguments", "files", "agents", "delivery"],
+  "session.attachment.upload": ["uploadID", "index", "last", "data"],
+  "session.skill": ["id", "skill", "resume"],
   "session.get": [],
-  "session.snapshot": [],
+  "session.snapshot": ["limit", "before"],
+  "session.attachment.read": ["digest"],
+  "session.message.stream": ["messageID"],
   "session.subagent.list": ["cursor"],
+  "session.subagent.cancel": ["childID"],
+  "session.subagent.answer": ["childID", "questionID", "text"],
+  "session.team.economics": ["sessionIDs"],
+  "session.team.shell.list": [],
+  "session.team.shell.kill": ["shellID"],
+  "session.side-chat.list": ["cursor"],
+  "session.side-chat.create": ["id"],
+  "session.family.activity": ["sessionIDs"],
   "session.messages": [],
+  "session.compaction.list": [],
+  "session.todo.list": [],
   "session.log": ["after"],
   "session.autonomy.get": [],
   "session.permission.list": [],
@@ -768,7 +1404,7 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.autonomy.set": ["yolo", "maxNoProgress"],
   "session.goal.set": ["goal", "maxNoProgress"],
   "session.goal.stop": ["goal"],
-  "session.create": ["id", "workspace"],
+  "session.create": ["id", "workspace", "agent", "model"],
 }
 
 function validateFields(request: RemoteRequest): Readonly<Record<string, unknown>> {
@@ -781,6 +1417,14 @@ function validateFields(request: RemoteRequest): Readonly<Record<string, unknown
 
 const mutations: ReadonlySet<string> = new Set([
   "session.create",
+  "session.subagent.cancel",
+  "session.subagent.answer",
+  "session.team.shell.kill",
+  "session.side-chat.create",
+  "session.switchModel",
+  "session.switchAgent",
+  "session.command",
+  "session.skill",
   "session.prompt",
   "session.interrupt",
   "session.permission.reply",
@@ -806,8 +1450,12 @@ const reviewReplies: ReadonlySet<string> = new Set([
 function localError(cause: LocalFailure, request: RemoteRequest): readonly [RemoteErrorCode, string] {
   switch (cause.kind) {
     case "not_found":
+      if (request.operation === "session.attachment.read" || request.operation === "session.message.stream")
+        return ["not_found", "The requested Session content is unavailable"]
       if (reviewReplies.has(request.operation))
         return ["invalid_message", "That request is no longer pending; reload before replying"]
+      if (request.operation === "session.command" || request.operation === "session.skill")
+        return ["invalid_message", "The command or skill is not available at this Location"]
       // A shell reference is scoped to one session read; a gone shell is a stale
       // reference, not a Session that moved.
       if (request.operation === "session.shell.output")
@@ -818,7 +1466,7 @@ function localError(cause: LocalFailure, request: RemoteRequest): readonly [Remo
     case "conflict":
       return ["invalid_message", "The local server refused a conflicting request; do not replay it automatically"]
     case "too_large":
-      return ["message_too_large", "The local response exceeded the bounded response size; read again with after"]
+      return ["message_too_large", request.operation === "session.attachment.read" ? "Attachment exceeds the bounded read size" : "The local response exceeded the bounded response size; read again with after"]
     case "transport":
       return isMutation(request)
         ? ["outcome_unknown", "The local server did not confirm the outcome; do not replay it automatically"]

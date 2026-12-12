@@ -3,6 +3,7 @@ import type { AssistantPart, PendingRequestView, SessionView } from "../projecti
 import { readSessionInfo, type SessionInfoView } from "../store"
 import { sessionStateChips } from "../view-model"
 import { partKey, toolPartExpanded } from "./conversation"
+import { notificationAge } from "./notifications"
 import {
   awaitsApproval,
   connectionStripView,
@@ -10,6 +11,7 @@ import {
   queueRowView,
   reportedEvents,
   sessionChips,
+  sessionNeedsAttention,
   remoteSurfaceComposition,
   summarizeSession,
 } from "./shell"
@@ -85,6 +87,29 @@ describe("reserved connection strip", () => {
       advertised: 3,
     })
     expect(strip.showReconnect).toBe(true)
+  })
+
+  test("keeps the latest browser relay close code and reason in the existing connection strip", () => {
+    const drop = { code: 1012, reason: "Relay restarted" }
+    const reconnecting = connectionStripView({
+      connection: { kind: "connecting" }, transportKind: "reconnecting", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(reconnecting.body).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1012): Relay restarted")
+    expect(reconnecting.body).not.toContain("Machine disconnected")
+    const restored = connectionStripView({
+      connection: { kind: "connected", deviceName: "Studio Mac" }, transportKind: "open", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(restored.body).toBe("Connected — Relay session active for Studio Mac. · Last browser relay drop (1012): Relay restarted")
+    const failedRead = connectionStripView({
+      connection: { kind: "error", message: "Session list: the backend rejected this read" },
+      transportKind: "open", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(failedRead.body).toBe("Connection error — Session list: the backend rejected this read · Last browser relay drop (1012): Relay restarted")
+    const closed = connectionStripView({
+      connection: { kind: "error", message: "Relay restarted" },
+      transportKind: "closed", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
+    })
+    expect(closed.body).toBe("Connection error — Relay restarted · Last browser relay drop (1012)")
   })
 
   test("offers nothing to retry before any device has reported", () => {
@@ -313,6 +338,29 @@ describe("waiting for a decision", () => {
     const chips = sessionChips(session({ running: true }), undefined)
     expect(chips.map((chip) => chip.label)).toEqual(["Running"])
   })
+
+  test("leads with a waiting chip for a Session the device reports waiting on a human", () => {
+    const chips = sessionChips(session({ running: true, attention: true }), undefined)
+    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for you", "Running"])
+    expect(chips[0]?.tone).toBe("attention")
+  })
+
+  test("flags a loaded Session with an open question as needing attention", () => {
+    expect(sessionNeedsAttention(session({}), view({ requests: [form] }))).toBe(true)
+    expect(sessionChips(session({}), view({ requests: [form] })).map((chip) => chip.label)[0]).toBe("Waiting for you")
+    expect(sessionNeedsAttention(session({}), view({ id: "ses_other", requests: [form] }))).toBe(false)
+    expect(sessionNeedsAttention(session({ attention: false }), undefined)).toBe(false)
+  })
+})
+
+describe("notification age", () => {
+  const now = Date.UTC(2026, 8, 27, 12, 0, 0)
+  test("counts minutes and hours, then falls back to the date", () => {
+    expect(notificationAge(now - 20_000, now)).toBe("now")
+    expect(notificationAge(now - 5 * 60_000, now)).toBe("5m")
+    expect(notificationAge(now - 3 * 3_600_000, now)).toBe("3h")
+    expect(notificationAge(now - 3 * 86_400_000, now)).toBe(new Date(now - 3 * 86_400_000).toLocaleDateString())
+  })
 })
 
 describe("reported events", () => {
@@ -386,8 +434,8 @@ describe("part identity", () => {
 })
 
 describe("tool body expansion", () => {
-  test("opens a settled tool and leaves a running one closed", () => {
-    expect(toolPartExpanded({ touched: false, manual: false, status: "completed" })).toBe(true)
+  test("keeps untouched tool rows collapsed whether running or settled", () => {
+    expect(toolPartExpanded({ touched: false, manual: false, status: "completed" })).toBe(false)
     expect(toolPartExpanded({ touched: false, manual: true, status: "running" })).toBe(false)
   })
 

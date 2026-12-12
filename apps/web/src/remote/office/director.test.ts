@@ -7,6 +7,95 @@ const center = (cell: { x: number; y: number }) => ({ x: cell.x * 32 + 16, y: ce
 const cellAt = (point: { x: number; y: number }) => ({ x: Math.floor(point.x / 32), y: Math.floor(point.y / 32) })
 const run = (director: OfficeDirector, ms = 50) => director.tick(ms, false)
 const frame = (director: OfficeDirector, id: string) => director.tick(0, false).find((item) => item.actor.id === id)!
+const tickFor = (director: OfficeDirector, duration: number) => {
+  for (let elapsed = 0; elapsed < duration; elapsed += 50) run(director, Math.min(50, duration - elapsed))
+}
+
+test("an activity flip shorter than three seconds does not commit a room change", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const actorState = actor("stable-flip", { activity: "implement", homeRoom: "developer" })
+  director.sync(snapshot([actorState]))
+  tickFor(director, 5_000)
+  const original = frame(director, actorState.id).position
+  director.sync(snapshot([{ ...actorState, activity: "research" }]))
+  tickFor(director, 2_900)
+  expect(frame(director, actorState.id)).toMatchObject({ room: "developer", moving: false })
+  expect(frame(director, actorState.id).position).toEqual(original)
+  director.sync(snapshot([actorState]))
+  tickFor(director, 3_100)
+  expect(frame(director, actorState.id)).toMatchObject({ room: "developer", moving: false })
+})
+
+test("an activity change commits when stable for three seconds", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const actorState = actor("stable-room", { activity: "implement", homeRoom: "developer" })
+  director.sync(snapshot([actorState]))
+  tickFor(director, 5_000)
+  director.sync(snapshot([{ ...actorState, activity: "research" }]))
+  tickFor(director, 2_999)
+  expect(frame(director, actorState.id).room).toBe("developer")
+  run(director, 1)
+  expect(frame(director, actorState.id).moving).toBe(true)
+})
+
+test("an actor dwells five seconds after arriving before another activity-driven room move", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const actorState = actor("room-dwell", { activity: "implement", homeRoom: "developer" })
+  director.sync(snapshot([actorState]))
+  tickFor(director, 5_000)
+  director.sync(snapshot([{ ...actorState, activity: "research" }]))
+  tickFor(director, 3_000)
+  for (let step = 0; step < 500 && frame(director, actorState.id).moving; step++) run(director)
+  expect(frame(director, actorState.id).room).toBe("research")
+  director.sync(snapshot([{ ...actorState, activity: "verify" }]))
+  tickFor(director, 3_000)
+  tickFor(director, 1_999)
+  expect(frame(director, actorState.id)).toMatchObject({ room: "research", moving: false })
+  run(director, 1)
+  expect(frame(director, actorState.id).moving).toBe(true)
+})
+
+test("continuous idle waits six seconds before the Lounge walk and resuming work cancels the wait", () => {
+  const layout = officeLayout()
+  const actorState = actor("idle-delay", { status: "working", homeRoom: "developer" })
+  const director = new OfficeDirector(layout)
+  director.sync(snapshot([actorState]))
+  director.sync(snapshot([{ ...actorState, status: "idle" }]))
+  tickFor(director, 5_999)
+  expect(frame(director, actorState.id)).toMatchObject({ room: "developer", moving: false })
+  run(director, 1)
+  expect(frame(director, actorState.id).moving).toBe(true)
+  for (let step = 0; step < 500 && frame(director, actorState.id).moving; step++) run(director)
+  expect(frame(director, actorState.id).room).toBe("lounge")
+
+  const resumed = new OfficeDirector(layout)
+  resumed.sync(snapshot([actorState]))
+  resumed.sync(snapshot([{ ...actorState, status: "idle" }]))
+  tickFor(resumed, 3_000)
+  resumed.sync(snapshot([actorState]))
+  tickFor(resumed, 6_000)
+  expect(frame(resumed, actorState.id)).toMatchObject({ room: "developer", moving: false })
+})
+
+test("walking eases in from rest and slows before reaching its work destination", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const actorState = actor("eased", { activity: "implement", homeRoom: "developer" })
+  director.sync(snapshot([actorState]))
+  tickFor(director, 5_000)
+  director.sync(snapshot([{ ...actorState, activity: "research" }]))
+  tickFor(director, 3_000)
+  const samples: { x: number; y: number }[] = []
+  for (let step = 0; step < 300 && frame(director, actorState.id).moving; step++) {
+    samples.push(run(director).find((item) => item.actor.id === actorState.id)!.position)
+  }
+  const speeds = samples.slice(1).map((position, index) => Math.hypot(position.x - samples[index]!.x, position.y - samples[index]!.y))
+  expect(speeds[0]).toBeLessThan(Math.max(...speeds))
+  expect(speeds.at(-1)).toBeLessThan(Math.max(...speeds))
+})
 
 test("navigation uses injected walkability and excludes its start", () => {
   const layout = officeLayout()
@@ -38,6 +127,41 @@ test("hydrates directly into unique home work spots and same destination status 
   expect(frame(director, first.id).position).toEqual(initial.position)
 })
 
+test("a running root leaves the lounge for a Developer desk and stays there while thinking", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const root = actor("root", { kind: "session", homeRoom: "developer", status: "idle" })
+  director.sync(snapshot([root]))
+  expect(frame(director, root.id).room).toBe("lounge")
+  for (const status of ["working", "thinking"] as const) {
+    director.sync(snapshot([{ ...root, status, bubble: status === "thinking" ? "Thinking" : "Working" }]))
+    for (let step = 0; step < 500 && frame(director, root.id).moving; step++) run(director)
+    const current = frame(director, root.id)
+    expect(current.room).toBe("developer")
+    expect(current.position).toEqual(center(layout.work.developer[0]!.cell))
+    expect(current.actor.bubble).toBe(status === "thinking" ? "Thinking" : "Working")
+  }
+})
+
+test("a root becomes idle independently of working children and keeps actor travel through selection changes", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const root = actor("root", { kind: "session", homeRoom: "developer", status: "working", activity: "implement", selected: true })
+  const child = actor("child", { kind: "task", homeRoom: "qa", status: "tool", activity: "verify" })
+  director.sync(snapshot([root, child]))
+  director.sync(snapshot([{ ...root, status: "idle", activity: undefined, bubble: undefined }, child]))
+  tickFor(director, 6_000)
+  const walking = run(director).find((frame) => frame.actor.id === root.id)!
+  expect(walking.moving).toBe(true)
+  const position = walking.position
+  director.sync(snapshot([{ ...root, status: "idle", activity: undefined, bubble: undefined }, { ...child, selected: true }]))
+  expect(frame(director, root.id).position).toEqual(position)
+  expect(frame(director, child.id).room).toBe("qa")
+  for (let step = 0; step < 500 && frame(director, root.id).moving; step++) run(director)
+  expect(frame(director, root.id).room).toBe("lounge")
+  expect(frame(director, child.id).room).toBe("qa")
+})
+
 test("work and lounge transitions route on walkable cells and return to the reserved work spot", () => {
   const layout = officeLayout()
   const director = new OfficeDirector(layout)
@@ -60,7 +184,44 @@ test("work and lounge transitions route on walkable cells and return to the rese
   expect(frame(director, initialActor.id).position).toEqual(center(layout.work.developer[0]!.cell))
 })
 
-test("new actors enter from the door with a 400 ms opacity ramp; task hydration is direct", () => {
+test("selected research and QA verification roam their stations while implementation types and coordination meets", () => {
+  for (const [activity, room] of [["research", "research"], ["verify", "qa"]] as const) {
+    const layout = officeLayout()
+    const director = new OfficeDirector(layout)
+    const active = actor(`selected-${activity}`, { selected: true, homeRoom: "developer", activity })
+    director.sync(snapshot([active]))
+    const visited = new Set<string>()
+    for (let step = 0; step < 1300; step++) {
+      const current = run(director).find((item) => item.actor.id === active.id)!
+      if (current.room === room && !current.moving) visited.add(JSON.stringify(current.position))
+    }
+    expect(visited.size, activity).toBeGreaterThanOrEqual(2)
+    expect(frame(director, active.id).room).toBe(room)
+    director.sync(snapshot([{ ...active, activity: "hold" }]))
+    tickFor(director, 3_000)
+    for (let step = 0; step < 200 && frame(director, active.id).moving; step++) run(director)
+    tickFor(director, 3_000)
+    for (let step = 0; step < 200 && frame(director, active.id).moving; step++) run(director)
+    const held = frame(director, active.id).position
+    for (let step = 0; step < 200; step++) run(director)
+    expect(frame(director, active.id).position).toEqual(held)
+  }
+  const director = new OfficeDirector(officeLayout())
+  const builder = actor("builder", { activity: "implement", homeRoom: "developer", selected: true })
+  director.sync(snapshot([builder]))
+  expect(frame(director, builder.id)).toMatchObject({ room: "developer", pose: "type" })
+  director.sync(snapshot([{ ...builder, activity: "coordinate" }]))
+  tickFor(director, 5_000)
+  for (let step = 0; step < 500 && frame(director, builder.id).moving; step++) run(director)
+  expect(frame(director, builder.id).room).toBe("meeting")
+  const reduced = new OfficeDirector(officeLayout())
+  reduced.sync(snapshot([actor("quiet", { selected: true, activity: "research", homeRoom: "research" })]))
+  const start = reduced.tick(0, true)[0]!.position
+  for (let step = 0; step < 1000; step++) reduced.tick(50, true)
+  expect(reduced.tick(0, true)[0]!.position).toEqual(start)
+})
+
+test("newly reported actors enter from the door with a 400 ms opacity ramp", () => {
   const layout = officeLayout()
   const director = new OfficeDirector(layout)
   const base = actor("root")
@@ -74,7 +235,78 @@ test("new actors enter from the door with a 400 ms opacity ramp; task hydration 
   expect(frame(director, "new").room).toBe("qa")
   const task = actor("task", { kind: "task", homeRoom: "research" })
   director.sync(snapshot([base, actor("new", { homeRoom: "qa" }), task], { team: { status: "ready", rootActorID: base.id, total: 1, shown: 1, more: false } }))
-  expect(frame(director, task.id).position).toEqual(center(layout.work.research[0]!.cell))
+  expect(cellAt(frame(director, task.id).position)).toEqual(layout.door)
+  expect(frame(director, task.id).opacity).toBe(0)
+})
+
+test("a newly reported child enters from the lobby and leaves after completion or cancellation", () => {
+  for (const taskState of ["completed", "cancelled"] as const) {
+    const layout = officeLayout()
+    const director = new OfficeDirector(layout)
+    const root = actor("root", { kind: "session", homeRoom: "developer" })
+    const child = actor("child", { kind: "task", teamRootSessionID: root.sessionID, homeRoom: "qa", taskState: "running" })
+    const team = { status: "ready" as const, rootActorID: root.id, total: 1, shown: 1, more: false }
+    director.sync(snapshot([root], { team: { ...team, total: 0, shown: 0 } }))
+    director.sync(snapshot([root, child], { team }))
+    expect(cellAt(frame(director, child.id).position)).toEqual(layout.door)
+    expect(frame(director, child.id).opacity).toBe(0)
+    for (let step = 0; step < 500 && frame(director, child.id).moving; step++) run(director)
+    expect(frame(director, child.id).room).toBe("qa")
+    director.sync(snapshot([root, { ...child, status: "idle", taskState }], { team }))
+    expect(frame(director, child.id).leaving).toBe(true)
+    for (let step = 0; step < 500 && director.tick(0, false).some((item) => item.actor.id === child.id); step++) run(director)
+    expect(director.tick(0, false).some((item) => item.actor.id === child.id)).toBe(false)
+    expect(frame(director, root.id).leaving).toBe(false)
+  }
+})
+
+test("a terminal child reports to the supervisor before exiting and cannot reappear from the same report", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const root = actor("root", { homeRoom: "developer" })
+  const child = actor("child", { kind: "task", teamRootSessionID: root.id, taskState: "running" })
+  const team = { status: "ready" as const, rootActorID: root.id, total: 1, shown: 1, more: false }
+  director.sync(snapshot([root, child], { team }))
+  const cue = { id: "report-terminal", kind: "report" as const, fromActorID: child.id, toActorID: root.id, outcome: "completed" as const }
+  const settled = snapshot([root, { ...child, status: "idle", taskState: "completed" }], { team, cues: [cue] })
+  director.sync(settled)
+  expect(frame(director, child.id).leaving).toBe(false)
+  expect(director.playCue(cue)).toBe(true)
+  let spoke = false
+  let departed = false
+  for (let step = 0; step < 600; step++) {
+    const frames = run(director)
+    spoke ||= frames.some((item) => item.actor.id === child.id && item.speech === "report")
+    departed ||= frames.some((item) => item.actor.id === child.id && item.leaving)
+    if (spoke && departed && !frames.some((item) => item.actor.id === child.id)) break
+  }
+  expect(spoke).toBe(true)
+  expect(departed).toBe(true)
+  expect(director.tick(0, false).some((item) => item.actor.id === child.id)).toBe(false)
+  director.sync(settled)
+  expect(director.tick(0, false).some((item) => item.actor.id === child.id)).toBe(false)
+  expect(frame(director, root.id).leaving).toBe(false)
+})
+
+test("a terminal update during delegation keeps the child headed to the meeting before departure", () => {
+  const layout = officeLayout()
+  const director = new OfficeDirector(layout)
+  const root = actor("root", { homeRoom: "developer" })
+  const child = actor("child", { kind: "task", teamRootSessionID: root.id, homeRoom: "developer", taskState: "running" })
+  const team = { status: "ready" as const, rootActorID: root.id, total: 1, shown: 1, more: false }
+  director.sync(snapshot([root, child], { team }))
+  expect(director.playCue({ id: "delegate", kind: "delegate", fromActorID: root.id, toActorID: child.id })).toBe(true)
+  for (let step = 0; step < 20; step++) run(director)
+  director.sync(snapshot([root, { ...child, status: "idle", taskState: "completed" }], { team }))
+  let met = false
+  for (let step = 0; step < 600; step++) {
+    const frames = run(director)
+    const rootFrame = frames.find((item) => item.actor.id === root.id)
+    const childFrame = frames.find((item) => item.actor.id === child.id)
+    met ||= rootFrame?.room === "meeting" && childFrame?.room === "meeting" && childFrame.speech === "chat"
+  }
+  expect(met).toBe(true)
+  expect(director.tick(0, false).some((item) => item.actor.id === child.id)).toBe(false)
 })
 
 test("team root replacement drops old task actors and hydrates new task actors directly", () => {
@@ -126,7 +358,7 @@ test("departures walk to the entrance, reappearance cancels leaving, and scope/r
 test("delegate choreography meets, talks, and returns both actors within the bound", () => {
   const layout = officeLayout()
   const director = new OfficeDirector(layout)
-  const supervisor = actor("supervisor", { homeRoom: "ceo" })
+  const supervisor = actor("supervisor", { homeRoom: "developer" })
   const child = actor("child", { kind: "task", homeRoom: "developer" })
   director.sync(snapshot([supervisor, child]))
   expect(director.playCue({ id: "briefing", kind: "delegate", fromActorID: supervisor.id, toActorID: child.id })).toBe(true)
@@ -141,14 +373,14 @@ test("delegate choreography meets, talks, and returns both actors within the bou
   expect(speech).toBe(true)
   expect(childSpeech).toBe(true)
   expect(director.cueActive(supervisor.id)).toBe(false)
-  expect(frame(director, supervisor.id).position).toEqual(center(layout.work.ceo[0]!.cell))
-  expect(frame(director, child.id).position).toEqual(center(layout.work.developer[0]!.cell))
+  expect(frame(director, supervisor.id).position).toEqual(center(layout.work.developer[0]!.cell))
+  expect(frame(director, child.id).position).toEqual(center(layout.work.developer[1]!.cell))
 })
 
 test("report choreography returns an idle child to the lounge; cue refusal is truthful", () => {
   const layout = officeLayout()
   const director = new OfficeDirector(layout)
-  const supervisor = actor("supervisor", { homeRoom: "ceo" })
+  const supervisor = actor("supervisor", { homeRoom: "developer" })
   const child = actor("child", { kind: "task", status: "idle", homeRoom: "developer" })
   director.sync(snapshot([supervisor, child]))
   expect(director.playCue({ id: "report", kind: "report", fromActorID: child.id, toActorID: supervisor.id })).toBe(true)
@@ -229,6 +461,7 @@ test("sync is idempotent, actor order is irrelevant, and identical walking updat
     director.sync(snapshot([{ ...one, status: "idle" }, two]))
     run(director)
   }
+  tickFor(director, 5_000)
   for (let index = 0; index < 500 && frame(director, one.id).moving; index++) run(director)
   expect(frame(director, one.id).room).toBe("lounge")
 })
@@ -245,12 +478,15 @@ test("offline freezes a route and ready resumes it; scope loss drops everyone an
   for (let index = 0; index < 20; index++) run(director)
   expect(frame(director, item.id).position).toEqual(frozen)
   director.sync(snapshot([{ ...item, status: "idle" }]))
+  tickFor(director, 5_950)
   for (let index = 0; index < 500 && frame(director, item.id).moving; index++) run(director)
   expect(frame(director, item.id).room).toBe("lounge")
   director.sync(snapshot([{ ...item, status: "working" }]))
   const before = frame(director, item.id).position
   const after = director.tick(100_000, false).find((current) => current.actor.id === item.id)!.position
-  expect(Math.hypot(after.x - before.x, after.y - before.y)).toBeCloseTo(layout.tileSize * 4.5 * 50 / 1000, 10)
+  const distance = Math.hypot(after.x - before.x, after.y - before.y)
+  expect(distance).toBeGreaterThan(0)
+  expect(distance).toBeLessThanOrEqual(layout.tileSize * 4.5 * 50 / 1000)
   director.sync(snapshot([], { scope: "" }))
   expect(director.tick(0, false)).toEqual([])
 })
@@ -271,7 +507,7 @@ test("retargeting mid-walk keeps every interpolated position walkable", () => {
 
 test("concurrent delegate cues share the supervisor briefing and reserve separate meeting spots", () => {
   const director = new OfficeDirector(officeLayout())
-  const supervisor = actor("supervisor", { homeRoom: "ceo" })
+  const supervisor = actor("supervisor", { homeRoom: "developer" })
   const first = actor("first", { kind: "task" })
   const second = actor("second", { kind: "task", homeRoom: "research" })
   director.sync(snapshot([supervisor, first, second]))
@@ -291,7 +527,7 @@ test("concurrent delegate cues share the supervisor briefing and reserve separat
 
 test("real-office far routes reach their talk phases and destinations within 45 simulated seconds", async () => {
   const { officeLayout } = await import("./map")
-  const homes = ["ceo", "developer", "research", "qa"] as const
+  const homes = ["developer", "research", "qa"] as const
   for (const homeRoom of homes) {
     const spots = officeLayout.work[homeRoom]
     const target = spots.reduce((farthest, spot, index) => {
@@ -312,7 +548,7 @@ test("real-office far routes reach their talk phases and destinations within 45 
     expect(frame(director, traveler.id).position).toEqual(center(target.spot.cell))
   }
 
-  for (const [homeRoom, childRoom] of [["ceo", "qa"], ["qa", "ceo"]] as const) {
+  for (const [homeRoom, childRoom] of [["developer", "qa"], ["qa", "developer"]] as const) {
     const director = new OfficeDirector(officeLayout)
     const supervisor = actor(`supervisor-${homeRoom}`, { homeRoom })
     const child = actor(`child-${childRoom}`, { homeRoom: childRoom })
@@ -336,7 +572,7 @@ test("real-office far routes reach their talk phases and destinations within 45 
 
   const director = new OfficeDirector(officeLayout)
   const child = actor("research-report", { homeRoom: "research" })
-  const supervisor = actor("ceo-report", { homeRoom: "ceo" })
+  const supervisor = actor("developer-report", { homeRoom: "developer" })
   director.sync(snapshot([child, supervisor]))
   expect(director.playCue({ id: "research-report", kind: "report", fromActorID: child.id, toActorID: supervisor.id })).toBe(true)
   let reported = false
@@ -349,5 +585,5 @@ test("real-office far routes reach their talk phases and destinations within 45 
   expect(reported).toBe(true)
   expect(elapsed).toBeLessThanOrEqual(45_000)
   expect(frame(director, child.id).position).toEqual(center(officeLayout.work.research[0]!.cell))
-  expect(frame(director, supervisor.id).position).toEqual(center(officeLayout.work.ceo[0]!.cell))
+  expect(frame(director, supervisor.id).position).toEqual(center(officeLayout.work.developer[0]!.cell))
 })

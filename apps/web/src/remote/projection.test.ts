@@ -1,14 +1,27 @@
 import { describe, expect, test } from "bun:test"
 import {
   readTeamCue,
+  noticeSummary,
+  formatPartDuration,
+  sessionStatusLabel,
+  sessionStatusTimed,
+  toolSummary,
+  toolTone,
+  classifySyntheticNotice,
+  transcriptMessageVisible,
+  transcriptPartVisible,
+  visibleTranscriptMessages,
   appendShellOutputPage,
   applySessionEvent,
+  contextWindowDisplay,
+  generationSpeedDisplay,
   boundedText,
   createSessionView,
   mergeFileChanges,
   mergeShellOutputSnapshot,
   previewText,
   readAutonomy,
+  readCompactionHistory,
   readFileChangeEvent,
   readFileChangeList,
   readMessageList,
@@ -16,6 +29,7 @@ import {
   readForms,
   readShellOutputPage,
   readSnapshotParts,
+  readToolContent,
   sealedPartKeys,
   shellOutputFetchFor,
   shellOutputFor,
@@ -26,6 +40,54 @@ import {
   type ShellOutputView,
   type SessionView,
 } from "./projection"
+
+test("projects managed user files without exposing their storage path", () => {
+  const digest = "a".repeat(64)
+  const message = readMessageList({ data: [{ id: "msg_files", type: "user", text: "Look", files: [
+    { name: "chart.png", mime: "image/png", content: { type: "managed", digest, bytes: 1_234, path: `attachments/sha256/aa/${digest}` } },
+    { name: "notes.pdf", mime: "application/pdf", content: { type: "managed", digest: "b".repeat(64), bytes: 42, path: `attachments/sha256/bb/${"b".repeat(64)}` } },
+    { name: "untrusted", mime: "image/svg+xml", content: { type: "managed", digest: "not-a-digest", bytes: 10, path: "local" } },
+  ], time: { created: 1 } }] })
+  expect(message).toEqual([{
+    kind: "user", id: "msg_files", text: "Look", state: "promoted", created: 1,
+    attachments: [
+      { name: "chart.png", mime: "image/png", bytes: 1_234, digest },
+      { name: "notes.pdf", mime: "application/pdf", bytes: 42, digest: "b".repeat(64) },
+    ],
+  }])
+})
+
+test("keeps attached images on an admitted live prompt until its snapshot arrives", () => {
+  const digest = "c".repeat(64)
+  const view = applySessionEvent(createSessionView("ses_a"), { type: "session.input.admitted", data: {
+    sessionID: "ses_a", inputID: "msg_live", input: { type: "user", delivery: "steer", data: { text: "Picture", files: [
+      { name: "live.webp", mime: "image/webp", content: { type: "managed", digest, bytes: 75, path: `attachments/sha256/cc/${digest}` } },
+    ] } },
+  } }, 2)
+  expect(view.messages[0]).toMatchObject({ kind: "user", id: "msg_live", attachments: [{ name: "live.webp", mime: "image/webp", digest, bytes: 75 }] })
+})
+
+test("allows only image data URIs with matching supported MIME types in tool output", () => {
+  const png = "data:image/png;base64,iVBORw0KGgo="
+  expect(readToolContent([
+    { type: "file", mime: "image/png", uri: png, name: "plot.png" },
+    { type: "file", mime: "image/jpeg", uri: "data:image/png;base64,AAAA", name: "mismatch" },
+    { type: "file", mime: "image/svg+xml", uri: "data:image/svg+xml;base64,PHN2Zz4=" },
+    { type: "file", mime: "image/gif", uri: "javascript:alert(1)" },
+    { type: "file", mime: "image/webp", uri: "data:image/webp;base64,AQID" },
+  ])).toEqual([
+    { kind: "image", uri: png, mime: "image/png", name: "plot.png" },
+    { kind: "other", type: "file", summary: expect.any(String) },
+    { kind: "other", type: "file", summary: expect.any(String) },
+    { kind: "other", type: "file", summary: expect.any(String) },
+    { kind: "image", uri: "data:image/webp;base64,AQID", mime: "image/webp" },
+  ])
+})
+
+test("keeps a large canonical inline tool image", () => {
+  const uri = `data:image/png;base64,${Buffer.alloc(8 * 1024 * 1024, 42).toString("base64")}`
+  expect(readToolContent([{ type: "file", mime: "image/png", uri }])).toEqual([{ kind: "image", uri, mime: "image/png" }])
+})
 
 test("extracts only durable live subagent delegation and terminal notification identities", () => {
   expect(readTeamCue({ id: "evt_1", type: "session.tool.progress", durable: { aggregateID: "ses_root", seq: 1 }, data: {
@@ -46,6 +108,197 @@ const event = (type: string, data: Record<string, unknown>) => ({ id: `evt_${typ
 function apply(view: SessionView, type: string, data: Record<string, unknown>, now = 1) {
   return applySessionEvent(view, event(type, data), now)
 }
+
+test("tracks live execution and part timings for the transcript and status bar", () => {
+  let view = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  expect(view.executionStarted).toBe(1_000)
+  view = apply(view, "session.step.started", { assistantMessageID: "msg_a" }, 1_100)
+  view = apply(view, "session.reasoning.started", { assistantMessageID: "msg_a", ordinal: 0 }, 1_200)
+  view = apply(view, "session.reasoning.ended", { assistantMessageID: "msg_a", ordinal: 0, text: "thinking" }, 3_200)
+  view = apply(view, "session.tool.input.started", { assistantMessageID: "msg_a", callID: "call_a", name: "shell" }, 3_300)
+  view = apply(view, "session.tool.called", { assistantMessageID: "msg_a", callID: "call_a", input: { command: "bun test" } }, 3_500)
+  view = apply(view, "session.tool.success", { assistantMessageID: "msg_a", callID: "call_a", content: [] }, 3_637)
+  expect(view.messages[0]).toMatchObject({ created: 1_100, parts: [
+    { kind: "reasoning", started: 1_200, completed: 3_200 },
+    { kind: "tool", started: 3_300, ran: 3_500, completed: 3_637 },
+  ] })
+  view = apply(view, "session.execution.succeeded", {}, 4_000)
+  expect(view.executionStarted).toBeUndefined()
+})
+
+test("live diagnostics replace selected-Session speed and context, then clear on compaction or unreported values", () => {
+  const selected = { id: "gpt-6", providerID: "openai", variant: "high" }
+  const first = { model: selected, tokens: 12, durationNs: 2_000_000, tokensPerSecond: 6_000 }
+  const second = { model: selected, tokens: 15, durationNs: 3_000_000, tokensPerSecond: 5_000 }
+  const diagnostics = (speed?: unknown, limit?: number) => ({
+    model: selected, context: { total: 74_000, ...(limit === undefined ? {} : { limit }), remaining: 184_000, percent: 29 },
+    tokens: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, cacheWrite: 0 },
+    cache: { eligible: 62_000, mechanism: "openai-prefix-cache", readReported: true, writeReported: false },
+    ...(speed === undefined ? {} : { generationSpeed: speed }),
+  })
+  const initial = apply(createSessionView("ses_a"), "session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: diagnostics({ latest: first, recent: [first] }, 258_000),
+  })
+  expect(generationSpeedDisplay(initial, selected)?.label).toBe("6,000 tok/s")
+  expect(contextWindowDisplay(initial, selected)?.usedPercent).toBe(29)
+  const updated = apply(initial, "session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: diagnostics({ latest: second, recent: [first, second] }, 258_000),
+  }, 2)
+  expect(generationSpeedDisplay(updated, selected)).toMatchObject({ label: "5,000 tok/s", trend: expect.any(String) })
+  expect(updated.generationSpeed?.recent).toHaveLength(2)
+  const switched = apply(updated, "session.model.selected", { sessionID: "ses_a", model: { ...selected, variant: "low" } })
+  expect(generationSpeedDisplay(switched, switched.model)).toBeUndefined()
+  expect(contextWindowDisplay(switched, switched.model)).toBeUndefined()
+  const unreported = apply(updated, "session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: diagnostics(undefined, undefined),
+  }, 3)
+  expect(generationSpeedDisplay(unreported, selected)).toBeUndefined()
+  expect(contextWindowDisplay(unreported, selected)).toBeUndefined()
+  const compacted = apply(updated, "session.compaction.ended", { sessionID: "ses_a", jobID: "cmp_1",
+    boundary: { messageID: "msg_before", seq: 1 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } }, 4)
+  expect(generationSpeedDisplay(compacted, selected)).toBeUndefined()
+  expect(contextWindowDisplay(compacted, selected)).toBeUndefined()
+})
+
+test("ends the elapsed clock on an idle status before the next execution starts", () => {
+  const started = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  const retry = apply(started, "session.retry.scheduled", { attempt: 2, at: 6_000, code: "rate_limit" }, 2_000)
+  const idle = apply(retry, "session.status", { status: { type: "idle" } }, 4_000)
+  expect(idle).toMatchObject({ status: "idle" })
+  expect(idle.executionStarted).toBeUndefined()
+  expect(idle.retry).toBeUndefined()
+  const next = apply(idle, "session.execution.started", {}, 10_000)
+  expect(next.executionStarted).toBe(10_000)
+  expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
+})
+
+test("starts a fresh elapsed clock when the previous terminal event was missed", () => {
+  const started = apply(createSessionView("ses_a"), "session.execution.started", {}, 1_000)
+  const next = apply(started, "session.execution.started", {}, 10_000)
+  expect(next.executionStarted).toBe(10_000)
+  expect(sessionStatusLabel(next, 11_000)).toBe("cooking · 1.0s")
+})
+
+test("keeps short row durations precise without changing live one-decimal elapsed", () => {
+  expect(formatPartDuration(137)).toBe("137ms")
+  expect(formatPartDuration(2_000)).toBe("2s")
+  expect(formatPartDuration(134_000)).toBe("2m14s")
+})
+
+test("derives operational status and elapsed from active work and retry state", () => {
+  const base = { ...createSessionView("ses_a"), status: "running" as const, executionStarted: 1_000 }
+  expect(sessionStatusLabel(base, 47_700)).toBe("cooking · 46.7s")
+  expect(sessionStatusLabel({ ...base, autonomy: { mode: "yolo", yolo: 3 } }, 47_700)).toBe("YOLO 3 · auto-approve · cooking · 46.7s")
+  expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "reasoning", ordinal: 0, text: "…", started: 3_000 }] }] }, 49_700)).toBe("thinking · 48.7s")
+  expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "tool", callID: "c", name: "shell", status: "running", content: [], started: 3_000 }] }] }, 135_000)).toBe("tool running · 2m14s")
+  expect(sessionStatusLabel({ ...base, retry: { attempt: 2, at: 6_000, code: "rate_limit" } }, 4_000)).toBe("1 failed · retry 2 · in 2s")
+  expect(sessionStatusLabel({ ...base, requests: [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: 2_000 }] }, 3_000)).toBe("? awaiting input · 2.0s")
+  expect(sessionStatusLabel(base, 3_000, 2)).toBe("waiting · 2 subagents")
+  expect(sessionStatusTimed(base, 2)).toBe(false)
+  expect(sessionStatusTimed(base, 0)).toBe(true)
+  expect(sessionStatusLabel({ ...base, status: "failed" }, 3_000)).toBe("provider error")
+  expect(sessionStatusLabel(createSessionView("ses_a"), 3_000)).toBe("ready")
+})
+
+test("summarizes runtime observations without exposing raw JSON inline", () => {
+  const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"goal\",\"yolo\":2},\"todos\":[{}]}"
+  expect(noticeSummary("session-state", session)).toBe("Session state · goal · YOLO 2 · 1 task")
+  expect(noticeSummary("team-view", "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n{\"children\":[{\"state\":\"running\"},{\"state\":\"running\"}]}" )).toBe("TeamView · 2 running")
+  expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{" )).toBe("Session state · unavailable")
+  expect(noticeSummary(undefined, session)).toBeUndefined()
+  const view = apply(createSessionView("ses_a"), "session.context.observed", { source: "session-state", text: session })
+  expect(view.messages[0]).toMatchObject({ kind: "system", source: "session-state" })
+  const snapshot = readMessageList({ data: [{ id: "msg_observed", type: "system", text: session, metadata: { contextSource: "session-state" }, time: { created: 1 } }] })
+  expect(snapshot[0]).toMatchObject({ kind: "system", source: "session-state" })
+  const synthetic = apply(createSessionView("ses_a"), "session.synthetic", { text: session, metadata: { contextSource: "session-state" } })
+  expect(synthetic.messages[0]).toMatchObject({ source: "session-state" })
+})
+
+test("keeps synthetic notification identity and metadata across admission and snapshot hydration", () => {
+  const metadata = { source: "subagent_notification", childID: "ses_child", type: "completed", revision: 2, excerpt: "Verified the repair" }
+  const text = `Subagent notification:\n${JSON.stringify(metadata)}`
+  const admitted = apply(createSessionView("ses_a"), "session.input.admitted", { inputID: "msg_notify", input: { type: "synthetic", data: { text, description: "Subagent notification", metadata }, delivery: "steer" } })
+  expect(admitted.messages[0]).toMatchObject({ kind: "synthetic", metadata, description: "Subagent notification" })
+  expect(classifySyntheticNotice(admitted.messages[0]!)).toEqual({ kind: "subagent", label: "ses_child", status: "completed", excerpt: "Verified the repair" })
+  const hydrated = readMessageList({ data: [{ id: "msg_notify", type: "synthetic", text, description: "Subagent notification", metadata, time: { created: 1 } }] })
+  expect(classifySyntheticNotice(hydrated[0]!)).toEqual({ kind: "subagent", label: "ses_child", status: "completed", excerpt: "Verified the repair" })
+  expect(apply(createSessionView("ses_a"), "session.input.admitted", { inputID: "msg_user", input: { type: "user", data: { text: "Ordinary prompt" } } }).messages[0]).toMatchObject({ kind: "user", text: "Ordinary prompt" })
+})
+
+test("classifies terminal synthetic statuses without inventing raw-text user messages", () => {
+  for (const [type, status] of [["completed", "completed"], ["failed", "failed"], ["waiting", "waiting"], ["unrecognized", "updated"]] as const) {
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "raw", metadata: { source: "subagent_notification", type, childID: "ses_1" }, created: 1 })).toEqual({ kind: "subagent", label: "ses_1", status })
+  }
+  expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "done", description: "Background finished", metadata: { source: "shell", state: "completed" }, created: 1 })).toEqual({ kind: "completion", label: "Shell", status: "finished", description: "Background finished" })
+  expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "Keep going", metadata: { autonomy: { goal: true } }, created: 1 })).toEqual({ kind: "goal", text: "Keep going" })
+})
+
+test("hides internal observations, empty synthetic rows, and non-display compactions", () => {
+  expect(transcriptMessageVisible({ kind: "system", id: "s", text: "state", source: "session-state", created: 1 })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "synthetic", id: "t", text: "team", source: "team-view", description: "TeamView update", created: 2 })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "synthetic", id: "e", text: "raw", description: "  ", created: 3 })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "synthetic", id: "n", text: "notification", description: "Subagent notification", metadata: { source: "subagent_notification", type: "completed" }, created: 4 })).toBe(true)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "c", status: "completed", jobID: "cmp_1" })).toBe(true)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "r", status: "running", jobID: "cmp_1" })).toBe(true)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "p", status: "pending", jobID: "cmp_1" })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "x", status: "failed", jobID: "cmp_1", failureCode: "cancelled" })).toBe(true)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "x", status: "failed", jobID: "cmp_1", failureCode: "provider_failed" })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "f", status: "failed", failureCode: "provider_failed" })).toBe(false)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "a", status: "failed", failureCode: "aborted" })).toBe(true)
+  expect(transcriptMessageVisible({ kind: "compaction", id: "l", status: "completed" })).toBe(true)
+})
+
+test("reads a bounded compaction history without exposing totals for malformed or unsupported responses", () => {
+  const metrics = { excludedMessages: 11, excludedParts: 1, inputTokens: 1_000, retainedTokens: 400 }
+  expect(readCompactionHistory({ data: [{ jobID: "cmp_1", trigger: "manual", status: "completed", metrics, created: 12 }], truncated: false, completedBefore: 0, completedCount: 1, totalSavedTokens: 600 })).toEqual({
+    data: [{ jobID: "cmp_1", trigger: "manual", status: "completed", metrics, created: 12 }], truncated: false, completedBefore: 0, completedCount: 1, totalSavedTokens: 600,
+  })
+  expect(readCompactionHistory({ data: [], truncated: false, completedBefore: 0, completedCount: 1, totalSavedTokens: 600 })).toBeUndefined()
+  expect(readCompactionHistory({ data: [{ jobID: "cmp_1", trigger: "manual", status: "completed", metrics: { ...metrics, retainedTokens: "400" }, created: 12 }], truncated: false, completedBefore: 0, completedCount: 1, totalSavedTokens: 600 })).toBeUndefined()
+})
+
+test("keeps one live compaction row and its metrics through start and completion", () => {
+  const started = applySessionEvent(createSessionView("ses_a"), { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_1" }, created: 12 }, 12)
+  expect(started.messages).toMatchObject([{ kind: "compaction", id: "cmp_1", status: "running", created: 12 }])
+  const completed = applySessionEvent(started, { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_1", metrics: { excludedMessages: 11, excludedParts: 1, inputTokens: 1_000, retainedTokens: 400 }, boundary: { messageID: "msg_before", seq: 1 } }, created: 15 }, 15)
+  expect(completed.messages).toMatchObject([{ kind: "compaction", id: "cmp_1", status: "completed", created: 12, metrics: { inputTokens: 1_000, retainedTokens: 400 } }])
+})
+
+test("hides whitespace parts, goal tools, and completed duplicate skill loads", () => {
+  expect(transcriptPartVisible({ kind: "text", ordinal: 0, text: "  \n " })).toBe(false)
+  expect(transcriptPartVisible({ kind: "reasoning", ordinal: 1, text: "\t" })).toBe(false)
+  expect(transcriptPartVisible({ kind: "tool", callID: "g", name: "goal", status: "running", content: [] })).toBe(false)
+  expect(transcriptPartVisible({ kind: "tool", callID: "s", name: "skill", status: "completed", content: [], structured: { alreadyActive: true } })).toBe(false)
+  expect(transcriptPartVisible({ kind: "tool", callID: "s", name: "skill", status: "running", content: [], structured: { alreadyActive: true } })).toBe(true)
+  expect(transcriptPartVisible({ kind: "text", ordinal: 0, text: "Visible" })).toBe(true)
+})
+
+test("orders visible pending compactions and user inputs last without inventing rows", () => {
+  const rows = visibleTranscriptMessages([
+    { kind: "user", id: "pending", text: "Later", state: "pending", created: 1 },
+    { kind: "assistant", id: "answer", parts: [{ kind: "text", ordinal: 0, text: "Answer" }], created: 2 },
+    { kind: "compaction", id: "compact", status: "running" },
+    { kind: "synthetic", id: "team", text: "raw", description: "TeamView update", source: "team-view", created: 3 },
+  ])
+  expect(rows.map((row) => row.id)).toEqual(["answer", "compact", "pending"])
+})
+
+test("uses tool-specific one-line input summaries", () => {
+  const part = { kind: "tool" as const, callID: "c", status: "completed" as const, content: [], name: "shell", input: { command: "bun test" } }
+  expect(toolSummary(part)).toBe("bun test")
+  expect(toolSummary({ ...part, input: { command: `prefix-${"x".repeat(100)}-suffix` } })).toMatch(/^prefix-.+….+-suffix$/)
+  expect(toolSummary({ ...part, name: "read", input: { path: "src/main.ts" } })).toBe("Read src/main.ts")
+  expect(toolSummary({ ...part, name: "grep", input: { pattern: "TODO" } })).toBe('Grep "TODO"')
+  expect(toolSummary({ ...part, name: "subagent", input: { agent: "Explore", description: "Find callers" } })).toBe("Explore Subagent — Find callers")
+  expect(toolSummary({ ...part, name: "skill", input: { id: "ycoding" } })).toBe('Skill "ycoding"')
+})
+
+test("distinguishes failed tools from interrupted or cancelled work needing attention", () => {
+  expect(toolTone({ kind: "tool", callID: "a", name: "shell", status: "completed", content: [] })).toBe("success")
+  expect(toolTone({ kind: "tool", callID: "a", name: "shell", status: "failed", content: [], error: "Permission denied" })).toBe("error")
+  expect(toolTone({ kind: "tool", callID: "a", name: "shell", status: "failed", content: [], error: "Step interrupted" })).toBe("attention")
+  expect(toolTone({ kind: "tool", callID: "a", name: "subagent", status: "completed", content: [], structured: { status: "running" } })).toBe("running")
+})
 
 function completedCompaction(id: string, jobID: string, messageID: string, seq: number, created: number) {
   return {
@@ -90,12 +343,17 @@ describe("assistant streaming", () => {
     const message = view.messages[0]
     if (message?.kind !== "assistant") throw new Error("expected an assistant message")
     expect(message.parts).toEqual([
-      { kind: "reasoning", ordinal: 0, text: "thinking" },
+      { kind: "reasoning", ordinal: 0, text: "thinking", started: 1 },
       {
         kind: "tool",
         callID: "call_1",
         name: "execute",
         status: "completed",
+        started: 1,
+        ran: 1,
+        completed: 1,
+        input: undefined,
+        structured: undefined,
         inputText: '{"code":"1"}',
         content: [{ kind: "text", text: "done" }],
       },
@@ -252,6 +510,36 @@ describe("unknown and ignored events", () => {
 })
 
 describe("snapshot readers", () => {
+  test("reads bounded speed and the latest post-compaction assistant context from the declared fields", () => {
+    const selected = { id: "gpt-6", providerID: "openai", variant: "high" }
+    const sample = { model: selected, tokens: 12, durationNs: 2_000_000, tokensPerSecond: 6_000 }
+    const assistant = { id: "msg_current", type: "assistant", agent: "build", model: selected,
+      content: [], tokens: { input: 60_000, output: 10_000, reasoning: 2_000, cache: { read: 2_000, write: 0 } },
+      diagnostics: { contextLimit: 258_000 }, time: { created: 3, completed: 4 } }
+    const snapshot = readSnapshot({ session: { model: selected }, messages: [assistant],
+      generationSpeed: { latest: sample, recent: [sample] } })
+    expect(snapshot?.generationSpeed).toEqual({ latest: sample, recent: [sample] })
+    expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000 })
+    expect(generationSpeedDisplay({ ...createSessionView("ses_a"), generationSpeed: snapshot?.generationSpeed }, selected))
+      .toMatchObject({ label: "6,000 tok/s" })
+    expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow }, selected))
+      .toMatchObject({ usedPercent: 29, leftPercent: 71, tokens: "74K / 258K tokens", fraction: 74_000 / 258_000 })
+    expect(generationSpeedDisplay({ ...createSessionView("ses_a"), generationSpeed: snapshot?.generationSpeed },
+      { ...selected, variant: "low" })).toBeUndefined()
+    expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow },
+      { ...selected, variant: "low" })).toBeUndefined()
+    expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: { model: selected, used: 0, limit: 258_000 } }, selected)).toBeUndefined()
+    expect(generationSpeedDisplay(createSessionView("ses_a"), selected)).toBeUndefined()
+    expect(readSnapshot({ session: { model: selected }, messages: [assistant],
+      generationSpeed: { latest: { ...sample, tokensPerSecond: 0 }, recent: [sample] } })?.generationSpeed).toBeUndefined()
+
+    const compacted = readSnapshot({ session: { model: selected }, messages: [assistant,
+      completedCompaction("msg_compaction", "cmp_1", "msg_current", 4, 5)],
+      generationSpeed: { latest: sample, recent: [sample] } })
+    expect(compacted?.contextWindow).toBeUndefined()
+    expect(compacted?.generationSpeed).toBeUndefined()
+  })
+
   test("keeps only the latest compaction lifecycle without discarding uncompleted history", () => {
     const messages = [
       { id: "msg_before", type: "user", text: "keep", time: { created: 1 } },
@@ -279,6 +567,34 @@ describe("snapshot readers", () => {
       "msg_compaction_2", "msg_after",
     ])
     expect(readSnapshot({ session: {}, messages, watermark: { seq: 8 } })?.messages.at(-1)).toMatchObject({ state: "consumed" })
+  })
+
+  test("keeps the completed checkpoint behind a newer running row but renders only that newer row", () => {
+    const messages = [
+      { id: "msg_before", type: "user", text: "covered", time: { created: 1 } },
+      completedCompaction("msg_complete", "cmp_done", "msg_before", 1, 2),
+      { id: "msg_retained", type: "user", text: "retained", time: { created: 3 } },
+      { id: "msg_running", type: "compaction", jobID: "cmp_new", trigger: "manual", status: "running", time: { created: 4 } },
+      { id: "msg_after", type: "user", text: "after", time: { created: 5 } },
+    ]
+    const snapshot = readSnapshot({ session: {}, messages: messages.slice(1), before: "older" })!
+    expect(snapshot.messages.map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_running", "msg_after"])
+    expect(visibleTranscriptMessages(snapshot.messages).map((message) => message.id)).toEqual(["msg_retained", "msg_running", "msg_after"])
+    expect(readSnapshot({ session: {}, messages })?.messages.map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_running", "msg_after"])
+  })
+
+  test("replaces the older compaction row with the new job and retains that job key on completion", () => {
+    const initial = readSnapshot({ session: {}, messages: [
+      { id: "msg_before", type: "user", text: "covered", time: { created: 1 } },
+      completedCompaction("msg_complete", "cmp_done", "msg_before", 1, 2),
+      { id: "msg_retained", type: "user", text: "retained", time: { created: 3 } },
+    ] })!.messages
+    const running = applySessionEvent({ ...createSessionView("ses_a"), messages: initial }, { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_new" }, created: 4 }, 4)
+    expect(visibleTranscriptMessages(running.messages).filter((message) => message.kind === "compaction").map((message) => message.jobID)).toEqual(["cmp_new"])
+    const completed = applySessionEvent(running, { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_new", boundary: { messageID: "msg_retained", seq: 3 }, metrics: { excludedMessages: 1, excludedParts: 0, inputTokens: 100, retainedTokens: 40 } }, created: 5 }, 5)
+    expect(completed.messages.map((message) => message.id)).toEqual(["cmp_new"])
+    expect(visibleTranscriptMessages(completed.messages).map((message) => message.id)).toEqual(["cmp_new"])
+    expect(completed.messages[0]).toMatchObject({ jobID: "cmp_new", status: "completed", created: 4 })
   })
 
   test("retains history when completion has no resident boundary or compaction is pending or failed", () => {

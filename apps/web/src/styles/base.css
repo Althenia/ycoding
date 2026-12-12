@@ -937,6 +937,30 @@ kbd {
   display: block;
 }
 
+.overlay[data-closing] {
+  display: block;
+  position: fixed;
+  inset: 0;
+  z-index: var(--yc-z-overlay);
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.overlay[data-closing]::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  background: rgba(11, 15, 20, 0.45);
+}
+
+.overlay[data-closing] .overlay__surface {
+  z-index: 1;
+}
+
 .overlay__surface {
   position: fixed;
   background: var(--yc-surface-raised);
@@ -1052,29 +1076,23 @@ kbd {
   margin-inline-start: auto;
 }
 
-/* --- motion -------------------------------------------------------------
-   Every entrance animation is declared only for readers who accept motion, and no
-   base rule hides content. Removing motion therefore cannot hide content: the
-   animated end state is the only state the base layer knows. The entrance is bound
-   to `data-hydrated`, which the runtime sets after the first paint, so the
-   pre-hydration paint and a no-script render both show the final state.
-   ------------------------------------------------------------------------ */
+/* --- motion ------------------------------------------------------------- */
 
 @media (prefers-reduced-motion: no-preference) {
-  :root[data-hydrated="true"] .enter {
-    animation: yc-enter var(--yc-dur-base) var(--yc-ease-entrance) both;
+  :root[data-motion="on"] .enter {
+    animation: yc-enter calc(var(--yc-dur-slow) * 1.5) var(--yc-ease-entrance) both;
   }
 
   .enter-1 {
-    animation-delay: 40ms;
-  }
-
-  .enter-2 {
     animation-delay: 90ms;
   }
 
+  .enter-2 {
+    animation-delay: 180ms;
+  }
+
   .enter-3 {
-    animation-delay: 140ms;
+    animation-delay: 270ms;
   }
 
   .overlay[open] .overlay__surface {
@@ -1089,6 +1107,18 @@ kbd {
     animation: yc-slide-in var(--yc-dur-base) var(--yc-ease-entrance) both;
   }
 
+  .overlay[data-closing]::before {
+    animation: yc-fade-out var(--yc-dur-quick) var(--yc-ease-exit) both;
+  }
+
+  .overlay[data-closing] .overlay__surface {
+    animation: yc-sheet-out var(--yc-dur-base) var(--yc-ease-exit) both;
+  }
+
+  .overlay--slideover[data-closing] .overlay__surface {
+    animation-name: yc-slide-out;
+  }
+
   /* The live marker pulses; the streaming label always carries the state as text. */
   .status-dot--pending,
   .status-dot--online {
@@ -1100,17 +1130,19 @@ kbd {
   }
 }
 
-/* Content entrance moves, it never fades: `yc-enter` has no opacity step, so a
-   reader who lands mid-animation still sees every word. Only an overlay and its
-   scrim fade, because an open overlay starts a layer that did not exist before the
-   interaction. */
 @keyframes yc-enter {
   from {
-    translate: 0 8px;
+    opacity: 0;
+    translate: 0 18px;
+    filter: blur(5px);
+    scale: 0.985;
   }
 
   to {
+    opacity: 1;
     translate: 0 0;
+    filter: blur(0);
+    scale: 1;
   }
 }
 
@@ -1134,6 +1166,19 @@ kbd {
   }
 }
 
+@keyframes yc-sheet-out {
+  to {
+    opacity: 0;
+    translate: 0 24px;
+  }
+}
+
+@keyframes yc-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
 @keyframes yc-slide-in {
   from {
     translate: 24px 0;
@@ -1141,6 +1186,13 @@ kbd {
 
   to {
     translate: 0 0;
+  }
+}
+
+@keyframes yc-slide-out {
+  to {
+    opacity: 0;
+    translate: 24px 0;
   }
 }
 
@@ -1167,8 +1219,12 @@ kbd {
 
 @media (min-width: 768px) {
   @media (prefers-reduced-motion: no-preference) {
-    .overlay--dialog[open] .overlay__surface {
+    .overlay[open]:not(.overlay--sheet):not(.overlay--slideover) .overlay__surface {
       animation-name: yc-dialog-in;
+    }
+
+    .overlay[data-closing]:not(.overlay--sheet):not(.overlay--slideover) .overlay__surface {
+      animation-name: yc-dialog-out;
     }
   }
 }
@@ -1182,6 +1238,13 @@ kbd {
   to {
     opacity: 1;
     scale: 1;
+  }
+}
+
+@keyframes yc-dialog-out {
+  to {
+    opacity: 0;
+    scale: 0.98;
   }
 }
 

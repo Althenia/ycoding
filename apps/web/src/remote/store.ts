@@ -1,4 +1,5 @@
-import type { CreateEnrollmentResponse, RemoteDeviceInfo, RemoteOperation, RemoteWorkspaceInfo } from "@ycoding-ai/remote"
+import { RemoteLimits, isWellFormedBase64, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, type RemoteOperation, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
+import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import { signInURL, type RemoteHttp, type RemoteHttpResult, type SignInProvider } from "./http"
 import {
   createNotificationDelivery,
@@ -6,17 +7,20 @@ import {
   type NotificationDelivery,
   type RemoteNotificationView,
 } from "./notifications"
+import type { NotificationCategory } from "./preferences"
 import {
   applySessionEvent,
   canReplyToRequest,
   createSessionView,
   ephemeralAssistantID,
   ephemeralPartKey,
+  hasCompactionCheckpoint,
   mergeFileChanges,
   modelLabel,
   openedPartKey,
   readAggregateID,
   readAutonomy,
+  readCompactionHistory,
   readEventSequence,
   readFileChangeEvent,
   readFileChangeList,
@@ -25,6 +29,7 @@ import {
   sealedPartKeys,
   readGuardrailRequests,
   readPermissionRequests,
+  readProjectedMessage,
   readFormRequests,
   readSessionInfoList,
   readSnapshot,
@@ -35,6 +40,7 @@ import {
   shellOutputFor,
   withShellOutputFetch,
   withShellOutputPage,
+  visibleTranscript,
   type FileChangeView,
   type PendingRequestView,
   type RemoteMessageView,
@@ -44,6 +50,7 @@ import {
   type ShellOutputFetch,
 } from "./projection"
 import type { ModelRefView } from "./projection"
+import { assertRemoteRequestSize, uploadAttachments } from "./attachment-upload"
 import type {
   RemoteRequestOutcome,
   RemoteTransport,
@@ -51,6 +58,37 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import type { RemoteConnectionState } from "./view-model"
+import { reportKey, type UsageProvider, type UsageReport, type UsageReportInput, type UsageSummary } from "./ui/usage-model"
+
+type UsageRead<T> = { readonly status: "idle" | "loading" | "ready" | "unsupported" | "error"; readonly data?: T; readonly message?: string }
+export type TodoView = { readonly content: string; readonly status: "pending" | "in_progress" | "completed" | "cancelled"; readonly priority: "high" | "medium" | "low" }
+
+function readTodos(value: unknown): readonly TodoView[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const todos = value.map((item: unknown) => {
+    if (typeof item !== "object" || item === null) return undefined
+    const content = Reflect.get(item, "content")
+    const status = Reflect.get(item, "status")
+    const priority = Reflect.get(item, "priority")
+    if (typeof content !== "string" || !["pending", "in_progress", "completed", "cancelled"].includes(status) ||
+      !["high", "medium", "low"].includes(priority)) return undefined
+    return { content, status, priority } as TodoView
+  })
+  return todos.every((item) => item !== undefined) ? todos as readonly TodoView[] : undefined
+}
+
+function eventTodos(event: unknown, sessionID: string): readonly TodoView[] | undefined {
+  if (typeof event !== "object" || event === null || Reflect.get(event, "type") !== "todo.updated") return undefined
+  const data: unknown = Reflect.get(event, "data")
+  if (typeof data !== "object" || data === null || Reflect.get(data, "sessionID") !== sessionID) return undefined
+  return readTodos(Reflect.get(data, "todos"))
+}
+type UsageState = {
+  readonly providers: UsageRead<readonly UsageProvider[]>
+  readonly summary: UsageRead<UsageSummary>
+  readonly reports: Readonly<Record<string, UsageRead<UsageReport>>>
+}
+const emptyUsage = (): UsageState => ({ providers: { status: "idle" }, summary: { status: "idle" }, reports: {} })
 
 export type SessionInfoView = {
   readonly id: string
@@ -58,6 +96,7 @@ export type SessionInfoView = {
   readonly title: string
   readonly projectID?: string
   readonly directory?: string
+  readonly workspaceID?: string
   readonly agent?: string
   readonly model?: ModelRefView
   readonly modelLabel?: string
@@ -66,6 +105,7 @@ export type SessionInfoView = {
   readonly pinnedAt?: number
   /** Absent when the connection cannot report active sessions. */
   readonly running?: boolean
+  readonly attention?: boolean
 }
 
 export type TeamTaskView = {
@@ -77,6 +117,15 @@ export type TeamTaskView = {
   readonly state: "starting" | "running" | "waiting" | "cancelling" | "cancelled" | "completed" | "failed" | "lost"
   readonly revision: number
   readonly updatedAt: number
+  readonly startedAt?: number
+  readonly question?: { readonly id: string; readonly text: string }
+  readonly cacheHitRatio?: number
+  readonly cacheRead?: number
+  readonly cacheWrite?: number
+  readonly contextTotal?: number
+  readonly contextLimit?: number
+  readonly cost?: number
+  readonly tokens?: number
 }
 
 export type TeamView = {
@@ -84,13 +133,26 @@ export type TeamView = {
   readonly status: "loading" | "ready" | "unsupported" | "error"
   readonly tasks: readonly TeamTaskView[]
   readonly total?: number
+  readonly activeTotal?: number
+  readonly economicsUnsupported?: boolean
   readonly next?: string
   readonly pageLoading: boolean
+  readonly shells: readonly { readonly id: string; readonly ownerID: string; readonly command: string; readonly status: "running" | "exited" | "timeout" | "memory-limit" | "killed"; readonly startedAt: number; readonly completedAt?: number }[]
+  readonly shellTruncated?: boolean
+  readonly shellStatus: "loading" | "ready" | "unsupported" | "error"
+  readonly sideChats: readonly { readonly id: string; readonly title: string; readonly updatedAt: number }[]
+  readonly sideChatStatus: "loading" | "ready" | "unsupported" | "error"
+  readonly sideChatNext?: string
+  readonly sideChatLoading: boolean
+}
+
+function emptyTeam(rootID: string, status: TeamView["status"]): TeamView {
+  return { rootID, status, tasks: [], pageLoading: false, shells: [], shellStatus: "loading", sideChats: [], sideChatStatus: "loading", sideChatLoading: false }
 }
 
 export type PendingMutation = {
   readonly id: string
-  readonly kind: "prompt" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal"
+  readonly kind: "prompt" | "command" | "skill" | "model" | "agent" | "interrupt" | "permission" | "guardrail" | "form" | "autonomy" | "goal"
   readonly label: string
   readonly state: "sending" | "unknown" | "failed"
   readonly detail?: string
@@ -105,6 +167,10 @@ export type SessionCreation = {
   readonly workspace: RemoteWorkspaceInfo
   readonly status: "creating" | "unknown" | "failed"
   readonly message?: string
+  readonly agent?: string
+  readonly model?: ModelRefView
+  readonly prompt?: { readonly text: string; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[] }
+    | { readonly command: string; readonly arguments?: string; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[] }
 }
 
 export type RemoteStoreState = {
@@ -114,11 +180,17 @@ export type RemoteStoreState = {
   readonly activeDeviceID?: string
   readonly advertised: readonly string[]
   readonly sessions: readonly SessionInfoView[]
+  readonly carouselSessions?: readonly (SessionInfoView & { readonly workspaceName: string })[]
+  readonly carouselStatus?: "idle" | "loading" | "ready" | "error"
+  readonly sessionStatus?: { readonly running: ReadonlySet<string>; readonly attention: ReadonlySet<string> }
+  readonly catalogs: Readonly<Record<string, CatalogView>>
+  readonly usage: UsageState
   readonly sessionGroups: readonly RemoteWorkspaceInfo[]
   readonly selectedWorkspaceID?: string
   readonly sessionQuery: string
   readonly sessionFilter: "all" | "running" | "idle"
   readonly sessionListStatus: "idle" | "loading" | "ready" | "error"
+  readonly sessionRowsStale?: boolean
   readonly sessionPageLoading: boolean
   readonly sessionHasNext: boolean
   readonly sessionHasPrevious: boolean
@@ -130,18 +202,24 @@ export type RemoteStoreState = {
   readonly sessionCreation?: SessionCreation
   readonly activeSessionID?: string
   readonly view?: SessionView
+  readonly history?: { readonly status: "idle" | "loading" | "error"; readonly before?: string; readonly error?: string }
+  readonly todos?: readonly TodoView[]
   readonly team?: TeamView
+  readonly familyActivity?: { readonly rootID: string; readonly status: "loading" | "ready" | "unsupported" | "error"; readonly members: readonly RemoteFamilyActivity[] }
   readonly teamCues: readonly TeamCue[]
   readonly transport: RemoteTransportStatus
+  readonly lastRelayDrop?: { readonly code: number; readonly reason: string }
   readonly mutations: readonly PendingMutation[]
   readonly notice?: string
-  /** In-app alerts for live events, newest per category. */
+  readonly upload?: { readonly sessionID: string; readonly name: string; readonly percent: number }
+  readonly uploadError?: string
   readonly notifications: readonly RemoteNotificationView[]
   readonly unhandledEvents: number
 }
 
 export type RemoteStoreOptions = {
   readonly http: RemoteHttp
+  readonly fetch?: (input: string, init?: RequestInit) => Promise<Response>
   readonly createTransport: (deviceID: string, handlers: RemoteTransportHandlers) => RemoteTransport
   readonly schedule?: (callback: () => void, ms: number) => () => void
   readonly now?: () => number
@@ -165,23 +243,46 @@ export type RemoteStore = {
   readonly connect: (deviceID: string) => void
   readonly disconnect: () => void
   readonly selectSession: (sessionID: string) => Promise<void>
+  readonly restoreSession: (sessionID: string) => Promise<"selected" | "missing" | "unavailable">
   readonly watchTeam: (enabled: boolean) => void
+  readonly watchFamilyActivity: (enabled: boolean) => void
   readonly loadMoreTeam: () => Promise<void>
+  readonly loadTeamControls: () => Promise<void>
+  readonly loadSelectedSubagentEconomics: () => Promise<void>
+  readonly loadMoreSideChats: () => Promise<void>
+  readonly cancelSubagent: (childID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
+  readonly answerSubagent: (childID: string, questionID: string, text: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
+  readonly killTeamShell: (shellID: string) => Promise<{ readonly status: "ok" | "failed" | "unknown"; readonly message: string }>
+  readonly teamShellOutput: (ownerID: string, shellID: string, cursor?: number) => Promise<{ readonly text: string; readonly cursor: number; readonly size: number; readonly truncated: boolean }>
+  readonly createSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | { readonly status: "failed" | "unknown"; readonly message: string }>
   readonly selectWorkspace: (workspaceID: string) => void
   readonly searchSessions: (query: string, filter?: "all" | "running" | "idle") => void
   readonly nextSessionsPage: () => Promise<void>
   readonly previousSessionsPage: () => Promise<void>
   readonly setDraft: (sessionID: string, text: string) => void
   readonly loadWorkspaces: () => Promise<void>
-  readonly createSession: (workspaceID: string) => Promise<string | undefined>
+  readonly loadCatalog: (target: CatalogTarget, options?: { readonly refresh?: boolean }) => Promise<void>
+  readonly loadUsage: (options?: { readonly refresh?: boolean }) => Promise<void>
+  readonly loadUsageReport: (input: UsageReportInput, options?: { readonly refresh?: boolean }) => Promise<void>
+  readonly findFiles: (target: CatalogTarget, query: string, limit?: number) => Promise<FileFindResult>
+  readonly createSession: (input: { readonly workspaceID: string; readonly agent?: string; readonly model?: ModelRefView; readonly prompt?: SessionCreation["prompt"] }) => Promise<string | undefined>
   readonly retrySessionCreation: () => Promise<string | undefined>
   readonly dismissSessionCreation: () => void
   readonly reloadMessages: () => Promise<void>
+  readonly loadOlderMessages: () => Promise<void>
+  readonly loadOversizedMessage: (messageID: string) => Promise<void>
+  readonly loadImageSource: (input: { readonly deviceID: string; readonly sessionID: string; readonly digest: string; readonly mime: string }) => Promise<string>
   readonly loadShellOutputPage: (shellID: string) => Promise<void>
-  readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue" }) => Promise<void>
+  readonly sendPrompt: (input: { readonly text: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly skills?: readonly string[]; readonly agent?: string; readonly model?: ModelRefView }) => Promise<void | boolean>
+  readonly runCommand: (input: { readonly command: string; readonly arguments?: string; readonly delivery: "steer" | "queue"; readonly files?: readonly FileAttachmentInput[]; readonly agents?: readonly AgentAttachmentInput[]; readonly agent?: string; readonly model?: ModelRefView }) => Promise<void | boolean>
+  readonly cancelUpload: () => void
+  readonly switchModel: (model: ModelRefView) => Promise<boolean>
+  readonly switchAgent: (agent: string) => Promise<boolean>
   readonly retryMutation: (id: string) => Promise<void>
   readonly dismissMutation: (id: string) => void
   readonly dismissNotification: (id: string) => void
+  readonly markNotificationsRead: () => void
+  readonly clearNotifications: () => void
   readonly interrupt: () => Promise<void>
   readonly replyPermission: (id: string, reply: "once" | "always" | "reject") => Promise<void>
   readonly replyGuardrail: (id: string, reply: "once" | "always" | "reject") => Promise<void>
@@ -195,8 +296,10 @@ export type RemoteStore = {
 }
 
 const defaultBatchMs = 24
-const sessionPageSize = 50
+const sessionPageSize = 25
+const carouselLimit = 10
 const retainedSessionPages = 3
+const historyPageSize = 100
 
 /** One shell-output request reads at most the local default page; the device bounds it again. */
 const shellOutputPageLimit = 65_536
@@ -224,6 +327,7 @@ function isEphemeralEvent(payload: unknown): boolean {
 }
 
 export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
+  const fetchContent = options.fetch ?? fetch
   const schedule = options.schedule ?? ((callback, ms) => {
     const handle = setTimeout(callback, ms)
     return () => clearTimeout(handle)
@@ -233,16 +337,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const createMessageID = options.createMessageID ?? defaultMessageID
   const deviceName = options.deviceName ?? ((deviceID: string) => deviceID)
   const delivery = options.notificationDelivery ?? createNotificationDelivery()
+  const notificationTitles = new Map<string, string | undefined>()
 
   let state: RemoteStoreState = {
     connection: { kind: "loading" },
     devices: [],
     advertised: [],
     sessions: [],
+    carouselSessions: [],
+    carouselStatus: "idle",
+    catalogs: {},
+    usage: emptyUsage(),
     sessionGroups: [],
     sessionQuery: "",
     sessionFilter: "all",
     sessionListStatus: "idle",
+    sessionRowsStale: false,
     sessionPageLoading: false,
     sessionHasNext: false,
     sessionHasPrevious: false,
@@ -256,13 +366,28 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     unhandledEvents: 0,
   }
   let transport: RemoteTransport | undefined
+  let olderMessageIDs = new Set<string>()
+  const oversizedReads = new Map<string, AbortController>()
+  const imageSources = new Map<string, { readonly mime: string; readonly controller: AbortController; readonly promise: Promise<string> }>()
+  let imageScope: { readonly deviceID: string; readonly sessionID: string } | undefined
+  const clearImageSources = () => {
+    imageSources.forEach((entry) => entry.controller.abort())
+    imageSources.clear()
+    imageScope = undefined
+  }
+  let activeUpload: AbortController | undefined
   let selectionToken = 0
   let selectionReadyToken: number | undefined
   let selectionFailedToken: number | undefined
   let teamWatching = false
   let teamWatchToken = 0
+  let activityWatching = false
+  let activityWatchToken = 0
   let teamRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly watchToken: number } | undefined
-  let pendingTeamRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly watchToken: number } | undefined
+  let pendingTeamRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly watchToken: number; readonly refresh: boolean } | undefined
+  let cancelFamilyRefresh: (() => void) | undefined
+  let familyReading = false
+  let selectedEconomicsRead: { readonly owner: RemoteTransport; readonly token: number; readonly rootID: string; readonly childID: string } | undefined
   /**
    * Generation of the backend Session-list context. A list read may publish only
    * while it still describes the generation it was issued for, and every
@@ -270,9 +395,32 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    */
   let sessionsToken = 0
   let sessionPages: { readonly rows: readonly SessionInfoView[]; readonly previous?: string; readonly next?: string }[] = []
+  let openRootInfo: SessionInfoView | undefined
   let loadingPageToken: number | undefined
+  let statusReadOwner: RemoteTransport | undefined
+  let catalogGeneration = 0
+  let usageGeneration = 0
+  const usageReads = new Map<string, Promise<void>>()
+  const usagePending = new Map<string, { readonly owner: RemoteTransport; readonly deviceID?: string; readonly retry: () => Promise<void> }>()
+  const usageExhausted = new Set<string>()
+  let usageRecoveryRevision = 0
+  const catalogReads = new Map<string, Promise<void>>()
+  const fileReads = new Map<string, Promise<FileFindResult>>()
+  const fileTokens = new Map<string, number>()
+  let statusFrameRevision = 0
+  let statusBaseline = false
+  let reconnectStatus: { readonly owner: RemoteTransport; readonly status: NonNullable<RemoteStoreState["sessionStatus"]> } | undefined
+  let reconnectingSameDevice = false
+  let statusReloading = false
+  let statusReloadLocal = false
+  let carouselRefreshPending = false
+  let carouselRevision = 0
+  let lastStatusReload = -Infinity
+  let lastCarouselReload = -Infinity
+  let cancelStatusReload: (() => void) | undefined
   let cancelSearch: (() => void) | undefined
   let workspacesToken = 0
+  let inventoryRead: { readonly owner: RemoteTransport; trailing: boolean } | undefined
   /**
    * Account generation. A `/api/me` read may apply only while the account context it
    * was issued for still owns the store, so a read that settles after sign-out, a
@@ -294,11 +442,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * issued is newer, so it is re-applied over the read instead of being replaced by it.
    */
   let fileChangeRead: { readonly sessionID: string; readonly live: FileChangeView[] } | undefined
+  let todoRead: { readonly sessionID: string; live?: readonly TodoView[] } | undefined
+  let compactionRead: { readonly token: number; readonly live: { readonly event: unknown; readonly at: number }[] } | undefined
+  let compactionAttemptedToken: number | undefined
   const requestReads = new Set<{ readonly sessionID: string; readonly live: { readonly event: unknown; readonly at: number }[] }>()
   let cancelBatch: (() => void) | undefined
   let queued: { readonly sessionID: string; readonly event: unknown }[] = []
-  /** Last published transport status, so only a live connection can report a drop. */
   let lastStatusKind: RemoteTransportStatus["kind"] = "idle"
+  let offlineDeviceID: string | undefined
   const listeners = new Set<() => void>()
 
   const notify = () => {
@@ -311,15 +462,63 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     notify()
   }
 
-  /**
-   * Ends the alerts a connection raised. In-app notices and desktop alerts belong
-   * to the live events of one connection, so sign-out, a rejected credential, a
-   * device switch, and a disconnect all close them. The delivery stays usable, so
-   * the next connection raises its own.
-   */
-  const endAlerts = () => {
-    delivery.dispose()
-    setState({ notifications: [] })
+  const clearCatalogs = () => {
+    catalogGeneration += 1
+    catalogReads.clear()
+    fileReads.clear()
+    fileTokens.clear()
+    setState({ catalogs: {} })
+  }
+
+  const clearUsage = () => {
+    usageGeneration += 1
+    usageReads.clear()
+    usagePending.clear()
+    usageExhausted.clear()
+    setState({ usage: emptyUsage() })
+  }
+
+  const retryUsage = (owner: RemoteTransport) => {
+    usageRecoveryRevision += 1
+    if (!isCurrentConnection(owner) || state.transport.kind !== "open") return
+    for (const [key, pending] of usagePending) {
+      if (pending.owner !== owner || pending.deviceID !== state.activeDeviceID || usageReads.has(key)) continue
+      usagePending.delete(key)
+      void pending.retry()
+    }
+  }
+
+  const endAlerts = (retainMachineOffline = false) => {
+    delivery.dispose(retainMachineOffline)
+    if (!retainMachineOffline) notificationTitles.clear()
+    setState({ notifications: delivery.entries() })
+  }
+
+  const notifySession = (category: NotificationCategory, sessionID: string) => {
+    const title = notificationSessionTitle(state, sessionID) ?? notificationTitles.get(sessionID) ??
+      delivery.entries().find((entry) => entry.sessionID === sessionID)?.sessionTitle
+    if (title !== undefined) notificationTitles.set(sessionID, title)
+    delivery.deliver(category, { sessionID, ...(title === undefined ? {} : { sessionTitle: title }) })
+    if (title !== undefined || notificationTitles.has(sessionID) || !delivery.entries().some((entry) => entry.sessionID === sessionID && entry.sessionTitle === undefined)) return
+    const owner = transport
+    if (owner === undefined || !isCurrentConnection(owner)) return
+    notificationTitles.set(sessionID, undefined)
+    void owner.request("session.get", { sessionID, timeoutMs: 5_000 }).then((outcome) => {
+      if (!isCurrentConnection(owner) || outcome.status !== "ok") return
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const resolved = readSessionInfo(data)
+      if (resolved?.id !== sessionID) return
+      notificationTitles.set(sessionID, resolved.title)
+      if (delivery.setSessionTitle(sessionID, resolved.title)) setState({ notifications: delivery.entries() })
+    }, () => undefined)
+  }
+
+  const reportMachineOffline = () => {
+    if (state.activeDeviceID === undefined || offlineDeviceID === state.activeDeviceID ||
+      !state.devices.some((device) => device.id === state.activeDeviceID && device.status === "active")) return
+    offlineDeviceID = state.activeDeviceID
+    delivery.deliver("device-disconnected")
+    setState({ notifications: delivery.entries() })
   }
 
   /**
@@ -355,6 +554,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     let teamCues = state.teamCues
     let refreshTeam = false
     let gap = false
+    const oversizedIDs = new Set<string>()
     for (const item of batch) {
       if (!view || item.sessionID !== view.id) continue
       const sequence = readEventSequence(item.event)
@@ -372,6 +572,31 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (sequence.seq <= view.watermark) continue
         if (sequence.seq > view.watermark + 1) gap = true
       }
+      const type = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "type") : undefined
+      if (type === "session.remote.oversized") {
+        const data = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
+        const candidate = data && typeof data === "object" && Reflect.get(data, "sessionID") === view.id ? Reflect.get(data, "messageID") : undefined
+        const messageID = typeof candidate === "string" && /^msg_[A-Za-z0-9_-]+$/.test(candidate) && candidate.length <= 128 ? candidate : undefined
+        if (messageID === undefined) gap = true
+        if (messageID !== undefined) {
+          const previous = view.messages.find((message) => message.id === messageID)
+          const marker: RemoteMessageView = { kind: "oversized", id: messageID, projected: previous?.kind === "oversized" ? previous.projected : previous !== undefined && (previous.kind !== "user" || previous.state !== "pending"), state: "loading" }
+          view = { ...view, messages: view.messages.some((message) => message.id === messageID)
+            ? view.messages.map((message) => message.id === messageID ? marker : message)
+            : [...view.messages, marker] }
+          oversizedIDs.add(messageID)
+        }
+        if (sequence.seq !== undefined) view = { ...view, watermark: sequence.seq }
+        continue
+      }
+      if (type === "session.input.promoted") {
+        const data = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
+        const inputID = data && typeof data === "object" ? Reflect.get(data, "inputID") : undefined
+        if (typeof inputID === "string" && view.messages.some((message) => message.kind === "oversized" && message.id === inputID)) {
+          view = { ...view, messages: view.messages.map((message) => message.kind === "oversized" && message.id === inputID ? { ...message, projected: true, state: "loading" } : message) }
+          oversizedIDs.add(inputID)
+        }
+      }
       if (teamWatching && hydration === undefined && state.activeSessionID === item.sessionID && subscribedSessionID === item.sessionID &&
         state.team?.rootID === item.sessionID) {
         const cue = readTeamCue(item.event)
@@ -383,13 +608,20 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       // Alerts follow the events that reach the projection: a dropped duplicate
       // raises nothing, and the snapshot paths below never call this loop.
       const category = notificationCategory(item.event)
-      if (category !== undefined) delivery.deliver(category)
+      if (category !== undefined) notifySession(category, item.sessionID)
       const at = now()
       const next = applySessionEvent(view, item.event, at)
       if (typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.ended") recordCovered(view, next)
       unhandled += next.unhandledEvents - view.unhandledEvents
       view = sequence.seq === undefined ? next : { ...next, watermark: sequence.seq }
-      const type = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "type") : undefined
+      if (compactionRead?.token === selectionToken && typeof type === "string" && type.startsWith("session.compaction.") &&
+        (type === "session.compaction.admitted" || type === "session.compaction.started" || type === "session.compaction.ended" || type === "session.compaction.failed"))
+        compactionRead.live.push({ event: item.event, at })
+      const todos = eventTodos(item.event, item.sessionID)
+      if (todos !== undefined) {
+        state = { ...state, todos }
+        if (todoRead?.sessionID === item.sessionID) todoRead.live = todos
+      }
       if (type === "permission.v2.asked" || type === "permission.v2.replied" ||
         type === "guardrail.asked" || type === "guardrail.replied" ||
         type === "form.created" || type === "form.replied" || type === "form.cancelled") {
@@ -409,12 +641,23 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     state = {
       ...state,
       view,
+      selectedSessionInfo: view !== undefined && state.selectedSessionInfo?.id === view.id
+        ? { ...state.selectedSessionInfo, agent: view.agent ?? state.selectedSessionInfo.agent,
+          model: view.model ?? state.selectedSessionInfo.model, modelLabel: modelLabel(view.model ?? state.selectedSessionInfo.model) ?? state.selectedSessionInfo.modelLabel }
+        : state.selectedSessionInfo,
       unhandledEvents: unhandled,
       notifications: delivery.entries(),
       teamCues,
     }
     notify()
-    if (gap) void reloadSnapshot(state.activeSessionID, selectionToken, "Events were missed, so history was reloaded.")
+    if (batch.some((item) => typeof item.event === "object" && item.event !== null && Reflect.get(item.event, "type") === "session.compaction.started") &&
+      state.activeSessionID !== undefined) void loadCompactionHistory(state.activeSessionID, selectionToken)
+    if (gap) void reloadSnapshot(state.activeSessionID, selectionToken)
+    oversizedIDs.forEach((id) => {
+      oversizedReads.get(id)?.abort()
+      oversizedReads.delete(id)
+      void loadOversizedMessage(id)
+    })
     if (refreshTeam && state.team?.status !== "unsupported" && state.team !== undefined && transport !== undefined)
       void loadTeam(transport, selectionToken, state.team.rootID, undefined, true)
   }
@@ -424,26 +667,76 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     cancelBatch ??= schedule(flush, batchMs)
   }
 
+  const loadFamilyActivity = async (owner: RemoteTransport, rootID: string) => {
+    cancelFamilyRefresh?.()
+    cancelFamilyRefresh = undefined
+    if (!activityWatching || !teamWatching || familyReading || !isCurrentConnection(owner) || state.transport.kind !== "open" || state.team?.rootID !== rootID ||
+      state.team.status !== "ready" || state.familyActivity?.status === "unsupported" || (typeof document !== "undefined" && document.hidden)) return
+    const watchToken = activityWatchToken
+    const sessionIDs = state.team.tasks.filter((task) => task.parentID === rootID)
+      .toSorted((a, b) => a.sessionID.localeCompare(b.sessionID))
+      .toSorted((a, b) => Number(b.sessionID === state.activeSessionID) - Number(a.sessionID === state.activeSessionID))
+      .slice(0, RemoteLimits.maxFamilyMembers - 1).map((task) => task.sessionID)
+    familyReading = true
+    const outcome = await owner.request("session.family.activity", { sessionID: rootID, input: { sessionIDs }, timeoutMs: 5_000 })
+    familyReading = false
+    if (!activityWatching || watchToken !== activityWatchToken || !isCurrentConnection(owner) || state.transport.kind !== "open" || state.team?.rootID !== rootID ||
+      (typeof document !== "undefined" && document.hidden)) {
+      if (activityWatching && state.team?.status === "ready" && state.transport.kind === "open" && transport !== undefined &&
+        (typeof document === "undefined" || !document.hidden)) void loadFamilyActivity(transport, state.team.rootID)
+      return
+    }
+    if (outcome.status !== "ok") {
+      const unsupported = outcome.status === "unknown" || outcome.status === "failed" && outcome.error.code === "unknown_operation"
+      setState({ familyActivity: { rootID, status: unsupported ? "unsupported" : "error", members: [] } })
+      if (!unsupported) cancelFamilyRefresh = schedule(() => { void loadFamilyActivity(owner, rootID) }, 3_000)
+      return
+    }
+    const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+    const expected = [rootID, ...sessionIDs]
+    const valid = Array.isArray(data) && data.length === expected.length && data.every((member, index) => {
+      if (typeof member !== "object" || member === null || Reflect.get(member, "sessionID") !== expected[index] || typeof Reflect.get(member, "executing") !== "boolean") return false
+      const activity = Reflect.get(member, "activity")
+      const text = typeof activity === "object" && activity !== null ? Reflect.get(activity, "text") : undefined
+      return activity === undefined || typeof activity === "object" && activity !== null &&
+        ["tool", "thinking", "replying"].includes(Reflect.get(activity, "kind")) &&
+        ["research", "qa", "meeting", "developer", "hold"].includes(Reflect.get(activity, "room")) &&
+        typeof text === "string" && Array.from(text).length <= 80
+    })
+    setState({ familyActivity: { rootID, status: valid ? "ready" : "error", members: valid ? data as readonly RemoteFamilyActivity[] : [] } })
+    if (activityWatching) cancelFamilyRefresh = schedule(() => { void loadFamilyActivity(owner, rootID) }, 3_000)
+  }
+
+  const officeVisibility = () => {
+    cancelFamilyRefresh?.()
+    cancelFamilyRefresh = undefined
+    if (activityWatching && typeof document !== "undefined" && !document.hidden && transport !== undefined && state.team?.status === "ready")
+      void loadFamilyActivity(transport, state.team.rootID)
+  }
+
   const loadTeam = async (owner: RemoteTransport, token: number, rootID: string, cursor?: string, refresh = false) => {
     if (!teamWatching) return
     const watchToken = teamWatchToken
     if (teamRead !== undefined) {
       if (cursor === undefined && (refresh || teamRead.owner !== owner || teamRead.token !== token ||
-        teamRead.rootID !== rootID || teamRead.watchToken !== watchToken)) pendingTeamRead = { owner, token, rootID, watchToken }
+        teamRead.rootID !== rootID || teamRead.watchToken !== watchToken)) pendingTeamRead = { owner, token, rootID, watchToken, refresh }
       return
     }
     if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID || state.transport.kind !== "open") return
     const read = { owner, token, rootID, watchToken }
     teamRead = read
-    setState({ team: { ...state.team, rootID, status: cursor === undefined ? "loading" : state.team.status, pageLoading: cursor !== undefined } })
+    setState({ team: { ...state.team, rootID, status: cursor === undefined && !(refresh && state.team.status === "ready") ? "loading" : state.team.status,
+      pageLoading: cursor !== undefined || refresh } })
     const outcome = await owner.request("session.subagent.list", { sessionID: rootID,
       ...(cursor === undefined ? {} : { input: { cursor } }) })
     if (teamRead === read) teamRead = undefined
     const currentTeam = state.team
     if (teamWatching && watchToken === teamWatchToken && token === selectionToken && isCurrentConnection(owner) &&
       currentTeam?.rootID === rootID && state.transport.kind === "open") {
-      if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
-        setState({ team: { rootID, status: "unsupported", tasks: [], pageLoading: false } })
+      if (refresh && currentTeam.status === "ready" && outcome.status !== "ok") {
+        setState({ team: { ...currentTeam, pageLoading: false } })
+      } else if (outcome.status === "failed" && outcome.error.code === "unknown_operation") {
+        setState({ team: { ...currentTeam, status: "unsupported", tasks: [], pageLoading: false } })
       } else if (outcome.status !== "ok") {
         setState({ team: { ...currentTeam, status: "error", pageLoading: false } })
       } else {
@@ -460,10 +753,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           })
           const next = Reflect.get(cursors, "next")
           const total = typeof summary === "object" && summary !== null ? Reflect.get(summary, "total") : undefined
-          setState({ team: { rootID, status: "ready", tasks: cursor === undefined
-            ? rows : [...currentTeam.tasks.filter((item) => !rows.some((row) => row.sessionID === item.sessionID)), ...rows],
+          const active = typeof summary === "object" && summary !== null ? Reflect.get(summary, "active") : undefined
+          const tasks = cursor === undefined ? rows : [...currentTeam.tasks.filter((item) => !rows.some((row) => row.sessionID === item.sessionID)), ...rows]
+          setState({ team: { ...currentTeam, rootID, status: "ready", tasks: tasks.map((item) => ({ ...item,
+            ...readTeamEconomics(currentTeam.tasks.find((old) => old.sessionID === item.sessionID)) })),
             ...(typeof total === "number" && Number.isInteger(total) && total >= 0 ? { total } : {}),
+            ...(typeof active === "number" && Number.isInteger(active) && active >= 0 ? { activeTotal: active } : {}),
             ...(typeof next === "string" && next.length > 0 ? { next } : {}), pageLoading: false } })
+          if (activityWatching && state.familyActivity?.status !== "unsupported") void loadFamilyActivity(owner, rootID)
         }
       }
     }
@@ -471,7 +768,50 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     pendingTeamRead = undefined
     if (teamWatching && pending !== undefined && teamRead === undefined && pending.watchToken === teamWatchToken && pending.token === selectionToken &&
       isCurrentConnection(pending.owner) && state.transport.kind === "open" && state.team?.rootID === pending.rootID && state.team.status !== "unsupported")
-      void loadTeam(pending.owner, pending.token, pending.rootID)
+      void loadTeam(pending.owner, pending.token, pending.rootID, undefined, pending.refresh)
+  }
+
+  const loadTeamEconomics = async (owner: RemoteTransport, token: number, rootID: string, sessionIDs: readonly string[]) => {
+    const outcome = await owner.request("session.team.economics", { sessionID: rootID, input: { sessionIDs }, timeoutMs: 5_000 })
+    if (!teamWatching || token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return
+    if (outcome.status !== "ok") {
+      if (outcome.status === "unknown" || outcome.status === "failed" && outcome.error.code === "unknown_operation") setState({ team: { ...state.team, economicsUnsupported: true } })
+      return
+    }
+    const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+    if (!Array.isArray(data)) return
+    const rows = new Map(data.flatMap((item: unknown) => {
+      const economy = readTeamEconomics(item)
+      return economy && sessionIDs.includes(economy.sessionID) ? [[economy.sessionID, economy] as const] : []
+    }))
+    setState({ team: { ...state.team, tasks: state.team.tasks.map((task) => ({ ...task, ...rows.get(task.sessionID) })) } })
+  }
+
+  const loadTeamShells = async (owner: RemoteTransport, token: number, rootID: string) => {
+    const outcome = await owner.request("session.team.shell.list", { sessionID: rootID, timeoutMs: 5_000 })
+    if (!teamWatching || token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return
+      const data = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const truncated = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null && Reflect.get(outcome.value, "truncated") === true
+    setState({ team: { ...state.team, shells: Array.isArray(data) ? data.flatMap((item: unknown) => {
+      const shell = readTeamShell(item)
+      return shell ? [shell] : []
+    }) : [], shellTruncated: truncated, shellStatus: outcome.status === "failed" && outcome.error.code === "unknown_operation" || outcome.status === "unknown" ? "unsupported" : Array.isArray(data) ? "ready" : "error" } })
+  }
+
+  const loadSideChats = async (owner: RemoteTransport, token: number, rootID: string, cursor?: string) => {
+    const outcome = await owner.request("session.side-chat.list", { sessionID: rootID, ...(cursor === undefined ? {} : { input: { cursor } }), timeoutMs: 5_000 })
+    if (!teamWatching || token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return
+    const value = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? outcome.value : undefined
+    const data = value === undefined ? undefined : Reflect.get(value, "data")
+    const page = value === undefined ? undefined : Reflect.get(value, "cursor")
+    const next = typeof page === "object" && page !== null ? Reflect.get(page, "next") : undefined
+    const chats = Array.isArray(data) ? data.flatMap((item: unknown) => {
+      const chat = readTeamSideChat(item)
+      return chat ? [chat] : []
+    }) : undefined
+    setState({ team: { ...state.team, sideChatStatus: outcome.status === "failed" && outcome.error.code === "unknown_operation" || outcome.status === "unknown" ? "unsupported" : chats === undefined ? "error" : "ready",
+      sideChats: chats === undefined ? state.team.sideChats : cursor === undefined ? chats : [...state.team.sideChats.filter((old) => !chats.some((item) => item.id === old.id)), ...chats],
+      sideChatLoading: false, sideChatNext: typeof next === "string" && next.length > 0 ? next : undefined } })
   }
 
   /**
@@ -498,22 +838,103 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    */
   const isCurrentConnection = (owner: RemoteTransport) => transport === owner
 
+  const cancelUpload = (reason = "Attachment upload cancelled. Files were not sent.") => {
+    if (!activeUpload) return
+    activeUpload.abort()
+    activeUpload = undefined
+    setState({ upload: undefined, uploadError: reason })
+  }
+
+  const prepareUploads = async (sessionID: string, files: readonly FileAttachmentInput[] | undefined, token: number) => {
+    if (!files?.some((file) => file.uri.startsWith("data:"))) return files
+    const owner = transport
+    if (!owner || state.transport.kind !== "open" || activeUpload) {
+      setState({ uploadError: activeUpload ? "Wait for the current attachment upload to finish." : "Connect to the machine before uploading attachments." })
+      return undefined
+    }
+    const controller = new AbortController()
+    activeUpload = controller
+    setState({ upload: { sessionID, name: files.find((file) => file.uri.startsWith("data:"))?.name ?? "Attachment", percent: 0 }, uploadError: undefined })
+    try {
+      const uploaded = await uploadAttachments({ sessionID, files, request: owner.request, signal: controller.signal,
+        onProgress: (name, percent) => { if (activeUpload === controller) setState({ upload: { sessionID, name, percent } }) } })
+      if (controller.signal.aborted || !isCurrentConnection(owner) || token !== selectionToken || state.activeSessionID !== sessionID)
+        throw new Error("Attachment upload lost its selected Session or connection. Files were not sent.")
+      return uploaded
+    } catch (cause) {
+      if (activeUpload === controller) setState({ uploadError: cause instanceof Error ? cause.message : "Attachment upload failed. Files were not sent." })
+      return undefined
+    } finally {
+      if (activeUpload === controller) { activeUpload = undefined; setState({ upload: undefined }) }
+    }
+  }
+
+  const requestFits = (operation: "session.prompt" | "session.command", sessionID: string, input: Readonly<Record<string, unknown>>, files: readonly FileAttachmentInput[] | undefined) => {
+    try {
+      assertRemoteRequestSize(operation, sessionID, { ...input, ...(files === undefined ? {} : { files: files.map((file) => file.uri.startsWith("data:") ? { ...file, uri: `ycoding-upload://${"x".repeat(36)}` } : file) }) })
+      return true
+    } catch (cause) {
+      setState({ uploadError: cause instanceof Error ? cause.message : "The remote message is too large to send." })
+      return false
+    }
+  }
+
   const handleStatus = (owner: RemoteTransport, status: RemoteTransportStatus) => {
     // A status from a replaced connection says nothing about the connection that
     // replaced it: it must not overwrite the live transport, clear the live
     // subscription, raise or end the live alerts, or report a rejected credential.
     if (!isCurrentConnection(owner)) return
-    const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
-    // Only a connection that was live can drop: a deliberate close, an initial
-    // failure, and a credential rejection are not a device that stopped reporting.
-    if (status.kind === "closed" && status.retryable && lastStatusKind === "open") {
-      delivery.deliver("device-disconnected")
+    const recoveredUsage = status.kind === "open" && lastStatusKind !== "idle" && lastStatusKind !== "connecting"
+      ? [...usagePending] : []
+    const exhaustedUsage = status.kind === "open" && lastStatusKind !== "idle" && lastStatusKind !== "connecting"
+      ? [...usageExhausted] : []
+    const priorUsage = state.usage
+    if (status.kind === "closed" || status.kind === "reconnecting") cancelUpload("Attachment upload lost its machine connection. Files were not sent.")
+    if (status.kind === "reconnecting") reconnectingSameDevice = true
+    if (status.kind === "open") {
+      reconnectStatus = reconnectingSameDevice && state.sessionStatus !== undefined ? { owner, status: state.sessionStatus } : undefined
+      reconnectingSameDevice = false
+      cancelStatusReload?.()
+      cancelStatusReload = undefined
+      statusReloadLocal = false
+      carouselRefreshPending = false
+      carouselRevision += 1
+      lastStatusReload = -Infinity
+      lastCarouselReload = -Infinity
+      statusReadOwner = undefined
+      statusFrameRevision += 1
+      statusBaseline = false
+      setState({ sessionStatus: undefined, carouselSessions: [], carouselStatus: "loading" })
+      if (lastStatusKind !== "idle" && lastStatusKind !== "connecting") {
+        clearCatalogs()
+        clearUsage()
+        for (const [key, pending] of recoveredUsage) usagePending.set(key, pending)
+        for (const key of exhaustedUsage) usageExhausted.add(key)
+        if (exhaustedUsage.length > 0) setState({ usage: {
+          providers: usageExhausted.has("providers") ? priorUsage.providers : state.usage.providers,
+          summary: usageExhausted.has("summary") ? priorUsage.summary : state.usage.summary,
+          reports: Object.fromEntries(exhaustedUsage.flatMap((key) => priorUsage.reports[key] ? [[key, priorUsage.reports[key]]] : [])),
+        } })
+      }
     }
+    const rejected = status.kind === "closed" && (status.code === 4401 || status.code === 4403)
     lastStatusKind = status.kind
     if (status.kind === "closed") subscribedSessionID = undefined
-    if (status.kind === "closed") setState({ teamCues: [], ...(state.team === undefined ? {} : { team: { ...state.team, status: "loading", pageLoading: false } }) })
+    if (status.kind === "closed") {
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
+      setState({ teamCues: [], familyActivity: state.familyActivity === undefined ? undefined : { ...state.familyActivity, status: "loading" },
+        ...(state.team === undefined ? {} : { team: { ...state.team, status: "loading", pageLoading: false,
+          shells: [], shellStatus: "loading", shellTruncated: false, sideChats: [], sideChatStatus: "loading", sideChatLoading: false, economicsUnsupported: false } }) })
+    }
     if (rejected && status.kind === "closed") {
+      clearImageSources()
+      clearCatalogs()
+      clearUsage()
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
       sessionPages = []
+      openRootInfo = undefined
       // Relay authorization can reject one revoked device while the browser account
       // remains valid. Tear down only that device, then let the authoritative account
       // answer decide whether the browser is truly signed out.
@@ -532,7 +953,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         sessionHasNext: false,
         sessionHasPrevious: false,
         selectedSessionInfo: undefined,
-        team: undefined,
+        team: undefined, familyActivity: undefined,
         teamCues: [],
         drafts: {},
         workspaces: [],
@@ -547,7 +968,10 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       void api.load()
       return
     }
-    setState({ transport: status, connection: connectionFor(status, state.activeDeviceID), notifications: delivery.entries() })
+    setState({ transport: status, connection: connectionFor(status, state.activeDeviceID), notifications: delivery.entries(),
+      ...(status.kind === "closed" ? { lastRelayDrop: { code: status.code, reason: status.reason } } : {}) })
+    if (status.kind === "open" && state.activeSessionID !== undefined) void readSessionStatus(owner)
+    if (status.kind === "open" && recoveredUsage.length > 0) retryUsage(owner)
   }
 
   const request = async (
@@ -587,21 +1011,35 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     })
   }
 
+  const reconcileSessionStatus = (view: SessionView, status: NonNullable<RemoteStoreState["sessionStatus"]>, parentID?: string): SessionView => {
+    if (parentID !== undefined && !state.sessions.some((row) => row.id === parentID) &&
+      !state.carouselSessions?.some((row) => row.id === parentID)) return view
+    if (status.running.has(parentID ?? view.id) || view.status === "failed" || view.status === "interrupted") return view
+    if (view.status !== "running" && view.executionStarted === undefined) return view
+    return { ...view, status: "idle", executionStarted: undefined, retry: undefined }
+  }
+
   /**
    * Applies a canonical snapshot. A body that is not a session projection, or a
    * snapshot below the projection's durable watermark, is refused so the visible
    * transcript is never erased or rewound.
    */
-  const applySnapshot = (sessionID: string, payload: unknown, base?: SessionView): { readonly view: SessionView; readonly coveredAssistantIDs: readonly string[]; readonly parentID?: string } | "invalid" | "stale" => {
+  const applySnapshot = (sessionID: string, payload: unknown, base?: SessionView): { readonly view: SessionView; readonly before?: string; readonly coveredAssistantIDs: readonly string[]; readonly parentID?: string } | "invalid" | "stale" => {
     const snapshot = readSnapshot(payload)
-    if (snapshot === undefined) return "invalid"
+    if (snapshot === undefined || snapshot.watermark === undefined) return "invalid"
     if (base?.watermark !== undefined && snapshot.watermark !== undefined && snapshot.watermark < base.watermark) {
       return "stale"
     }
-    const view: SessionView = {
+    const combined = base === undefined ? snapshot.messages : [
+      ...base.messages.filter((message) => (olderMessageIDs.has(message.id) || message.kind === "oversized" && message.state === "pending") && !snapshot.messages.some((fresh) => fresh.id === message.id)),
+      ...snapshot.messages,
+    ]
+    const projected: SessionView = {
       ...(base ?? createSessionView(sessionID)),
       id: sessionID,
-      messages: snapshot.messages,
+      messages: visibleTranscript(combined),
+      generationSpeed: snapshot.generationSpeed,
+      contextWindow: snapshot.contextWindow,
       ...(snapshot.title === undefined ? {} : { title: snapshot.title }),
       ...(snapshot.agent === undefined ? {} : { agent: snapshot.agent }),
       ...(snapshot.model === undefined ? {} : { model: snapshot.model }),
@@ -609,7 +1047,12 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       watermark: snapshot.watermark,
       ...(snapshot.sourceEpoch === undefined ? {} : { sourceEpoch: snapshot.sourceEpoch }),
     }
-    return { view, coveredAssistantIDs: snapshot.coveredAssistantIDs, parentID: snapshot.parentID }
+    const view = state.sessionStatus === undefined ? projected : reconcileSessionStatus(projected, state.sessionStatus,
+      snapshot.parentID ?? (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo.parentID : undefined))
+    return { view, before: snapshot.before, coveredAssistantIDs: [...new Set([
+      ...snapshot.coveredAssistantIDs,
+      ...combined.flatMap((message) => message.kind === "assistant" && !view.messages.some((retained) => retained.id === message.id) ? [message.id] : []),
+    ])], parentID: snapshot.parentID }
   }
 
   const applyEvent = (view: SessionView, event: unknown, replaying: boolean): SessionView => {
@@ -626,6 +1069,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return next
   }
 
+  const loadTodos = async (owner: RemoteTransport, sessionID: string, token: number) => {
+    const read = { sessionID, live: undefined as readonly TodoView[] | undefined }
+    todoRead = read
+    setState({ todos: undefined })
+    try {
+      const outcome = await owner.request("session.todo.list", { sessionID, timeoutMs: 5_000 }).catch(() => undefined)
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.activeSessionID !== sessionID || todoRead !== read) return
+      const loaded = outcome?.status === "ok" ? readTodos(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined) : undefined
+      setState({ todos: read.live ?? loaded })
+    } finally { if (todoRead === read) todoRead = undefined }
+  }
+
   const loadSessionReads = async (sessionID: string, token: number, notice?: string) => {
     const active = transport
     if (!active) return
@@ -633,6 +1088,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const requestsDuringRead = { sessionID, live: [] as { readonly event: unknown; readonly at: number }[] }
     fileChangeRead = pending
     requestReads.add(requestsDuringRead)
+    void loadTodos(active, sessionID, token)
     try {
       const [autonomy, permissions, guardrails, forms, changes] = await Promise.all([
         active.request("session.autonomy.get", { sessionID }),
@@ -728,16 +1184,114 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
    * failure or applies the snapshot after verifying that the selection that opened
    * this read still owns the view.
    */
-  const readSnapshotPayload = async (sessionID: string): Promise<RemoteRequestOutcome | undefined> => {
+  const readSnapshotPayload = async (sessionID: string, before?: string): Promise<RemoteRequestOutcome | undefined> => {
     const active = transport
     if (!active) return undefined
-    return active.request("session.snapshot", { sessionID })
+    return active.request("session.snapshot", { sessionID, input: { limit: historyPageSize, ...(before === undefined ? {} : { before }) } })
+  }
+
+  const loadCompactionHistory = async (sessionID: string, token: number) => {
+    const owner = transport
+    if (!owner || token !== selectionToken || state.activeSessionID !== sessionID || compactionAttemptedToken === token ||
+      !state.view?.messages.some((message) => message.kind === "compaction" && message.jobID && message.status !== "pending")) return
+    compactionAttemptedToken = token
+    const read = { token, live: [] as { readonly event: unknown; readonly at: number }[] }
+    compactionRead = read
+    try {
+      const outcome = await owner.request("session.compaction.list", { sessionID, timeoutMs: 5_000 }).catch(() => undefined)
+      if (token !== selectionToken || compactionRead !== read || state.activeSessionID !== sessionID || outcome?.status !== "ok" || state.view === undefined) return
+      const loaded = readCompactionHistory(outcome.value)
+      if (loaded === undefined) return
+      const current = read.live.reduce<SessionView>((view, item) => applySessionEvent(view, item.event, item.at),
+        { ...createSessionView(sessionID), compactionHistory: loaded })
+      setState({ view: { ...state.view, compactionHistory: current.compactionHistory } })
+    } finally { if (compactionRead === read) compactionRead = undefined }
+  }
+
+  const historyFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>) =>
+    outcome.status === "failed" && (outcome.error.code === "invalid_message" || outcome.error.code === "unknown_operation")
+      ? "Update the connected device to read windowed Session history."
+      : outcome.status === "failed" && outcome.error.code === "message_too_large"
+        ? `This history page contains a message too large to load. ${outcome.error.message}`
+        : describeOutcome(outcome, "Session history")
+
+  const loadOlderMessages = async () => {
+    const sessionID = state.activeSessionID
+    const before = state.history?.before
+    const owner = transport
+    if (!sessionID || !before || !owner || state.history?.status === "loading") return
+    if (hasCompactionCheckpoint(state.view?.messages ?? [])) {
+      setState({ history: { status: "idle" } })
+      return
+    }
+    const token = selectionToken
+    setState({ history: { status: "loading", before } })
+    const outcome = await readSnapshotPayload(sessionID, before)
+    if (token !== selectionToken || !isCurrentConnection(owner) || state.activeSessionID !== sessionID || state.history?.before !== before) return
+    if (outcome === undefined || outcome.status !== "ok") {
+      setState({ history: { status: "error", before, error: outcome === undefined ? notConnectedPage : historyFailure(outcome) } })
+      return
+    }
+    const page = readSnapshot(outcome.value)
+    if (page === undefined || page.watermark === undefined) {
+      setState({ history: { status: "error", before, error: "The older history page was not readable." } })
+      return
+    }
+    const view = state.view
+    if (view === undefined) return
+    olderMessageIDs = new Set([...olderMessageIDs, ...page.messages.map((message) => message.id)])
+    const existing = new Set(page.messages.map((message) => message.id))
+    const messages = visibleTranscript([...page.messages, ...view.messages.filter((message) => !existing.has(message.id))])
+    setState({ view: { ...view, messages },
+      history: { status: "idle", ...(hasCompactionCheckpoint(messages) || page.before === undefined ? {} : { before: page.before }) } })
+    void loadCompactionHistory(sessionID, token)
+  }
+
+  const loadOversizedMessage = async (messageID: string) => {
+    const sessionID = state.activeSessionID
+    const deviceID = state.activeDeviceID
+    const owner = transport
+    const token = selectionToken
+    if (!sessionID || !deviceID || !owner || oversizedReads.has(messageID) ||
+      !state.view?.messages.some((message) => message.kind === "oversized" && message.id === messageID)) return
+    const controller = new AbortController()
+    oversizedReads.set(messageID, controller)
+    setState({ view: { ...state.view, messages: state.view.messages.map((message) => message.kind === "oversized" && message.id === messageID ? { ...message, state: "loading" } : message) } })
+    try {
+      const response = await fetchContent(`/api/remote/devices/${encodeURIComponent(deviceID)}/sessions/${encodeURIComponent(sessionID)}/messages/${encodeURIComponent(messageID)}`,
+        { credentials: "same-origin", signal: controller.signal })
+      if (response.status === 404 && token === selectionToken && isCurrentConnection(owner) && state.activeSessionID === sessionID && state.view) {
+        const current = state.view.messages.find((entry) => entry.id === messageID)
+        if (current?.kind === "oversized" && !current.projected) {
+          setState({ view: { ...state.view, messages: state.view.messages.map((entry) => entry.id === messageID && entry.kind === "oversized" ? { ...entry, state: "pending" } : entry) } })
+          return
+        }
+      }
+      if (response.status === 503) {
+        const payload: unknown = await response.json().catch(() => undefined)
+        const error = payload && typeof payload === "object" ? Reflect.get(payload, "error") : undefined
+        if (error && typeof error === "object" && Reflect.get(error, "code") === "unknown_operation" &&
+          token === selectionToken && isCurrentConnection(owner) && state.activeSessionID === sessionID)
+          setState({ notice: "Update the connected device to read full Session content." })
+      }
+      if (!response.ok) throw new Error("Projected message unavailable")
+      const message = readProjectedMessage(await response.json())
+      if (message === undefined || message.id !== messageID) throw new Error("Invalid projected message")
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.activeSessionID !== sessionID || controller.signal.aborted || !state.view) return
+      setState({ view: { ...state.view, messages: state.view.messages.some((entry) => entry.id === messageID)
+        ? state.view.messages.map((entry) => entry.id === messageID ? message : entry)
+        : [...state.view.messages, message] } })
+    } catch {
+      if (token === selectionToken && isCurrentConnection(owner) && state.activeSessionID === sessionID && !controller.signal.aborted && state.view)
+        setState({ view: { ...state.view, messages: state.view.messages.map((entry) => entry.kind === "oversized" && entry.id === messageID ? { ...entry, state: "error" } : entry) } })
+    } finally {
+      if (oversizedReads.get(messageID) === controller) oversizedReads.delete(messageID)
+    }
   }
 
   const reloadSnapshot = async (
     sessionID: string | undefined,
     token: number,
-    notice?: string,
   ): Promise<"applied" | "refused" | "unavailable"> => {
     if (sessionID === undefined || state.activeSessionID !== sessionID) return "unavailable"
     const owned: HydrationWindow = { sessionID, events: [], replayed: new Set() }
@@ -748,23 +1302,25 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return "unavailable"
       }
       if (outcome.status !== "ok") {
-        setState({ notice: describeOutcome(outcome, "Session history") })
+        setState({ notice: historyFailure(outcome) })
         return "unavailable"
       }
       const applied = applySnapshot(sessionID, outcome.value, state.view)
       if (applied === "invalid") {
-        setState({ notice: notice ?? "The session snapshot was not readable, so the current history is kept." })
+        setState({ notice: "The session snapshot was not readable, so the current history is kept." })
         return "refused"
       }
       if (applied === "stale") {
-        setState({ notice: notice ?? "An older session snapshot arrived and was ignored." })
+        setState({ notice: "An older session snapshot arrived and was ignored." })
         return "refused"
       }
       sealed = { sessionID, parts: new Set(sealedPartKeys(applied.view.messages)), covered: new Set(applied.coveredAssistantIDs) }
       let view = applied.view
       for (const event of owned.events) view = applyEvent(view, event, true)
       owned.replayed.forEach((key) => sealed?.parts.delete(key))
-      setState({ view, ...(notice === undefined ? {} : { notice }) })
+      setState({ view, history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) } })
+      void loadCompactionHistory(sessionID, token)
+      view.messages.filter((message) => message.kind === "oversized" && message.state === "pending").forEach((message) => { void loadOversizedMessage(message.id) })
       const owner = transport
       if (teamWatching && owner !== undefined && state.team !== undefined) void loadTeam(owner, token, state.team.rootID, undefined, true)
       return "applied"
@@ -773,15 +1329,150 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Pick<RemoteStoreState, "connection"> =>
-    outcome.status === "failed" && outcome.error.code === "agent_unavailable"
-      ? { connection: { kind: "offline", deviceName: deviceName(state.activeDeviceID ?? "device") } }
-      : { connection: { kind: "error", message: describeOutcome(outcome, label) } }
+  const listFailure = (outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): Pick<RemoteStoreState, "connection"> => {
+    if (outcome.status === "failed" && outcome.error.code === "agent_unavailable") {
+      reportMachineOffline()
+      return { connection: { kind: "offline", deviceName: deviceName(state.activeDeviceID ?? "device") } }
+    }
+    return { connection: { kind: "error", message: describeOutcome(outcome, label) } }
+  }
 
-  const recoveredConnection = (owner: RemoteTransport): Partial<Pick<RemoteStoreState, "connection">> =>
-    state.connection.kind === "offline" || state.connection.kind === "error"
+  const recoveredConnection = (owner: RemoteTransport): Partial<Pick<RemoteStoreState, "connection">> => {
+    if (owner.status().kind === "open") offlineDeviceID = undefined
+    return state.connection.kind === "offline" || state.connection.kind === "error"
       ? { connection: connectionFor(owner.status(), state.activeDeviceID) }
       : {}
+  }
+
+  const sortSessions = (rows: readonly SessionInfoView[]) => [...new Map(rows.map((row) => [row.id, row])).values()].sort((left, right) => {
+    if (left.running !== right.running) return left.running ? -1 : 1
+    if (left.pinnedAt !== undefined && right.pinnedAt === undefined) return -1
+    if (left.pinnedAt === undefined && right.pinnedAt !== undefined) return 1
+    if (left.pinnedAt !== undefined && right.pinnedAt !== undefined && left.pinnedAt !== right.pinnedAt) return left.pinnedAt - right.pinnedAt
+    if (left.updatedAt !== right.updatedAt) return right.updatedAt - left.updatedAt
+    return left.id.localeCompare(right.id)
+  })
+
+  const withOpenRoot = (rows: readonly SessionInfoView[]) => {
+    if (state.sessionQuery.trim() !== "" || state.sessionFilter !== "all") return rows
+    const root = openRootInfo
+    const workspace = state.sessionGroups.find((group) => group.id === state.selectedWorkspaceID)
+    if (!root || !workspace || root.archived || root.projectID !== workspace.projectID || root.directory !== workspace.directory || root.workspaceID !== workspace.workspaceID || rows.some((row) => row.id === root.id)) return rows
+    return [root, ...rows]
+  }
+
+  const publishSessionStatus = (status: NonNullable<RemoteStoreState["sessionStatus"]>) => {
+    const rows = sessionPages.map((page) => ({ ...page, rows: page.rows.map((row) => ({ ...row,
+      running: status.running.has(row.id), attention: status.attention.has(row.id),
+    })) }))
+    sessionPages = rows
+    setState({ sessionStatus: status, sessions: withOpenRoot(sortSessions(rows.flatMap((page) => page.rows))),
+      ...(state.view === undefined ? {} : { view: reconcileSessionStatus(state.view, status,
+        state.selectedSessionInfo?.id === state.view.id ? state.selectedSessionInfo.parentID : undefined) }),
+      carouselSessions: state.carouselSessions?.map((row) => ({ ...row, running: status.running.has(row.id) }))
+        .sort((left, right) => left.running !== right.running ? left.running ? -1 : 1 : right.updatedAt - left.updatedAt || left.id.localeCompare(right.id)) ?? [] })
+  }
+
+  const readSessionStatus = async (owner: RemoteTransport) => {
+    if (statusReadOwner === owner) return
+    statusReadOwner = owner
+    const revision = statusFrameRevision
+    const outcome = await owner.request("session.status")
+    if (!isCurrentConnection(owner) || revision !== statusFrameRevision ||
+      (statusBaseline && state.sessionStatus !== undefined)) return
+    const status = outcome.status === "ok" ? parseSessionStatus(outcome.value) : undefined
+    if (status !== undefined) {
+      statusBaseline = true
+      publishSessionStatus(status)
+    }
+    carouselRevision += 1
+    carouselRefreshPending = true
+    void reloadStatusFirstPage(owner)
+  }
+
+  const applyStatusFrame = (owner: RemoteTransport, frame: { readonly running: readonly string[]; readonly attention: readonly string[] }) => {
+    if (!isCurrentConnection(owner)) return
+    retryUsage(owner)
+    statusFrameRevision += 1
+    const status = { running: new Set(frame.running), attention: new Set(frame.attention) }
+    const previous = state.sessionStatus
+    const comparison = reconnectStatus?.owner === owner ? reconnectStatus.status : previous
+    const runningChanged = previous === undefined || previous.running.size !== status.running.size ||
+      [...status.running].some((id) => !previous.running.has(id))
+    const changed = previous === undefined || previous.running.size !== status.running.size || previous.attention.size !== status.attention.size ||
+      [...status.running].some((id) => !previous.running.has(id)) || [...status.attention].some((id) => !previous.attention.has(id))
+    if ((statusBaseline || reconnectStatus?.owner === owner) && comparison !== undefined) {
+      for (const id of status.attention) if (!comparison.attention.has(id)) notifySession("approval-requested", id)
+      for (const id of comparison.running) if (!status.running.has(id)) notifySession("agent-completed", id)
+    }
+    reconnectStatus = undefined
+    statusBaseline = true
+    publishSessionStatus(status)
+    setState({ notifications: delivery.entries() })
+    if (runningChanged) {
+      carouselRevision += 1
+      carouselRefreshPending = true
+    }
+    if (changed && [...status.running, ...status.attention].some((id) => !state.sessions.some((row) => row.id === id))) statusReloadLocal = true
+    if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
+  }
+
+  const reloadStatusFirstPage = async (owner: RemoteTransport) => {
+    if (!isCurrentConnection(owner) || (!statusReloadLocal && !carouselRefreshPending)) return
+    if (state.selectedWorkspaceID === undefined && !carouselRefreshPending) return
+    if (statusReloading) return
+    const now = performance.now()
+    const loadLocal = statusReloadLocal && state.selectedWorkspaceID !== undefined && loadingPageToken !== sessionsToken && now - lastStatusReload >= 5_000
+    const loadCarousel = carouselRefreshPending && now - lastCarouselReload >= 5_000
+    if (!loadLocal && !loadCarousel) {
+      const localDelay = statusReloadLocal ? loadingPageToken === sessionsToken ? 50 : Math.max(1, Math.ceil(5_000 - (now - lastStatusReload))) : Infinity
+      const carouselDelay = carouselRefreshPending ? Math.max(1, Math.ceil(5_000 - (now - lastCarouselReload))) : Infinity
+      cancelStatusReload?.()
+      cancelStatusReload = schedule(() => {
+        cancelStatusReload = undefined
+        if (isCurrentConnection(owner)) void reloadStatusFirstPage(owner)
+      }, Math.min(localDelay, carouselDelay))
+      return
+    }
+    statusReloading = true
+    if (loadLocal) { statusReloadLocal = false; lastStatusReload = now }
+    if (loadCarousel) { carouselRefreshPending = false; lastCarouselReload = now }
+    try {
+      await Promise.all([
+        ...(loadLocal ? [loadSessions(sessionsToken)] : []),
+        ...(loadCarousel ? [loadCarouselSessions(owner, carouselRevision)] : []),
+      ])
+    } finally {
+      statusReloading = false
+      if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
+    }
+  }
+
+  const loadCarouselSessions = async (owner: RemoteTransport, revision: number) => {
+    if (state.carouselSessions?.length === 0 && state.carouselStatus !== "loading" && state.carouselStatus !== "ready") setState({ carouselStatus: "loading" })
+    const rows = (value: unknown, running: boolean) => readSessionInfoList(value).flatMap((entry) => {
+      const session = readSessionInfo(entry)
+      return session !== undefined && session.parentID === undefined ? [{ ...session, running }] : []
+    }).sort((left, right) => right.updatedAt - left.updatedAt || left.id.localeCompare(right.id))
+    const withWorkspaceNames = (sessions: readonly (SessionInfoView & { readonly running: boolean })[]) => sessions.map((row) => ({ ...row,
+      workspaceName: state.sessionGroups.find((group) => group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name
+        ?? row.directory?.split("/").filter(Boolean).at(-1) ?? row.projectID ?? "Workspace" }))
+    const current = await owner.request("session.list", { input: { limit: carouselLimit, order: "desc", status: "running", parentID: null } })
+    if (!isCurrentConnection(owner) || revision !== carouselRevision) return
+    if (current.status !== "ok") {
+      setState({ notice: describeOutcome(current, "Running Sessions"), carouselStatus: "error" })
+      return
+    }
+    const running = [...new Map(rows(current.value, true).map((row) => [row.id, row])).values()].slice(0, carouselLimit)
+    const recent = running.length === carouselLimit ? undefined : await owner.request("session.list", { input: { limit: carouselLimit, order: "desc", status: "idle", parentID: null } })
+    if (!isCurrentConnection(owner) || revision !== carouselRevision) return
+    if (recent !== undefined && recent.status !== "ok") {
+      setState({ notice: describeOutcome(recent, "Recent Sessions"), carouselSessions: withWorkspaceNames(running), carouselStatus: "error" })
+      return
+    }
+    const combined = [...new Map([...running, ...(recent === undefined ? [] : rows(recent.value, false))].map((row) => [row.id, row])).values()].slice(0, carouselLimit)
+    setState({ carouselSessions: withWorkspaceNames(combined), carouselStatus: "ready" })
+  }
 
   const loadSessions = async (token: number, cursor?: string, direction: "next" | "previous" = "next") => {
     const active = transport
@@ -789,30 +1480,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!active || workspace === undefined || loadingPageToken === token) return
     loadingPageToken = token
     setState({ sessionPageLoading: cursor !== undefined, ...(cursor === undefined ? { sessionListStatus: "loading" as const } : {}) })
-    const [listed, activeStatus] = await Promise.all([
-      active.request("session.list", { input: {
+    const listed = await active.request("session.list", { input: {
         workspace,
         limit: sessionPageSize,
-        order: "pinned",
+        order: "active",
+        parentID: null,
         searchFields: "summary",
         ...(state.sessionQuery.trim() === "" ? {} : { search: state.sessionQuery.trim() }),
         ...(state.sessionFilter === "all" ? {} : { status: state.sessionFilter }),
         ...(cursor === undefined ? {} : { cursor }),
-      } }),
-      active.request("session.active"),
-    ])
+      } })
     if (loadingPageToken === token) loadingPageToken = undefined
     if (token !== sessionsToken || !isCurrentConnection(active) || workspace !== state.selectedWorkspaceID) return
     if (listed.status !== "ok") {
       setState({ ...listFailure(listed, "Session list"), sessionListStatus: "error", sessionPageLoading: false })
       return
     }
-    const running = activeStatus.status === "ok" ? readActiveSessions(activeStatus.value) : undefined
     const rows = readSessionInfoList(listed.value).flatMap((entry) => {
       const id = typeof entry === "object" && entry !== null ? (entry as { id?: unknown }).id : undefined
-      const info = readSessionInfo(entry, {
-        ...(running === undefined || typeof id !== "string" ? {} : { running: running.has(id) }),
-      })
+      const info = readSessionInfo(entry,
+        state.sessionStatus === undefined || typeof id !== "string" ? {} : { running: state.sessionStatus.running.has(id), attention: state.sessionStatus.attention.has(id) })
       return info ? [info] : []
     })
     const value = typeof listed.value === "object" && listed.value !== null ? listed.value : undefined
@@ -829,17 +1516,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     sessionPages = cursor === undefined ? [page] : direction === "next"
       ? [...sessionPages, page].slice(-retainedSessionPages)
       : [page, ...sessionPages].slice(0, retainedSessionPages)
-    const sessions = sessionPages.flatMap((item) => item.rows)
+    const sessions = withOpenRoot(sortSessions(sessionPages.flatMap((item) => item.rows))).map((item) => {
+      const previous = state.sessions.find((row) => row.id === item.id)
+      return previous !== undefined && JSON.stringify(previous) === JSON.stringify(item) ? previous : item
+    })
     setState({
       ...recoveredConnection(active),
       sessions,
       advertised: sessions.map((session) => session.id),
       selectedSessionInfo: sessions.find((session) => session.id === state.activeSessionID) ?? state.selectedSessionInfo,
       sessionListStatus: "ready",
+      sessionRowsStale: false,
       sessionPageLoading: false,
       sessionHasPrevious: sessionPages[0]?.previous !== undefined,
       sessionHasNext: sessionPages.at(-1)?.next !== undefined,
     })
+    if (cursor === undefined) void readSessionStatus(active)
   }
 
   const loadSessionGroups = async (token: number) => {
@@ -861,27 +1553,93 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     const sameWorkspace = selectedWorkspaceID === state.selectedWorkspaceID
     if (!sameWorkspace) sessionPages = []
     setState({ ...recoveredConnection(owner), sessionGroups: groups, selectedWorkspaceID,
-      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionHasNext: false, sessionHasPrevious: false }),
+      carouselSessions: state.carouselSessions?.map((row) => ({ ...row, workspaceName: groups.find((group) =>
+        group.projectID === row.projectID && group.directory === row.directory && group.workspaceID === row.workspaceID)?.name ?? row.workspaceName })),
+      ...(sameWorkspace ? {} : { sessions: [], advertised: [], sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false }),
       sessionListStatus: selectedWorkspaceID === undefined ? "ready" : "loading" })
     if (selectedWorkspaceID !== undefined) await loadSessions(token)
+    if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
   }
 
-  const selectSession = async (sessionID: string) => {
+  const refreshSessionGroups = async (owner: RemoteTransport) => {
+    if (inventoryRead?.owner === owner) {
+      inventoryRead.trailing = true
+      return
+    }
+    const read = { owner, trailing: false }
+    inventoryRead = read
+    do {
+      read.trailing = false
+      await loadSessionGroups(sessionsToken)
+    } while (read.trailing && isCurrentConnection(owner))
+    if (inventoryRead === read) inventoryRead = undefined
+  }
+
+  const selectSession = async (sessionID: string, verified?: SessionInfoView) => {
+    if (state.activeSessionID !== sessionID) clearImageSources()
+    oversizedReads.forEach((controller) => controller.abort())
+    oversizedReads.clear()
+    if (activeUpload) cancelUpload("Attachment upload was cancelled by Session selection. Files were not sent.")
     const active = transport
     // One selection owns the view; a superseded selection never writes state again.
     const token = ++selectionToken
+    olderMessageIDs = new Set()
+    const resetSessionList = state.sessionQuery.trim() !== "" || state.sessionFilter !== "all"
+    if (resetSessionList) {
+      cancelSearch?.()
+      cancelSearch = undefined
+      sessionsToken += 1
+      sessionPages = []
+      setState({ sessionQuery: "", sessionFilter: "all", sessions: [], advertised: [], sessionListStatus: "loading", sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
+    }
     selectionReadyToken = undefined
     selectionFailedToken = undefined
-    const info = state.sessions.find((session) => session.id === sessionID) ??
-      (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo : { id: sessionID, title: sessionID, updatedAt: 0, archived: false })
+    const previousRootID = state.team?.rootID
+    const known = verified ?? state.sessions.find((session) => session.id === sessionID) ?? state.carouselSessions?.find((session) => session.id === sessionID) ??
+      (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo : undefined)
+    const rootHint = state.team?.tasks.find((task) => task.sessionID === sessionID)?.parentID ?? (sessionID === previousRootID ? previousRootID : undefined)
+    const info = known ?? { id: sessionID, title: sessionID, updatedAt: 0, archived: false, ...(rootHint === undefined ? {} : { parentID: rootHint }) }
     const rootID = info.parentID ?? sessionID
+    if (openRootInfo?.id !== rootID) openRootInfo = (rootID === sessionID ? known : state.sessions.find((item) => item.id === rootID) ?? state.carouselSessions?.find((item) => item.id === rootID))
+    const sameFamily = previousRootID === rootID && state.team?.status === "ready"
+    const retainedTeam = teamWatching ? sameFamily ? state.team : emptyTeam(rootID, "loading") : undefined
     setState({ activeSessionID: sessionID, selectedSessionInfo: info,
-      view: createSessionView(sessionID), team: teamWatching ? { rootID, status: "loading", tasks: [], pageLoading: false } : undefined,
-      teamCues: [], notice: undefined })
+      view: createSessionView(sessionID), team: retainedTeam,
+      familyActivity: activityWatching ? sameFamily ? state.familyActivity : { rootID, status: "loading", members: [] } : undefined,
+      teamCues: sameFamily ? state.teamCues : [], todos: undefined, history: undefined, notice: undefined })
     if (!active) {
       selectionFailedToken = token
-      if (teamWatching) setState({ team: { rootID, status: "error", tasks: [], pageLoading: false } })
+      if (teamWatching) setState({ team: emptyTeam(rootID, "error") })
       return
+    }
+    if (known === undefined) {
+      const lookedUp = await active.request("session.get", { sessionID, timeoutMs: 5_000 })
+      if (token !== selectionToken || !isCurrentConnection(active)) return
+      const value = lookedUp.status === "ok" && typeof lookedUp.value === "object" && lookedUp.value !== null ? Reflect.get(lookedUp.value, "data") : undefined
+      const resolved = readSessionInfo(value)
+      if (resolved?.id === sessionID) {
+        setState({ selectedSessionInfo: resolved })
+        if (resolved.parentID === undefined) openRootInfo = resolved
+      }
+    }
+    const selectedInfo = state.selectedSessionInfo
+    const selectedRootID = selectedInfo?.parentID ?? sessionID
+    if (selectedRootID !== sessionID && openRootInfo?.id !== selectedRootID) {
+      const parent = await active.request("session.get", { sessionID: selectedRootID, timeoutMs: 5_000 })
+      if (token !== selectionToken || !isCurrentConnection(active)) return
+      const value = parent.status === "ok" && typeof parent.value === "object" && parent.value !== null ? Reflect.get(parent.value, "data") : undefined
+      const resolved = readSessionInfo(value)
+      if (resolved?.id === selectedRootID && resolved.parentID === undefined) openRootInfo = resolved
+    }
+    const rootInfo = openRootInfo?.id === selectedRootID ? openRootInfo : selectedInfo
+    const group = state.sessionGroups.find((candidate) => candidate.projectID === rootInfo?.projectID && candidate.directory === rootInfo.directory && candidate.workspaceID === rootInfo.workspaceID)
+    const workspaceChanged = group !== undefined && group.id !== state.selectedWorkspaceID
+    const refreshList = resetSessionList || state.sessionListStatus === "loading" && sessionPages.length === 0 && loadingPageToken === undefined
+    if (workspaceChanged || refreshList && state.selectedWorkspaceID !== undefined) {
+      if (workspaceChanged && !resetSessionList) sessionsToken += 1
+      sessionPages = []
+      setState({ ...(workspaceChanged ? { selectedWorkspaceID: group.id } : {}), sessions: [], advertised: [], sessionListStatus: "loading", sessionHasNext: false, sessionHasPrevious: false })
+      void loadSessions(sessionsToken)
     }
     // Subscribe before the snapshot so events during the read are queued and then
     // reconciled against the snapshot watermark instead of being lost.
@@ -895,7 +1653,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (token !== selectionToken || state.activeSessionID !== sessionID) return
       selectionFailedToken = token
       setState({ notice: "This session is not available from the connected device.",
-        ...(teamWatching ? { team: { rootID, status: "error" as const, tasks: [], pageLoading: false } } : {}) })
+        ...(teamWatching ? { team: emptyTeam(rootID, "error") } : {}) })
       return
     }
     if (token !== selectionToken || state.activeSessionID !== sessionID) {
@@ -908,27 +1666,26 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (previous !== undefined && previous !== sessionID) releaseSubscription(active, previous)
     const owned: HydrationWindow = { sessionID, events: [], replayed: new Set() }
     hydration = owned
+    const continueWithoutHistory = async (notice: string) => {
+      if (hydration === owned) hydration = undefined
+      selectionReadyToken = token
+      setState({ notice, ...(teamWatching && !sameFamily ? { team: emptyTeam(rootID, "loading") } : {}) })
+      if (teamWatching && !sameFamily) void loadTeam(active, token, rootID)
+      if (sameFamily && activityWatching) void loadFamilyActivity(active, rootID)
+      await loadSessionReads(sessionID, token)
+    }
     try {
       const outcome = await readSnapshotPayload(sessionID)
       if (token !== selectionToken || state.activeSessionID !== sessionID || outcome === undefined) return
       if (outcome.status !== "ok") {
-        selectionFailedToken = token
-        setState({ notice: describeOutcome(outcome, "Session history"),
-          ...(teamWatching ? { team: { rootID, status: "error" as const, tasks: [], pageLoading: false } } : {}) })
-        return
+        return await continueWithoutHistory(historyFailure(outcome))
       }
       const applied = applySnapshot(sessionID, outcome.value, state.view)
       if (applied === "invalid") {
-        selectionFailedToken = token
-        setState({ notice: "The session snapshot was not readable, so the current history is kept.",
-          ...(teamWatching ? { team: { rootID, status: "error" as const, tasks: [], pageLoading: false } } : {}) })
-        return
+        return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.")
       }
       if (applied === "stale") {
-        selectionFailedToken = token
-        setState({ notice: "An older session snapshot arrived and was ignored.",
-          ...(teamWatching ? { team: { rootID, status: "error" as const, tasks: [], pageLoading: false } } : {}) })
-        return
+        return await continueWithoutHistory("An older session snapshot arrived and was ignored.")
       }
       sealed = { sessionID, parts: new Set(sealedPartKeys(applied.view.messages)), covered: new Set(applied.coveredAssistantIDs) }
       let view = applied.view
@@ -936,13 +1693,18 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       owned.replayed.forEach((key) => sealed?.parts.delete(key))
       selectionReadyToken = token
       const teamRootID = applied.parentID ?? state.selectedSessionInfo?.parentID ?? sessionID
-      setState({ view, team: teamWatching ? { rootID: teamRootID, status: "loading", tasks: [], pageLoading: false } : undefined,
+      const retained = sameFamily && teamRootID === state.team?.rootID
+      setState({ view, history: { status: "idle", ...(hasCompactionCheckpoint(view.messages) || applied.before === undefined ? {} : { before: applied.before }) }, team: teamWatching ? retained ? state.team : emptyTeam(teamRootID, "loading") : undefined,
+        familyActivity: activityWatching ? retained ? state.familyActivity : { rootID: teamRootID, status: "loading", members: [] } : undefined,
+        teamCues: retained ? state.teamCues : [],
         selectedSessionInfo: state.selectedSessionInfo?.id === sessionID
         ? { ...state.selectedSessionInfo, title: view.title ?? state.selectedSessionInfo.title, agent: view.agent ?? state.selectedSessionInfo.agent,
             model: view.model ?? state.selectedSessionInfo.model, modelLabel: modelLabel(view.model) ?? state.selectedSessionInfo.modelLabel,
             ...(applied.parentID === undefined ? {} : { parentID: applied.parentID }) }
         : state.selectedSessionInfo })
-      if (teamWatching) void loadTeam(active, token, teamRootID)
+      void loadCompactionHistory(sessionID, token)
+      if (teamWatching && !retained) void loadTeam(active, token, teamRootID)
+      if (retained && activityWatching) void loadFamilyActivity(active, teamRootID)
     } finally {
       if (hydration === owned) hydration = undefined
     }
@@ -985,13 +1747,31 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     setState({ sessionCreation: { ...attempt, status: "creating", message: undefined } })
     const owns = () => isCurrentConnection(active) && state.sessionCreation?.id === attempt.id
-    const accept = (value: unknown) => {
+    const accept = async (value: unknown) => {
       const data = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
       const session = readSessionInfo(data)
       const parentID = typeof data === "object" && data !== null ? Reflect.get(data, "parentID") : undefined
       if (!session || session.id !== attempt.id || session.directory !== attempt.workspace.directory || session.projectID !== attempt.workspace.projectID || parentID !== undefined) {
         setState({ sessionCreation: { ...attempt, status: "unknown", message: "The returned session does not match this workspace. Check Sessions before retrying." } })
         return undefined
+      }
+      openRootInfo = session
+      if (!state.sessionGroups.some((group) => group.id === attempt.workspace.id)) setState({ sessionGroups: [...state.sessionGroups, attempt.workspace] })
+      if (state.selectedWorkspaceID !== attempt.workspace.id) {
+        sessionsToken += 1
+        sessionPages = []
+        setState({ selectedWorkspaceID: attempt.workspace.id, sessions: [session], advertised: [session.id], sessionListStatus: "ready", sessionHasNext: false, sessionHasPrevious: false,
+          selectedSessionInfo: session })
+      }
+      await api.selectSession(session.id)
+      if (attempt.prompt !== undefined) {
+        const sent = "command" in attempt.prompt
+          ? await api.runCommand({ ...attempt.prompt, delivery: "steer" })
+          : await api.sendPrompt({ ...attempt.prompt, delivery: "steer" })
+        if (sent === false) {
+          setState({ sessionCreation: { ...attempt, status: "failed", message: state.uploadError ?? "The first message could not be sent. Retry to submit it to this Session." } })
+          return undefined
+        }
       }
       setState({ sessionCreation: undefined })
       return session.id
@@ -1005,11 +1785,158 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return undefined
       }
     }
-    const outcome = await active.request("session.create", { input: { id: attempt.id, workspace: attempt.workspace.id } })
+    const outcome = await active.request("session.create", { input: { id: attempt.id, workspace: attempt.workspace.id,
+      ...(attempt.agent === undefined ? {} : { agent: attempt.agent }), ...(attempt.model === undefined ? {} : { model: attempt.model }) } })
     if (!owns()) return undefined
     if (outcome.status === "ok") return accept(outcome.value)
     setState({ sessionCreation: { ...attempt, status: outcome.status === "unknown" ? "unknown" : "failed", message: describeOutcome(outcome, "Session creation") } })
     return undefined
+  }
+
+  const prepareSelection = async (sessionID: string, token: number, input: { readonly agent?: string; readonly model?: ModelRefView }) => {
+    const view = state.view
+    if (input.agent !== undefined && input.agent !== view?.agent) {
+      if (!await api.switchAgent(input.agent)) return false
+      if (token !== selectionToken || state.activeSessionID !== sessionID) return false
+    }
+    if (input.model !== undefined && (input.model.id !== view?.model?.id || input.model.providerID !== view.model?.providerID || input.model.variant !== view.model?.variant)) {
+      if (!await api.switchModel(input.model)) return false
+      if (token !== selectionToken || state.activeSessionID !== sessionID) return false
+    }
+    return true
+  }
+
+  const loadUsageMetric = async (key: "providers" | "summary", refresh = false, retried = false) => {
+    const owner = transport
+    if (owner === undefined || state.transport.kind !== "open" || usagePending.has(key) && !retried) return
+    if (usageExhausted.has(key) && !refresh && !retried) return
+    if (refresh && !retried) usageExhausted.delete(key)
+    const prior = usageReads.get(key)
+    if (prior) {
+      await prior
+      if (!refresh || retried) return
+    }
+    if (!isCurrentConnection(owner) || state.transport.kind !== "open") return
+    if (!refresh && !retried && state.usage[key].status !== "idle" && state.usage[key].status !== "error") return
+    const generation = usageGeneration
+    const recoveryRevision = usageRecoveryRevision
+    setState({ usage: { ...state.usage, [key]: { ...state.usage[key], status: "loading", message: undefined } } })
+    const read = (async () => {
+      const outcome = await owner.request(key === "providers" ? "usage.providers" : "usage.summary", key === "providers" && refresh ? { input: { refresh: true } } : {})
+      if (generation !== usageGeneration || !isCurrentConnection(owner)) return
+      const unknown = (outcome.status === "failed" || outcome.status === "unknown") && outcome.error.code === "outcome_unknown"
+      if (state.transport.kind !== "open" && !unknown) return
+      if (unknown && !retried) {
+        usagePending.set(key, { owner, deviceID: state.activeDeviceID, retry: () => loadUsageMetric(key, refresh, true) })
+        return
+      }
+      const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const data = key === "providers" ? readUsageProviders(raw) : readUsageMetrics(raw)
+      const status = outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : data === undefined ? "error" : "ready"
+      if (retried && status !== "ready") usageExhausted.add(key)
+      setState({ usage: { ...state.usage, [key]: { status,
+        ...(status === "ready" ? { data } : status === "error" && state.usage[key].data !== undefined ? { data: state.usage[key].data } : {}),
+        ...(status === "error" ? { message: outcome.status === "ok" ? "The device returned unreadable usage data." : describeOutcome(outcome, "Usage") } : {}),
+      } } })
+    })()
+    usageReads.set(key, read)
+    await read
+    if (usageReads.get(key) === read) usageReads.delete(key)
+    if (usagePending.has(key) && usageRecoveryRevision !== recoveryRevision) retryUsage(owner)
+  }
+
+  const loadUsageReport = async (input: UsageReportInput, retried = false, refresh = false) => {
+    if (input.limit !== undefined && (!Number.isInteger(input.limit) || input.limit < 1 || input.limit > 200)) return
+    const owner = transport
+    if (owner === undefined || state.transport.kind !== "open") return
+    const key = reportKey(input)
+    if (usagePending.has(key) && !retried) return
+    if (usageExhausted.has(key) && !refresh && !retried) return
+    if (refresh && !retried) usageExhausted.delete(key)
+    if (!refresh && (state.usage.reports[key]?.status === "ready" || state.usage.reports[key]?.status === "unsupported")) return
+    if (usageReads.has(key)) return usageReads.get(key)
+    const generation = usageGeneration
+    const recoveryRevision = usageRecoveryRevision
+    setState({ usage: { ...state.usage, reports: { ...state.usage.reports, [key]: { ...state.usage.reports[key], status: "loading", message: undefined } } } })
+    const read = (async () => {
+      const outcome = await owner.request("usage.report", { input })
+      if (generation !== usageGeneration || !isCurrentConnection(owner)) return
+      const unknown = (outcome.status === "failed" || outcome.status === "unknown") && outcome.error.code === "outcome_unknown"
+      if (state.transport.kind !== "open" && !unknown) return
+      if (unknown && !retried) {
+        usagePending.set(key, { owner, deviceID: state.activeDeviceID, retry: () => loadUsageReport(input, true) })
+        return
+      }
+      const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const data = readUsageReport(raw, input.group)
+      const status = outcome.status === "failed" && (outcome.error.code === "unknown_operation" || input.timeZone !== undefined && outcome.error.code === "invalid_message") ? "unsupported" : data === undefined ? "error" : "ready"
+      if (retried && status !== "ready") usageExhausted.add(key)
+      setState({ usage: { ...state.usage, reports: { ...state.usage.reports, [key]: { status,
+        ...(status === "ready" ? { data } : status === "error" && state.usage.reports[key]?.data !== undefined ? { data: state.usage.reports[key]?.data } : {}),
+        ...(status === "error" ? { message: outcome.status === "ok" ? "The device returned an unreadable usage report." : describeOutcome(outcome, "Usage report") } : {}),
+      } } } })
+    })()
+    usageReads.set(key, read)
+    await read
+    if (usageReads.get(key) === read) usageReads.delete(key)
+    if (usagePending.has(key) && usageRecoveryRevision !== recoveryRevision) retryUsage(owner)
+  }
+
+  const disconnectDevice = (retainMachineOffline = false) => {
+    if (!retainMachineOffline) offlineDeviceID = undefined
+    clearImageSources()
+    cancelFamilyRefresh?.()
+    cancelFamilyRefresh = undefined
+    cancelUpload("Attachment upload was cancelled by disconnection. Files were not sent.")
+    accountToken += 1
+    clearCatalogs()
+    clearUsage()
+    cancelStatusReload?.()
+    cancelStatusReload = undefined
+    statusReloadLocal = false
+    carouselRefreshPending = false
+    carouselRevision += 1
+    reconnectStatus = undefined
+    reconnectingSameDevice = false
+    const active = transport
+    transport = undefined
+    lastStatusKind = "idle"
+    active?.close(1000, "disconnected")
+    cancelSearch?.()
+    sessionPages = []
+    openRootInfo = undefined
+    subscribedSessionID = undefined
+    queued = []
+    sessionsToken += 1
+    workspacesToken += 1
+    setState({
+      activeDeviceID: undefined,
+      transport: { kind: "idle" },
+      advertised: [],
+      sessions: [],
+      carouselSessions: [],
+      carouselStatus: "idle",
+      sessionRowsStale: false,
+      sessionGroups: [],
+      selectedWorkspaceID: undefined,
+      selectedSessionInfo: undefined,
+      sessionListStatus: "idle",
+      sessionPageLoading: false,
+      sessionHasNext: false,
+      sessionHasPrevious: false,
+      drafts: {},
+      workspaces: [],
+      workspaceStatus: "idle",
+      workspaceError: undefined,
+      sessionCreation: undefined,
+      activeSessionID: undefined,
+      view: undefined,
+      team: undefined, familyActivity: undefined, todos: undefined,
+      teamCues: [],
+      lastRelayDrop: undefined,
+      connection: state.owner === undefined ? { kind: "signed-out" } : deviceConnection(state.devices.length),
+    })
+    endAlerts(retainMachineOffline)
   }
 
   const api: RemoteStore = {
@@ -1069,6 +1996,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const devices = me.value.devices
       const selected = devices.find((device) => device.id === state.activeDeviceID)
       if (selected?.status === "active" && !selected.online) {
+        const alreadyOffline = offlineDeviceID === selected.id || state.connection.kind === "offline"
+        const wentOffline = !alreadyOffline && state.devices.some((device) => device.id === selected.id && device.status === "active" && device.online)
         // The disconnect clears the list, so the selected device's last list is restored read-only.
         const sessions = state.sessions
         const sessionGroups = state.sessionGroups
@@ -1076,7 +2005,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         const drafts = state.drafts
         const creation = state.sessionCreation
         setState({ owner: { id: me.value.user.id, expiresAt: me.value.session.expiresAt }, devices })
-        api.disconnect()
+        disconnectDevice(alreadyOffline)
+        offlineDeviceID = selected.id
+        if (wentOffline) delivery.deliver("device-disconnected")
         setState({
           activeDeviceID: selected.id,
           sessions,
@@ -1092,6 +2023,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             : creation,
           connection: { kind: "offline", deviceName: selected.name },
           transport: { kind: "idle" },
+          notifications: delivery.entries(),
         })
         return
       }
@@ -1115,6 +2047,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       // The account answer this browser held is replaced by an explicit sign-out, so a
       // read that is still in flight must not restore it afterwards.
       accountToken += 1
+      clearCatalogs()
+      clearUsage()
       await options.http.logout()
       api.disconnect()
       setState({ owner: undefined, devices: [], sessions: [], advertised: [], activeSessionID: undefined, view: undefined,
@@ -1129,33 +2063,62 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       return result
     },
     connect: (deviceID) => {
+      if (state.activeDeviceID !== deviceID) offlineDeviceID = undefined
+      clearImageSources()
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
       const drafts = state.activeDeviceID === deviceID ? state.drafts : {}
       const creation = state.sessionCreation?.deviceID === deviceID ? state.sessionCreation : undefined
-      transport?.close(1000, "switching device")
+      const previous = transport
+      transport = undefined
+      lastStatusKind = "idle"
+      previous?.close(1000, "switching device")
       cancelSearch?.()
       sessionPages = []
+      openRootInfo = undefined
+      clearCatalogs()
+      clearUsage()
+      cancelStatusReload?.()
+      cancelStatusReload = undefined
+      statusReadOwner = undefined
+      statusBaseline = false
+      statusReloading = false
+      statusReloadLocal = false
+      carouselRefreshPending = false
+      carouselRevision += 1
+      reconnectStatus = undefined
+      reconnectingSameDevice = false
+      lastStatusReload = -Infinity
+      lastCarouselReload = -Infinity
       // The new socket starts with no subscriptions, no alerts, and no list of its own.
       subscribedSessionID = undefined
       queued = []
       sessionsToken += 1
       workspacesToken += 1
-      setState({ activeDeviceID: deviceID, sessions: [], advertised: [], activeSessionID: undefined, view: undefined, notice: undefined, drafts,
-        team: undefined, teamCues: [],
+      setState({ activeDeviceID: deviceID, transport: { kind: "idle" }, sessions: [], carouselSessions: [], carouselStatus: "loading", sessionStatus: undefined, advertised: [], activeSessionID: undefined, view: undefined, notice: undefined, drafts,
+        lastRelayDrop: state.activeDeviceID === deviceID ? state.lastRelayDrop : undefined,
+        team: undefined, familyActivity: undefined, teamCues: [], todos: undefined,
         sessionGroups: [], selectedWorkspaceID: undefined, selectedSessionInfo: undefined, sessionQuery: "", sessionFilter: "all",
-        sessionListStatus: "idle", sessionPageLoading: false, sessionHasNext: false, sessionHasPrevious: false,
+        sessionListStatus: "idle", sessionRowsStale: false, sessionPageLoading: false, sessionHasNext: false, sessionHasPrevious: false,
         workspaces: [], workspaceStatus: "idle", workspaceError: undefined,
         sessionCreation: creation?.status === "creating" ? { ...creation, status: "unknown", message: "The connection changed before creation settled. Check or retry this session explicitly." } : creation,
       })
       endAlerts()
       const created = options.createTransport(deviceID, {
         onStatus: (status) => handleStatus(created, status),
+        onSessionStatus: (status) => applyStatusFrame(created, status),
         onSessions: () => {
           if (!isCurrentConnection(created)) return
+          retryUsage(created)
+          if (state.sessionListStatus === "ready" || (state.carouselSessions?.length ?? 0) > 0) {
+            carouselRevision += 1
+            carouselRefreshPending = true
+          }
           cancelSearch?.()
           cancelSearch = undefined
           sessionsToken += 1
           setState({ sessionListStatus: "loading" })
-          void loadSessionGroups(sessionsToken)
+          void refreshSessionGroups(created)
         },
         onEvent: (sessionID, event) => {
           if (!isCurrentConnection(created)) return
@@ -1169,57 +2132,64 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       transport = created
       created.connect()
     },
-    disconnect: () => {
-      // The device choice the account reads describe ends here, so a read that is
-      // still in flight cannot reconnect a device the user has dropped.
-      accountToken += 1
-      transport?.close(1000, "disconnected")
-      cancelSearch?.()
-      sessionPages = []
-      transport = undefined
-      subscribedSessionID = undefined
-      queued = []
-      sessionsToken += 1
-      workspacesToken += 1
-      setState({
-        activeDeviceID: undefined,
-        advertised: [],
-        sessions: [],
-        sessionGroups: [],
-        selectedWorkspaceID: undefined,
-        selectedSessionInfo: undefined,
-        sessionListStatus: "idle",
-        sessionPageLoading: false,
-        sessionHasNext: false,
-        sessionHasPrevious: false,
-        drafts: {},
-        workspaces: [],
-        workspaceStatus: "idle",
-        workspaceError: undefined,
-        sessionCreation: undefined,
-        activeSessionID: undefined,
-        view: undefined,
-        team: undefined,
-        teamCues: [],
-        connection: state.owner === undefined ? { kind: "signed-out" } : deviceConnection(state.devices.length),
-      })
-      endAlerts()
-    },
+    disconnect: () => disconnectDevice(),
     selectSession,
+    restoreSession: async (sessionID) => {
+      const owner = transport
+      const deviceID = state.activeDeviceID
+      if (owner === undefined || deviceID === undefined || state.transport.kind !== "open" || state.activeSessionID !== undefined) return "unavailable"
+      const selectedAtStart = selectionToken
+      const reply = await owner.request("session.get", { sessionID, timeoutMs: 5_000 })
+      if (!isCurrentConnection(owner) || state.activeDeviceID !== deviceID || state.transport.kind !== "open" ||
+        selectionToken !== selectedAtStart) return "unavailable"
+      if (reply.status !== "ok") return reply.status === "failed" && reply.error.code === "session_not_allowed" ? "missing" : "unavailable"
+      const data = typeof reply.value === "object" && reply.value !== null ? Reflect.get(reply.value, "data") : undefined
+      const verified = readSessionInfo(data)
+      if (verified?.id !== sessionID) return "unavailable"
+      await selectSession(sessionID, verified)
+      return isCurrentConnection(owner) && state.activeDeviceID === deviceID && state.transport.kind === "open" &&
+        selectionToken === selectedAtStart + 1 && state.activeSessionID === sessionID && selectionFailedToken !== selectionToken
+        ? "selected" : "unavailable"
+    },
     watchTeam: (enabled) => {
       if (teamWatching === enabled) return
       teamWatching = enabled
       teamWatchToken += 1
       pendingTeamRead = undefined
       if (!enabled) {
-        setState({ team: undefined, teamCues: [] })
+        activityWatching = false
+        activityWatchToken += 1
+        if (typeof document !== "undefined") document.removeEventListener("visibilitychange", officeVisibility)
+        cancelFamilyRefresh?.()
+        cancelFamilyRefresh = undefined
+        setState({ team: undefined, familyActivity: undefined, teamCues: [] })
         return
       }
       const sessionID = state.activeSessionID
       if (sessionID === undefined) return
       const rootID = state.selectedSessionInfo?.parentID ?? sessionID
-      setState({ team: { rootID, status: selectionFailedToken === selectionToken ? "error" : "loading", tasks: [], pageLoading: false }, teamCues: [] })
+      setState({ team: emptyTeam(rootID, selectionFailedToken === selectionToken ? "error" : "loading"), teamCues: [] })
       if (selectionReadyToken === selectionToken && transport !== undefined) void loadTeam(transport, selectionToken, rootID)
+    },
+    watchFamilyActivity: (enabled) => {
+      if (activityWatching === enabled) return
+      activityWatching = enabled
+      activityWatchToken += 1
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", officeVisibility)
+        if (enabled) document.addEventListener("visibilitychange", officeVisibility)
+      }
+      if (!enabled) {
+        setState({ familyActivity: undefined })
+        return
+      }
+      const rootID = state.team?.rootID
+      if (rootID !== undefined) {
+        setState({ familyActivity: { rootID, status: "loading", members: [] } })
+        if (transport !== undefined) void loadFamilyActivity(transport, rootID)
+      }
     },
     loadMoreTeam: async () => {
       const owner = transport
@@ -1227,13 +2197,116 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (!teamWatching || owner === undefined || team?.status !== "ready" || team.next === undefined || team.pageLoading || state.transport.kind !== "open") return
       await loadTeam(owner, selectionToken, team.rootID, team.next)
     },
+    loadTeamControls: async () => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || state.transport.kind !== "open") return
+      const token = selectionToken
+      await Promise.all([
+        ...(team.shellStatus === "loading" ? [loadTeamShells(owner, token, team.rootID)] : []),
+        ...(team.sideChatStatus === "loading" ? [loadSideChats(owner, token, team.rootID)] : []),
+        ...(!team.economicsUnsupported && team.tasks.some((task) => task.tokens === undefined) ? [loadTeamEconomics(owner, token, team.rootID,
+          team.tasks.filter((task) => task.tokens === undefined).slice(0, 15).map((task) => task.sessionID))] : []),
+      ])
+    },
+    loadSelectedSubagentEconomics: async () => {
+      const owner = transport
+      const team = state.team
+      const childID = state.selectedSessionInfo?.id
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || state.selectedSessionInfo?.parentID !== team.rootID ||
+        !team.tasks.some((task) => task.sessionID === childID) || childID === undefined || team.economicsUnsupported) return
+      const token = selectionToken
+      if (selectedEconomicsRead?.owner === owner && selectedEconomicsRead.token === token && selectedEconomicsRead.rootID === team.rootID && selectedEconomicsRead.childID === childID) return
+      selectedEconomicsRead = { owner, token, rootID: team.rootID, childID }
+      await loadTeamEconomics(owner, token, team.rootID, [childID])
+    },
+    loadMoreSideChats: async () => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.sideChatStatus !== "ready" || team.sideChatNext === undefined || team.sideChatLoading || state.transport.kind !== "open") return
+      setState({ team: { ...team, sideChatLoading: true } })
+      await loadSideChats(owner, selectionToken, team.rootID, team.sideChatNext)
+    },
+    cancelSubagent: async (childID) => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && ["starting", "running", "waiting"].includes(task.state)))
+        return { status: "failed", message: "Subagent is not available for cancellation." }
+      const rootID = team.rootID
+      const token = selectionToken
+      const outcome = await owner.request("session.subagent.cancel", { sessionID: rootID, input: { childID }, timeoutMs: 10_000 })
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check this subagent before retrying." }
+      if (outcome.status !== "ok") return teamActionFailure(outcome, "Cancel subagent")
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const task = readTeamTask(data)
+      if (task?.parentID !== rootID || task.sessionID !== childID) return { status: "unknown", message: "The device returned an unreadable cancellation; check the subagent before retrying." }
+      setState({ team: { ...state.team, tasks: state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task } : item) } })
+      return { status: "ok", message: "" }
+    },
+    answerSubagent: async (childID, questionID, text) => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.status !== "ready" || !team.tasks.some((task) => task.sessionID === childID && task.state === "waiting" && task.question?.id === questionID))
+        return { status: "failed", message: "This subagent question is no longer pending." }
+      const rootID = team.rootID
+      const token = selectionToken
+      const outcome = await owner.request("session.subagent.answer", { sessionID: rootID, input: { childID, questionID, text }, timeoutMs: 10_000 })
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check the question before retrying." }
+      if (outcome.status !== "ok") return teamActionFailure(outcome, "Answer subagent")
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const task = readTeamTask(data)
+      if (task?.parentID !== rootID || task.sessionID !== childID) return { status: "unknown", message: "The device returned an unreadable answer; check the subagent before retrying." }
+      setState({ team: { ...state.team, tasks: state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task } : item) } })
+      return { status: "ok", message: "" }
+    },
+    killTeamShell: async (shellID) => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.shellStatus !== "ready" || !team.shells.some((shell) => shell.id === shellID && shell.status === "running"))
+        return { status: "failed", message: "Shell is not running in this family." }
+      const rootID = team.rootID
+      const token = selectionToken
+      const outcome = await owner.request("session.team.shell.kill", { sessionID: rootID, input: { shellID }, timeoutMs: 10_000 })
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check this shell before retrying." }
+      if (outcome.status !== "ok") return teamActionFailure(outcome, "Kill shell")
+      setState({ team: { ...state.team, shells: state.team.shells.map((shell) => shell.id === shellID ? { ...shell, status: "killed" as const, completedAt: now() } : shell) } })
+      return { status: "ok", message: "" }
+    },
+    teamShellOutput: async (ownerID, shellID, cursor) => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.shellStatus !== "ready" || !team.shells.some((shell) => shell.id === shellID && shell.ownerID === ownerID)) throw new Error("Shell is not in this family.")
+      const token = selectionToken
+      const outcome = await owner.request("session.shell.output", { sessionID: ownerID, input: { shellID, cursor: cursor ?? 0, limit: shellOutputPageLimit }, timeoutMs: 5_000 })
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== team.rootID) throw new Error("The family changed during the output read.")
+      if (outcome.status !== "ok") throw new Error(singlePageFailure(outcome))
+      const page = readShellOutputPage(outcome.value)
+      if (!page) throw new Error(unreadablePage)
+      return page
+    },
+    createSideChat: async () => {
+      const owner = transport
+      const team = state.team
+      if (!teamWatching || owner === undefined || team?.sideChatStatus !== "ready") return { status: "failed", message: "Side chats are unavailable." }
+      const rootID = team.rootID
+      const token = selectionToken
+      const id = options.createSessionID?.() ?? `ses_${crypto.randomUUID().replaceAll("-", "")}`
+      const outcome = await owner.request("session.side-chat.create", { sessionID: rootID, input: { id }, timeoutMs: 10_000 })
+      if (token !== selectionToken || !isCurrentConnection(owner) || state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check the side-chat list before retrying." }
+      if (outcome.status !== "ok") return teamActionFailure(outcome, "Create side chat")
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const info = readSessionInfo(data)
+      if (info?.id !== id || info.parentID !== rootID || info.agent !== "btw") return { status: "unknown", message: "The device returned an unreadable side chat; check the list before retrying." }
+      setState({ team: { ...state.team, sideChats: [{ id, title: info.title, updatedAt: info.updatedAt }, ...state.team.sideChats] } })
+      return { status: "ok", sessionID: id }
+    },
     selectWorkspace: (workspaceID) => {
       if (state.transport.kind !== "open" || state.connection.kind === "offline") return
       if (!state.sessionGroups.some((group) => group.id === workspaceID) || state.selectedWorkspaceID === workspaceID) return
       cancelSearch?.()
       sessionsToken += 1
       sessionPages = []
-      setState({ selectedWorkspaceID: workspaceID, sessions: [], advertised: [], sessionListStatus: "loading", sessionHasNext: false, sessionHasPrevious: false })
+      setState({ selectedWorkspaceID: workspaceID, sessions: [], advertised: [], sessionListStatus: "loading", sessionRowsStale: false, sessionHasNext: false, sessionHasPrevious: false })
       void loadSessions(sessionsToken)
     },
     searchSessions: (query, filter = state.sessionFilter) => {
@@ -1241,8 +2314,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (state.sessionQuery === query && state.sessionFilter === filter) return
       cancelSearch?.()
       sessionsToken += 1
-      sessionPages = []
-      setState({ sessionQuery: query, sessionFilter: filter, sessions: [], advertised: [], sessionListStatus: "loading", sessionHasNext: false, sessionHasPrevious: false })
+      setState({ sessionQuery: query, sessionFilter: filter, sessionListStatus: "loading", sessionRowsStale: state.sessions.length > 0, sessionHasNext: false, sessionHasPrevious: false })
       cancelSearch = schedule(() => {
         cancelSearch = undefined
         void loadSessions(sessionsToken)
@@ -1261,15 +2333,80 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ drafts: { ...state.drafts, [sessionID]: text } })
     },
     loadWorkspaces,
-    createSession: async (workspaceID) => {
+    loadUsage: async (options = {}) => {
+      await Promise.all((["providers", "summary"] as const).map((key) => loadUsageMetric(key, options.refresh)))
+    },
+    loadUsageReport: (input, options) => loadUsageReport(input, false, options?.refresh),
+    loadCatalog: async (target, options = {}) => {
+      const owner = transport
+      if (owner === undefined || state.transport.kind !== "open") return
+      const key = catalogKey(target)
+      if (!options.refresh && state.catalogs[key] !== undefined) {
+        await catalogReads.get(key)
+        return
+      }
+      if (catalogReads.has(key)) {
+        await catalogReads.get(key)
+        if (!options.refresh) return
+      }
+      if (!isCurrentConnection(owner) || state.transport.kind !== "open") return
+      const generation = catalogGeneration
+      setState({ catalogs: { ...state.catalogs, [key]: { status: "loading", agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } })
+      const read = (async () => {
+        const outcome = await owner.request("sessionID" in target ? "session.catalog" : "workspace.catalog",
+          "sessionID" in target ? { sessionID: target.sessionID } : { input: { workspace: target.workspaceID } })
+        if (generation !== catalogGeneration || !isCurrentConnection(owner)) return
+        const value = outcome.status === "ok" ? readCatalog(outcome.value) : undefined
+        const previous = state.catalogs[key]
+        if (previous?.status !== "loading") return
+        setState({ catalogs: { ...state.catalogs, [key]: value ?? { ...previous,
+          status: outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : "error",
+          message: outcome.status === "ok" ? "The device returned an unreadable catalog." : describeOutcome(outcome, "Catalog"),
+        } } })
+      })()
+      catalogReads.set(key, read)
+      await read
+      if (catalogReads.get(key) === read) catalogReads.delete(key)
+    },
+    findFiles: async (target, query, limit) => {
+      if (!query.trim()) return { status: "failed", message: "Enter a file search query." }
+      const key = catalogKey(target)
+      const token = (fileTokens.get(key) ?? 0) + 1
+      fileTokens.set(key, token)
+      await fileReads.get(key)
+      if (fileTokens.get(key) !== token) return { status: "failed", message: "Search superseded by a newer query." }
+      const owner = transport
+      if (owner === undefined || state.transport.kind !== "open") return { status: "failed", message: notConnectedPage }
+      const generation = catalogGeneration
+      const read = owner.request("sessionID" in target ? "session.file.find" : "workspace.file.find", {
+        ...( "sessionID" in target ? { sessionID: target.sessionID } : {}),
+        input: { ...( "workspaceID" in target ? { workspace: target.workspaceID } : {}), query, ...(limit === undefined ? {} : { limit }) },
+      }).then((outcome): FileFindResult => {
+        if (generation !== catalogGeneration || !isCurrentConnection(owner) || fileTokens.get(key) !== token)
+          return { status: "failed", message: "Search superseded by a newer query or connection." }
+        if (outcome.status !== "ok") return { status: outcome.status === "failed" && outcome.error.code === "unknown_operation" ? "unsupported" : "failed", message: describeOutcome(outcome, "File search") }
+        const files = readFileFind(outcome.value)
+        return files === undefined ? { status: "failed", message: "The device returned unreadable file matches." } : { status: "ok", files }
+      })
+      fileReads.set(key, read)
+      const result = await read
+      if (fileReads.get(key) === read) {
+        fileReads.delete(key)
+        if (fileTokens.get(key) === token) fileTokens.delete(key)
+      }
+      return result
+    },
+    createSession: async (input) => {
       if (state.sessionCreation?.status === "creating" || state.sessionCreation?.status === "unknown") return undefined
-      const workspace = state.workspaces.find((item) => item.id === workspaceID)
+      const workspace = state.workspaces.find((item) => item.id === input.workspaceID)
       const deviceID = state.activeDeviceID
       if (!workspace || !deviceID || state.workspaceStatus !== "ready") {
         setState({ notice: "Select an available workspace from the connected machine." })
         return undefined
       }
-      return createSession({ id: options.createSessionID?.() ?? `ses_${crypto.randomUUID().replaceAll("-", "")}`, deviceID, workspace, status: "creating" }, false)
+      return createSession({ id: options.createSessionID?.() ?? `ses_${crypto.randomUUID().replaceAll("-", "")}`, deviceID, workspace, status: "creating",
+        ...(input.agent === undefined ? {} : { agent: input.agent }), ...(input.model === undefined ? {} : { model: input.model }),
+        ...(input.prompt === undefined ? {} : { prompt: input.prompt }) }, false)
     },
     retrySessionCreation: async () => {
       const attempt = state.sessionCreation
@@ -1280,15 +2417,71 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       if (state.sessionCreation?.status !== "creating") setState({ sessionCreation: undefined })
     },
     reloadMessages,
+    loadOlderMessages,
+    loadOversizedMessage,
+    loadImageSource: (input) => {
+      if (imageScope?.deviceID !== input.deviceID || imageScope.sessionID !== input.sessionID) {
+        clearImageSources()
+        imageScope = { deviceID: input.deviceID, sessionID: input.sessionID }
+      }
+      if (!/^[0-9a-f]{64}$/.test(input.digest) || !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(input.mime))
+        return Promise.reject(new Error("Invalid attachment"))
+      const cached = imageSources.get(input.digest)
+      if (cached !== undefined) return cached.mime === input.mime ? cached.promise : Promise.reject(new Error("Invalid attachment"))
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 120_000)
+      const promise = (async () => {
+        const response = await (options.fetch ?? fetch)(`/api/remote/devices/${encodeURIComponent(input.deviceID)}/sessions/${encodeURIComponent(input.sessionID)}/attachments/${input.digest}`,
+          { credentials: "same-origin", signal: controller.signal })
+        if (!response.ok) throw new Error("Attachment unavailable")
+        const payload: unknown = await response.json()
+        if (typeof payload !== "object" || payload === null || !("mime" in payload) || !("data" in payload) || !("bytes" in payload) ||
+          payload.mime !== input.mime || typeof payload.bytes !== "number" || !Number.isSafeInteger(payload.bytes) || payload.bytes < 0 || payload.bytes > 10 * 1024 * 1024 ||
+          typeof payload.data !== "string" || payload.data.length > 14 * 1024 * 1024 ||
+          !isWellFormedBase64(payload.data) || controller.signal.aborted)
+          throw new Error("Invalid attachment")
+        return `data:${input.mime};base64,${payload.data}`
+      })().catch((error: unknown) => {
+        if (imageSources.get(input.digest)?.promise === promise) imageSources.delete(input.digest)
+        throw error
+      }).finally(() => clearTimeout(timeout))
+      imageSources.set(input.digest, { mime: input.mime, controller, promise })
+      return promise
+    },
     loadShellOutputPage,
+    switchModel: async (model) => {
+      const sessionID = state.activeSessionID
+      if (sessionID === undefined) return false
+      const outcome = await request({ id: `model_${now()}_${createMessageID()}`, kind: "model", label: "Switch model", state: "sending",
+        sessionID, operation: "session.switchModel", input: { model } }, { sessionID })
+      return outcome.status === "ok"
+    },
+    switchAgent: async (agent) => {
+      const sessionID = state.activeSessionID
+      if (sessionID === undefined) return false
+      const outcome = await request({ id: `agent_${now()}_${createMessageID()}`, kind: "agent", label: "Switch agent", state: "sending",
+        sessionID, operation: "session.switchAgent", input: { agent } }, { sessionID })
+      return outcome.status === "ok"
+    },
     sendPrompt: async (input) => {
       const sessionID = state.activeSessionID
+      const token = selectionToken
       const text = input.text.trim()
       if (sessionID === undefined) {
         setState({ notice: "Select a session before sending a prompt." })
-        return
+        return false
       }
-      if (text.length === 0) return
+      if (text.length === 0 && !input.files?.length && !input.agents?.length && !input.skills?.length) return false
+      if (!requestFits("session.prompt", sessionID, { text, delivery: input.delivery, agents: input.agents }, input.files)) return false
+      const files = await prepareUploads(sessionID, input.files, token)
+      if (input.files !== undefined && files === undefined) return false
+      if (!await prepareSelection(sessionID, token, input) || token !== selectionToken || state.activeSessionID !== sessionID) return false
+      for (const skill of input.skills ?? []) {
+        const id = createMessageID()
+        const outcome = await request({ id, kind: "skill", label: `Load ${skill}`, state: "sending", sessionID,
+          operation: "session.skill", input: { id, skill, resume: false } }, { sessionID })
+        if (outcome.status !== "ok" || token !== selectionToken || state.activeSessionID !== sessionID) return false
+      }
       const messageID = createMessageID()
       const view = state.view ?? createSessionView(sessionID)
       const optimistic: RemoteMessageView = {
@@ -1310,11 +2503,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
             state: "sending",
             sessionID,
             operation: "session.prompt",
-            input: { id: messageID, text, delivery: input.delivery },
+            input: { id: messageID, text, delivery: input.delivery,
+              ...(input.files === undefined ? {} : { files }), ...(input.agents === undefined ? {} : { agents: input.agents }),
+              ...(input.skills?.length ? { resume: false } : {}) },
           },
         ],
       })
-      await request(
+      const promptInput = { id: messageID, text, delivery: input.delivery,
+        ...(input.files === undefined ? {} : { files }), ...(input.agents === undefined ? {} : { agents: input.agents }),
+        ...(input.skills?.length ? { resume: false } : {}) }
+      const outcome = await request(
         {
           id: messageID,
           kind: "prompt",
@@ -1322,11 +2520,32 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           state: "sending",
           sessionID,
           operation: "session.prompt",
-          input: { id: messageID, text, delivery: input.delivery },
+          input: promptInput,
         },
         { sessionID },
       )
+      if (!input.skills?.length || outcome.status !== "ok" || token !== selectionToken || state.activeSessionID !== sessionID) return true
+      await request({ id: messageID, kind: "prompt", label: "Wake prompt", state: "sending", sessionID,
+        operation: "session.prompt", input: { ...promptInput, resume: true } }, { sessionID })
+      return true
     },
+    runCommand: async (input) => {
+      const sessionID = state.activeSessionID
+      const token = selectionToken
+      if (sessionID === undefined || !input.command.trim()) return false
+      if (!requestFits("session.command", sessionID, { command: input.command, arguments: input.arguments, delivery: input.delivery, agents: input.agents }, input.files)) return false
+      const files = await prepareUploads(sessionID, input.files, token)
+      if (input.files !== undefined && files === undefined) return false
+      if (!await prepareSelection(sessionID, token, input) || token !== selectionToken || state.activeSessionID !== sessionID) return false
+      const id = createMessageID()
+      await request({ id, kind: "command", label: `/${input.command}`, state: "sending", sessionID, operation: "session.command",
+        input: { id, command: input.command, delivery: input.delivery,
+          ...(input.arguments === undefined ? {} : { arguments: input.arguments }),
+          ...(input.files === undefined ? {} : { files }), ...(input.agents === undefined ? {} : { agents: input.agents }) },
+      }, { sessionID })
+      return true
+    },
+    cancelUpload: () => cancelUpload(),
     retryMutation: async (id) => {
       const mutation = state.mutations.find((entry) => entry.id === id)
       if (!mutation) return
@@ -1337,6 +2556,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     },
     dismissNotification: (id) => {
       delivery.dismiss(id)
+      setState({ notifications: delivery.entries() })
+    },
+    markNotificationsRead: () => {
+      delivery.markRead()
+      setState({ notifications: delivery.entries() })
+    },
+    clearNotifications: () => {
+      delivery.clear()
       setState({ notifications: delivery.entries() })
     },
     interrupt: async () => {
@@ -1476,19 +2703,32 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ view: { ...view, autonomy } })
     },
     dispose: () => {
+      clearImageSources()
+      oversizedReads.forEach((controller) => controller.abort())
+      oversizedReads.clear()
+      cancelUpload("Attachment upload was cancelled by workspace disposal. Files were not sent.")
+      clearCatalogs()
+      clearUsage()
       teamWatching = false
       teamWatchToken += 1
+      activityWatching = false
+      activityWatchToken += 1
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", officeVisibility)
+      cancelFamilyRefresh?.()
+      cancelFamilyRefresh = undefined
       pendingTeamRead = undefined
       sealed = undefined
       cancelSearch?.()
       cancelBatch?.()
+      cancelStatusReload?.()
+      cancelStatusReload = undefined
       sessionPages = []
       cancelBatch = undefined
       transport?.close(1000, "disposed")
       transport = undefined
       subscribedSessionID = undefined
       setState({ drafts: {}, workspaces: [], workspaceStatus: "idle", workspaceError: undefined, sessionCreation: undefined,
-        team: undefined, teamCues: [] })
+        team: undefined, familyActivity: undefined, teamCues: [] })
       endAlerts()
       listeners.clear()
     },
@@ -1546,6 +2786,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     // A new socket starts unsubscribed, so ownership follows this response and only
     // while the same selection still owns the view.
     subscribedSessionID = resubscribed.status === "ok" ? sessionID : undefined
+    compactionAttemptedToken = undefined
     const reloaded = await reloadSnapshot(sessionID, token)
     if (!isCurrentConnection(owner)) return
     await loadSessionReads(sessionID, token)
@@ -1565,7 +2806,57 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
 }
 
-export function readSessionInfo(value: unknown, options: { readonly running?: boolean } = {}): SessionInfoView | undefined {
+function readUsageProviders(value: unknown): readonly UsageProvider[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const statuses = ["available", "stale", "unsupported", "unauthorized", "error"]
+  const units = ["percent", "usd", "requests", "tokens", "count"]
+  if (!value.every((item) => typeof item === "object" && item !== null && typeof item.providerID === "string" &&
+    typeof item.label === "string" && statuses.includes(item.status) && typeof item.source === "string" &&
+    typeof item.stability === "string" && Number.isFinite(item.updatedAt) && !Number.isNaN(new Date(item.updatedAt).getTime()) &&
+    (item.profile === undefined || typeof item.profile === "string") && (item.message === undefined || typeof item.message === "string") &&
+    Array.isArray(item.windows) && item.windows.every((window: Record<string, unknown>) =>
+      typeof window.id === "string" && typeof window.label === "string" && units.includes(String(window.unit)) &&
+      [window.used, window.limit, window.remaining, window.resetAt, window.periodSeconds].every((n) => n === undefined || typeof n === "number" && Number.isFinite(n) && n >= 0) &&
+      (window.unlimited === undefined || typeof window.unlimited === "boolean")))) return undefined
+  return value as UsageProvider[]
+}
+
+function readUsageMetrics(value: unknown): UsageSummary | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const fields = ["logical", "physical", "helpers", "continued", "fallback"]
+  const tokens = Reflect.get(value, "tokens")
+  if (fields.some((field) => !Number.isFinite(Reflect.get(value, field)) || Reflect.get(value, field) < 0) ||
+    typeof tokens !== "object" || tokens === null ||
+    ["input", "output", "reasoning"].some((field) => !Number.isFinite(Reflect.get(tokens, field))) ||
+    typeof Reflect.get(tokens, "cache") !== "object" || Reflect.get(tokens, "cache") === null ||
+    ["read", "write"].some((field) => !Number.isFinite(Reflect.get(Reflect.get(tokens, "cache"), field))) ||
+    (Reflect.get(value, "cost") !== undefined && (!Number.isFinite(Reflect.get(value, "cost")) || Reflect.get(value, "cost") < 0)) ||
+    (Reflect.get(value, "costProvenance") !== undefined && !["recorded", "current_catalog"].includes(Reflect.get(value, "costProvenance")))) return undefined
+  return value as UsageSummary
+}
+
+function readUsageReport(value: unknown, group: UsageReportInput["group"]): UsageReport | undefined {
+  if (typeof value !== "object" || value === null || Reflect.get(value, "group") !== group || !Array.isArray(Reflect.get(value, "rows")) ||
+    !Number.isInteger(Reflect.get(value, "rowCount")) || Reflect.get(value, "rowCount") < 0 ||
+    (Reflect.get(value, "nextOffset") !== undefined && (!Number.isInteger(Reflect.get(value, "nextOffset")) || Reflect.get(value, "nextOffset") < 0)) ||
+    readUsageMetrics(Reflect.get(value, "total")) === undefined) return undefined
+  const rows: unknown[] = Reflect.get(value, "rows")
+  if (!rows.every((row) => typeof row === "object" && row !== null && typeof Reflect.get(row, "key") === "string" &&
+    typeof Reflect.get(row, "label") === "string" && readUsageMetrics(row) !== undefined &&
+    ((Reflect.get(row, "cost") === undefined) === (Reflect.get(row, "costProvenance") === undefined)))) return undefined
+  return value as UsageReport
+}
+
+export function notificationSessionTitle(state: {
+  readonly sessions: readonly { readonly id: string; readonly title: string }[]
+  readonly carouselSessions?: readonly { readonly id: string; readonly title: string }[]
+  readonly selectedSessionInfo?: { readonly id: string; readonly title: string }
+}, sessionID: string): string | undefined {
+  return state.sessions.find((row) => row.id === sessionID)?.title ?? state.carouselSessions?.find((row) => row.id === sessionID)?.title ??
+    (state.selectedSessionInfo?.id === sessionID ? state.selectedSessionInfo.title : undefined)
+}
+
+export function readSessionInfo(value: unknown, options: { readonly running?: boolean; readonly attention?: boolean } = {}): SessionInfoView | undefined {
   if (typeof value !== "object" || value === null) return undefined
   const record = value as Record<string, unknown>
   const id = typeof record.id === "string" && record.id.length > 0 ? record.id : undefined
@@ -1581,12 +2872,14 @@ export function readSessionInfo(value: unknown, options: { readonly running?: bo
     title: typeof record.title === "string" && record.title.length > 0 ? record.title : id,
     ...(typeof record.projectID === "string" && record.projectID.length > 0 ? { projectID: record.projectID } : {}),
     ...(typeof location.directory === "string" && location.directory.length > 0 ? { directory: location.directory } : {}),
+    ...(typeof location.workspaceID === "string" && location.workspaceID.length > 0 ? { workspaceID: location.workspaceID } : {}),
     ...(typeof record.agent === "string" ? { agent: record.agent } : {}),
     ...(model === undefined ? {} : { model, modelLabel: modelLabel(model) }),
     updatedAt: typeof time.updated === "number" ? time.updated : 0,
     archived: typeof time.archived === "number",
     ...(typeof time.pinned === "number" ? { pinnedAt: time.pinned } : {}),
     ...(options.running === undefined ? {} : { running: options.running }),
+    ...(options.attention === undefined ? {} : { attention: options.attention }),
   }
 }
 
@@ -1599,6 +2892,10 @@ function readTeamTask(value: unknown): TeamTaskView | undefined {
   const state = Reflect.get(value, "state")
   const revision = Reflect.get(value, "revision")
   const time = Reflect.get(value, "time")
+  const question = Reflect.get(value, "question")
+  const questionID = typeof question === "object" && question !== null ? Reflect.get(question, "id") : undefined
+  const questionText = typeof question === "object" && question !== null ? Reflect.get(question, "text") : undefined
+  const startedAt = typeof time === "object" && time !== null ? Reflect.get(time, "created") : undefined
   const updatedAt = typeof time === "object" && time !== null ? Reflect.get(time, "updated") : undefined
   if (typeof sessionID !== "string" || sessionID.length === 0 || typeof parentID !== "string" || parentID.length === 0 ||
     typeof description !== "string" || (agent !== undefined && typeof agent !== "string") ||
@@ -1608,19 +2905,68 @@ function readTeamTask(value: unknown): TeamTaskView | undefined {
     typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return undefined
   const model = readModelRef(Reflect.get(value, "model"))
   return { sessionID, parentID, description, ...(agent === undefined ? {} : { agent }),
-    ...(model === undefined ? {} : { modelLabel: modelLabel(model) }), state, revision, updatedAt }
+    ...(model === undefined ? {} : { modelLabel: modelLabel(model) }), state, revision, updatedAt,
+    ...(typeof startedAt === "number" && Number.isFinite(startedAt) ? { startedAt } : {}),
+    ...(typeof questionID === "string" && typeof questionText === "string" && state === "waiting" ? { question: { id: questionID, text: questionText } } : {}) }
 }
 
-/** Reads `GET /api/session/active`: `{ data: Record<SessionID, { type: "running" }> }`. */
-export function readActiveSessions(payload: unknown): ReadonlySet<string> | undefined {
+function readTeamEconomics(value: unknown): (Pick<TeamTaskView, "sessionID" | "cacheHitRatio" | "cacheRead" | "cacheWrite" | "contextTotal" | "contextLimit" | "cost" | "tokens">) | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const sessionID = Reflect.get(value, "sessionID")
+  if (typeof sessionID !== "string") return undefined
+  const cacheHitRatio = Reflect.get(value, "cacheHitRatio")
+  const cacheRead = Reflect.get(value, "cacheRead")
+  const cacheWrite = Reflect.get(value, "cacheWrite")
+  const contextTotal = Reflect.get(value, "contextTotal")
+  const contextLimit = Reflect.get(value, "contextLimit")
+  const cost = Reflect.get(value, "cost")
+  const tokenUsage = Reflect.get(value, "tokens")
+  const cache = typeof tokenUsage === "object" && tokenUsage !== null ? Reflect.get(tokenUsage, "cache") : undefined
+  const tokens = typeof tokenUsage === "object" && tokenUsage !== null && typeof cache === "object" && cache !== null
+    ? ["input", "output", "reasoning"].map((key) => Reflect.get(tokenUsage, key)).concat([Reflect.get(cache, "read"), Reflect.get(cache, "write")]) : []
+  return { sessionID,
+    ...(typeof cacheHitRatio === "number" && cacheHitRatio >= 0 && cacheHitRatio <= 1 ? { cacheHitRatio } : {}),
+    ...(typeof cacheRead === "number" && cacheRead >= 0 ? { cacheRead } : {}),
+    ...(typeof cacheWrite === "number" && cacheWrite >= 0 ? { cacheWrite } : {}),
+    ...(typeof contextTotal === "number" && contextTotal >= 0 ? { contextTotal } : {}),
+    ...(typeof contextLimit === "number" && contextLimit >= 0 ? { contextLimit } : {}),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? { cost } : {}),
+    ...(tokens.length === 5 && tokens.every((count) => typeof count === "number" && Number.isFinite(count) && count >= 0) ? { tokens: tokens.reduce((total, count) => total + count, 0) } : {}),
+  }
+}
+
+function readTeamShell(value: unknown): TeamView["shells"][number] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const id = Reflect.get(value, "id")
+  const ownerID = Reflect.get(value, "ownerID")
+  const command = Reflect.get(value, "command")
+  const status = Reflect.get(value, "status")
+  const startedAt = Reflect.get(value, "startedAt")
+  const completedAt = Reflect.get(value, "completedAt")
+  if (typeof id !== "string" || typeof ownerID !== "string" || typeof command !== "string" ||
+    !["running", "exited", "timeout", "memory-limit", "killed"].includes(status) || typeof startedAt !== "number" || !Number.isFinite(startedAt)) return undefined
+  return { id, ownerID, command, status,
+    startedAt, ...(typeof completedAt === "number" && Number.isFinite(completedAt) ? { completedAt } : {}) } as TeamView["shells"][number]
+}
+
+function readTeamSideChat(value: unknown): TeamView["sideChats"][number] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const id = Reflect.get(value, "id")
+  const title = Reflect.get(value, "title")
+  const updatedAt = Reflect.get(value, "updatedAt")
+  if (typeof id !== "string" || typeof title !== "string" || typeof updatedAt !== "number" || !Number.isFinite(updatedAt)) return undefined
+  return { id, title, updatedAt }
+}
+
+export function parseSessionStatus(payload: unknown): RemoteStoreState["sessionStatus"] {
   if (typeof payload !== "object" || payload === null) return undefined
-  const data = (payload as { data?: unknown }).data
-  if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined
-  return new Set(
-    Object.entries(data as Record<string, unknown>)
-      .filter(([, status]) => typeof status === "object" && status !== null && (status as { type?: unknown }).type === "running")
-      .map(([sessionID]) => sessionID),
-  )
+  const body = Reflect.get(payload, "data") ?? payload
+  if (typeof body !== "object" || body === null) return undefined
+  const running = Reflect.get(body, "running")
+  const attention = Reflect.get(body, "attention")
+  if (!Array.isArray(running) || !running.every((id) => typeof id === "string" && id.startsWith("ses_")) ||
+    !Array.isArray(attention) || !attention.every((id) => typeof id === "string" && id.startsWith("ses_"))) return undefined
+  return { running: new Set(running), attention: new Set(attention) }
 }
 
 export function readAutonomyFromResponse(value: unknown): SessionAutonomyView | undefined {
@@ -1644,6 +2990,11 @@ function describeOutcome(outcome: Exclude<RemoteRequestOutcome, { status: "ok" }
       ? `${label} is unavailable while the relay connection is closed.`
       : `${label} is unavailable because the relay request limit was reached.`
   return `${label}: ${outcome.error.message}`
+}
+
+function teamActionFailure(outcome: Exclude<RemoteRequestOutcome, { status: "ok" }>, label: string): { readonly status: "failed" | "unknown"; readonly message: string } {
+  if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return { status: "failed", message: "Update YCoding on this machine to use Team controls." }
+  return { status: outcome.status === "unknown" ? "unknown" : "failed", message: describeOutcome(outcome, label) }
 }
 
 function defaultMessageID(): string {

@@ -84,6 +84,7 @@ function harness(options: {
       ),
     }),
     getSession: async (sessionID: string) => sessionInfo(sessionID),
+    activeSessions: {}, permissionRequests: [], formRequests: [], guardrailRequestList: [],
     ...options.results,
   })
   const records: ConnectionRecord[] = []
@@ -169,6 +170,130 @@ function requestFrame(operation: string, sessionID?: string, input?: Record<stri
 }
 
 describe("remote bridge", () => {
+  test("relay cancellation aborts the local indexed message read", async () => {
+    let signal: AbortSignal | undefined
+    let aborted = false
+    const test = harness({ results: { messageRead: async (_id: string, _location: unknown, _messageID: string, current: AbortSignal) => {
+      signal = current
+      return new Promise((_, reject) => current.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")) }, { once: true }))
+    } } })
+    await test.bridge.connect()
+    try {
+      test.records[0].deliver(requestFrame("session.message.stream", "ses_1", { messageID: "msg_large" }))
+      await waitFor(() => signal)
+      test.records[0].deliver({ type: "cancel", id: "req_1" })
+      await waitFor(() => aborted ? true : undefined)
+      expect(sentFrames(test.records[0]).some((frame) => frame.type === "response" && frame.id === "req_1")).toBe(false)
+    } finally { await test.bridge.close() }
+  })
+  test("unknown future operation returns an immediate error on the same connection", async () => {
+    const test = harness({})
+    await test.bridge.connect()
+    try {
+      test.records[0].deliver(requestFrame("session.future.unknown", "ses_1"))
+      const response = await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "response" && frame.id === "req_1"))
+      expect(response).toMatchObject({ type: "response", id: "req_1", ok: false, error: { code: "unknown_operation" } })
+    } finally { await test.bridge.close() }
+  })
+  test("disconnect invalidates uploaded bytes before a replacement connection can admit a prompt", async () => {
+    const test = harness({ results: { prompt: { id: "msg_1" } } })
+    await test.bridge.connect()
+    try {
+      const uploadID = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+      test.records[0].deliver(requestFrame("session.attachment.upload", "ses_1", { uploadID, index: 0, last: true, data: "aGVsbG8=" }))
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "response" && frame.ok))
+      test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+      await waitFor(() => test.records[1])
+      test.records[1].deliver(requestFrame("session.prompt", "ses_1", { text: "Review", files: [{ uri: `ycoding-upload://${uploadID}` }] }))
+      const refused = await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "response" && !frame.ok))
+      expect(refused).toMatchObject({ error: { code: "invalid_message" } })
+      expect(test.calls.some((call) => call.method === "prompt")).toBe(false)
+    } finally { await test.bridge.close() }
+  })
+  test("a superseded relay connection cannot upload bytes into its replacement", async () => {
+    const test = harness({ results: { prompt: { id: "msg_1" } } })
+    await test.bridge.connect()
+    try {
+      test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+      await waitFor(() => test.records[1])
+      const uploadID = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+      test.records[0].deliver(requestFrame("session.attachment.upload", "ses_1", { uploadID, index: 0, last: true, data: "aGVsbG8=" }))
+      await Bun.sleep(10)
+      test.records[1].deliver(requestFrame("session.prompt", "ses_1", { text: "Review", files: [{ uri: `ycoding-upload://${uploadID}` }] }))
+      const refused = await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "response" && !frame.ok))
+      expect(refused).toMatchObject({ error: { code: "invalid_message" } })
+      expect(test.calls.some((call) => call.method === "prompt")).toBe(false)
+    } finally { await test.bridge.close() }
+  })
+  test("late close from an old connection cannot clear the replacement upload", async () => {
+    const test = harness({ results: { prompt: { id: "msg_1" } } })
+    await test.bridge.connect()
+    try {
+      test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+      await waitFor(() => test.records[1])
+      const uploadID = "4ab94d33-6e6b-41a3-a638-f0a6596854a9"
+      test.records[1].deliver(requestFrame("session.attachment.upload", "ses_1", { uploadID, index: 0, last: true, data: "aGVsbG8=" }))
+      await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "response" && frame.ok))
+      test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+      test.records[1].deliver(requestFrame("session.prompt", "ses_1", { text: "Review", files: [{ uri: `ycoding-upload://${uploadID}` }] }))
+      const admitted = await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "response" && frame.ok && typeof frame.value === "object" && frame.value !== null && "data" in frame.value))
+      expect(admitted).toMatchObject({ ok: true, value: { data: { id: "msg_1" } } })
+    } finally { await test.bridge.close() }
+  })
+  test("execution-only status changes read active state without rescanning pending requests", async () => {
+    let active: unknown = {}
+    const sessions = Array.from({ length: 100 }, (_, index) => ({ sessionID: `ses_${index}`, directory: "/work", title: "Session" }))
+    const test = harness({ sessions, results: { activeSessions: () => active } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status"), 1_000)
+      test.calls.length = 0
+      active = { ses_1: { type: "running" } }
+      test.streams[0].stream.onEvent({ type: "session.step.started", data: { sessionID: "ses_1" } })
+      await waitFor(() => sentFrames(test.records[0]).some((frame) => frame.type === "status" && frame.running.includes("ses_1")) ? true : undefined, 1_000)
+      expect(test.calls.map((call) => call.method)).toEqual(["activeSessions"])
+    } finally { await test.bridge.close() }
+  })
+
+  test("a replaced connection sends its initial status while its predecessor read is held", async () => {
+    const held = Promise.withResolvers<unknown>()
+    let first = true
+    const test = harness({ results: { activeSessions: () => first ? held.promise : {} } })
+    await test.bridge.connect()
+    try {
+      first = false
+      test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+      await waitFor(() => test.records[1], 1_000)
+      await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "status"), 200)
+      expect(sentFrames(test.records[1]).filter((frame) => frame.type === "status")).toEqual([{ type: "status", running: [], attention: [] }])
+    } finally { held.resolve({}); await test.bridge.close() }
+  })
+
+  test("sends an initial family status and coalesces transition bursts to the latest frame", async () => {
+    let active: unknown = {}
+    let permissions: unknown[] = []
+    const test = harness({ results: {
+      activeSessions: () => active,
+      permissionRequests: () => permissions,
+    } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status"))
+      expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status")).toEqual([{ type: "status", running: [], attention: [] }])
+      const stream = test.streams[0].stream
+      for (let index = 0; index < 30; index += 1) {
+        active = index % 2 === 0 || index === 29 ? { ses_1: { type: "running" } } : {}
+        permissions = index === 29 ? [{ id: "per_1", sessionID: "ses_1" }] : []
+        stream.onEvent({ type: index % 2 === 0 ? "session.step.started" : "permission.v2.asked", data: { sessionID: "ses_1" } })
+      }
+      await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "status").length === 2 ? true : undefined, 1_000)
+      expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status")).toEqual([
+        { type: "status", running: [], attention: [] },
+        { type: "status", running: ["ses_1"], attention: ["ses_1"] },
+      ])
+    } finally { await test.bridge.close() }
+  })
+
   test("invalidates Session lists on connect and refuses backend-unknown IDs", async () => {
     const { bridge, records, calls, diagnostics } = harness({})
     await bridge.connect()
@@ -318,6 +443,29 @@ describe("remote bridge", () => {
     await bridge.close()
   })
 
+  test("reports each relay close code and whether it will reconnect", async () => {
+    const test = harness({})
+    await test.bridge.connect()
+    try {
+      test.records[0].input.onClose(1012)
+      expect(test.diagnostics.filter((message) => message.includes("relay connection closed"))).toEqual([
+        "relay connection closed (code 1012); reconnecting",
+      ])
+    } finally { await test.bridge.close() }
+  })
+
+  test("diagnostics never include raw Error or string details from local failures", async () => {
+    for (const cause of [new Error("Bearer synthetic-token payload=private"), "Bearer synthetic-token payload=private"]) {
+      const test = harness({ results: { activeSessions: () => Promise.reject(cause) } })
+      await test.bridge.connect()
+      try {
+        await waitFor(() => test.diagnostics.find((message) => message.startsWith("could not read remote Session status")))
+        expect(test.diagnostics.join(" ")).not.toContain("synthetic-token")
+        expect(test.diagnostics.join(" ")).not.toContain("payload=private")
+      } finally { await test.bridge.close() }
+    }
+  })
+
   test("retries the inventory event stream with zero subscriptions and stops retrying after close", async () => {
     let created = false
     const { bridge, records, streams } = harness({ results: {
@@ -360,20 +508,25 @@ describe("remote bridge", () => {
     expect(stops).toBe(2)
   })
 
-  test("closes the connection for an oversized event frame and reconnects instead of truncating", async () => {
+  test("invalidates an oversized event without closing the connection or forwarding its payload", async () => {
     const { bridge, records, streams, diagnostics } = harness({})
     await bridge.connect()
     records[0].deliver({ type: "subscriptions", clientID: "client-1", sessionIDs: ["ses_1"] })
     await Bun.sleep(5)
     const before = records.length
 
-    streams[0].stream.onEvent({ type: "message.updated", data: { sessionID: "ses_1", text: "x".repeat(300_000) } })
+    streams[0].stream.onEvent({ id: "evt_big", type: "session.tool.progress", durable: { aggregateID: "ses_1", seq: 7, version: 2 }, data: { sessionID: "ses_1", assistantMessageID: "msg_large", text: "x".repeat(300_000) } })
     await Bun.sleep(10)
 
-    expect(sentFrames(records[0]).filter((frame) => frame.type === "event")).toHaveLength(0)
-    expect(records[0].disconnected).toBe(true)
-    expect(records.length).toBe(before + 1)
-    expect(sessionsFrame(records[1])).toEqual({ type: "sessions" })
+    expect(sentFrames(records[0]).filter((frame) => frame.type === "event")).toMatchObject([{ type: "event", sessionID: "ses_1", event: { id: "evt_big", type: "session.remote.oversized", durable: { aggregateID: "ses_1", seq: 7, version: 2 }, data: { sessionID: "ses_1", messageID: "msg_large", truncated: true } } }])
+    const replacement = sentFrames(records[0]).find((frame) => frame.type === "event")
+    const data = replacement?.type === "event" && typeof replacement.event === "object" && replacement.event !== null ? Reflect.get(replacement.event, "data") : undefined
+    const omitted: unknown = data && typeof data === "object" ? Reflect.get(data, "omittedChars") : undefined
+    expect(typeof omitted).toBe("number")
+    if (typeof omitted !== "number") throw new Error("Oversized marker lacks an omitted character count")
+    expect(omitted).toBeGreaterThan(262_144)
+    expect(records[0].disconnected).toBe(false)
+    expect(records.length).toBe(before)
     expect(diagnostics.some((message) => message.includes("oversized"))).toBe(true)
 
     await bridge.close()
@@ -433,7 +586,7 @@ describe("remote bridge", () => {
 
   test("rotates the device credential once after an unauthorized close, then stops when the relay refuses it again", async () => {
     let credentials = 0
-    const { bridge, records, terminal } = harness({
+    const { bridge, records, diagnostics, terminal } = harness({
       credentials: async () => {
         credentials++
         return { accessToken: `token_${credentials}`, accessExpiresAt: 1_000_000 }
@@ -454,6 +607,10 @@ describe("remote bridge", () => {
     expect(records).toHaveLength(2)
     expect(bridge.currentState).toBe("terminal")
     expect(terminal).toHaveLength(1)
+    expect(diagnostics.filter((message) => message.includes("relay connection closed"))).toEqual([
+      `relay connection closed (code ${RemoteCloseCode.unauthorized}); reconnecting`,
+      `relay connection closed (code ${RemoteCloseCode.unauthorized}); not reconnecting`,
+    ])
 
     await bridge.close()
   })

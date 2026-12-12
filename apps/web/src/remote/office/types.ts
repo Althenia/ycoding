@@ -20,8 +20,9 @@ export type SessionSummary = {
   readonly running?: boolean
 }
 
-export type OfficeHomeRoom = "ceo" | "developer" | "research" | "qa"
+export type OfficeHomeRoom = "developer" | "research" | "qa"
 export type OfficeRoomID = OfficeHomeRoom | "meeting" | "lounge" | "hall"
+export type OfficeActivity = "research" | "implement" | "coordinate" | "verify" | "hold"
 export type Direction = "down" | "left" | "right" | "up"
 
 export type SelectedSession = {
@@ -30,6 +31,7 @@ export type SelectedSession = {
   readonly agent?: string
   readonly requestCount: number
   readonly activeTool?: string
+  readonly activity?: OfficeActivity
   readonly compacting: boolean
   readonly thinking: boolean
   readonly assistantExcerpt?: string
@@ -67,6 +69,7 @@ export type OfficeInput = {
   readonly sessions: readonly SessionSummary[]
   readonly selected?: SelectedSession
   readonly team?: TeamInput
+  readonly familyActivity?: { readonly status: "loading" | "ready" | "unsupported" | "error"; readonly members: readonly RemoteFamilyActivity[] }
 }
 
 export type OfficeActor = {
@@ -74,6 +77,7 @@ export type OfficeActor = {
   readonly sessionID: string
   readonly kind: "session" | "task"
   readonly name: string
+  readonly role: string
   readonly title: string
   readonly selected: boolean
   readonly status: OfficeStatus
@@ -82,6 +86,7 @@ export type OfficeActor = {
   readonly bubble?: string
   readonly unknownOutcome: boolean
   readonly homeRoom: OfficeHomeRoom
+  readonly activity?: OfficeActivity
   readonly teamRootSessionID?: string
   readonly taskState?: TaskState
 }
@@ -99,6 +104,7 @@ export type OfficeSnapshot = {
   readonly connection: OfficeInput["connection"]
   readonly actors: readonly OfficeActor[]
   readonly totalSessions: number
+  readonly activityStatus: "loading" | "ready" | "unsupported" | "error"
   readonly overflow: number
   readonly team: {
     readonly status: "none" | TeamInput["status"]
@@ -142,3 +148,4 @@ export type ActorFrame = {
   readonly leaving: boolean
   readonly opacity: number
 }
+import type { RemoteFamilyActivity } from "@ycoding-ai/remote"

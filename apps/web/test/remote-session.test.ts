@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
-import { canReplyToRequest } from "../src/remote/projection"
+import { canReplyToRequest, sessionStatusLabel, visibleTranscriptMessages } from "../src/remote/projection"
 import { createRemoteHttp } from "../src/remote/http"
-import { createRemoteStore, type RemoteStore } from "../src/remote/store"
+import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport, type RemoteTransport, type RemoteTransportStatus } from "../src/remote/transport"
 import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerResult } from "./relay-double"
 
@@ -14,6 +14,7 @@ type Harness = {
 }
 
 async function harness(options: {
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>
   handler?: (request: { operation: string; input?: Readonly<Record<string, unknown>>; sessionID?: string }) => RelayHandlerResult
   messages?: Record<string, readonly unknown[]>
   watermark?: number
@@ -21,6 +22,7 @@ async function harness(options: {
   permissions?: readonly unknown[]
   guardrailRequests?: readonly unknown[]
   forms?: readonly unknown[]
+  now?: () => number
 } = {}): Promise<Harness> {
   const relay = await startRelayDouble({
     handler: options.handler,
@@ -50,11 +52,12 @@ async function harness(options: {
   }
   const store = createRemoteStore({
     http: createRemoteHttp({ baseURL: relay.httpURL }),
+    ...(options.fetch === undefined ? {} : { fetch: options.fetch }),
     createTransport: (deviceID, handlers) =>
       createRemoteTransport({ url: relay.wsURL(deviceID), handlers, resetDelayMs: 10, maxDelayMs: 20, schedule }),
     schedule,
     batchMs: 20,
-    now: () => 1_000,
+    now: options.now ?? (() => 1_000),
     createMessageID: () => "msg_local_1",
   })
   const runUntil = async (predicate: () => boolean, attempts = 100) => {
@@ -80,6 +83,7 @@ type FakeSocket = {
   readonly publish: (status: RemoteTransportStatus) => void
   readonly sessions: (sessionIDs: readonly string[]) => void
   readonly event: (sessionID: string, event: unknown) => void
+  readonly statusFrame: (running: readonly string[], attention: readonly string[]) => void
   readonly reconnect: () => void
   readonly unsubscribes: string[]
 }
@@ -113,12 +117,16 @@ async function fakeConnectionHarness() {
         publish: (status) => handlers.onStatus?.(status),
         sessions: (_sessionIDs) => handlers.onSessions?.(),
         event: (sessionID, event) => handlers.onEvent?.(sessionID, event),
+        statusFrame: (running, attention) => handlers.onSessionStatus?.({ running, attention }),
         reconnect: () => handlers.onReconnect?.(),
         unsubscribes: [],
       }
       sockets.push(socket)
       const transport: RemoteTransport = {
-        connect: () => handlers.onStatus?.({ kind: "open" }),
+        connect: () => {
+          handlers.onStatus?.({ kind: "open" })
+          handlers.onSessionStatus?.({ running: [], attention: [] })
+        },
         // The replaced socket reports nothing; these cases publish its late frames by hand.
         close: () => {},
         status: () => ({ kind: "open" }),
@@ -158,6 +166,288 @@ async function fakeConnectionHarness() {
 }
 
 describe("remote store integration", () => {
+  test("loads exactly through the completed checkpoint and never requests the cursor before it", async () => {
+    const metrics = { excludedMessages: 5, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 }
+    const pages: Record<string, { readonly before?: string; readonly messages: readonly unknown[] }> = {
+      newest: { before: "middle", messages: [{ id: "msg_after", type: "user", text: "after", time: { created: 9 } }] },
+      middle: { before: "checkpoint", messages: [{ id: "msg_middle", type: "user", text: "middle", time: { created: 8 } }] },
+      checkpoint: { before: "covered", messages: [
+        { id: "msg_complete", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_covered", seq: 2 }, metrics, time: { created: 3 } },
+        { id: "msg_retained", type: "user", text: "retained", time: { created: 4 } },
+      ] },
+    }
+    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
+      ? { ok: true, value: { session: { id: request.sessionID }, watermark: { seq: 10 }, ...pages[typeof request.input?.before === "string" ? request.input.before : "newest"] } }
+      : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      await test.store.loadOlderMessages()
+      await test.store.loadOlderMessages()
+      expect(test.store.state().history?.before).toBeUndefined()
+      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_complete", "msg_retained", "msg_middle", "msg_after"])
+      await test.store.loadOlderMessages()
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot").map((request) => request.input?.before)).toEqual([undefined, "middle", "checkpoint"])
+    } finally { await test.stop() }
+  })
+
+  test("does not page beyond an initial checkpoint, including when a newer compaction is running", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
+      ? { ok: true, value: { session: { id: request.sessionID }, watermark: { seq: 10 }, before: "covered", messages: [
+        { id: "msg_complete", type: "compaction", jobID: "cmp_done", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_covered", seq: 2 }, metrics: { excludedMessages: 2, excludedParts: 0, inputTokens: 100, retainedTokens: 40 }, time: { created: 3 } },
+        { id: "msg_running", type: "compaction", jobID: "cmp_new", trigger: "manual", status: "running", time: { created: 4 } },
+      ] } }
+      : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      await test.store.loadOlderMessages()
+      expect(test.store.state().history?.before).toBeUndefined()
+      expect(visibleTranscriptMessages(test.store.state().view?.messages ?? []).map((message) => message.id)).toEqual(["msg_running"])
+      expect(test.relay.requests.filter((request) => request.operation === "session.snapshot")).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+
+  test("continues paging without a completed checkpoint for pending, running and failed compactions", async () => {
+    const statuses = ["pending", "running", "failed"] as const
+    for (const status of statuses) {
+      const test = await harness({ handler: (request) => request.operation === "session.snapshot"
+        ? { ok: true, value: { session: { id: request.sessionID }, watermark: { seq: 10 },
+          ...(request.input?.before ? {} : { before: "older" }), messages: request.input?.before ? [
+            { id: "msg_old", type: "user", text: "old", time: { created: 1 } },
+          ] : [{ id: "msg_compact", type: "compaction", jobID: "cmp_new", trigger: "manual", status,
+            ...(status === "failed" ? { code: "provider_failed", error: { type: "compaction.failed", message: "Failed" } } : {}), time: { created: 2 } }] } }
+        : "default" })
+      try {
+        await test.store.load()
+        await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+        await test.store.selectSession("ses_a")
+        await test.store.loadOlderMessages()
+        expect(test.store.state().history?.before).toBeUndefined()
+        expect(test.store.state().view?.messages.some((message) => message.id === "msg_old")).toBe(true)
+        expect(test.relay.requests.filter((request) => request.operation === "session.snapshot").map((request) => request.input?.before)).toEqual([undefined, "older"])
+      } finally { await test.stop() }
+    }
+  })
+
+  test("exposes an unresolved first carousel read and releases it after an authoritative empty result", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation !== "session.list" || request.input?.workspace !== undefined) return "default" as const
+      if (request.input?.status === "running") await gate
+      return { ok: true as const, value: { data: [] } }
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.list" && request.input?.status === "running"))
+      expect(test.store.state().carouselStatus).toBe("loading")
+      expect(test.store.state().carouselSessions).toEqual([])
+      release()
+      await test.runUntil(() => test.store.state().carouselStatus === "ready")
+      expect(test.store.state().carouselSessions).toEqual([])
+    } finally { release(); await test.stop() }
+  })
+
+  test("keeps resident Sessions stable through a delayed filter until the keyed result settles", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation !== "session.list" || request.input?.search !== "Alpha") return "default" as const
+      await gate
+      return { ok: true as const, value: { data: [{ id: "ses_a", title: "Alpha session", agent: "god", model: { providerID: "openai", id: "gpt-5" }, time: { created: 1, updated: 2 } }] } }
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      const first = test.store.state().sessions.find((session) => session.id === "ses_a")
+      test.store.searchSessions("Alpha")
+      expect(test.store.state().sessionListStatus).toBe("loading")
+      expect(test.store.state().sessionRowsStale).toBe(true)
+      expect(test.store.state().sessions).toHaveLength(2)
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.list" && request.input?.search === "Alpha"))
+      expect(test.store.state().sessions).toHaveLength(2)
+      release()
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready" && test.store.state().sessions.length === 1)
+      expect(test.store.state().sessionRowsStale).toBe(false)
+      expect(test.store.state().sessions[0]).toBe(first)
+    } finally { release(); await test.stop() }
+  })
+
+  test("selects a resident Session from another surface while a delayed search is pending", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation !== "session.list" || request.input?.search !== "Alpha") return "default" as const
+      await gate
+      return { ok: true as const, value: { data: [] } }
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      test.store.searchSessions("Alpha")
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.list" && request.input?.search === "Alpha"))
+      await test.store.selectSession("ses_a")
+      expect(test.store.state().activeSessionID).toBe("ses_a")
+      expect(test.store.state().sessionQuery).toBe("")
+      expect(test.store.state().sessionRowsStale).toBe(false)
+    } finally { release(); await test.stop() }
+  })
+
+  test("status-driven first-page refresh of an unchanged query never marks resident rows stale", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let workspaceReads = 0
+    const test = await harness({ handler: async (request) => {
+      if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default" as const
+      workspaceReads += 1
+      if (workspaceReads > 1) await gate
+      return "default" as const
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => workspaceReads === 1 && test.store.state().sessions.length === 2 && test.store.state().sessionStatus !== undefined)
+      expect(test.store.state().sessionRowsStale).toBe(false)
+      test.relay.pushStatus(["ses_unlisted"], [])
+      await test.runUntil(() => workspaceReads >= 2)
+      expect(test.store.state().sessionListStatus).toBe("loading")
+      expect(test.store.state().sessionRowsStale).toBe(false)
+      expect(test.store.state().sessions).toHaveLength(2)
+      release()
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready")
+      expect(test.store.state().sessionRowsStale).toBe(false)
+    } finally { release(); await test.stop() }
+  })
+
+  test("reads complete compaction totals only for a selected Session with a compaction row", async () => {
+    const metrics = { excludedMessages: 4, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 }
+    const test = await harness({
+      messages: { ses_a: [
+        { id: "msg_before", type: "user", text: "Work", time: { created: 1 } },
+        { id: "msg_compact", type: "compaction", jobID: "cmp_latest", trigger: "manual", status: "completed", revision: 1, boundary: { messageID: "msg_before", seq: 1 }, metrics, time: { created: 2 } },
+      ] },
+      handler: (request) => request.operation === "session.compaction.list"
+        ? { ok: true, value: { data: [
+          { jobID: "cmp_old", trigger: "auto", status: "completed", metrics: { ...metrics, inputTokens: 500, retainedTokens: 200 }, created: 0 },
+          { jobID: "cmp_latest", trigger: "manual", status: "completed", metrics, created: 2 },
+        ], truncated: false, completedBefore: 0, completedCount: 2, totalSavedTokens: 900 } }
+        : "default",
+    })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_b"))
+      await test.store.selectSession("ses_b")
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.compactionHistory?.totalSavedTokens === 900)
+      expect(test.store.state().view?.compactionHistory?.completedCount).toBe(2)
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list").map((request) => request.sessionID)).toEqual(["ses_a"])
+    } finally { await test.stop() }
+  })
+
+  test("shows a live compaction and falls back silently when an older connector cannot list history", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.compaction.list"
+      ? { ok: false, code: "unknown_operation", message: "Update device" } : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(0)
+      test.relay.pushEvent("ses_a", { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_live" }, created: 10 })
+      await test.runUntil(() => test.store.state().view?.messages.some((message) => message.kind === "compaction" && message.status === "running") ?? false)
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.compaction.list"))
+      expect(test.store.state().view?.compactionHistory).toBeUndefined()
+      expect(test.store.state().view?.messages.find((message) => message.kind === "compaction")).toMatchObject({ jobID: "cmp_live", status: "running" })
+      expect(test.store.state().notice).toBeUndefined()
+    } finally { await test.stop() }
+  })
+
+  test("updates a loaded compaction total once from a live completion without another history read", async () => {
+    const metrics = { excludedMessages: 4, excludedParts: 0, inputTokens: 1_000, retainedTokens: 400 }
+    const test = await harness({ messages: { ses_a: [{ id: "msg_compact", type: "compaction", jobID: "cmp_live", trigger: "auto", status: "running", time: { created: 2 } }] },
+      handler: (request) => request.operation === "session.compaction.list" ? { ok: true, value: { data: [{ jobID: "cmp_live", trigger: "auto", status: "running", created: 2 }], truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0 } } : "default" })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().view?.compactionHistory?.data.length === 1)
+      for (let index = 0; index < 2; index++) test.relay.pushEvent("ses_a", { type: "session.compaction.ended", data: { sessionID: "ses_a", jobID: "cmp_live", metrics, boundary: { messageID: "msg_before", seq: 1 } }, created: 3 })
+      await test.runUntil(() => test.store.state().view?.compactionHistory?.completedCount === 1)
+      expect(test.store.state().view?.compactionHistory?.totalSavedTokens).toBe(600)
+      expect(test.relay.requests.filter((request) => request.operation === "session.compaction.list")).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+
+  test("does not publish a compaction history after selecting another Session", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ messages: { ses_a: [{ id: "msg_compact", type: "compaction", jobID: "cmp_old", trigger: "manual", status: "running", time: { created: 2 } }] },
+      handler: async (request) => {
+        if (request.operation !== "session.compaction.list") return "default" as const
+        await gate
+        return { ok: true as const, value: { data: [{ jobID: "cmp_old", trigger: "manual", status: "running", created: 2 }], truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0 } }
+      } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.compaction.list"))
+      await test.store.selectSession("ses_b")
+      release()
+      await test.flush()
+      expect(test.store.state().view?.id).toBe("ses_b")
+      expect(test.store.state().view?.compactionHistory).toBeUndefined()
+    } finally { release(); await test.stop() }
+  })
+
+  test("parses explicit workspace identity from the backend Session Location", () => {
+    expect(readSessionInfo({ id: "ses_a", projectID: "prj_a", title: "A", time: { updated: 2 }, location: { directory: "/work", workspaceID: "wsp_explicit" } }))
+      .toMatchObject({ id: "ses_a", projectID: "prj_a", directory: "/work", workspaceID: "wsp_explicit" })
+  })
+
+  test("filters the sidebar to matching rows and resets search and status when a Session opens", async () => {
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "workspace.list") return { ok: true, value: { data: [
+        { id: "wsp_work", projectID: "prj_work", directory: "/work" },
+        { id: "wsp_other", projectID: "prj_other", directory: "/other" },
+      ] } }
+      if (request.operation === "session.get" && request.sessionID === "ses_b") return { ok: true, value: { data: {
+        id: "ses_b", title: "Beta session", projectID: "prj_other", location: { directory: "/other" }, time: { created: 1, updated: 2 },
+      } } }
+      if (request.operation === "session.list") return { ok: true, value: { data: request.input?.search || request.input?.status === "idle" ? [] : [
+        request.input?.workspace === "wsp_other"
+          ? { id: "ses_b", title: "Beta session", projectID: "prj_other", location: { directory: "/other" }, time: { created: 1, updated: 2 } }
+          : { id: "ses_a", title: "Alpha session", projectID: "prj_work", location: { directory: "/work" }, time: { created: 1, updated: 2 } },
+      ] } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.some((session) => session.id === "ses_a"))
+      await test.store.selectSession("ses_a")
+      test.store.searchSessions("no match")
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready" && test.store.state().sessionQuery === "no match")
+      expect(test.store.state().sessions).toEqual([])
+      expect(test.store.state().activeSessionID).toBe("ses_a")
+      test.store.searchSessions("", "idle")
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready" && test.store.state().sessionFilter === "idle")
+      expect(test.store.state().sessions).toEqual([])
+      await test.store.selectSession("ses_a")
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready" && test.store.state().sessions.some((session) => session.id === "ses_a"))
+      expect(test.store.state().sessionQuery).toBe("")
+      expect(test.store.state().sessionFilter).toBe("all")
+      expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a"])
+      test.store.searchSessions("no match", "idle")
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready" && test.store.state().sessionQuery === "no match")
+      void test.store.selectSession("ses_b")
+      await test.runUntil(() => test.store.state().selectedWorkspaceID === "wsp_other" && test.store.state().sessionListStatus === "ready")
+      expect(test.store.state().sessionQuery).toBe("")
+      expect(test.store.state().sessionFilter).toBe("all")
+      expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_b"])
+    } finally { await test.stop() }
+  })
   test("loads the owner, connects the only device, and lists advertised sessions", async () => {
     const test = await harness()
     try {
@@ -178,6 +468,318 @@ describe("remote store integration", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("an authoritative status read stops an already selected Session's stale elapsed clock", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation === "session.status") { await gate; return { ok: true, value: { running: [], attention: [] } } }
+      return "default" as const
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.status"))
+      await test.store.selectSession("ses_a")
+      test.relay.pushEvent("ses_a", { type: "session.execution.started", data: { sessionID: "ses_a" } })
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ status: "running", executionStarted: 1_000 })
+      release()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+      expect(sessionStatusLabel(test.store.state().view!, 2_000)).toBe("ready")
+    } finally { release(); await test.stop() }
+  })
+
+  test("live status frames end an idle Session's timer without fabricating a new execution", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      await test.store.selectSession("ses_a")
+      test.relay.pushEvent("ses_a", { type: "session.execution.started", data: { sessionID: "ses_a" } })
+      await test.flush()
+      expect(test.store.state().view?.status).toBe("running")
+      test.relay.pushStatus([], [])
+      await waitFor(() => test.store.state().view?.status === "idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+      test.relay.pushStatus(["ses_a"], [])
+      await waitFor(() => test.store.state().sessionStatus?.running.has("ses_a") === true)
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+      test.relay.pushEvent("ses_a", { type: "session.execution.failed", data: { sessionID: "ses_a", error: { code: "provider_error", message: "Provider failed" } } })
+      await test.flush()
+      test.relay.pushStatus([], [])
+      await waitFor(() => test.store.state().sessionStatus?.running.size === 0)
+      expect(test.store.state().view?.status).toBe("failed")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+    } finally { await test.stop() }
+  })
+
+  test("snapshot publication cannot revive a stale running timer against an idle owner status", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      await test.store.selectSession("ses_a")
+      test.relay.pushEvent("ses_a", { type: "session.execution.started", data: { sessionID: "ses_a" } })
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ status: "running", executionStarted: 1_000 })
+      await test.store.reloadMessages()
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+    } finally { await test.stop() }
+  })
+
+  test("reconciles a missed terminal event after reconnect and starts a fresh clock on the next execution", async () => {
+    let running: readonly string[] = ["ses_a"]
+    let watermark = 1
+    let now = 1_000
+    const test = await harness({ now: () => now, handler: (request) => {
+      if (request.operation === "session.status") return { ok: true, value: { running, attention: [] } }
+      if (request.operation === "session.snapshot") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: { id: request.sessionID }, messages: [], watermark: { type: "log.synced", aggregateID: request.sessionID, seq: watermark },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      await test.store.selectSession("ses_a")
+      test.relay.pushEvent("ses_a", { type: "session.execution.started", durable: { aggregateID: "ses_a", seq: 2, version: 1 }, data: { sessionID: "ses_a" } })
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ status: "running", executionStarted: 1_000 })
+      running = []
+      watermark = 3
+      now = 11_000
+      test.relay.dropConnections(1006, "")
+      await test.runUntil(() => test.store.state().transport.kind === "open" && test.store.state().view?.watermark === 3 &&
+        test.store.state().sessionStatus?.running.size === 0)
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+      expect(sessionStatusLabel(test.store.state().view!, now)).toBe("ready")
+      test.relay.pushEvent("ses_a", { type: "session.execution.started", durable: { aggregateID: "ses_a", seq: 4, version: 1 }, data: { sessionID: "ses_a" } })
+      await test.flush()
+      expect(test.store.state().view?.executionStarted).toBe(11_000)
+      expect(sessionStatusLabel(test.store.state().view!, 12_000)).toBe("cooking · 1.0s")
+    } finally { await test.stop() }
+  })
+
+  test("keeps a child execution running while its recorded root family is in the status set", async () => {
+    const child = { id: "ses_child", parentID: "ses_a", title: "Child task", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.status") return { ok: true, value: { running: ["ses_a"], attention: [] } }
+      if (request.operation === "session.get" && request.sessionID === "ses_child") return { ok: true, value: { data: child } }
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_child") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: child, messages: [], watermark: { type: "log.synced", aggregateID: "ses_child", seq: 0 },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      await test.store.selectSession("ses_child")
+      test.relay.pushEvent("ses_child", { type: "session.execution.started", data: { sessionID: "ses_child" } })
+      await test.flush()
+      test.relay.pushStatus(["ses_a"], [])
+      await test.flush()
+      expect(test.store.state().selectedSessionInfo?.parentID).toBe("ses_a")
+      expect(test.store.state().view).toMatchObject({ id: "ses_child", status: "running", executionStarted: 1_000 })
+      await test.store.reloadMessages()
+      expect(test.store.state().view).toMatchObject({ id: "ses_child", status: "running", executionStarted: 1_000 })
+    } finally { await test.stop() }
+  })
+
+  test("keeps a nested child's timer when its direct parent is not a known root", async () => {
+    const nested = { id: "ses_nested", parentID: "ses_middle", title: "Nested task", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.status") return { ok: true, value: { running: ["ses_a"], attention: [] } }
+      if (request.operation === "session.get" && request.sessionID === "ses_nested") return { ok: true, value: { data: nested } }
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_nested") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: nested, messages: [], watermark: { type: "log.synced", aggregateID: "ses_nested", seq: 0 },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined && test.store.state().sessions.some((row) => row.id === "ses_a"))
+      await test.store.selectSession("ses_nested")
+      expect(test.store.state().selectedSessionInfo?.parentID).toBe("ses_middle")
+      expect(test.store.state().sessions.some((row) => row.id === "ses_middle")).toBe(false)
+      test.relay.pushEvent("ses_nested", { type: "session.execution.started", data: { sessionID: "ses_nested" } })
+      await test.flush()
+      test.relay.pushStatus(["ses_a"], [])
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ id: "ses_nested", status: "running", executionStarted: 1_000 })
+      await test.store.reloadMessages()
+      expect(test.store.state().view).toMatchObject({ id: "ses_nested", status: "running", executionStarted: 1_000 })
+    } finally { await test.stop() }
+  })
+
+  test("reconciles a direct child of a loaded root when that family is idle", async () => {
+    const child = { id: "ses_child", parentID: "ses_a", title: "Child task", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.get" && request.sessionID === "ses_child") return { ok: true, value: { data: child } }
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_child") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: child, messages: [], watermark: { type: "log.synced", aggregateID: "ses_child", seq: 0 },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined && test.store.state().sessions.some((row) => row.id === "ses_a"))
+      await test.store.selectSession("ses_child")
+      test.relay.pushEvent("ses_child", { type: "session.execution.started", data: { sessionID: "ses_child" } })
+      await test.flush()
+      test.relay.pushStatus([], [])
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ id: "ses_child", status: "idle", executionStarted: undefined })
+      test.relay.pushEvent("ses_child", { type: "session.execution.started", data: { sessionID: "ses_child" } })
+      await test.flush()
+      await test.store.reloadMessages()
+      expect(test.store.state().view).toMatchObject({ id: "ses_child", status: "idle", executionStarted: undefined })
+    } finally { await test.stop() }
+  })
+
+  test("reconciles a child whose root is known only to the running-and-recent carousel", async () => {
+    const root = { id: "ses_carousel", title: "Carousel root", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const child = { id: "ses_child", parentID: root.id, title: "Child task", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.list") return { ok: true, value: { data: request.input?.workspace === undefined && request.input?.status === "idle" ? [root] : [] } }
+      if (request.operation === "session.get" && request.sessionID === child.id) return { ok: true, value: { data: child } }
+      if (request.operation === "session.snapshot" && request.sessionID === child.id) return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: child, messages: [], watermark: { type: "log.synced", aggregateID: child.id, seq: 0 },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().carouselSessions?.some((row) => row.id === root.id) === true)
+      expect(test.store.state().sessions.some((row) => row.id === root.id)).toBe(false)
+      await test.store.selectSession(child.id)
+      test.relay.pushEvent(child.id, { type: "session.execution.started", data: { sessionID: child.id } })
+      await test.flush()
+      test.relay.pushStatus([], [])
+      await test.flush()
+      expect(test.store.state().view).toMatchObject({ id: child.id, status: "idle", executionStarted: undefined })
+    } finally { await test.stop() }
+  })
+
+  test("a family-running status frame never fabricates execution or overwrites failure", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessionStatus !== undefined)
+      await test.store.selectSession("ses_a")
+      test.relay.pushStatus(["ses_a"], [])
+      await waitFor(() => test.store.state().sessionStatus?.running.has("ses_a") === true)
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
+      test.relay.pushEvent("ses_a", { type: "session.execution.failed", data: { sessionID: "ses_a", error: { code: "provider_error", message: "Provider failed" } } })
+      await test.flush()
+      test.relay.pushStatus(["ses_a"], [])
+      await test.flush()
+      expect(test.store.state().view?.status).toBe("failed")
+      expect(test.store.state().view?.lastError).toMatchObject({ code: "provider_error", message: "Provider failed" })
+      test.relay.pushEvent("ses_a", { type: "session.execution.interrupted", data: { sessionID: "ses_a" } })
+      await test.flush()
+      test.relay.pushStatus([], [])
+      await test.flush()
+      expect(test.store.state().view?.status).toBe("interrupted")
+    } finally { await test.stop() }
+  })
+
+  test("restores an unlisted Session only after the connected machine verifies its ownership", async () => {
+    const oldSession = { id: "ses_old", title: "Older Session", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } }
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.list") return { ok: true, value: { data: [] } }
+      if (request.operation === "session.get" && request.sessionID === "ses_old") return { ok: true, value: { data: oldSession } }
+      if (request.operation === "session.snapshot" && request.sessionID === "ses_old") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: oldSession, messages: [], watermark: { type: "log.synced", aggregateID: "ses_old", seq: 0 },
+      } }
+      return "default"
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().connection.kind === "connected")
+      expect(await test.store.restoreSession("ses_old")).toBe("selected")
+      expect(test.store.state().activeSessionID).toBe("ses_old")
+      expect(test.store.state().selectedSessionInfo?.title).toBe("Older Session")
+      const calls = test.relay.requests.filter((request) => request.sessionID === "ses_old")
+      expect(calls.findIndex((request) => request.operation === "session.get")).toBeLessThan(calls.findIndex((request) => request.operation === "session.subscribe"))
+      expect(calls.filter((request) => request.operation === "session.get")).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+
+  test("rejects a disappeared Session without publishing an optimistic selection", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.get" && request.sessionID === "ses_missing"
+      ? { ok: false, code: "session_not_allowed", message: "Session not found" } : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().connection.kind === "connected")
+      expect(await test.store.restoreSession("ses_missing")).toBe("missing")
+      expect(test.store.state().activeSessionID).toBeUndefined()
+      expect(test.relay.requests.some((request) => request.operation === "session.subscribe" && request.sessionID === "ses_missing")).toBe(false)
+    } finally { await test.stop() }
+  })
+
+  test("treats a temporary owner read failure as unavailable rather than missing", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.get" && request.sessionID === "ses_old"
+      ? { ok: false, code: "internal_error", message: "Owner read failed" } : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().connection.kind === "connected")
+      expect(await test.store.restoreSession("ses_old")).toBe("unavailable")
+      expect(test.store.state().activeSessionID).toBeUndefined()
+      expect(test.relay.requests.some((request) => request.operation === "session.subscribe" && request.sessionID === "ses_old")).toBe(false)
+    } finally { await test.stop() }
+  })
+
+  test("cannot restore a stale Session over a user selection on the same connection", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation === "session.get" && request.sessionID === "ses_old") {
+        await gate
+        return { ok: true, value: { data: { id: "ses_old", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } } } }
+      }
+      return "default" as const
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      const restoring = test.store.restoreSession("ses_old")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.get" && request.sessionID === "ses_old"))
+      await test.store.selectSession("ses_a")
+      release()
+      expect(await restoring).toBe("unavailable")
+      expect(test.store.state().activeSessionID).toBe("ses_a")
+      expect(test.relay.requests.some((request) => request.operation === "session.subscribe" && request.sessionID === "ses_old")).toBe(false)
+    } finally { release(); await test.stop() }
+  })
+
+  test("cannot restore a Session after its device connection is replaced", async () => {
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const test = await harness({ handler: async (request) => {
+      if (request.operation === "session.get" && request.sessionID === "ses_old") {
+        await gate
+        return { ok: true, value: { data: { id: "ses_old", projectID: "prj_default", location: { directory: "/work" }, time: { created: 1, updated: 2 } } } }
+      }
+      return "default" as const
+    } })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().connection.kind === "connected")
+      const restoring = test.store.restoreSession("ses_old")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.get" && request.sessionID === "ses_old"))
+      test.store.connect("dev_2")
+      release()
+      expect(await restoring).toBe("unavailable")
+      expect(test.store.state().activeDeviceID).toBe("dev_2")
+      expect(test.store.state().activeSessionID).toBeUndefined()
+    } finally { release(); await test.stop() }
   })
 
   test("publishes a bounded first workspace page and loads older Sessions only on demand", async () => {
@@ -212,15 +814,16 @@ describe("remote store integration", () => {
     })
     try {
       await store.load()
-      await waitFor(() => store.state().sessions.length === 50)
-      expect(store.state().sessions[0]?.id).toBe("ses_0")
-      expect(store.state().sessions.at(-1)?.id).toBe("ses_98")
-      expect(relay.requests.filter((request) => request.operation === "session.list")).toHaveLength(1)
+      await waitFor(() => store.state().sessions.length === 25)
+      expect(store.state().sessions[0]?.id).toBe("ses_48")
+      expect(store.state().sessions.at(-1)?.id).toBe("ses_0")
+      expect(relay.requests.filter((request) => request.operation === "session.list" && request.input?.workspace !== undefined)).toHaveLength(1)
+      expect(relay.requests.find((request) => request.operation === "session.list" && request.input?.workspace !== undefined)?.input).toMatchObject({ order: "active", parentID: null, limit: 25 })
       await store.nextSessionsPage()
-      expect(store.state().sessions[50]?.id).toBe("ses_100")
-      expect(store.state().sessions).toHaveLength(100)
+      expect(store.state().sessions[0]?.id).toBe("ses_98")
+      expect(store.state().sessions).toHaveLength(50)
       store.selectWorkspace("wsp_web")
-      await waitFor(() => store.state().sessions[0]?.id === "ses_1")
+      await waitFor(() => store.state().sessions[0]?.id === "ses_49")
       expect(store.state().sessions.every((session) => session.projectID === "prj_web")).toBe(true)
     } finally {
       store.dispose()
@@ -245,20 +848,15 @@ describe("remote store integration", () => {
 
   test("create and delete invalidations supersede in-flight bounded Session pages", async () => {
     const oldPage = Promise.withResolvers<void>()
-    const createdPage = Promise.withResolvers<void>()
     let phase = "initial"
     let settledPages = 0
     const row = (id: string) => ({ id, title: id, time: { created: 1, updated: 1 } })
     const relay = await startRelayDouble({
       handler: async (request) => {
-        if (request.operation !== "session.list") return "default"
+        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
         if (phase === "initial") {
           await oldPage.promise
           return { ok: true, value: { data: [row("ses_deleted")] } }
-        }
-        if (phase === "created") {
-          await createdPage.promise
-          return { ok: true, value: { data: [row("ses_deleted"), row("ses_stable")] } }
         }
         return { ok: true, value: { data: [row("ses_created"), row("ses_stable")] } }
       },
@@ -269,7 +867,7 @@ describe("remote store integration", () => {
         const transport = createRemoteTransport({ url: relay.wsURL(deviceID), handlers })
         return { ...transport, request: async (operation, input) => {
           const outcome = await transport.request(operation, input)
-          if (operation === "session.list") settledPages++
+          if (operation === "session.list" && input?.input?.workspace !== undefined) settledPages++
           return outcome
         } }
       },
@@ -278,23 +876,19 @@ describe("remote store integration", () => {
     const unsubscribe = store.subscribe(() => published.push(store.state().sessions.map((session) => session.id)))
     try {
       await store.load()
-      await waitFor(() => relay.requests.filter((request) => request.operation === "session.list").length === 1)
+      await waitFor(() => relay.requests.filter((request) => request.operation === "session.list" && request.input?.workspace !== undefined).length === 1)
       phase = "created"
       relay.pushSessions([])
-      await waitFor(() => relay.requests.filter((request) => request.operation === "session.list").length === 2)
       phase = "deleted"
       relay.pushSessions([])
-      await waitFor(() => store.state().sessions.length === 2)
       oldPage.resolve()
-      createdPage.resolve()
-      await waitFor(() => settledPages >= 3)
+      await waitFor(() => settledPages >= 2 && store.state().sessions.length === 2)
       await Bun.sleep(20)
-      expect(relay.requests.filter((request) => request.operation === "session.list")).toHaveLength(3)
+      expect(relay.requests.filter((request) => request.operation === "session.list" && request.input?.workspace !== undefined)).toHaveLength(2)
       expect(store.state().sessions.map((session) => session.id)).toEqual(["ses_created", "ses_stable"])
       expect(published.filter((ids) => ids.length > 0).every((ids) => ids.join(",") === "ses_created,ses_stable")).toBe(true)
     } finally {
       oldPage.resolve()
-      createdPage.resolve()
       unsubscribe()
       store.dispose()
       await relay.stop()
@@ -322,11 +916,84 @@ describe("remote store integration", () => {
     }
   })
 
+  test("does not call a browser relay drop a machine disconnect and retains its latest close reason", async () => {
+    const test = await harness()
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      test.relay.dropConnections(1012, "Relay restarted")
+      await test.runUntil(() => test.store.state().transport.kind === "open" && test.relay.connections >= 2)
+      expect(test.store.state().notifications.filter((entry) => entry.category === "device-disconnected")).toEqual([])
+      expect(test.store.state().lastRelayDrop).toEqual({ code: 1012, reason: "Relay restarted" })
+      expect(test.store.state().connection.kind).toBe("connected")
+      test.relay.dropConnections(1001, "Phone relay link slept")
+      await test.runUntil(() => test.store.state().transport.kind === "open" && test.relay.connections >= 3)
+      expect(test.store.state().notifications.filter((entry) => entry.category === "device-disconnected")).toEqual([])
+      expect(test.store.state().lastRelayDrop).toEqual({ code: 1001, reason: "Phone relay link slept" })
+      test.store.connect("dev_1")
+      await test.runUntil(() => test.store.state().transport.kind === "open" && test.relay.connections >= 4)
+      expect(test.store.state().lastRelayDrop).toEqual({ code: 1001, reason: "Phone relay link slept" })
+      test.store.disconnect()
+      expect(test.store.state().lastRelayDrop).toBeUndefined()
+    } finally { await test.stop() }
+  })
+
+  test("notifies once per selected machine offline transition reported by the open relay", async () => {
+    let agent = "present"
+    const test = await harness({ handler: () =>
+      agent === "gone" ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" } : "default" })
+    const notices = () => test.store.state().notifications.filter((entry) => entry.category === "device-disconnected")
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      agent = "gone"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
+      expect(notices()).toHaveLength(1)
+      const firstID = notices()[0]!.id
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().sessionListStatus === "error")
+      expect(notices().map((entry) => entry.id)).toEqual([firstID])
+      test.relay.dropConnections(1012, "Relay restarted")
+      await test.runUntil(() => test.relay.connections >= 2 && test.store.state().connection.kind === "offline")
+      expect(notices().map((entry) => entry.id)).toEqual([firstID])
+      agent = "present"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      agent = "gone"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline" && notices().length === 2)
+      expect(notices()).toHaveLength(2)
+    } finally { await test.stop() }
+  })
+
+  test("keeps one machine-offline notice when a later account refresh confirms the same outage", async () => {
+    let agent = "present"
+    const test = await harness({ handler: () =>
+      agent === "gone" ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" } : "default" })
+    const notices = () => test.store.state().notifications.filter((entry) => entry.category === "device-disconnected")
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessions.length === 2)
+      agent = "gone"
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().connection.kind === "offline")
+      expect(notices()).toHaveLength(1)
+      const id = notices()[0]!.id
+      test.relay.setMe({ user: { id: "user_1" }, session: { expiresAt: 4_102_444_800_000 },
+        devices: [{ id: "dev_1", name: "Studio Mac", createdAt: 1, status: "active", online: false }] })
+      await test.store.load()
+      expect(notices().map((entry) => entry.id)).toEqual([id])
+      test.store.markNotificationsRead()
+      expect(notices()[0]?.read).toBe(true)
+    } finally { await test.stop() }
+  })
+
   test("restores an offline device after a later advertised session list succeeds", async () => {
     let lists = 0
     const test = await harness({
       handler: (request) => {
-        if (request.operation !== "session.list") return "default"
+        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
         lists += 1
         return lists === 1
           ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
@@ -397,7 +1064,7 @@ describe("remote store integration", () => {
     let lists = 0
     const test = await harness({
       handler: (request) => {
-        if (request.operation !== "session.list") return "default"
+        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
         lists += 1
         return lists === 1 ? "default" : { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
       },
@@ -431,6 +1098,11 @@ describe("remote store integration", () => {
       expect(test.store.state().connection).toEqual({ kind: "offline", deviceName: "Studio Mac" })
       expect(test.store.state().activeDeviceID).toBe("dev_1")
       expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
+      const offlineNotices = test.store.state().notifications.filter((entry) => entry.category === "device-disconnected")
+      expect(offlineNotices).toHaveLength(1)
+      await test.store.load()
+      expect(test.store.state().notifications.filter((entry) => entry.category === "device-disconnected").map((entry) => entry.id))
+        .toEqual(offlineNotices.map((entry) => entry.id))
       test.store.searchSessions("no match")
       expect(test.store.state().sessions.map((session) => session.id)).toEqual(["ses_a", "ses_b"])
     } finally {
@@ -442,7 +1114,7 @@ describe("remote store integration", () => {
     let lists = 0
     const test = await harness({
       handler: (request) => {
-        if (request.operation !== "session.list") return "default"
+        if (request.operation !== "session.list" || request.input?.workspace === undefined) return "default"
         lists += 1
         return lists === 1 ? { ok: false, code: "internal_error", message: "the agent rejected this read" } : "default"
       },
@@ -478,30 +1150,22 @@ describe("remote store integration", () => {
     }
   })
 
-  test("keeps the current device connected when a replaced read carries agent unavailable", async () => {
-    let activeReads = 0
+  test("keeps the current device connected when a replaced list carried agent unavailable", async () => {
     let lists = 0
     const test = await harness({
       handler: async (request) => {
-        if (request.operation === "session.list") {
+        if (request.operation === "session.list" && request.input?.workspace !== undefined) {
           lists += 1
           return lists === 1
             ? { ok: false, code: "agent_unavailable", message: "No local agent is connected" }
             : "default"
-        }
-        if (request.operation === "session.active") {
-          activeReads += 1
-          if (activeReads === 1) await new Promise<void>(() => {})
         }
         return "default" as const
       },
     })
     try {
       await test.store.load()
-      await test.runUntil(() => activeReads === 1)
-
-      // Closing the old transport settles its still-pending active read as unknown;
-      // its completed list result must still remain fenced from the replacement.
+      await test.runUntil(() => lists === 1 && test.store.state().connection.kind === "offline")
       test.store.connect("dev_2")
       await test.runUntil(() => test.store.state().activeDeviceID === "dev_2" && test.store.state().sessions.length === 2)
 
@@ -1034,34 +1698,43 @@ describe("remote store integration", () => {
 
   test("a replaced connection's late rejection cannot tear down the live connection", async () => {
     const test = await fakeConnectionHarness()
-    const alertIDs = () => test.store.state().notifications.map((entry) => entry.id)
+    const alertCategories = () => test.store.state().notifications.map((entry) => entry.category)
     try {
       await test.store.load()
       expect(test.sockets).toHaveLength(1)
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       await test.store.selectSession("ses_a")
+      test.sockets[0]?.statusFrame(["ses_a"], [])
       test.sockets[0]?.event("ses_a", { id: "evt_done", type: "session.execution.succeeded", data: {} })
       await test.flush()
-      expect(alertIDs()).toEqual(["agent-completed"])
+      expect(alertCategories()).toEqual([])
+      test.sockets[0]?.statusFrame([], [])
+      expect(alertCategories()).toEqual(["agent-completed"])
 
       // The device switch replaces the socket, so the alerts it raised end with it.
       test.store.connect("dev_1")
       expect(test.sockets).toHaveLength(2)
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       await test.store.selectSession("ses_a")
+      test.sockets[1]?.statusFrame(["ses_a"], [])
       test.sockets[1]?.event("ses_a", { id: "evt_done_again", type: "session.execution.succeeded", data: {} })
       await test.flush()
-      expect(alertIDs()).toEqual(["agent-completed"])
+      expect(alertCategories()).toEqual([])
+      test.sockets[1]?.statusFrame([], [])
+      expect(alertCategories()).toEqual(["agent-completed"])
 
       // A late 4401 from the replaced socket must not sign the browser out or end
       // the alerts of the connection that replaced it.
       test.sockets[0]?.publish({ kind: "closed", code: 4401, reason: "Your session expired.", retryable: false })
+      test.sockets[0]?.statusFrame(["ses_a"], ["ses_a"])
 
       expect(test.store.state().connection).toEqual({ kind: "connected", deviceName: "dev_1" })
       expect(test.store.state().owner?.id).toBe("user_1")
       expect(test.store.state().devices.map((device) => device.id)).toEqual(["dev_1"])
       expect(test.store.state().activeDeviceID).toBe("dev_1")
-      expect(alertIDs()).toEqual(["agent-completed"])
+      expect(alertCategories()).toEqual(["agent-completed"])
+      expect(test.store.state().view?.status).toBe("idle")
+      expect(test.store.state().view?.executionStarted).toBeUndefined()
     } finally {
       await test.stop()
     }
@@ -1089,6 +1762,23 @@ describe("remote store integration", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("a revoked device aborts an in-flight attachment image read", async () => {
+    let aborted = false
+    const test = await harness({ fetch: async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener("abort", () => { aborted = true; reject(new DOMException("Aborted", "AbortError")) })
+    }) })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().connection.kind === "connected")
+      const read = test.store.loadImageSource({ deviceID: "dev_1", sessionID: "ses_a", digest: "a".repeat(64), mime: "image/png" })
+      const settled = read.then(() => false, (error: unknown) => error instanceof DOMException && error.name === "AbortError")
+      test.relay.dropConnections(4403, "device revoked")
+      await test.runUntil(() => aborted)
+      expect(aborted).toBe(true)
+      expect(await settled).toBe(true)
+    } finally { await test.stop() }
   })
 
   test("ignores frames and reconnects from the connection that was replaced", async () => {
@@ -1199,29 +1889,21 @@ describe("remote store integration", () => {
 
   test("does not let a replaced connection's session list repopulate the new connection", async () => {
     let lists = 0
-    let active = 0
     const test = await harness({
       handler: async (request) => {
-        if (request.operation === "session.list") {
+        if (request.operation === "session.list" && request.input?.workspace !== undefined) {
           lists += 1
           if (lists === 1) {
             return { ok: true, value: { data: [{ id: "ses_a", title: "Old device session", time: { created: 1, updated: 1 } }] } }
           }
           return { ok: false, code: "internal_error", message: "the new device is not ready" }
         }
-        if (String(request.operation) === "session.active") {
-          active += 1
-          // The old connection's active read stays open, so its list result settles
-          // while the socket is still the one the store shows.
-          if (active === 1) await new Promise<void>(() => {})
-          return "default" as const
-        }
         return "default" as const
       },
     })
     try {
       await test.store.load()
-      await test.runUntil(() => lists === 1 && active === 1)
+      await test.runUntil(() => lists === 1 && test.store.state().sessions[0]?.title === "Old device session")
 
       test.store.connect("dev_2")
       await test.runUntil(() => test.store.state().transport.kind === "open" && lists === 2)
@@ -1244,7 +1926,7 @@ describe("remote store integration", () => {
     })
     const test = await harness({
       handler: async (request) => {
-        if (request.operation === "session.list") {
+        if (request.operation === "session.list" && request.input?.workspace !== undefined) {
           lists += 1
           if (lists === 1) {
             await olderRead
@@ -1259,11 +1941,10 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => lists === 1)
       test.relay.pushSessions(["ses_b"])
+      releaseOlder?.()
       await test.runUntil(() => lists === 2)
       await test.runUntil(() => test.store.state().sessions.length === 1)
       expect(test.store.state().sessions[0]?.title).toBe("Newer list")
-
-      releaseOlder?.()
       await Bun.sleep(50)
 
       expect(test.store.state().sessions.map((session) => session.title)).toEqual(["Newer list"])
@@ -1314,7 +1995,7 @@ describe("remote store integration", () => {
     const heldLists = new Promise<void>(() => {})
     const test = await harness({
       handler: async (request) => {
-        if (request.operation === "session.list" && holdLists) {
+        if (request.operation === "session.list" && request.input?.workspace !== undefined && holdLists) {
           held += 1
           await heldLists
         }
@@ -1781,7 +2462,7 @@ describe("remote store integration", () => {
       test.relay.pushEvent("ses_a", { id: "evt_y", type: "session.context.observed", data: { source: "session-state", text: "…" } })
       await test.flush()
       expect(test.store.state().unhandledEvents).toBe(1)
-      expect(test.store.state().view?.messages).toHaveLength(0)
+      expect(test.store.state().view?.messages).toEqual([{ kind: "system", id: "evt_y", text: "…", source: "session-state", created: 1_000 }])
     } finally {
       await test.stop()
     }
@@ -1878,11 +2559,16 @@ describe("remote store integration", () => {
   })
 
   test("re-reads the snapshot when a durable gap is detected", async () => {
-    const test = await harness({ watermark: 5 })
+    let watermark = 5
+    const test = await harness({ handler: (request) => request.operation === "session.snapshot"
+      ? { ok: true, value: { sourceEpoch: "epoch_1", session: { id: request.sessionID }, messages: [],
+        watermark: { type: "log.synced", aggregateID: request.sessionID, seq: watermark } } }
+      : "default" })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length > 0)
       await test.store.selectSession("ses_a")
+      watermark = 9
       test.relay.pushEvent("ses_a", {
         id: "evt_gap",
         type: "session.execution.started",
@@ -1891,7 +2577,8 @@ describe("remote store integration", () => {
       })
       await test.flush()
       await waitFor(() => test.relay.requests.filter((request) => request.operation === "session.snapshot").length >= 2)
-      expect(test.store.state().notice).toContain("missed")
+      await waitFor(() => test.store.state().view?.watermark === 9)
+      expect(test.store.state().notice).toBeUndefined()
     } finally {
       await test.stop()
     }

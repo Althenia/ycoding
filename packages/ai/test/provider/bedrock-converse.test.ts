@@ -409,6 +409,21 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
+  it.effect("marks inclusive Bedrock usage when a reasoning block is redacted", () =>
+    Effect.gen(function* () {
+      const body = eventStreamBody(
+        ["messageStart", { role: "assistant" }],
+        ["contentBlockDelta", { contentBlockIndex: 0, delta: { reasoningContent: { signature: "redacted" } } }],
+        ["contentBlockStop", { contentBlockIndex: 0 }],
+        ["messageStop", { stopReason: "end_turn" }],
+        ["metadata", { usage: { inputTokens: 5, outputTokens: 12 } }],
+      )
+      const response = yield* LLMClient.generate(baseRequest).pipe(Effect.provide(fixedBytes(body)))
+      expect(response.usage?.outputMayIncludeUnreportedReasoning).toBe(true)
+      expect(response.events.some((event) => event.type === "reasoning-delta")).toBe(false)
+    }),
+  )
+
   it.effect("preserves streamed reasoning signatures for continuation lowering", () =>
     Effect.gen(function* () {
       const body = eventStreamBody(
@@ -640,31 +655,31 @@ describe("Bedrock Converse route", () => {
     }),
   )
 
-  it.effect("rejects unsupported image media types", () =>
+  it.effect("describes unsupported image media types", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare(
         LLM.request({
           id: "req_bad_image",
           model,
           messages: [Message.user([{ type: "media", mediaType: "image/svg+xml", data: "x" }])],
         }),
-      ).pipe(Effect.flip)
+      )
 
-      expect(error.message).toContain("Bedrock Converse does not support image media type image/svg+xml")
+      expect(JSON.stringify(prepared.body.messages)).toContain("File (unnamed) (image/svg+xml) omitted: Bedrock Converse does not support image media type image/svg+xml")
     }),
   )
 
-  it.effect("rejects unsupported document media types", () =>
+  it.effect("describes unsupported document media types", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare(
         LLM.request({
           id: "req_bad_doc",
           model,
           messages: [Message.user([{ type: "media", mediaType: "application/x-tar", data: "x", filename: "a.tar" }])],
         }),
-      ).pipe(Effect.flip)
+      )
 
-      expect(error.message).toContain("Bedrock Converse does not support media type application/x-tar")
+      expect(JSON.stringify(prepared.body.messages)).toContain("File a.tar (application/x-tar) omitted: Bedrock Converse does not support media type application/x-tar")
     }),
   )
 

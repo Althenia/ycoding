@@ -40,12 +40,25 @@ export const remoteOperations = [
   "session.active",
   "session.get",
   "session.messages",
+  "session.compaction.list",
   "session.snapshot",
+  "session.attachment.read",
+  "session.message.stream",
+  "session.todo.list",
   "session.subagent.list",
+  "session.subagent.cancel",
+  "session.subagent.answer",
+  "session.team.economics",
+  "session.team.shell.list",
+  "session.team.shell.kill",
+  "session.side-chat.list",
+  "session.side-chat.create",
+  "session.family.activity",
   "session.log",
   "session.subscribe",
   "session.unsubscribe",
   "session.prompt",
+  "session.attachment.upload",
   "session.interrupt",
   "session.permission.list",
   "session.permission.reply",
@@ -62,18 +75,43 @@ export const remoteOperations = [
   "session.goal.set",
   "session.goal.stop",
   "session.create",
+  "session.status",
+  "session.catalog",
+  "workspace.catalog",
+  "session.file.find",
+  "workspace.file.find",
+  "session.switchModel",
+  "session.switchAgent",
+  "session.command",
+  "session.skill",
+  "usage.providers",
+  "usage.summary",
+  "usage.report",
 ] as const
 
 /** Operations that address one session and therefore require `sessionID`. */
 export const remoteSessionOperations = [
   "session.get",
   "session.messages",
+  "session.compaction.list",
   "session.snapshot",
+  "session.attachment.read",
+  "session.message.stream",
+  "session.todo.list",
   "session.subagent.list",
+  "session.subagent.cancel",
+  "session.subagent.answer",
+  "session.team.economics",
+  "session.team.shell.list",
+  "session.team.shell.kill",
+  "session.side-chat.list",
+  "session.side-chat.create",
+  "session.family.activity",
   "session.log",
   "session.subscribe",
   "session.unsubscribe",
   "session.prompt",
+  "session.attachment.upload",
   "session.interrupt",
   "session.permission.list",
   "session.permission.reply",
@@ -89,9 +127,40 @@ export const remoteSessionOperations = [
   "session.autonomy.set",
   "session.goal.set",
   "session.goal.stop",
+  "session.catalog",
+  "session.file.find",
+  "session.switchModel",
+  "session.switchAgent",
+  "session.command",
+  "session.skill",
 ] as const
 
 export type RemoteOperation = (typeof remoteOperations)[number]
+
+export type RemoteCompactionHistory = {
+  readonly data: readonly {
+    readonly jobID: string
+    readonly trigger: string
+    readonly status: "pending" | "running" | "completed" | "failed"
+    readonly metrics?: { readonly excludedMessages: number; readonly excludedParts: number; readonly inputTokens: number; readonly retainedTokens: number }
+    readonly created: number
+    readonly code?: string
+  }[]
+  readonly truncated: boolean
+  readonly completedBefore: number
+  readonly completedCount: number
+  readonly totalSavedTokens: number
+}
+
+export type RemoteFamilyActivity = {
+  readonly sessionID: string
+  readonly executing: boolean
+  readonly activity?: {
+    readonly kind: "tool" | "thinking" | "replying"
+    readonly room: "research" | "qa" | "meeting" | "developer" | "hold"
+    readonly text: string
+  }
+}
 
 export type RemoteWorkspaceInfo = {
   readonly id: string
@@ -104,9 +173,18 @@ export type RemoteWorkspaceInfo = {
 /** Shared bounds. Both sides enforce the same numbers so neither can drift. */
 export const RemoteLimits = {
   maxClientMessageChars: 32_768,
+  maxAttachmentChunkChars: 28_000,
+  maxAttachmentChunks: 1_024,
+  maxAttachmentBytes: 20 * 1024 * 1024,
+  maxConnectionAttachmentBytes: 40 * 1024 * 1024,
+  maxAttachmentUploads: 64,
+  attachmentTtlMs: 10 * 60_000,
   maxAgentMessageChars: 262_144,
   maxPendingRequestsPerClient: 32,
   maxSessionListPage: 200,
+  maxStatusSessions: 500,
+  maxFamilyMembers: 16,
+  maxCompactionHistory: 100,
   maxSubscriptionsPerClient: 64,
   maxRequestIDChars: 64,
   maxSessionIDChars: 128,
@@ -121,6 +199,17 @@ export const RemoteLimits = {
   /** Consecutive out-of-policy agent frames tolerated before the agent is closed. */
   maxAgentViolations: 8,
 } as const
+
+export function isWellFormedBase64(value: string): boolean {
+  if (value.length % 4 !== 0) return false
+  const padding = value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0
+  for (let index = 0; index < value.length - padding; index++) {
+    const code = value.charCodeAt(index)
+    if (!((code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+      (code >= 48 && code <= 57) || code === 43 || code === 47)) return false
+  }
+  return true
+}
 
 /** WebSocket close codes the relay uses. */
 export const RemoteCloseCode = {
@@ -139,6 +228,8 @@ export type RemoteErrorCode =
   | "unknown_operation"
   | "session_required"
   | "session_not_allowed"
+  | "subagent_read_only"
+  | "not_found"
   | "not_subscribed"
   | "rate_limited"
   | "agent_unavailable"
@@ -153,6 +244,8 @@ const remoteErrorCodes: readonly RemoteErrorCode[] = [
   "unknown_operation",
   "session_required",
   "session_not_allowed",
+  "subagent_read_only",
+  "not_found",
   "not_subscribed",
   "rate_limited",
   "agent_unavailable",
@@ -192,21 +285,23 @@ export type RemoteResponse = RemoteSucceededResponse | RemoteFailedResponse
 export type RemoteEvent = { readonly type: "event"; readonly sessionID: string; readonly event: unknown }
 /** Bounded invalidation: clients page the authoritative backend list after receipt. */
 export type RemoteSessions = { readonly type: "sessions" }
+export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[] }
 export type RemoteSubscriptions = {
   readonly type: "subscriptions"
   readonly clientID: string
   readonly sessionIDs: readonly string[]
 }
 export type RemoteHeartbeat = { readonly type: "ping" } | { readonly type: "pong" }
+export type RemoteCancel = { readonly type: "cancel"; readonly id: string }
 
 /** Frames accepted from a browser connection. */
 export type RemoteClientMessage = RemoteRequest | RemoteHeartbeat
 /** Frames accepted from a local agent connection. */
-export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteSessions | RemoteHeartbeat
+export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat
 /** Frames the relay sends to a browser connection. */
-export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteSessions | RemoteHeartbeat
+export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat
 /** Frames the relay sends to a local agent connection. */
-export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat
+export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel
 
 export type ParseResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -229,6 +324,10 @@ export function serializeRequest(request: RemoteRequest): string {
   return JSON.stringify(request)
 }
 
+export function serializeCancel(id: string): string {
+  return JSON.stringify({ type: "cancel", id })
+}
+
 export function serializeResponse(response: RemoteResponse): string {
   return JSON.stringify(response)
 }
@@ -239,6 +338,10 @@ export function serializeEvent(event: RemoteEvent): string {
 
 export function serializeSessions(sessions: RemoteSessions): string {
   return JSON.stringify(sessions)
+}
+
+export function serializeStatus(status: RemoteStatus): string {
+  return JSON.stringify(status)
 }
 
 export function serializeSubscriptions(subscriptions: RemoteSubscriptions): string {
@@ -275,6 +378,12 @@ export function parseRelayToAgentMessage(raw: string): ParseResult<RemoteRelayTo
   if (frame.value.type === "ping" || frame.value.type === "pong")
     return withOnlyKeys(frame.value, ["type"], { type: frame.value.type })
   if (frame.value.type === "request") return parseRequest(frame.value)
+  if (frame.value.type === "cancel") {
+    const keys = withOnlyKeys(frame.value, ["type", "id"], frame.value)
+    if (!keys.ok) return keys
+    const id = requireID(frame.value.id)
+    return id.ok ? { ok: true, value: { type: "cancel", id: id.value } } : id
+  }
   if (frame.value.type === "subscriptions") return parseSubscriptions(frame.value)
   return invalid()
 }
@@ -292,6 +401,7 @@ function parseAgentFrame(frame: unknown): ParseResult<RemoteAgentMessage> {
   if (frame.type === "response") return parseResponse(frame)
   if (frame.type === "event") return parseEvent(frame)
   if (frame.type === "sessions") return parseSessions(frame)
+  if (frame.type === "status") return parseStatus(frame)
   return invalid()
 }
 
@@ -308,8 +418,13 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
   if (frame.sessionID !== undefined && !isSessionID(frame.sessionID)) return invalid()
   if (requireSession(operation) && frame.sessionID === undefined)
     return failRequest("session_required", "Operation requires a session")
+  if ((operation === "session.status" || operation === "workspace.catalog" || operation === "workspace.file.find" ||
+    operation === "usage.providers" || operation === "usage.summary" || operation === "usage.report") && frame.sessionID !== undefined)
+    return failRequest("invalid_message", "Global operation does not accept a session")
   if (frame.input !== undefined && !isRecord(frame.input)) return invalid()
   if (!validOperationInput(operation, frame.input)) return failRequest("invalid_message", "Input does not match the remote operation")
+  if (operation === "session.family.activity" && isRecord(frame.input) && Array.isArray(frame.input.sessionIDs) && frame.input.sessionIDs.includes(frame.sessionID))
+    return failRequest("invalid_message", "A family member cannot repeat the parent")
   return {
     ok: true,
     value:
@@ -326,18 +441,89 @@ function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest
 }
 
 function validOperationInput(operation: RemoteOperation, input: unknown): boolean {
+  if (operation === "session.compaction.list") return input === undefined
+  if (operation === "session.snapshot") return input === undefined || (isRecord(input) &&
+    typeof input.limit === "number" && Number.isSafeInteger(input.limit) && input.limit >= 1 && input.limit <= 200 &&
+    (input.before === undefined || (typeof input.before === "string" && input.before.length > 0 && input.before.length <= 256)) &&
+    Object.keys(input).every((key) => key === "limit" || key === "before"))
+  if (operation === "session.attachment.read") return isRecord(input) && typeof input.digest === "string" &&
+    /^[0-9a-f]{64}$/.test(input.digest) && Object.keys(input).length === 1
+  if (operation === "session.message.stream") return isRecord(input) && typeof input.messageID === "string" &&
+    /^msg_[A-Za-z0-9_-]+$/.test(input.messageID) && input.messageID.length <= 128 && Object.keys(input).length === 1
+  if (operation === "session.attachment.upload")
+    return isRecord(input) && typeof input.uploadID === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(input.uploadID) &&
+      typeof input.index === "number" && Number.isSafeInteger(input.index) && input.index >= 0 && input.index < RemoteLimits.maxAttachmentChunks && typeof input.last === "boolean" &&
+      typeof input.data === "string" && input.data.length > 0 && input.data.length <= RemoteLimits.maxAttachmentChunkChars &&
+      /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(input.data) &&
+      (input.last || !input.data.endsWith("=")) &&
+      Object.keys(input).every((key) => key === "uploadID" || key === "index" || key === "last" || key === "data")
+  if (operation === "usage.summary") return input === undefined
+  if (operation === "usage.providers") return input === undefined || (isRecord(input) &&
+    Object.keys(input).every((key) => key === "refresh") && (input.refresh === undefined || typeof input.refresh === "boolean"))
+  if (operation === "usage.report") {
+    if (!isRecord(input) || typeof input.group !== "string" || !["model", "hour", "day", "month", "session", "project", "agent"].includes(input.group) ||
+      Object.keys(input).some((key) => !["group", "timeZone", "from", "to", "offset", "limit", "sort", "order"].includes(key))) return false
+    const integer = (value: unknown, minimum: number, maximum: number) => value === undefined ||
+      (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
+    return integer(input.from, 0, Number.MAX_SAFE_INTEGER) && integer(input.to, 0, Number.MAX_SAFE_INTEGER) &&
+      (input.timeZone === undefined || typeof input.timeZone === "string" && input.timeZone.length > 0 && input.timeZone.length <= 128) &&
+      integer(input.offset, 0, Number.MAX_SAFE_INTEGER) && integer(input.limit, 1, 200) &&
+      (input.from === undefined || input.to === undefined || (typeof input.from === "number" && typeof input.to === "number" && input.from < input.to)) &&
+      (input.sort === undefined || (typeof input.sort === "string" && ["key", "tokens", "cost", "steps", "input", "output", "reasoning", "cacheRead", "cacheWrite"].includes(input.sort))) &&
+      (input.order === undefined || input.order === "asc" || input.order === "desc")
+  }
   if (operation === "workspace.list") return input === undefined || (isRecord(input) && input.sessionsOnly === true && Object.keys(input).length === 1)
   if (operation === "session.subagent.list") return input === undefined || (isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1)
+  if (operation === "session.subagent.cancel") return isRecord(input) && isSessionID(input.childID) && Object.keys(input).length === 1
+  if (operation === "session.subagent.answer") return isRecord(input) && isSessionID(input.childID) && typeof input.questionID === "string" && /^qst_[A-Za-z0-9_-]+$/.test(input.questionID) && input.questionID.length <= 128 &&
+    typeof input.text === "string" && input.text.trim().length > 0 && input.text.length <= 8_192 && Object.keys(input).every((key) => key === "childID" || key === "questionID" || key === "text")
+  if (operation === "session.team.economics") return isRecord(input) && Object.keys(input).length === 1 && Array.isArray(input.sessionIDs) && input.sessionIDs.length > 0 && input.sessionIDs.length < RemoteLimits.maxFamilyMembers &&
+    input.sessionIDs.every((id) => isSessionID(id) && id.length <= RemoteLimits.maxSessionIDChars) && new Set(input.sessionIDs).size === input.sessionIDs.length
+  if (operation === "session.team.shell.list") return input === undefined
+  if (operation === "session.team.shell.kill") return isRecord(input) && typeof input.shellID === "string" && /^sh_[A-Za-z0-9_-]+$/.test(input.shellID) && input.shellID.length <= 128 && Object.keys(input).length === 1
+  if (operation === "session.side-chat.list") return input === undefined || isRecord(input) && typeof input.cursor === "string" && input.cursor.length > 0 && input.cursor.length <= 1_024 && Object.keys(input).length === 1
+  if (operation === "session.side-chat.create") return isRecord(input) && isSessionID(input.id) && Object.keys(input).length === 1
+  if (operation === "session.family.activity") return isRecord(input) && Object.keys(input).length === 1 && Array.isArray(input.sessionIDs) && input.sessionIDs.length < RemoteLimits.maxFamilyMembers &&
+    input.sessionIDs.every((id) => isSessionID(id) && id.length <= RemoteLimits.maxSessionIDChars) && new Set(input.sessionIDs).size === input.sessionIDs.length
+  if (operation === "session.status" || operation === "session.catalog" || operation === "session.todo.list") return input === undefined
+  if (operation === "workspace.catalog") return isRecord(input) && validWorkspace(input.workspace) && Object.keys(input).length === 1
+  if (operation === "session.file.find" || operation === "workspace.file.find")
+    return isRecord(input) && (operation !== "workspace.file.find" || validWorkspace(input.workspace)) &&
+      typeof input.query === "string" && input.query.length > 0 && input.query.length <= 200 &&
+      (input.limit === undefined || (typeof input.limit === "number" && Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 50)) &&
+      Object.keys(input).every((key) => key === "query" || key === "limit" || (operation === "workspace.file.find" && key === "workspace"))
+  if (operation === "session.switchModel") return isRecord(input) && validModel(input.model) && Object.keys(input).length === 1
+  if (operation === "session.switchAgent") return isRecord(input) && validName(input.agent) && Object.keys(input).length === 1
+  if (operation === "session.skill") return isRecord(input) && validName(input.skill) &&
+    (input.id === undefined || (typeof input.id === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128)) &&
+    (input.resume === undefined || typeof input.resume === "boolean") &&
+    Object.keys(input).every((key) => key === "skill" || key === "id" || key === "resume")
+  if (operation === "session.command") return isRecord(input) && typeof input.command === "string" && input.command.length > 0 &&
+    Object.keys(input).every((key) => ["id", "command", "arguments", "files", "agents", "delivery"].includes(key))
   if (operation !== "session.create") return true
   if (
     !isRecord(input) ||
     !isSessionID(input.id) ||
-    typeof input.workspace !== "string" ||
-    input.workspace.length === 0 ||
-    input.workspace.length > 128
+    !validWorkspace(input.workspace) ||
+    (input.agent !== undefined && !validName(input.agent)) ||
+    (input.model !== undefined && !validModel(input.model))
   )
     return false
-  return Object.keys(input).every((key) => key === "id" || key === "workspace")
+  return Object.keys(input).every((key) => key === "id" || key === "workspace" || key === "agent" || key === "model")
+}
+
+function validWorkspace(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= 128
+}
+
+function validName(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= 128
+}
+
+function validModel(value: unknown): boolean {
+  return isRecord(value) && validName(value.providerID) && validName(value.id) &&
+    (value.variant === undefined || validName(value.variant)) &&
+    Object.keys(value).every((key) => key === "providerID" || key === "id" || key === "variant")
 }
 
 function parseResponse(frame: Record<string, unknown>): ParseResult<RemoteResponse> {
@@ -397,6 +583,16 @@ function parseEvent(frame: Record<string, unknown>): ParseResult<RemoteEvent> {
 
 function parseSessions(frame: Record<string, unknown>): ParseResult<RemoteSessions> {
   return withOnlyKeys(frame, ["type"], { type: "sessions" })
+}
+
+function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> {
+  const keys = withOnlyKeys(frame, ["type", "running", "attention"], frame.type)
+  if (!keys.ok) return keys
+  if (!Array.isArray(frame.running) || !Array.isArray(frame.attention) ||
+    frame.running.length > RemoteLimits.maxStatusSessions || frame.attention.length > RemoteLimits.maxStatusSessions ||
+    !frame.running.every(isSessionID) || !frame.attention.every(isSessionID) ||
+    new Set(frame.running).size !== frame.running.length || new Set(frame.attention).size !== frame.attention.length) return invalid()
+  return { ok: true, value: { type: "status", running: frame.running, attention: frame.attention } }
 }
 
 function parseSubscriptions(frame: Record<string, unknown>): ParseResult<RemoteSubscriptions> {
@@ -556,6 +752,79 @@ export type DeviceTokenResponse = {
 }
 
 export type ApiErrorResponse = { readonly error: RemoteError }
+
+export type PushSubscriptionInput = {
+  readonly endpoint: string
+  readonly keys: { readonly p256dh: string; readonly auth: string }
+}
+
+export type PushRemovalInput = { readonly endpoint: string }
+
+export type PushKeyResponse = { readonly publicKey: string }
+
+export type RemoteUsageTokens = { readonly input: number; readonly output: number; readonly reasoning: number;
+  readonly cache: { readonly read: number; readonly write: number } }
+export type RemoteUsageProvider = { readonly providerID: string; readonly label: string; readonly profile?: string;
+  readonly status: "available" | "stale" | "unsupported" | "unauthorized" | "error";
+  readonly source: "provider_api" | "local_client_rpc" | "response_headers" | "provider_internal_api" | "local_session";
+  readonly stability: "stable" | "client_contract" | "observed" | "best_effort"; readonly updatedAt: number;
+  readonly windows: readonly { readonly id: string; readonly label: string; readonly unit: "percent" | "usd" | "requests" | "tokens" | "count";
+    readonly used?: number; readonly limit?: number; readonly remaining?: number; readonly unlimited?: boolean;
+    readonly resetAt?: number; readonly periodSeconds?: number }[]; readonly message?: string }
+export type RemoteUsageProvidersValue = { readonly data: readonly RemoteUsageProvider[] }
+export type RemoteUsageMetrics = { readonly logical: number; readonly physical: number; readonly helpers: number;
+  readonly continued: number; readonly fallback: number; readonly tokens: RemoteUsageTokens;
+  readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog"; readonly cacheReadReported?: boolean }
+export type RemoteUsageSummaryValue = { readonly data: RemoteUsageMetrics & {
+  readonly models?: readonly { readonly model: { readonly providerID: string; readonly id: string; readonly variant?: string };
+    readonly requests: number; readonly tokens: RemoteUsageTokens; readonly cacheReadReported?: boolean;
+    readonly cost?: number; readonly costProvenance?: "recorded" | "current_catalog" }[];
+  readonly latestInvalidation?: string; readonly latestNamespace?: string;
+  readonly latestTiming?: { readonly promptEvalDurationNs?: number; readonly generationDurationNs?: number; readonly loadDurationNs?: number } } }
+export type RemoteUsageGroup = "model" | "hour" | "day" | "month" | "session" | "project" | "agent"
+export type RemoteUsageReportInput = { readonly group: RemoteUsageGroup; readonly timeZone?: string; readonly from?: number; readonly to?: number;
+  readonly offset?: number; readonly limit?: number;
+  readonly sort?: "key" | "tokens" | "cost" | "steps" | "input" | "output" | "reasoning" | "cacheRead" | "cacheWrite";
+  readonly order?: "asc" | "desc" }
+export type RemoteUsageReportValue = { readonly data: { readonly group: RemoteUsageGroup;
+  readonly rows: readonly (RemoteUsageMetrics & { readonly key: string; readonly label: string })[];
+  readonly total: RemoteUsageMetrics; readonly rowCount: number; readonly nextOffset?: number } }
+
+export function parsePushSubscription(value: unknown): ParseResult<PushSubscriptionInput> {
+  if (!isRecord(value) || !isRecord(value.keys)) return invalidBody()
+  if (!withOnlyKeys(value, ["endpoint", "keys"], value).ok ||
+    !withOnlyKeys(value.keys, ["p256dh", "auth"], value.keys).ok) return invalidBody()
+  if (!isPushEndpoint(value.endpoint) || !isPushKey(value.keys.p256dh, 65, 87, 4) || !isPushKey(value.keys.auth, 16, 22)) return invalidBody()
+  return { ok: true, value: { endpoint: value.endpoint, keys: { p256dh: value.keys.p256dh, auth: value.keys.auth } } }
+}
+
+export function parsePushRemoval(value: unknown): ParseResult<PushRemovalInput> {
+  if (!isRecord(value) || !withOnlyKeys(value, ["endpoint"], value).ok || !isPushEndpoint(value.endpoint)) return invalidBody()
+  return { ok: true, value: { endpoint: value.endpoint } }
+}
+
+function isPushEndpoint(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0 || value.length > 2_048) return false
+  try {
+    const url = new URL(value)
+    if (url.protocol !== "https:" || url.username || url.password || url.port || url.hash) return false
+    return url.hostname === "fcm.googleapis.com" || url.hostname === "updates.push.services.mozilla.com" ||
+      url.hostname === "web.push.apple.com" || url.hostname.endsWith(".push.apple.com") ||
+      url.hostname.endsWith(".notify.windows.com")
+  } catch {
+    return false
+  }
+}
+
+function isPushKey(value: unknown, bytes: number, chars: number, first?: number): value is string {
+  if (typeof value !== "string" || value.length !== chars || !isBase64Url(value)) return false
+  try {
+    const decoded = atob(value.replaceAll("-", "+").replaceAll("_", "/"))
+    return decoded.length === bytes && (first === undefined || decoded.charCodeAt(0) === first)
+  } catch {
+    return false
+  }
+}
 
 export const deviceNameLimit = 100
 

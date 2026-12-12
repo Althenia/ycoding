@@ -561,6 +561,37 @@ describe("router: device enrollment and credentials", () => {
       online: false,
     })
   })
+
+  test("removes only the authenticated owner's revoked devices after a same-origin request", async () => {
+    const h = await harness()
+    const owner = await signIn(h, "owner-cleanup")
+    const other = await signIn(h, "other-cleanup")
+    const single = await enrollDevice(h, owner.userID, "Old laptop")
+    const remainder = await enrollDevice(h, owner.userID, "Old desktop")
+    const enrolled = await enrollDevice(h, owner.userID, "Current machine")
+    const foreign = await enrollDevice(h, other.userID, "Another account")
+    for (const device of [single, remainder]) await h.service.revokeDevice({ deviceID: device.deviceID, userID: owner.userID })
+    await h.service.revokeDevice({ deviceID: foreign.deviceID, userID: other.userID })
+    const singleURL = `${origin}/api/devices/${single.deviceID}`
+    const activeURL = `${origin}/api/devices/${enrolled.deviceID}`
+    const foreignURL = `${origin}/api/devices/${foreign.deviceID}`
+    const allURL = `${origin}/api/devices/revoked`
+    const remove = (url: string, token = owner.token, headers: Record<string, string> = sameOrigin) =>
+      h.router(new Request(url, { method: "DELETE", headers: { ...sessionCookie(token), ...headers } }))
+
+    expect((await h.router(new Request(singleURL, { method: "DELETE", headers: sameOrigin }))).status).toBe(401)
+    expect((await remove(singleURL, owner.token, crossSite)).status).toBe(403)
+    expect((await remove(singleURL, owner.token, {})).status).toBe(403)
+    expect((await remove(activeURL)).status).toBe(409)
+    expect((await remove(foreignURL)).status).toBe(204)
+    expect((await remove(singleURL)).status).toBe(204)
+    expect((await remove(singleURL)).status).toBe(204)
+    expect((await remove(allURL)).status).toBe(204)
+    expect((await remove(allURL)).status).toBe(204)
+    expect((await h.service.listDevices(owner.userID)).map((device) => device.id)).toEqual([enrolled.deviceID])
+    expect((await h.service.listDevices(other.userID)).map((device) => device.id)).toEqual([foreign.deviceID])
+    expect(h.relayCalls).toEqual([])
+  })
 })
 
 describe("router: websocket upgrades", () => {
@@ -693,6 +724,33 @@ describe("router: websocket upgrades", () => {
       expect((await h.router(new Request(`${origin}${path}`, { headers: { upgrade: "websocket" } }))).status).toBe(404)
     expect(h.relayCalls).toEqual([])
   })
+})
+
+test("cookie-authenticated same-origin message stream forwards only an owned device and exact Session IDs", async () => {
+  const h = await harness()
+  const owner = await signIn(h, "stream-owner")
+  const intruder = await signIn(h, "stream-intruder")
+  const device = await enrollDevice(h, owner.userID)
+  const url = `${origin}/api/remote/devices/${device.deviceID}/sessions/ses_stream/messages/msg_large`
+  const cancelled = new AbortController()
+  expect((await h.router(new Request(url, { headers: { ...sessionCookie(owner.token), origin }, signal: cancelled.signal }))).status).toBe(200)
+  const forwarded = h.relayCalls.at(-1)
+  expect(forwarded?.name).toBe(`${owner.userID}:${device.deviceID}`)
+  expect(forwarded?.request.headers.get("x-ycoding-target-session")).toBe("ses_stream")
+  expect(forwarded?.request.headers.get("x-ycoding-target-message")).toBe("msg_large")
+  expect(forwarded?.request.signal.aborted).toBe(false)
+  cancelled.abort()
+  expect(forwarded?.request.signal.aborted).toBe(true)
+  const attachment = await h.router(new Request(url.replace("messages/msg_large", `attachments/${"a".repeat(64)}`), { headers: { ...sessionCookie(owner.token), origin } }))
+  expect(attachment.status).toBe(200)
+  expect(h.relayCalls.at(-1)?.request.headers.get("x-ycoding-target-digest")).toBe("a".repeat(64))
+  expect((await h.router(new Request(url, { headers: { ...sessionCookie(intruder.token), origin } }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: { ...sessionCookie(owner.token), ...crossSite } }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: { ...sessionCookie(owner.token), origin: "https://evil.example", "sec-fetch-site": "same-origin" } }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: sessionCookie(owner.token) }))).status).toBe(403)
+  expect((await h.router(new Request(url, { headers: { ...sessionCookie(owner.token), "sec-fetch-site": "same-origin" } }))).status).toBe(200)
+  expect((await h.router(new Request(url.replace("msg_large", "../private"), { headers: { ...sessionCookie(owner.token), origin } }))).status).toBe(404)
+  expect((await h.router(new Request(url, { headers: { origin } }))).status).toBe(401)
 })
 
 describe("router: google client id", () => {

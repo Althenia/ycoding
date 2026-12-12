@@ -13,7 +13,7 @@ import {
 } from "../src/remote/preferences"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
-import { startRelayDouble, waitFor, type RelayDouble } from "./relay-double"
+import { startRelayDouble, waitFor, type RelayDouble, type RelayRequestHandler } from "./relay-double"
 
 type Harness = {
   readonly store: RemoteStore
@@ -65,6 +65,7 @@ async function harness(options: {
   readonly messages?: Record<string, readonly unknown[]>
   readonly permissions?: readonly unknown[]
   readonly guardrailRequests?: readonly unknown[]
+  readonly handler?: RelayRequestHandler
   /** Overrides the enrolled devices so a case can switch between two of them. */
   readonly devices?: readonly RemoteDeviceInfo[]
 } = {}): Promise<Harness> {
@@ -76,6 +77,7 @@ async function harness(options: {
     messages: options.messages,
     permissions: options.permissions,
     guardrailRequests: options.guardrailRequests,
+    handler: options.handler,
     me: { user: { id: "user_1" }, session: { expiresAt: 4_102_444_800_000 }, devices },
   })
   const preferences = mutedStorage(options.muted ?? [])
@@ -118,7 +120,7 @@ async function harness(options: {
       now: () => 1_000,
     }),
   })
-  const runUntil = async (predicate: () => boolean, attempts = 100) => {
+  const runUntil = async (predicate: () => boolean, attempts = 400) => {
     for (let index = 0; index < attempts && !predicate(); index += 1) {
       await flush()
       await Bun.sleep(5)
@@ -156,18 +158,96 @@ async function harness(options: {
   }
 }
 
+async function stopRoot(test: Harness, sessionID = "ses_a") {
+  await test.runUntil(() => test.store.state().sessionStatus !== undefined)
+  test.relay.pushStatus([sessionID], [])
+  await test.runUntil(() => test.store.state().sessionStatus?.running.has(sessionID) === true)
+  test.relay.pushStatus([], [])
+  await test.runUntil(() => test.store.state().sessionStatus?.running.size === 0)
+}
+
+async function needDecision(test: Harness, sessionID = "ses_a") {
+  await test.runUntil(() => test.store.state().sessionStatus !== undefined)
+  test.relay.pushStatus([], [sessionID])
+  await test.runUntil(() => test.store.state().sessionStatus?.attention.has(sessionID) === true)
+}
+
 describe("remote notification delivery", () => {
-  test("raises one notice and one desktop alert for one completed event", async () => {
+  test("a stopped root outside the resident Sessions page takes its carousel title without a detail read", async () => {
+    const test = await harness({ handler: (request) => {
+      if (request.operation === "session.list" && request.input?.status === "running") return { ok: true, value: { data: [{ id: "ses_far", title: "Cross-workspace work", time: { created: 1, updated: 2 } }] } }
+      if (request.operation === "session.list" && request.input?.status === "idle") return { ok: true, value: { data: [] } }
+      return "default"
+    } })
+    try {
+      await test.openSession()
+      await test.runUntil(() => test.store.state().carouselSessions?.some((row) => row.id === "ses_far") === true)
+      expect(test.store.state().sessions.some((row) => row.id === "ses_far")).toBe(false)
+      await stopRoot(test, "ses_far")
+      expect(test.store.state().notifications[0]).toMatchObject({ sessionID: "ses_far", sessionTitle: "Cross-workspace work" })
+      expect(test.relay.requests.filter((request) => request.operation === "session.get" && request.sessionID === "ses_far")).toHaveLength(0)
+      expect(test.alerts[0]?.body).toBe("A session stopped running.")
+    } finally { await test.stop() }
+  })
+
+  test("coalesces one detail read for unresolved notices and fills retained copies in place", async () => {
+    const detail = Promise.withResolvers<Awaited<ReturnType<RelayRequestHandler>>>()
+    const test = await harness({ handler: (request) => request.operation === "session.get" && request.sessionID === "ses_far" ? detail.promise : "default" })
+    try {
+      await test.openSession()
+      await stopRoot(test, "ses_far")
+      await test.runUntil(() => test.relay.requests.filter((request) => request.operation === "session.get" && request.sessionID === "ses_far").length === 1)
+      await needDecision(test, "ses_far")
+      const notices = test.store.state().notifications.filter((entry) => entry.sessionID === "ses_far")
+      expect(notices).toHaveLength(2)
+      test.store.markNotificationsRead()
+      detail.resolve({ ok: true, value: { data: { id: "ses_far", title: "Unlisted root", time: { created: 1, updated: 2 } } } })
+      await test.runUntil(() => test.store.state().notifications.filter((entry) => entry.sessionID === "ses_far").every((entry) => entry.sessionTitle === "Unlisted root"))
+      expect(test.store.state().notifications.filter((entry) => entry.sessionID === "ses_far").map((entry) => [entry.id, entry.read])).toEqual(notices.map((entry) => [entry.id, true]))
+      expect(test.relay.requests.filter((request) => request.operation === "session.get" && request.sessionID === "ses_far")).toHaveLength(1)
+      expect(test.alerts.every((alert) => !alert.body.includes("Unlisted root"))).toBe(true)
+    } finally { detail.resolve("default"); await test.stop() }
+  }, 15_000)
+
+  test("a failed detail read keeps fixed copy and is not retried by later notices", async () => {
+    const test = await harness({ handler: (request) => request.operation === "session.get" && request.sessionID === "ses_far"
+      ? { ok: false, code: "session_not_allowed", message: "Unavailable" } : "default" })
+    try {
+      await test.openSession()
+      await stopRoot(test, "ses_far")
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.get" && request.sessionID === "ses_far"))
+      await needDecision(test, "ses_far")
+      expect(test.store.state().notifications.filter((entry) => entry.sessionID === "ses_far").map((entry) => [entry.sessionTitle, entry.body])).toEqual([
+        [undefined, "A session is waiting for your decision."], [undefined, "A session stopped running."],
+      ])
+      expect(test.relay.requests.filter((request) => request.operation === "session.get" && request.sessionID === "ses_far")).toHaveLength(1)
+    } finally { await test.stop() }
+  }, 15_000)
+
+  test("one root stop published as an event and a status transition raises one notice", async () => {
     const test = await harness()
     try {
       await test.openSession()
+      await test.runUntil(() => test.store.state().sessionStatus !== undefined)
+      test.relay.pushStatus(["ses_a"], [])
+      await test.runUntil(() => test.store.state().sessionStatus?.running.has("ses_a") === true)
       test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
       await test.flush()
+      test.relay.pushStatus([], [])
+      await test.runUntil(() => test.store.state().sessionStatus?.running.size === 0)
+      expect(test.store.state().notifications.map((entry) => [entry.category, entry.sessionID])).toEqual([["agent-completed", "ses_a"]])
+      expect(test.alerts).toHaveLength(1)
+    } finally { await test.stop() }
+  })
+  test("raises one notice and one desktop alert for one root stop", async () => {
+    const test = await harness()
+    try {
+      await test.openSession()
+      await stopRoot(test)
       expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["agent-completed"])
-      expect(test.store.state().notifications[0]?.body).toBe("The active session finished its work.")
+      expect(test.store.state().notifications[0]?.body).toBe("A session stopped running.")
       expect(test.alerts).toHaveLength(1)
 
-      // The same durable event again is a duplicate, not a second alert.
       test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
       await test.flush()
       expect(test.store.state().notifications).toHaveLength(1)
@@ -177,7 +257,7 @@ describe("remote notification delivery", () => {
     }
   })
 
-  test("raises approval, guardrail, and failure categories from the live event stream", async () => {
+  test("uses status attention, blocking guardrail decisions, and live failures as distinct alerts", async () => {
     const test = await harness()
     try {
       await test.openSession()
@@ -185,17 +265,20 @@ describe("remote notification delivery", () => {
       await test.flush()
       test.relay.pushEvent("ses_a", { id: "evt_21", type: "guardrail.asked", data: { id: "grq_1", hardReview: true } })
       await test.flush()
+      await needDecision(test)
+      test.relay.pushEvent("ses_a", { id: "evt_denied", type: "guardrail.decided", data: { decision: "deny" } })
+      await test.flush()
       test.relay.pushEvent("ses_a", { id: "evt_22", type: "session.step.failed", durable: { aggregateID: "ses_a", seq: 6, version: 1 }, data: {} })
       await test.flush()
 
       expect(test.store.state().notifications.map((entry) => entry.category)).toEqual([
-        "approval-requested",
-        "guardrail-blocked",
         "error",
+        "guardrail-blocked",
+        "approval-requested",
       ])
       expect(test.alerts.map((alert) => alert.title)).toEqual([
         "YCoding — approval needed",
-        "YCoding — guardrail review",
+        "YCoding — guardrail blocked",
         "YCoding — session failure",
       ])
       expect(test.alerts.every((alert) => !alert.body.includes("per_1") && !alert.body.includes("grq_1"))).toBe(true)
@@ -227,15 +310,13 @@ describe("remote notification delivery", () => {
     try {
       await test.openSession()
       test.togglePreference("agent-completed", "desktop")
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      await test.flush()
+      await stopRoot(test)
       expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["agent-completed"])
       expect(test.alerts).toHaveLength(0)
 
       // Turning the channel back on needs no new store; the next event is delivered.
       test.togglePreference("agent-completed", "desktop")
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 7))
-      await test.flush()
+      await stopRoot(test)
       expect(test.alerts).toHaveLength(1)
     } finally {
       await test.stop()
@@ -266,8 +347,8 @@ describe("remote notification delivery", () => {
       await test.runUntil(
         () => test.store.state().transport.kind === "open" && test.store.state().notice?.includes("read-only") === true,
       )
-      expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["device-disconnected"])
-      expect(test.alerts.map((alert) => alert.title)).toEqual(["YCoding — device disconnected"])
+      expect(test.store.state().notifications).toEqual([])
+      expect(test.alerts).toEqual([])
     } finally {
       await test.stop()
     }
@@ -309,8 +390,7 @@ describe("remote notification delivery", () => {
     const test = await harness()
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", { id: "evt_20", type: "permission.v2.asked", data: { id: "per_1", action: "shell" } })
-      await test.flush()
+      await needDecision(test)
       expect(test.openAlerts()).toHaveLength(1)
 
       test.store.disconnect()
@@ -322,8 +402,7 @@ describe("remote notification delivery", () => {
       expect(test.openAlerts()).toHaveLength(0)
 
       await test.openSession()
-      test.relay.pushEvent("ses_a", { id: "evt_21", type: "permission.v2.asked", data: { id: "per_2", action: "shell" } })
-      await test.flush()
+      await needDecision(test)
       expect(test.openAlerts()).toHaveLength(1)
 
       await test.store.logout()
@@ -339,8 +418,7 @@ describe("remote notification delivery", () => {
     const test = await harness()
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      await test.flush()
+      await stopRoot(test)
       expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["agent-completed"])
       expect(test.openAlerts()).toHaveLength(1)
 
@@ -351,8 +429,7 @@ describe("remote notification delivery", () => {
 
       // The delivery stays usable: the next connection raises its own alerts.
       await test.openSession()
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      await test.flush()
+      await stopRoot(test)
       expect(test.openAlerts()).toHaveLength(1)
       expect(test.alerts).toHaveLength(2)
     } finally {
@@ -364,8 +441,7 @@ describe("remote notification delivery", () => {
     const test = await harness()
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", { id: "evt_20", type: "permission.v2.asked", data: { id: "per_1", action: "shell" } })
-      await test.flush()
+      await needDecision(test)
       expect(test.openAlerts()).toHaveLength(1)
 
       test.relay.setMe({ error: { code: "unauthorized", message: "Sign in required" } }, 401)
@@ -376,8 +452,7 @@ describe("remote notification delivery", () => {
       expect(test.disposals()).toBeGreaterThanOrEqual(1)
 
       await test.openSession()
-      test.relay.pushEvent("ses_a", { id: "evt_21", type: "permission.v2.asked", data: { id: "per_2", action: "shell" } })
-      await test.flush()
+      await needDecision(test)
       expect(test.openAlerts()).toHaveLength(1)
       expect(test.alerts).toHaveLength(2)
     } finally {
@@ -394,8 +469,7 @@ describe("remote notification delivery", () => {
     })
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      await test.flush()
+      await stopRoot(test)
       expect(test.openAlerts()).toHaveLength(1)
 
       await test.connect("dev_2")
@@ -407,8 +481,7 @@ describe("remote notification delivery", () => {
       // The new machine's events raise their own alert.
       await test.store.selectSession("ses_a")
       await test.flush()
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      await test.flush()
+      await stopRoot(test)
       expect(test.openAlerts()).toHaveLength(1)
       expect(test.alerts).toHaveLength(2)
     } finally {
@@ -416,15 +489,16 @@ describe("remote notification delivery", () => {
     }
   })
 
-  test("replaces a repeated category instead of stacking notices", async () => {
+  test("keeps separately actionable status transitions newest first", async () => {
     const test = await harness()
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", { id: "evt_30", type: "permission.v2.asked", data: { id: "per_1", action: "shell" } })
-      await test.flush()
-      test.relay.pushEvent("ses_a", { id: "evt_31", type: "permission.v2.asked", data: { id: "per_2", action: "write" } })
-      await test.flush()
-      expect(test.store.state().notifications.map((entry) => entry.id)).toEqual(["approval-requested"])
+      await needDecision(test)
+      test.relay.pushStatus([], [])
+      await test.runUntil(() => test.store.state().sessionStatus?.attention.size === 0)
+      await needDecision(test)
+      expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["approval-requested", "approval-requested"])
+      expect(new Set(test.store.state().notifications.map((entry) => entry.id)).size).toBe(2)
       expect(test.alerts).toHaveLength(2)
     } finally {
       await test.stop()
@@ -435,15 +509,16 @@ describe("remote notification delivery", () => {
     const test = await harness()
     try {
       await test.openSession()
-      test.relay.pushEvent("ses_a", durable("session.execution.succeeded", 6))
-      test.relay.pushEvent("ses_a", { id: "evt_32", type: "permission.v2.asked", data: { id: "per_1", action: "shell" } })
-      await test.flush()
-      expect(test.store.state().notifications.map((entry) => entry.id)).toEqual(["agent-completed", "approval-requested"])
+      await stopRoot(test)
+      await needDecision(test)
+      expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["approval-requested", "agent-completed"])
 
-      test.store.dismissNotification("agent-completed")
-      expect(test.store.state().notifications.map((entry) => entry.id)).toEqual(["approval-requested"])
+      const completedID = test.store.state().notifications.find((entry) => entry.category === "agent-completed")?.id
+      if (!completedID) throw new Error("missing completion notice")
+      test.store.dismissNotification(completedID)
+      expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["approval-requested"])
       test.store.dismissNotification("unknown")
-      expect(test.store.state().notifications.map((entry) => entry.id)).toEqual(["approval-requested"])
+      expect(test.store.state().notifications.map((entry) => entry.category)).toEqual(["approval-requested"])
     } finally {
       await test.stop()
     }

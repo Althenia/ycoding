@@ -819,9 +819,9 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
-  it.effect("rejects non-image media in tool-result content with a clear error", () =>
+  it.effect("describes unsupported media in tool-result content", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare(
         LLM.request({
           id: "req_tool_result_unsupported_media",
           model,
@@ -835,10 +835,9 @@ describe("OpenAI Responses route", () => {
             }),
           ],
         }),
-      ).pipe(Effect.flip)
+      )
 
-      expect(error.message).toContain("OpenAI Responses")
-      expect(error.message).toContain("audio/mpeg")
+      expect(JSON.stringify(prepared.body.input)).toContain("File (unnamed) (audio/mpeg) omitted: OpenAI Responses does not support media type audio/mpeg")
     }),
   )
 
@@ -1864,6 +1863,24 @@ describe("OpenAI Responses route", () => {
         { type: "reasoning", text: "thinking" },
         { type: "text", text: "Hello" },
       ])
+    }),
+  )
+
+  it.effect("marks inclusive Responses output when reasoning streams without a token breakdown", () =>
+    Effect.gen(function* () {
+      const body = sseEvents(
+        { type: "response.reasoning_summary_text.delta", item_id: "rs_1", delta: "Think" },
+        { type: "response.output_text.delta", item_id: "msg_1", delta: "Answer" },
+        { type: "response.completed", response: { id: "resp_1", usage: { input_tokens: 5, output_tokens: 12 } } },
+      )
+      const response = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(body)))
+      expect(response.usage?.outputMayIncludeUnreportedReasoning).toBe(true)
+      expect(response.usage?.outputTokens).toBe(12)
+      const textOnly = yield* LLMClient.generate(request).pipe(Effect.provide(fixedResponse(sseEvents(
+        { type: "response.output_text.delta", item_id: "msg_1", delta: "Answer" },
+        { type: "response.completed", response: { id: "resp_2", usage: { input_tokens: 5, output_tokens: 12 } } },
+      ))))
+      expect(textOnly.usage?.outputMayIncludeUnreportedReasoning).toBeUndefined()
     }),
   )
 
@@ -2920,17 +2937,17 @@ describe("OpenAI Responses route", () => {
     }),
   )
 
-  it.effect("rejects unsupported user media content", () =>
+  it.effect("describes unsupported user media content", () =>
     Effect.gen(function* () {
-      const error = yield* LLMClient.prepare(
+      const prepared = yield* LLMClient.prepare(
         LLM.request({
           id: "req_media",
           model,
           messages: [Message.user({ type: "media", mediaType: "application/pdf", data: "AAECAw==" })],
         }),
-      ).pipe(Effect.flip)
+      )
 
-      expect(error.message).toContain("OpenAI Responses does not support media type application/pdf")
+      expect(JSON.stringify(prepared.body.input)).toContain("File (unnamed) (application/pdf) omitted: OpenAI Responses does not support media type application/pdf")
     }),
   )
 

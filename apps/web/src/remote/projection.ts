@@ -7,6 +7,7 @@
  */
 
 import type { Form } from "../../../../packages/schema/src/form"
+import { RemoteLimits, isWellFormedBase64, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 
 /** `packages/schema` `Model.Ref`: an object, never a plain string. */
 export type ModelRefView = {
@@ -31,9 +32,111 @@ export function modelLabel(model: ModelRefView | undefined): string | undefined 
   return `${model.providerID}/${model.id}${model.variant === undefined ? "" : `#${model.variant}`}`
 }
 
+export type GenerationSpeedSampleView = {
+  readonly model: ModelRefView
+  readonly tokens: number
+  readonly durationNs: number
+  readonly tokensPerSecond: number
+}
+
+export type GenerationSpeedHistoryView = {
+  readonly latest?: GenerationSpeedSampleView
+  readonly recent: readonly GenerationSpeedSampleView[]
+}
+
+export type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number }
+
+const positiveInteger = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
+
+function readGenerationSpeedSample(value: unknown): GenerationSpeedSampleView | undefined {
+  if (!isRecord(value)) return undefined
+  const model = readModelRef(value.model)
+  const tokens = positiveInteger(value.tokens)
+  const durationNs = positiveInteger(value.durationNs)
+  const tokensPerSecond = numberField(value.tokensPerSecond)
+  if (!model || tokens === undefined || durationNs === undefined || tokensPerSecond === undefined || tokensPerSecond <= 0) return undefined
+  return { model, tokens, durationNs, tokensPerSecond }
+}
+
+function readGenerationSpeed(value: unknown): GenerationSpeedHistoryView | undefined {
+  if (!isRecord(value) || !Array.isArray(value.recent) || value.recent.length > 8) return undefined
+  const recent = value.recent.map(readGenerationSpeedSample)
+  if (!recent.every((sample): sample is GenerationSpeedSampleView => sample !== undefined)) return undefined
+  const latest = value.latest === undefined ? undefined : readGenerationSpeedSample(value.latest)
+  if (value.latest !== undefined && latest === undefined) return undefined
+  return { recent, ...(latest === undefined ? {} : { latest }) }
+}
+
+function readContextWindow(model: unknown, used: unknown, limit: unknown): ContextWindowView | undefined {
+  const selected = readModelRef(model)
+  const total = positiveInteger(used)
+  const cap = positiveInteger(limit)
+  if (!selected || total === undefined || cap === undefined) return undefined
+  return { model: selected, used: total, limit: cap }
+}
+
+function readAssistantContext(value: unknown): ContextWindowView | undefined {
+  if (!isRecord(value) || !isRecord(value.tokens) || !isRecord(value.tokens.cache)) return undefined
+  const counts = [value.tokens.input, value.tokens.output, value.tokens.reasoning,
+    value.tokens.cache.read, value.tokens.cache.write]
+  if (!counts.every((count): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)) return undefined
+  return readContextWindow(value.model, counts.reduce((sum, count) => sum + count, 0),
+    isRecord(value.diagnostics) ? value.diagnostics.contextLimit : undefined)
+}
+
+const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefined) =>
+  left !== undefined && right !== undefined && left.providerID === right.providerID && left.id === right.id &&
+  (left.variant ?? "default") === (right.variant ?? "default")
+
+export function generationSpeedDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
+  const history = view?.generationSpeed
+  const latest = history?.latest
+  if (!latest || !sameModel(latest.model, selected)) return undefined
+  const rate = latest.tokensPerSecond
+  const label = `${rate >= 1 ? Math.round(rate).toLocaleString("en-US") : rate.toPrecision(2)} tok/s`
+  const peak = Math.max(...history.recent.map((sample) => sample.tokensPerSecond))
+  const levels = "▁▂▃▄▅▆▇█"
+  const trend = history.recent.length < 2 ? undefined
+    : history.recent.map((sample) => levels[Math.floor(sample.tokensPerSecond / peak * 7)]).join("")
+  return { label, ...(trend === undefined ? {} : { trend }) }
+}
+
+const compactTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 })
+
+export function contextWindowDisplay(view: SessionView | undefined, selected: ModelRefView | undefined) {
+  const context = view?.contextWindow
+  if (!context || !sameModel(context.model, selected) || context.used <= 0 || context.limit <= 0) return undefined
+  const usedPercent = Math.round(context.used / context.limit * 100)
+  if (usedPercent <= 0) return undefined
+  return {
+    usedPercent,
+    leftPercent: Math.max(0, 100 - usedPercent),
+    fraction: context.used / context.limit,
+    tokens: `${compactTokens.format(context.used)} / ${compactTokens.format(context.limit)} tokens`,
+  }
+}
+
 export type ToolContentBlock =
   | { readonly kind: "text"; readonly text: string; readonly sourceTruncated?: boolean }
+  | { readonly kind: "image"; readonly uri: string; readonly mime: string; readonly name?: string }
   | { readonly kind: "other"; readonly type: string; readonly summary: string }
+
+export type MessageAttachment = { readonly name: string; readonly mime: string; readonly bytes: number; readonly digest: string }
+
+const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+function readAttachments(value: unknown): readonly MessageAttachment[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): readonly MessageAttachment[] => {
+    if (!isRecord(item) || !isRecord(item.content) || item.content.type !== "managed") return []
+    const digest = stringField(item.content.digest)
+    const mime = stringField(item.mime)
+    const bytes = item.content.bytes
+    if (digest === undefined || !/^[0-9a-f]{64}$/.test(digest) || mime === undefined ||
+      typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return []
+    return [{ name: stringField(item.name) ?? "Attachment", mime, bytes, digest }]
+  })
+}
 
 /**
  * `Shell.Output` page the client holds. `cursor` is the absolute byte offset after the
@@ -76,7 +179,7 @@ export type AssistantPart =
       readonly text: string
       readonly phase?: "commentary" | "final_answer"
     }
-  | { readonly kind: "reasoning"; readonly ordinal: number; readonly text: string }
+  | { readonly kind: "reasoning"; readonly ordinal: number; readonly text: string; readonly started?: number; readonly completed?: number }
   | {
       readonly kind: "tool"
       readonly callID: string
@@ -92,13 +195,18 @@ export type AssistantPart =
       /** Client request state for `shellOutput`, kept apart from the device's bytes. */
       readonly shellOutputFetch?: ShellOutputFetch
       readonly error?: string
+      readonly started?: number
+      readonly ran?: number
+      readonly completed?: number
     }
 
 export type RemoteMessageView =
+  | { readonly kind: "oversized"; readonly id: string; readonly projected: boolean; readonly state: "loading" | "pending" | "error" }
   | {
       readonly kind: "user"
       readonly id: string
       readonly text: string
+      readonly attachments?: readonly MessageAttachment[]
       /** Absent when the projection does not carry a delivery mode. */
       readonly delivery?: "steer" | "queue"
       readonly state: "pending" | "promoted" | "consumed"
@@ -115,12 +223,15 @@ export type RemoteMessageView =
       readonly error?: string
       readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
     }
-  | { readonly kind: "system"; readonly id: string; readonly text: string; readonly created: number }
+  | { readonly kind: "system"; readonly id: string; readonly text: string; readonly source?: string; readonly created: number }
   | {
       readonly kind: "synthetic"
       readonly id: string
       readonly text: string
       readonly description?: string
+      readonly source?: string
+      readonly metadata?: Readonly<Record<string, unknown>>
+      readonly pending?: boolean
       readonly created: number
     }
   | {
@@ -141,7 +252,11 @@ export type RemoteMessageView =
       readonly id: string
       readonly status: "pending" | "running" | "completed" | "failed"
       readonly boundaryMessageID?: string
+      readonly jobID?: string
+      readonly failureCode?: string
       readonly trigger?: string
+      readonly metrics?: RemoteCompactionHistory["data"][number]["metrics"]
+      readonly created?: number
       readonly summary?: string
       readonly error?: string
     }
@@ -210,12 +325,16 @@ export type SessionView = {
   readonly title?: string
   readonly agent?: string
   readonly model?: ModelRefView
+  readonly generationSpeed?: GenerationSpeedHistoryView
+  readonly contextWindow?: ContextWindowView
   readonly status: "idle" | "running" | "interrupted" | "failed"
   readonly archived?: boolean
   readonly lastError?: { readonly code: string; readonly message: string }
   readonly autonomy?: SessionAutonomyView
   readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
+  readonly executionStarted?: number
   readonly messages: readonly RemoteMessageView[]
+  readonly compactionHistory?: RemoteCompactionHistory
   readonly requests: readonly PendingRequestView[]
   /** Latest recorded patch per changed path, from the ledger read and live records. */
   readonly fileChanges: readonly FileChangeView[]
@@ -267,7 +386,6 @@ export const activityLimit = 200
  * unhandled counter.
  */
 const ignoredEventTypes: readonly string[] = [
-  "session.context.observed",
   "session.instructions.updated",
   "session.task.updated",
   "session.project-artifacts-ended",
@@ -276,7 +394,6 @@ const ignoredEventTypes: readonly string[] = [
   "session.deleted",
   "session.usage.recorded",
   "session.usage.updated",
-  "session.diagnostics.updated",
   "session.provider.request.recorded",
   "session.skill.deactivated",
   "session.compaction.delta",
@@ -287,6 +404,134 @@ const ignoredEventTypes: readonly string[] = [
 
 export function createSessionView(id: string): SessionView {
   return { id, status: "idle", messages: [], requests: [], fileChanges: [], activity: [], unhandledEvents: 0 }
+}
+
+export function formatElapsed(ms: number): string {
+  const seconds = Math.max(0, ms) / 1_000
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  const minutes = Math.floor(seconds / 60)
+  return `${minutes}m${String(Math.floor(seconds % 60)).padStart(2, "0")}s`
+}
+
+export function formatPartDuration(ms: number): string {
+  if (ms < 1_000) return `${Math.max(0, Math.round(ms))}ms`
+  if (ms < 60_000) return `${Math.floor(ms / 1_000)}s`
+  return formatElapsed(ms)
+}
+
+export function sessionStatusLabel(view: SessionView, now: number, waiting = 0): string {
+  const goal = view.autonomy?.goal?.status === "active"
+  const level = view.autonomy?.yolo ?? 0
+  const prefix = level > 0 && goal ? `YOLO ${level} + Goal · autonomous` : level > 0 ? `YOLO ${level} · auto-approve` : goal ? "Goal · autonomous" : ""
+  const assistant = view.messages.findLast((message) => message.kind === "assistant")
+  const activeTool = assistant?.kind === "assistant" ? assistant.parts.findLast((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming")) : undefined
+  const activeReasoning = assistant?.kind === "assistant" ? assistant.parts.findLast((part) => part.kind === "reasoning" && part.completed === undefined) : undefined
+  const elapsed = view.executionStarted === undefined ? "" : ` · ${formatElapsed(now - view.executionStarted)}`
+  const status = view.status === "failed" ? "provider error"
+    : view.retry && view.retry.at > now ? `${view.retry.attempt - 1} failed · retry ${view.retry.attempt} · in ${Math.ceil((view.retry.at - now) / 1_000)}s`
+    : view.retry ? `retrying · attempt ${view.retry.attempt}`
+    : view.requests.length && view.status === "running" ? `? awaiting input${elapsed}`
+    : view.status === "running" && activeTool ? `tool running${elapsed}`
+    : view.status === "running" && activeReasoning ? `thinking${elapsed}`
+    : view.status === "running" && waiting ? `waiting · ${waiting} subagent${waiting === 1 ? "" : "s"}`
+    : view.status === "running" ? `cooking${elapsed}`
+    : waiting ? `waiting · ${waiting} subagent${waiting === 1 ? "" : "s"}` : "ready"
+  return prefix ? `${prefix} · ${status}` : status
+}
+
+export function sessionStatusTimed(view: SessionView, waiting = 0): boolean {
+  if (view.status !== "running") return false
+  if (view.retry || view.requests.length || waiting === 0) return true
+  const assistant = view.messages.findLast((message) => message.kind === "assistant")
+  return assistant?.kind === "assistant" && assistant.parts.some((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming") || part.kind === "reasoning" && part.completed === undefined)
+}
+
+export function toolSummary(part: Extract<AssistantPart, { kind: "tool" }>): string {
+  const input = part.input ?? {}
+  const field = (key: string) => typeof input[key] === "string" ? input[key] : undefined
+  const name = part.name.toLowerCase()
+  if (name === "shell") {
+    const command = field("command") ?? "Shell"
+    return command.length > 72 ? `${command.slice(0, 35)}…${command.slice(-35)}` : command
+  }
+  if (name === "read" || name === "write" || name === "edit" || name === "patch") return `${name[0]!.toUpperCase()}${name.slice(1)} ${field("path") ?? "file"}`
+  if (name === "grep" || name === "glob") return `${name === "grep" ? "Grep" : "Glob"} "${field("pattern") ?? ""}"${field("path") ? ` in ${field("path")}` : ""}`
+  if (name === "subagent") return `${field("agent") ?? field("subagent_type") ?? "General"} Subagent — ${field("description") ?? "Subagent"}`
+  if (name === "skill") return `Skill "${field("id") ?? "skill"}"`
+  return part.name
+}
+
+export function toolTone(part: Extract<AssistantPart, { kind: "tool" }>): "success" | "error" | "attention" | "running" {
+  if (part.name.toLowerCase() === "subagent" && part.structured?.status === "running") return "running"
+  if (part.status === "completed") return "success"
+  if (part.status === "streaming" || part.status === "running") return "running"
+  return /abort|cancel|interrupt|kill/i.test(part.error ?? "") ? "attention" : "error"
+}
+
+export function transcriptPartVisible(part: AssistantPart): boolean {
+  if (part.kind === "text" || part.kind === "reasoning") return Boolean(part.text.trim())
+  if (part.name === "goal") return false
+  return part.name !== "skill" || part.status !== "completed" || part.structured?.alreadyActive !== true
+}
+
+export function transcriptMessageVisible(message: RemoteMessageView): boolean {
+  if ((message.kind === "system" || message.kind === "synthetic") && (message.source === "session-state" || message.source === "team-view")) return false
+  if (message.kind === "synthetic") return Boolean(message.description?.trim())
+  if (message.kind === "compaction") return message.status === "running" || message.status === "completed" || message.status === "failed" && (message.failureCode === "cancelled" || message.failureCode === "superseded" || message.jobID === undefined && message.failureCode === "aborted")
+  if (message.kind === "assistant") return message.parts.some(transcriptPartVisible) || message.completed !== undefined || message.error !== undefined || message.retry !== undefined
+  return true
+}
+
+export function visibleTranscriptMessages(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
+  const latestCompaction = messages.findLast((message) => message.kind === "compaction" && transcriptMessageVisible(message))?.id
+  const visible = messages.filter((message) => transcriptMessageVisible(message) && (message.kind !== "compaction" || message.id === latestCompaction))
+  const pendingInput = (message: RemoteMessageView) => message.kind === "user" && message.state === "pending" || message.kind === "synthetic" && message.pending === true
+  return [...visible.filter((message) => !pendingInput(message)), ...visible.filter(pendingInput)]
+}
+
+export function classifySyntheticNotice(message: RemoteMessageView):
+  | { readonly kind: "subagent"; readonly label: string; readonly status: "completed" | "failed" | "waiting" | "updated"; readonly excerpt?: string }
+  | { readonly kind: "completion"; readonly label: string; readonly status: string; readonly description: string }
+  | { readonly kind: "goal"; readonly text: string }
+  | undefined {
+  if (message.kind !== "synthetic") return undefined
+  const metadata = message.metadata
+  if (metadata?.source === "subagent_notification") {
+    const type = metadata.type
+    const status = type === "completed" || type === "failed" || type === "waiting" ? type : "updated"
+    const label = typeof metadata.agent === "string" ? metadata.agent : typeof metadata.childID === "string" ? metadata.childID : "Subagent"
+    return { kind: "subagent", label, status, ...(typeof metadata.excerpt === "string" && metadata.excerpt.trim() ? { excerpt: metadata.excerpt } : {}) }
+  }
+  if (metadata?.source === "subagent" || metadata?.source === "shell") {
+    const label = metadata.source === "shell" ? "Shell" : typeof metadata.agent === "string" ? metadata.agent : "Subagent"
+    const status = metadata.state === "completed" ? "finished" : metadata.state === "error" ? "failed" : metadata.state === "cancelled" ? "cancelled" : typeof metadata.state === "string" ? metadata.state : "finished"
+    return { kind: "completion", label, status, description: message.description ?? "" }
+  }
+  if (isRecord(metadata?.autonomy) && metadata.autonomy.goal === true) return { kind: "goal", text: message.text }
+  return undefined
+}
+
+export function noticeSummary(source: string | undefined, text: string): string | undefined {
+  const prefix = source === "session-state" ? "Authoritative current Session state (JSON):\n"
+    : source === "team-view" ? "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless the user explicitly asks; report a failure only when it blocks the requested outcome:\n" : undefined
+  if (!prefix || !text.startsWith(prefix)) return undefined
+  const unavailable = source === "session-state" ? "Session state · unavailable" : "TeamView · unavailable"
+  try {
+    const value: unknown = JSON.parse(text.slice(prefix.length).split("\n")[0] ?? "")
+    if (!isRecord(value)) return unavailable
+    if (source === "session-state") {
+      const autonomy = isRecord(value.autonomy) ? value.autonomy : {}
+      const count = Array.isArray(value.todos) ? value.todos.length : 0
+      return `Session state · ${typeof autonomy.mode === "string" ? autonomy.mode : "unknown"} · YOLO ${typeof autonomy.yolo === "number" || typeof autonomy.yolo === "boolean" ? autonomy.yolo : 0} · ${count} ${count === 1 ? "task" : "tasks"}`
+    }
+    const children = Array.isArray(value.children) ? value.children : []
+    const states = children.flatMap((child) => isRecord(child) && typeof child.state === "string" ? [child.state] : [])
+    const omitted = typeof value.omitted === "number" && value.omitted > 0 ? value.omitted : 0
+    if (!states.length) return omitted ? `TeamView · ${omitted} omitted` : "TeamView · no children"
+    return `TeamView · ${[...new Set(states)].map((state) => `${states.filter((item) => item === state).length} ${state}`).concat(omitted ? [`${omitted} omitted`] : []).join(" · ")}`
+  } catch {
+    return unavailable
+  }
 }
 
 export function boundedText(
@@ -496,7 +741,7 @@ export function readSessionInfoList(payload: unknown): readonly unknown[] {
 
 export function readMessageList(payload: unknown): readonly RemoteMessageView[] {
   return readDataList(payload).flatMap((item) => {
-    const message = readSnapshotMessage(item)
+    const message = readProjectedMessage(item)
     return message ? [message] : []
   })
 }
@@ -541,18 +786,24 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const selected = readModelRef(data.model)
       return { ...view, model: selected ?? view.model, updatedAt: now }
     }
+    case "session.diagnostics.updated": {
+      if (stringField(data.sessionID) !== view.id || !isRecord(data.diagnostics)) return view
+      const context = isRecord(data.diagnostics.context) ? data.diagnostics.context : undefined
+      return { ...view, generationSpeed: readGenerationSpeed(data.diagnostics.generationSpeed),
+        contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit), updatedAt: now }
+    }
     case "session.execution.started":
-      return { ...view, status: "running", retry: undefined, updatedAt: now }
+      return { ...view, status: "running", executionStarted: now, retry: undefined, updatedAt: now }
     case "session.execution.succeeded":
-      return { ...view, status: "idle", retry: undefined, updatedAt: now }
+      return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
     case "session.execution.failed":
-      return { ...view, status: "failed", lastError: readError(data.error), updatedAt: now }
+      return { ...view, status: "failed", executionStarted: undefined, lastError: readError(data.error), updatedAt: now }
     case "session.execution.interrupted":
-      return { ...view, status: "interrupted", retry: undefined, updatedAt: now }
+      return { ...view, status: "interrupted", executionStarted: undefined, retry: undefined, updatedAt: now }
     case "session.status":
       return applyStatus(view, data, now)
     case "session.idle":
-      return { ...view, status: "idle", retry: undefined, updatedAt: now }
+      return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
     case "session.retry.scheduled":
       return {
         ...view,
@@ -566,7 +817,9 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.input.admitted":
       return applyAdmitted(view, data, now)
     case "session.input.promoted":
-      return updateUserMessage(view, stringField(data.inputID), (message) => ({ ...message, state: "promoted" }))
+      return view.messages.some((message) => message.id === data.inputID && message.kind === "synthetic")
+        ? { ...view, messages: view.messages.map((message) => message.id === data.inputID && message.kind === "synthetic" ? { ...message, pending: false } : message) }
+        : updateUserMessage(view, stringField(data.inputID), (message) => ({ ...message, state: "promoted" }))
     case "session.input.consumed": {
       const ids = stringList(data.inputIDs)
       return ids.reduce(
@@ -579,6 +832,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         const stepModel = readModelRef(data.model)
         return {
           ...message,
+          created: message.parts.length === 0 ? now : message.created,
           agent: stringField(data.agent) ?? message.agent,
           model: stepModel ?? message.model,
         }
@@ -602,20 +856,21 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         ...(phaseField(data.phase) === undefined ? {} : { phase: phaseField(data.phase) }),
       }))
     case "session.reasoning.started":
-      return withReasoningPart(view, data, now, (part) => part)
+      return withReasoningPart(view, data, now, (part) => ({ ...part, started: part.started ?? now }))
     case "session.reasoning.delta":
       return withReasoningPart(view, data, now, (part) => ({
         ...part,
         text: part.text + (stringField(data.delta) ?? ""),
       }))
     case "session.reasoning.ended":
-      return withReasoningPart(view, data, now, (part) => ({ ...part, text: stringField(data.text) ?? part.text }))
+      return withReasoningPart(view, data, now, (part) => ({ ...part, text: stringField(data.text) ?? part.text, completed: now }))
     case "session.tool.input.started":
       return withToolActivity(
         withToolPart(view, data, now, (part) => ({
           ...part,
           name: stringField(data.name) ?? part.name,
           status: "streaming",
+          started: part.started ?? now,
         })),
         data,
         "pending",
@@ -631,6 +886,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return withToolPart(view, data, now, (part) => ({
         ...part,
         status: "running",
+        ran: part.ran ?? now,
         inputText: stringField(data.text) ?? part.inputText,
       }))
     case "session.tool.called":
@@ -638,6 +894,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         withToolPart(view, data, now, (part) => ({
           ...part,
           status: "running",
+          ran: part.ran ?? now,
           input: recordField(data.input) ?? part.input,
         })),
         data,
@@ -656,6 +913,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         withToolPart(view, data, now, (part) => ({
           ...part,
           status: "completed",
+          completed: now,
           content: readToolContent(data.content),
           input: recordField(data.input) ?? part.input,
           structured: recordField(data.structured) ?? part.structured,
@@ -669,6 +927,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         withToolPart(view, data, now, (part) => ({
           ...part,
           status: "failed",
+          completed: now,
           error: readError(data.error)?.message ?? "The tool failed",
         })),
         data,
@@ -681,19 +940,33 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return applyShell(view, data, now, true)
     case "session.file-change.recorded":
       return applyFileChange(view, data, now)
+    case "session.context.observed":
+      return pushMessage(view, {
+        kind: data.source === "team-view" ? "synthetic" : "system",
+        id: event.id ?? `context_${view.messages.length}`,
+        text: stringField(data.text) ?? "",
+        ...(stringField(data.source) ? { source: stringField(data.source) } : {}),
+        created: now,
+      })
     case "session.compaction.admitted":
+      return withCompaction(view, data, "pending", event.created ?? now)
     case "session.compaction.started":
-      return withCompaction(view, data, "running")
+      return withCompaction(view, data, "running", event.created ?? now)
     case "session.compaction.ended":
-      return withCompaction(view, data, "completed")
+      return stringField(data.jobID) === undefined ? view : {
+        ...withCompaction(view, data, "completed", event.created ?? now),
+        generationSpeed: undefined, contextWindow: undefined,
+      }
     case "session.compaction.failed":
-      return withCompaction(view, data, "failed", readError(data.error)?.message)
+      return withCompaction(view, data, "failed", event.created ?? now, readError(data.error)?.message)
     case "session.synthetic":
       return pushMessage(view, {
         kind: "synthetic",
         id: event.id ?? `synthetic_${view.messages.length}`,
         text: stringField(data.text) ?? "",
         ...(stringField(data.description) === undefined ? {} : { description: stringField(data.description) }),
+        ...(recordField(data.metadata) === undefined ? {} : { metadata: recordField(data.metadata) }),
+        ...(isRecord(data.metadata) && stringField(data.metadata.contextSource) ? { source: stringField(data.metadata.contextSource) } : {}),
         created: now,
       })
     case "session.skill.activated":
@@ -709,7 +982,8 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
     case "session.revert.cleared":
       return pushNotice(view, "revert", "Revert cleared", now)
     case "session.revert.committed":
-      return pushNotice(view, "revert", `Revert committed to ${stringField(data.to) ?? "boundary"}`, now)
+      return { ...pushNotice(view, "revert", `Revert committed to ${stringField(data.to) ?? "boundary"}`, now),
+        generationSpeed: undefined, contextWindow: undefined }
     case "permission.v2.asked":
       return pushRequest(view, {
         kind: "permission",
@@ -782,12 +1056,14 @@ export function readSnapshotParts(content: unknown): readonly AssistantPart[] {
       continue
     }
     if (item.type === "reasoning") {
-      parts.push({ kind: "reasoning", ordinal: parts.length, text: stringField(item.text) ?? "" })
+      const time = recordField(item.time)
+      parts.push({ kind: "reasoning", ordinal: parts.length, text: stringField(item.text) ?? "", ...(time && numberField(time.created) !== undefined ? { started: numberField(time.created) } : {}), ...(time && numberField(time.completed) !== undefined ? { completed: numberField(time.completed) } : {}) })
       continue
     }
     if (item.type === "tool") {
       const state = isRecord(item.state) ? item.state : {}
       const status = stringField(state.status)
+      const time = recordField(item.time)
       parts.push({
         kind: "tool",
         callID: stringField(item.id) ?? `tool-${parts.length}`,
@@ -796,6 +1072,9 @@ export function readSnapshotParts(content: unknown): readonly AssistantPart[] {
         ...(stringField(state.input) === undefined ? {} : { inputText: stringField(state.input) }),
         ...(recordField(state.input) === undefined ? {} : { input: recordField(state.input) }),
         content: readToolContent(state.content),
+        ...(time && numberField(time.created) !== undefined ? { started: numberField(time.created) } : {}),
+        ...(time && numberField(time.ran) !== undefined ? { ran: numberField(time.ran) } : {}),
+        ...(time && numberField(time.completed) !== undefined ? { completed: numberField(time.completed) } : {}),
         ...(recordField(state.structured) === undefined ? {} : { structured: recordField(state.structured) }),
         ...(readError(state.error)?.message === undefined ? {} : { error: readError(state.error)?.message }),
       })
@@ -817,6 +1096,14 @@ export function readToolContent(content: unknown): readonly ToolContentBlock[] {
         "[full output retained on the device]",
       )
       return [{ kind: "text", text: visible, ...(visible === text ? {} : { sourceTruncated: true }) }]
+    }
+    if (type === "file") {
+      const mime = stringField(item.mime)
+      const uri = stringField(item.uri)
+      if (mime !== undefined && imageMimes.has(mime) && uri !== undefined &&
+        uri.startsWith(`data:${mime};base64,`) && isWellFormedBase64(uri.slice(`data:${mime};base64,`.length)))
+        return [{ kind: "image", uri, mime, ...(stringField(item.name) === undefined ? {} : { name: stringField(item.name) }) }]
+      return [{ kind: "other", type, summary: stringField(item.name) ?? "File" }]
     }
     const summary = Object.entries(item)
       .flatMap(([key, entry]) => (typeof entry === "string" ? [`${key}: ${boundedText(entry, 200).text}`] : []))
@@ -896,7 +1183,7 @@ export function readError(
 function applyStatus(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
   const status = isRecord(data.status) ? data.status : {}
   if (status.type === "busy") return { ...view, status: "running", updatedAt: now }
-  if (status.type === "idle") return { ...view, status: "idle", retry: undefined, updatedAt: now }
+  if (status.type === "idle") return { ...view, status: "idle", executionStarted: undefined, retry: undefined, updatedAt: now }
   if (status.type === "retry") {
     return {
       ...view,
@@ -918,12 +1205,12 @@ function bump(view: SessionView): SessionView {
 
 function readEvent(
   payload: unknown,
-): { readonly type: string; readonly id?: string; readonly data: Record<string, unknown> } | undefined {
+): { readonly type: string; readonly id?: string; readonly created?: number; readonly data: Record<string, unknown> } | undefined {
   if (!isRecord(payload)) return undefined
   const type = stringField(payload.type)
   if (type === undefined) return undefined
   if (!isRecord(payload.data)) return undefined
-  return { type, id: stringField(payload.id), data: payload.data }
+  return { type, id: stringField(payload.id), created: numberField(payload.created), data: payload.data }
 }
 
 function applyAdmitted(view: SessionView, data: Record<string, unknown>, now: number): SessionView {
@@ -933,11 +1220,27 @@ function applyAdmitted(view: SessionView, data: Record<string, unknown>, now: nu
   // `session.input.admitted` carries `SessionPending.Message`: `{ type, data, delivery }`.
   const pending = isRecord(data.input) ? data.input : {}
   const payload = isRecord(pending.data) ? pending.data : pending
+  if (pending.type === "synthetic") {
+    const metadata = recordField(payload.metadata)
+    const message: RemoteMessageView = {
+      kind: "synthetic",
+      id,
+      text: stringField(payload.text) ?? "",
+      ...(stringField(payload.description) ? { description: stringField(payload.description) } : {}),
+      ...(metadata === undefined ? {} : { metadata }),
+      ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}),
+      pending: true,
+      created: existing?.kind === "synthetic" ? existing.created : now,
+    }
+    return existing ? replaceMessage(view, message) : pushMessage(view, message)
+  }
   const text = stringField(payload.text) ?? (existing?.kind === "user" ? existing.text : "")
+  const attachments = readAttachments(payload.files)
   const message: RemoteMessageView = {
     kind: "user",
     id,
     text,
+    ...(attachments.length > 0 ? { attachments } : existing?.kind === "user" && existing.attachments ? { attachments: existing.attachments } : {}),
     delivery: deliveryField(pending.delivery),
     state: existing?.kind === "user" ? existing.state : "pending",
     created: existing?.kind === "user" ? existing.created : now,
@@ -1106,23 +1409,84 @@ function applyFileChange(view: SessionView, data: Record<string, unknown>, now: 
 function withCompaction(
   view: SessionView,
   data: Record<string, unknown>,
-  status: "running" | "completed" | "failed",
+  status: "pending" | "running" | "completed" | "failed",
+  created: number,
   error?: string,
 ): SessionView {
-  const id = stringField(data.jobID) ?? stringField(data.inputID) ?? `compaction_${view.messages.length}`
+  const jobID = stringField(data.jobID)
+  const existing = view.messages.find((message) => message.kind === "compaction" && (message.jobID === jobID && jobID !== undefined || message.id === jobID))
+  const id = existing?.id ?? jobID ?? stringField(data.inputID) ?? `compaction_${view.messages.length}`
   const trigger = stringField(data.reason) ?? stringField(data.trigger)
-  const existing = view.messages.find((message) => message.id === id)
+  const messageTrigger = trigger ?? (existing?.kind === "compaction" ? existing.trigger : undefined)
   const boundary = isRecord(data.boundary) ? stringField(data.boundary.messageID) : undefined
+  const metrics = readCompactionMetrics(data.metrics)
   const message: Extract<RemoteMessageView, { kind: "compaction" }> = {
     kind: "compaction",
     id,
     status,
+    ...(jobID ? { jobID } : {}),
+    ...(status === "failed" ? { failureCode: stringField(data.code) ?? readError(data.error)?.code } : {}),
     ...(status === "completed" && boundary !== undefined ? { boundaryMessageID: boundary } : {}),
-    ...(trigger === undefined ? {} : { trigger }),
+    ...(messageTrigger === undefined ? {} : { trigger: messageTrigger }),
+    ...(metrics ? { metrics } : {}),
+    created: existing?.kind === "compaction" && existing.created !== undefined ? existing.created : created,
     ...(error === undefined ? {} : { error }),
   }
   const updated = existing ? replaceMessage(view, message) : pushMessage(view, message)
-  return { ...updated, messages: visibleTranscript(updated.messages) }
+  return { ...updated, messages: visibleTranscript(updated.messages),
+    ...(view.compactionHistory === undefined || jobID === undefined ? {} : { compactionHistory: updateCompactionHistory(view.compactionHistory, message) }) }
+}
+
+function updateCompactionHistory(history: RemoteCompactionHistory, message: Extract<RemoteMessageView, { kind: "compaction" }>): RemoteCompactionHistory {
+  if (message.jobID === undefined) return history
+  const prior = history.data.find((entry) => entry.jobID === message.jobID)
+  if (prior && (prior.status === "completed" || prior.status === "failed") && (message.status === "pending" || message.status === "running")) return history
+  const entry = { jobID: message.jobID, trigger: message.trigger ?? prior?.trigger ?? "", status: message.status,
+    created: message.created ?? prior?.created ?? 0,
+    ...(message.status === "completed" && (message.metrics ?? prior?.metrics) ? { metrics: message.metrics ?? prior?.metrics } : {}),
+    ...(message.status === "failed" && message.failureCode ? { code: message.failureCode } : {}) }
+  const entries = prior === undefined ? [...history.data, entry] : history.data.map((item) => item.jobID === message.jobID ? entry : item)
+  const saved = (item: typeof entry | typeof prior) => item?.status === "completed" && item.metrics ? item.metrics.inputTokens - item.metrics.retainedTokens : 0
+  const omitted = entries.length > RemoteLimits.maxCompactionHistory ? entries[0] : undefined
+  return { data: entries.slice(-RemoteLimits.maxCompactionHistory),
+    truncated: history.truncated || omitted !== undefined,
+    completedBefore: history.completedBefore + (omitted?.status === "completed" && omitted.metrics ? 1 : 0),
+    completedCount: history.completedCount + Number(entry.status === "completed" && entry.metrics !== undefined) - Number(prior?.status === "completed" && prior.metrics !== undefined),
+    totalSavedTokens: history.totalSavedTokens + saved(entry) - saved(prior) }
+}
+
+function readCompactionMetrics(value: unknown): NonNullable<RemoteCompactionHistory["data"][number]["metrics"]> | undefined {
+  if (!isRecord(value)) return undefined
+  if (!nonNegativeInteger(value.excludedMessages) || !nonNegativeInteger(value.excludedParts) || !nonNegativeInteger(value.inputTokens) || !nonNegativeInteger(value.retainedTokens)) return undefined
+  return { excludedMessages: value.excludedMessages, excludedParts: value.excludedParts, inputTokens: value.inputTokens, retainedTokens: value.retainedTokens }
+}
+
+function nonNegativeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+}
+
+export function readCompactionHistory(value: unknown): RemoteCompactionHistory | undefined {
+  if (!isRecord(value) || !Array.isArray(value.data) || value.data.length > RemoteLimits.maxCompactionHistory || typeof value.truncated !== "boolean" ||
+    typeof value.completedBefore !== "number" || !Number.isSafeInteger(value.completedBefore) || value.completedBefore < 0 ||
+    typeof value.completedCount !== "number" || !Number.isSafeInteger(value.completedCount) || value.completedCount < 0 ||
+    typeof value.totalSavedTokens !== "number" || !Number.isSafeInteger(value.totalSavedTokens)) return undefined
+  const data = value.data.map((item): RemoteCompactionHistory["data"][number] | undefined => {
+    if (!isRecord(item) || typeof item.jobID !== "string" || !/^cmp_[A-Za-z0-9_-]+$/.test(item.jobID) ||
+      typeof item.trigger !== "string" || item.trigger.length === 0 || item.trigger.length > 64 ||
+      (item.status !== "pending" && item.status !== "running" && item.status !== "completed" && item.status !== "failed") ||
+      typeof item.created !== "number" || !Number.isSafeInteger(item.created) || item.created < 0) return undefined
+    const status = item.status
+    const metrics = status === "completed" ? readCompactionMetrics(item.metrics) : undefined
+    const code = status === "failed" ? stringField(item.code) : undefined
+    if (status === "completed" && !metrics || status === "failed" && (code === undefined || code.length > 64)) return undefined
+    return { jobID: item.jobID, trigger: item.trigger, status, created: item.created,
+      ...(metrics ? { metrics } : {}), ...(code ? { code } : {}) }
+  })
+  if (data.some((item) => item === undefined)) return undefined
+  const entries = data.filter((item): item is NonNullable<typeof item> => item !== undefined)
+  const completed = entries.filter((item) => item.status === "completed")
+  if (value.completedBefore + completed.length !== value.completedCount || !value.truncated && value.completedBefore > 0) return undefined
+  return { data: entries, truncated: value.truncated, completedBefore: value.completedBefore, completedCount: value.completedCount, totalSavedTokens: value.totalSavedTokens }
 }
 
 export function visibleTranscript(messages: readonly RemoteMessageView[]): readonly RemoteMessageView[] {
@@ -1134,7 +1498,12 @@ export function visibleTranscript(messages: readonly RemoteMessageView[]): reado
   }, -1)
   const retained = boundary < 0 ? messages : messages.filter((message, index) => index > boundary || message.kind === "compaction")
   const latestCompaction = retained.findLast((message) => message.kind === "compaction")?.id
-  return latestCompaction === undefined ? retained : retained.filter((message) => message.kind !== "compaction" || message.id === latestCompaction)
+  const checkpoint = retained.findLast((message) => message.kind === "compaction" && message.status === "completed" && !!message.boundaryMessageID)?.id
+  return retained.filter((message) => message.kind !== "compaction" || message.id === latestCompaction || message.id === checkpoint)
+}
+
+export function hasCompactionCheckpoint(messages: readonly RemoteMessageView[]): boolean {
+  return messages.some((message) => message.kind === "compaction" && message.status === "completed" && !!message.boundaryMessageID)
 }
 
 /** Mirrors one tool call into the activity stream so the panel reflects live work. */
@@ -1186,7 +1555,7 @@ function pushActivity(activity: readonly ActivityItem[], item: ActivityItem): re
   return [...activity.filter((existing) => existing.id !== item.id), item].slice(-activityLimit)
 }
 
-function readSnapshotMessage(value: unknown): RemoteMessageView | undefined {
+export function readProjectedMessage(value: unknown): RemoteMessageView | undefined {
   if (!isRecord(value)) return undefined
   const id = stringField(value.id)
   const type = stringField(value.type)
@@ -1197,18 +1566,24 @@ function readSnapshotMessage(value: unknown): RemoteMessageView | undefined {
 
   if (type === "user") {
     // The projection carries no delivery mode and marks consumption by timestamp.
+    const attachments = readAttachments(value.files)
     return {
       kind: "user",
       id,
       text: stringField(value.text) ?? "",
+      ...(attachments.length === 0 ? {} : { attachments }),
       state: numberField(time.consumed) === undefined ? "promoted" : "consumed",
       created,
     }
   }
-  if (type === "system") return { kind: "system", id, text: stringField(value.text) ?? "", created }
+  if (type === "system") {
+    const metadata = recordField(value.metadata)
+    return { kind: "system", id, text: stringField(value.text) ?? "", ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}), created }
+  }
   if (type === "synthetic") {
     const description = stringField(value.description)
-    return { kind: "synthetic", id, text: stringField(value.text) ?? "", ...(description === undefined ? {} : { description }), created }
+    const metadata = recordField(value.metadata)
+    return { kind: "synthetic", id, text: stringField(value.text) ?? "", ...(description === undefined ? {} : { description }), ...(metadata === undefined ? {} : { metadata }), ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}), created }
   }
   if (type === "agent-switched") {
     return { kind: "notice", id, notice: "agent-switched", text: `Agent: ${stringField(value.agent) ?? "unknown"}`, created }
@@ -1238,14 +1613,19 @@ function readSnapshotMessage(value: unknown): RemoteMessageView | undefined {
     const status = stringField(value.status)
     if (status !== "pending" && status !== "running" && status !== "failed" && status !== "completed") return undefined
     const summary = stringField(value.summary)
-    const trigger = stringField(value.reason)
+    const trigger = stringField(value.trigger) ?? stringField(value.reason)
     const boundary = isRecord(value.boundary) ? stringField(value.boundary.messageID) : undefined
+    const metrics = readCompactionMetrics(value.metrics)
     return {
       kind: "compaction",
       id,
       status,
+      ...(stringField(value.jobID) ? { jobID: stringField(value.jobID) } : {}),
+      ...(status === "failed" ? { failureCode: stringField(value.code) ?? readError(value.error)?.code } : {}),
       ...(status === "completed" && boundary !== undefined ? { boundaryMessageID: boundary } : {}),
       ...(trigger === undefined ? {} : { trigger }),
+      ...(metrics === undefined ? {} : { metrics }),
+      ...(isRecord(value.time) && typeof value.time.created === "number" ? { created: value.time.created } : {}),
       ...(summary === undefined ? {} : { summary: boundedText(summary).text }),
     }
   }
@@ -1324,6 +1704,9 @@ function stringList(value: unknown): readonly string[] {
 
 export type SessionSnapshot = {
   readonly messages: readonly RemoteMessageView[]
+  readonly generationSpeed?: GenerationSpeedHistoryView
+  readonly contextWindow?: ContextWindowView
+  readonly before?: string
   readonly coveredAssistantIDs: readonly string[]
   readonly title?: string
   readonly parentID?: string
@@ -1342,24 +1725,33 @@ export type SessionSnapshot = {
  */
 export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.messages)) return undefined
+  if (payload.before !== undefined && (typeof payload.before !== "string" || payload.before.length === 0 || payload.before.length > 256)) return undefined
   const session = isRecord(payload.session) ? payload.session : {}
   const watermark = isRecord(payload.watermark) ? numberField(payload.watermark.seq) : undefined
   const sourceEpoch = stringField(payload.sourceEpoch)
   const archived = isRecord(session.time) && numberField(session.time.archived) !== undefined
   const model = readModelRef(session.model)
   const allMessages = payload.messages.flatMap((item) => {
-    const message = readSnapshotMessage(item)
+    const message = readProjectedMessage(item)
     return message ? [message] : []
   })
   const messages = visibleTranscript(allMessages)
+  const compactionIndex = payload.messages.findLastIndex((item) => isRecord(item) && item.type === "compaction" && item.status === "completed")
+  const assistant = payload.messages.findLast((item, index) => index > compactionIndex && isRecord(item) &&
+    item.type === "assistant" && isRecord(item.tokens))
+  const contextWindow = readAssistantContext(assistant)
+  const generationSpeed = assistant === undefined ? undefined : readGenerationSpeed(payload.generationSpeed)
   const visibleIDs = new Set(messages.map((message) => message.id))
   return {
     messages,
+    ...(payload.before === undefined ? {} : { before: payload.before }),
     coveredAssistantIDs: allMessages.flatMap((message) => message.kind === "assistant" && !visibleIDs.has(message.id) ? [message.id] : []),
     ...(stringField(session.title) === undefined ? {} : { title: stringField(session.title) }),
     ...(stringField(session.parentID) === undefined ? {} : { parentID: stringField(session.parentID) }),
     ...(stringField(session.agent) === undefined ? {} : { agent: stringField(session.agent) }),
     ...(model === undefined ? {} : { model }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(generationSpeed === undefined ? {} : { generationSpeed }),
     ...(archived ? { archived: true } : {}),
     ...(watermark === undefined ? {} : { watermark }),
     ...(sourceEpoch === undefined ? {} : { sourceEpoch }),

@@ -1,24 +1,26 @@
 import type {
   OfficeActor,
+  OfficeActivity,
   OfficeCue,
   OfficeHomeRoom,
   OfficeInput,
   OfficePreferences,
+  OfficeRoomID,
   OfficeSnapshot,
   OfficeStatus,
   SelectedSession,
   SessionSummary,
-  TaskState,
   TeamMember,
 } from "./types"
 
 export const maxOfficeActors = 16
 
-export const homeRoomLabel: Record<OfficeHomeRoom, string> = {
-  ceo: "CEO office",
-  developer: "Developer room",
-  research: "Research lab",
-  qa: "QA lab",
+export function officeLocationLabel(room: OfficeRoomID | undefined): string {
+  const labels: Record<OfficeRoomID, string> = {
+    developer: "Developer room", research: "Research lab", qa: "QA lab",
+    meeting: "Meeting room", lounge: "Lounge", hall: "Hallway",
+  }
+  return room ? labels[room] : "Entrance"
 }
 
 export function shortText(text: string, limit: number): string {
@@ -28,36 +30,46 @@ export function shortText(text: string, limit: number): string {
 }
 
 export function projectOffice(input: OfficeInput, preferences: OfficePreferences): OfficeSnapshot {
-  if (!input.ownerID || !input.deviceID) {
-    return { scope: "", connection: "unavailable", actors: [], totalSessions: 0, overflow: 0, team: { status: "none", total: 0, shown: 0, more: false }, cues: [] }
+  if (!input.ownerID || !input.deviceID || !input.activeSessionID) {
+    return { scope: "", connection: "unavailable", actors: [], totalSessions: 0, overflow: 0, activityStatus: "loading", team: { status: "none", total: 0, shown: 0, more: false }, cues: [] }
   }
   const deviceID = input.deviceID
   const team = input.team
+  const rootID = team?.rootID ?? input.activeSessionID
   const members = team?.status === "ready"
-    ? [...new Map(team.members.filter((member) => member.parentID === team.rootID).map((member) => [member.sessionID, member])).values()]
+    ? [...new Map(team.members.filter((member) => member.parentID === rootID).map((member) => [member.sessionID, member])).values()]
       .sort((a, b) => a.sessionID.localeCompare(b.sessionID))
     : []
-  const memberIDs = new Set(members.map((member) => member.sessionID))
-  const unique = new Map(input.sessions.filter((item) => !item.archived && !memberIDs.has(item.id)).map((item) => [item.id, item]))
-  if (team && members.length > 0 && !unique.has(team.rootID)) unique.set(team.rootID, { id: team.rootID, title: "Parent session", archived: false })
-  const sessions = [...unique.values()].sort((a, b) => a.id.localeCompare(b.id))
+  const session = input.sessions.find((item) => item.id === rootID && !item.archived)
+    ?? { id: rootID, title: rootID === input.activeSessionID ? "Current session" : "Parent session", agent: input.selected?.id === rootID ? input.selected.agent : undefined, archived: false }
   const actorID = (sessionID: string) => JSON.stringify([deviceID, sessionID])
-  const rank = (actor: OfficeActor) =>
-    actor.selected ? 0 : actor.sessionID === team?.rootID && members.length > 0 ? 1 : actor.kind === "task" ? 2 : 3
-  const actors = [
-    ...sessions.map((session) => sessionActor(input, preferences, session, actorID(session.id))),
+  const selected = [
+    sessionActor(input, preferences, session, actorID(rootID)),
     ...members.map((member) => taskActor(input, preferences, member, actorID(member.sessionID))),
   ]
-    .sort((a, b) => rank(a) - rank(b))
+    .sort((a, b) => Number(b.selected) - Number(a.selected))
     .slice(0, maxOfficeActors)
-  const root = team && members.length > 0 ? actors.find((actor) => actor.kind === "session" && actor.sessionID === team.rootID) : undefined
-  const total = sessions.length + members.length
+  const used = new Set<string>()
+  const names = new Map(selected.map((actor) => [actor.id, actor] as const).sort((a, b) => a[0].localeCompare(b[0])).map(([id, actor]) => {
+    const hash = Array.from(actor.sessionID).reduce((value, character) => (value * 31 + character.codePointAt(0)!) >>> 0, 7)
+    const first = ["Ari", "Mira", "Noah", "Lena", "Theo", "Iris", "Juno", "Ezra", "Nia", "Owen", "Sage", "Ravi", "Zara", "Milo", "Ada", "Leah"][hash % 16]!
+    const last = ["Vale", "Rowan", "Ellis", "Hale", "Briar", "Stone", "River", "Wells", "Cedar", "Reed", "Bloom", "Wren", "Mason", "Dove", "Klein", "Frost"][Math.floor(hash / 16) % 16]!
+    const base = `${first} ${last}`
+    const suffix = Array.from({ length: maxOfficeActors }, (_, index) => index + 1).find((value) => !used.has(value === 1 ? base : `${base} ${value}`))!
+    const name = suffix === 1 ? base : `${base} ${suffix}`
+    used.add(name)
+    return [id, name] as const
+  }))
+  const actors = selected.map((actor) => ({ ...actor, name: names.get(actor.id)! }))
+  const root = actors.find((actor) => actor.kind === "session" && actor.sessionID === rootID)
+  const total = 1 + members.length
   return {
-    scope: JSON.stringify([input.ownerID, deviceID]),
+    scope: JSON.stringify([input.ownerID, deviceID, rootID]),
     connection: input.connection,
     actors,
     totalSessions: total,
     overflow: total - actors.length,
+    activityStatus: input.familyActivity?.status ?? "loading",
     team: {
       status: team?.status ?? "none",
       rootActorID: root?.id,
@@ -71,42 +83,52 @@ export function projectOffice(input: OfficeInput, preferences: OfficePreferences
 
 function sessionActor(input: OfficeInput, preferences: OfficePreferences, session: SessionSummary, id: string): OfficeActor {
   const detail = liveDetail(input, session.id)
-  const status = statusFor(input.connection, detail, session.running)
-  const source = sourceFor(input, detail)
+  const member = familyMember(input, session.id)
+  const status = statusFor(input.connection, member, detail)
+  const source = sourceFor(input, member)
+  const activity = roomActivity(member, status)
+  const label = memberLabel(member, status)
   return {
     id,
     sessionID: session.id,
     kind: "session",
-    name: shortText(detail?.agent ?? session.agent ?? "Agent", 28),
+    name: "",
+    role: shortText(detail?.agent ?? session.agent ?? "Agent", 28),
     title: shortText(session.title, 70),
     selected: session.id === input.activeSessionID,
     status,
-    statusText: statusLabel(status, source),
+    statusText: label,
     source,
-    bubble: bubbleFor(input, preferences, detail, status, statusLabel(status, source)),
+    bubble: bubbleFor(preferences, status, label),
     unknownOutcome: detail?.unknownOutcome ?? false,
-    homeRoom: session.parentID === undefined ? "ceo" : responsibilityRoom(detail?.agent ?? session.agent, session.title),
+    homeRoom: "developer",
+    activity,
   }
 }
 
 function taskActor(input: OfficeInput, preferences: OfficePreferences, member: TeamMember, id: string): OfficeActor {
   const detail = liveDetail(input, member.sessionID)
-  const status = detail || input.connection !== "ready" ? statusFor(input.connection, detail, undefined) : taskStatus[member.state]
-  const source = sourceFor(input, detail)
-  const statusText = detail || input.connection !== "ready" ? statusLabel(status, source) : taskStateLabel[member.state]
+  const current = familyMember(input, member.sessionID)
+  const status = ["completed", "cancelled", "lost"].includes(member.state) ? "idle" : statusFor(input.connection, current, detail, member.state === "waiting", member.state === "failed")
+  const source = sourceFor(input, current)
+  const homeRoom = responsibilityRoom(detail?.agent ?? member.agent, member.description)
+  const activity = roomActivity(current, status)
+  const statusText = memberLabel(current, status)
   return {
     id,
     sessionID: member.sessionID,
     kind: "task",
-    name: shortText(detail?.agent ?? member.agent ?? "Subagent", 28),
+    name: "",
+    role: shortText(detail?.agent ?? member.agent ?? "Subagent", 28),
     title: shortText(member.description || "Subagent task", 70),
     selected: member.sessionID === input.activeSessionID,
     status,
     statusText,
     source,
-    bubble: bubbleFor(input, preferences, detail, status, statusText),
+    bubble: bubbleFor(preferences, status, statusText),
     unknownOutcome: detail?.unknownOutcome ?? false,
-    homeRoom: responsibilityRoom(detail?.agent ?? member.agent, member.description),
+    homeRoom,
+    activity,
     teamRootSessionID: member.parentID,
     taskState: member.state,
   }
@@ -141,61 +163,46 @@ function liveDetail(input: OfficeInput, sessionID: string): SelectedSession | un
   return input.selected?.id === sessionID && input.activeSessionID === sessionID ? input.selected : undefined
 }
 
-function sourceFor(input: OfficeInput, detail: SelectedSession | undefined): OfficeActor["source"] {
+function familyMember(input: OfficeInput, sessionID: string) {
+  return input.familyActivity?.status === "ready" ? input.familyActivity.members.find((member) => member.sessionID === sessionID) : undefined
+}
+
+function sourceFor(input: OfficeInput, member: ReturnType<typeof familyMember>): OfficeActor["source"] {
   if (input.connection !== "ready") return "unavailable"
-  return detail ? "projection" : "summary"
+  return member ? "projection" : "summary"
 }
 
-function bubbleFor(input: OfficeInput, preferences: OfficePreferences, detail: SelectedSession | undefined, status: OfficeStatus, label: string) {
-  if (preferences.bubbles === "off") return undefined
-  if (preferences.bubbles === "excerpt" && detail?.assistantExcerpt && input.connection === "ready" && status === "idle") return shortText(detail.assistantExcerpt, 90)
-  return label
+function bubbleFor(preferences: OfficePreferences, status: OfficeStatus, label: string) {
+  return preferences.bubbles !== "off" && status !== "idle" && status !== "unknown" && label ? label : undefined
 }
 
-function statusFor(connection: OfficeInput["connection"], selected: SelectedSession | undefined, running: boolean | undefined): OfficeStatus {
+function statusFor(connection: OfficeInput["connection"], member: ReturnType<typeof familyMember>, detail?: SelectedSession, waiting = false, failed = false): OfficeStatus {
   if (connection === "offline") return "offline"
   if (connection === "reconnecting") return "reconnecting"
   if (connection !== "ready") return "unknown"
-  if (!selected) return running === undefined ? "unknown" : running ? "working" : "idle"
-  if (selected.requestCount > 0) return "attention"
-  if (selected.status === "failed") return "failed"
-  if (selected.status === "interrupted") return "interrupted"
-  if (selected.status === "idle") return "idle"
-  if (selected.compacting) return "compacting"
-  if (selected.activeTool) return "tool"
-  if (selected.thinking) return "thinking"
-  return "working"
+  if ((detail?.requestCount ?? 0) > 0 || waiting) return "attention"
+  if (failed || detail?.status === "failed") return "failed"
+  if (detail?.status === "interrupted") return "interrupted"
+  if (!member) return "unknown"
+  if (!member.executing) return "idle"
+  if (detail?.compacting) return "compacting"
+  return member.activity?.kind === "thinking" ? "thinking" : member.activity?.kind === "tool" ? "tool" : "working"
 }
 
-const taskStatus: Record<TaskState, OfficeStatus> = {
-  starting: "working",
-  running: "working",
-  waiting: "attention",
-  cancelling: "working",
-  cancelled: "idle",
-  completed: "idle",
-  failed: "failed",
-  lost: "idle",
+function roomActivity(member: ReturnType<typeof familyMember>, status: OfficeStatus): OfficeActivity | undefined {
+  if (status === "idle" || status === "unknown") return undefined
+  if (status === "attention" || status === "compacting" || member?.activity?.kind === "thinking") return "hold"
+  const rooms = { research: "research", qa: "verify", meeting: "coordinate", developer: "implement", hold: "hold" } as const
+  return member?.activity ? rooms[member.activity.room] : undefined
 }
 
-const taskStateLabel: Record<TaskState, string> = {
-  starting: "Starting",
-  running: "Running",
-  waiting: "Waiting for a reply",
-  cancelling: "Cancelling",
-  cancelled: "Cancelled",
-  completed: "Completed",
-  failed: "Failed",
-  lost: "Lost",
-}
-
-export function statusLabel(status: OfficeStatus, source: OfficeActor["source"]): string {
-  if (source === "summary" && status === "working") return "Last reported: running"
-  if (source === "summary" && status === "idle") return "Last reported: idle"
-  const labels: Record<OfficeStatus, string> = {
-    unknown: "Activity not reported", idle: "Idle", working: "Working", thinking: "Thinking",
-    tool: "Running a tool", attention: "Needs your reply", compacting: "Compacting context",
-    interrupted: "Interrupted", failed: "Session failed", offline: "Machine offline", reconnecting: "Reconnecting",
-  }
-  return labels[status]
+function memberLabel(member: ReturnType<typeof familyMember>, status: OfficeStatus): string {
+  if (status === "idle" || status === "unknown") return ""
+  if (status === "attention") return "Needs your decision"
+  if (status === "failed") return "Session failed"
+  if (status === "interrupted") return "Interrupted"
+  if (status === "compacting") return "Compacting context"
+  if (status === "offline") return "Machine offline"
+  if (status === "reconnecting") return "Reconnecting"
+  return member?.activity?.text ?? "Preparing next step"
 }

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import { launchBrowser } from "./cdp"
 
-const port = 4323
+const port = 4391
 const browserPath = process.env.YCODING_WEB_CHROME
 if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromium or Chrome executable.")
 
@@ -37,15 +37,113 @@ async function openPicker(width: number, machineName = "Studio Mac") {
   const page = await browser.openPage()
   await page.setViewport(width, 844)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-${width === 1440 ? 1440 : 390}${machineName === "Studio Mac" ? "" : `&machineName=${encodeURIComponent(machineName)}`}`)
+  for (let attempt = 0; attempt < 50 && !await page.evaluate<boolean>(`document.querySelector('.remote-nav a[href="/remote/settings"]') !== null`); attempt += 1) await Bun.sleep(50)
+  await page.evaluate(`document.querySelector('.remote-nav a[href="/remote/settings"]')?.click()`)
   for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (await page.evaluate<boolean>(`document.querySelectorAll('[role="option"]').length === 2 && document.querySelector('[aria-label="Machine"]')?.textContent?.trim() === ${JSON.stringify(machineName)}`)) return page
+    if (await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() === ${JSON.stringify(machineName)}`)) break
+    await Bun.sleep(50)
+  }
+  await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    if (await page.evaluate<boolean>(`document.querySelectorAll('[role="option"]').length === 2`)) return page
     await Bun.sleep(50)
   }
   await page.close()
   throw new Error("Machine picker did not finish loading")
 }
 
+async function waitUntilGone(page: Awaited<ReturnType<Awaited<ReturnType<typeof launchBrowser>>["openPage"]>>, selector: string) {
+  for (let attempt = 0; attempt < 30 && await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(selector)}) !== null`); attempt++) await Bun.sleep(20)
+  expect(await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(selector)}) === null`)).toBe(true)
+}
+
 describe("machine picker", () => {
+  test("keeps offline and unenrolled machine states nonselectable without hiding recovery actions", async () => {
+    if (!browser) throw new Error("Chrome was not initialized")
+    for (const [mode, placeholder] of [["offline", "No machines online"], ["none", "No machine enrolled"]] as const) {
+      const page = await browser.openPage()
+      try {
+        await page.setViewport(390, 844)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=settings&devices=${mode}`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<{ readonly disabled: boolean; readonly label: string }>(`(() => { const trigger = document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]'); return { disabled: trigger?.disabled ?? false, label: trigger?.textContent?.trim() ?? '' }; })()`)).toEqual({ disabled: true, label: placeholder })
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&devices=${mode}`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.empty__title') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<boolean>(`document.body.innerText.includes(${JSON.stringify(mode === "offline" ? "ycoding remote connect" : "No machine is enrolled")})`)).toBe(true)
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
+  test("keeps offline and revoked machine notes beside the Settings picker", async () => {
+    if (!browser) throw new Error("Chrome was not initialized")
+    for (const width of [1440, 390] as const) {
+      const page = await browser.openPage()
+      try {
+        await page.setViewport(width, width === 390 ? 844 : 900)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=devices-enrollment-${width}`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]') !== null`); attempt += 1) await Bun.sleep(50)
+        await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.custom-select__footer') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<string>(`document.querySelector('.custom-select__footer')?.textContent?.trim() ?? ''`)).toBe("2 offline or revoked machines are managed in Settings → Devices.")
+        expect(await page.evaluate<readonly string[]>(`[...document.querySelectorAll('[role="option"] .custom-select__option-body')].map(option => option.textContent.trim())`)).toEqual(["Studio Mac"])
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
+  test("shows connection in the header and switches machines from Settings at each breakpoint", async () => {
+    if (!browser) throw new Error("Chrome was not initialized")
+    for (const [width, height] of [[1440, 900], [820, 1180], [390, 844]] as const) {
+      const page = await browser.openPage()
+      try {
+        await page.setViewport(width, height)
+        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-${width === 1440 ? 1440 : 390}`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('.remote-connection') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<boolean>(`document.querySelector('.app-header [aria-label="Machine"]') === null && document.querySelector('.app-header .remote-connection') !== null`)).toBe(true)
+        await page.evaluate(`document.querySelector('a[href="/remote/settings"]')?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('#device-settings') !== null`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<string>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
+        await page.evaluate(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.click()`)
+        await page.evaluate(`document.querySelectorAll('[role="option"]')[1]?.click()`)
+        if (width < 768) await page.evaluate(`document.querySelector('.custom-select__confirm')?.click()`)
+        for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.includes('Dev Linux') ?? false`); attempt += 1) await Bun.sleep(50)
+        expect(await page.evaluate<string>(`document.querySelector('[aria-labelledby="machine-settings"] [aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Dev Linux")
+      } finally { await page.close() }
+    }
+  }, 30_000)
+
+  test("keeps confirmation pinned while phone options scroll independently", async () => {
+    const page = await openPicker(390)
+    try {
+      await page.setViewport(390, 300)
+      if (!(await page.evaluate<boolean>(`document.querySelector('.custom-select__dialog[open]') !== null`)))
+        await page.evaluate(`document.querySelector('button[aria-label="Machine"]')?.click()`)
+      for (let index = 0; index < 40 && !(await page.evaluate<boolean>(`document.querySelector('.custom-select__dialog[open]') !== null`)); index++) await Bun.sleep(25)
+      await page.evaluate(`Promise.all([...document.querySelector('.custom-select__dialog .overlay__surface')?.getAnimations() ?? []].map(animation => animation.finished))`)
+      const initial = await page.evaluate<{ listScrollable: boolean; bodyScrollable: boolean; footerVisible: boolean; listTop: number; footerTop: number }>(`(() => { const body=document.querySelector('.custom-select__dialog .overlay__body'), list=body.querySelector('.custom-select__list'), footer=body.querySelector('.custom-select__confirm'), surface=document.querySelector('.custom-select__dialog .overlay__surface'); return { listScrollable:list.scrollHeight > list.clientHeight, bodyScrollable:body.scrollHeight > body.clientHeight, footerVisible:footer.getBoundingClientRect().bottom <= surface.getBoundingClientRect().bottom, listTop:list.getBoundingClientRect().top, footerTop:footer.getBoundingClientRect().top }; })()`)
+      expect(initial.listScrollable).toBe(true)
+      expect(initial.bodyScrollable).toBe(false)
+      expect(initial.footerVisible).toBe(true)
+      await page.evaluate(`document.querySelector('.custom-select__list').scrollTop = document.querySelector('.custom-select__list').scrollHeight`)
+      expect(await page.evaluate<number>(`document.querySelector('.custom-select__confirm').getBoundingClientRect().top`)).toBe(initial.footerTop)
+      await Bun.write(new URL(`../../../.cache/tmp/custom-select-sticky-390-light.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    } finally { await page.close() }
+  }, 30_000)
+
+  test("keeps the picker and confirmation visible across phone, tablet and desktop themes", async () => {
+    for (const [width, height] of [[390, 844], [820, 1180], [1440, 900]]) for (const theme of ["light", "dark"]) {
+      const page = await openPicker(width!)
+      try {
+        await page.setViewport(width!, height!)
+        await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
+        await Bun.sleep(600)
+        const bounds = await page.evaluate<{ overflow: boolean; visible: boolean; footerVisible: boolean }>(`(() => { const surface=document.querySelector('.custom-select__dialog .overlay__surface, .custom-select__surface'), footer=document.querySelector('.custom-select__confirm'), rect=surface.getBoundingClientRect(); return { overflow:document.documentElement.scrollWidth > innerWidth, visible:rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight, footerVisible:!footer || footer.getBoundingClientRect().bottom <= rect.bottom }; })()`)
+        expect(bounds.overflow).toBe(false)
+        expect(bounds.visible).toBe(true)
+        expect(bounds.footerVisible).toBe(true)
+        await Bun.write(new URL(`../../../.cache/tmp/custom-select-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      } finally { await page.close() }
+    }
+  }, 60_000)
   test("keeps long machine names on one line with ellipsis without viewport overflow", async () => {
     const longName = "build-agent-west-coast-production-07.example.internal"
     for (const width of [1440, 1280, 1024, 768, 390, 320]) {
@@ -84,7 +182,7 @@ describe("machine picker", () => {
     }
   })
 
-  test("widens the desktop selector and dropdown to fit a typical machine hostname", async () => {
+  test("widens the Settings selector and dropdown to fit a typical machine hostname", async () => {
     for (const width of [1280, 1440]) {
       const page = await openPicker(width, "Developer-MacBook-Pro.local")
       try {
@@ -106,7 +204,7 @@ describe("machine picker", () => {
         await page.close()
       }
     }
-  })
+  }, 30_000)
 
   test("keeps mobile selection pending until confirmation and discards it on Escape", async () => {
     const page = await openPicker(390)
@@ -115,17 +213,20 @@ describe("machine picker", () => {
       expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
       expect(await page.evaluate<string>(`document.querySelector('[role="option"][aria-selected="true"]')?.textContent?.replace('✓', '').trim() ?? ''`)).toContain("Dev Linux")
       await page.pressEscape()
-      expect(await page.evaluate<boolean>(`document.querySelector('[role="listbox"]') === null && document.activeElement?.getAttribute('aria-label') === 'Machine'`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('.custom-select__dialog')?.open === false && document.querySelector('.custom-select__dialog')?.inert === true && document.activeElement?.getAttribute('aria-label') === 'Machine'`)).toBe(true)
+      await waitUntilGone(page, ".custom-select__dialog")
       await page.pressKey("Enter", "Enter", 13)
       expect(await page.evaluate<string>(`document.querySelector('[role="option"][aria-selected="true"]')?.textContent ?? ''`)).toContain("Studio Mac")
       await page.evaluate(`document.querySelectorAll('[role="option"]')[1]?.click()`)
       await page.evaluate(`document.querySelector('[aria-label="Close Select Active Machine"]')?.click()`)
       expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
+      await waitUntilGone(page, ".custom-select__dialog")
       await page.pressKey("Enter", "Enter", 13)
       await page.evaluate(`document.querySelectorAll('[role="option"]')[1]?.click()`)
       await page.evaluate(`[...document.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Confirm Selection')?.click()`)
+      for (let attempt = 0; attempt < 40 && !await page.evaluate<boolean>(`document.querySelector('[aria-label="Machine"]')?.textContent?.includes('Dev Linux') ?? false`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Dev Linux")
-      expect(await page.evaluate<boolean>(`document.querySelector('[role="listbox"]') === null`)).toBe(true)
+      await waitUntilGone(page, ".custom-select__dialog")
     } finally {
       await page.close()
     }
@@ -175,7 +276,8 @@ describe("machine picker", () => {
       expect(await page.evaluate<boolean>(`document.querySelector('dialog') === null`)).toBe(true)
       await page.evaluate(`document.querySelectorAll('[role="option"]')[1]?.click()`)
       expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Dev Linux")
-      expect(await page.evaluate<boolean>(`document.querySelector('[role="listbox"]') === null`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('[aria-label="Machine"]')?.getAttribute('aria-expanded') === 'false' && document.querySelector('.custom-select__surface')?.inert === true`)).toBe(true)
+      await waitUntilGone(page, ".custom-select__surface")
     } finally {
       await page.close()
     }
@@ -186,9 +288,10 @@ describe("machine picker", () => {
     try {
       await page.evaluate(`document.querySelectorAll('[role="option"]')[1]?.click()`)
       await page.evaluate(`document.querySelector('dialog')?.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))`)
-      expect(await page.evaluate<boolean>(`document.querySelector('dialog') === null`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('dialog')?.open === false && document.querySelector('dialog')?.inert === true`)).toBe(true)
       expect(await page.evaluate<string>(`document.querySelector('[aria-label="Machine"]')?.textContent?.trim() ?? ''`)).toBe("Studio Mac")
       expect(await page.evaluate<string>(`document.activeElement?.getAttribute('aria-label') ?? ''`)).toBe("Machine")
+      await waitUntilGone(page, "dialog")
     } finally {
       await page.close()
     }

@@ -25,9 +25,10 @@
 import { spawn } from "bun"
 import { createRequire } from "node:module"
 import { existsSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { createHash } from "node:crypto"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
+import { crc32 } from "node:zlib"
 import { createSession, password, startServer } from "../../../../packages/cli/test/remote-harness"
 import { createLocalServer } from "../../../../packages/cli/src/remote-local"
 import { RemoteAgent } from "../../../../packages/cli/src/remote-bridge"
@@ -39,6 +40,8 @@ import {
   RemoteCredentials,
 } from "../../../../packages/cli/src/remote-credentials"
 import { createRemoteHttp } from "../../../../apps/web/src/remote/http"
+import { createPushHttp } from "../../../../apps/web/src/remote/http"
+import { generateVapidKeys } from "../../script/vapid-keys"
 import { createRemoteStore } from "../../../../apps/web/src/remote/store"
 import { createRemoteTransport, type RemoteTransportStatus } from "../../../../apps/web/src/remote/transport"
 import { base64UrlEncode } from "../../src/auth/crypto"
@@ -71,12 +74,14 @@ let disposals: (() => Promise<void>)[] = []
 let home: string | undefined
 
 try {
-  home = await mkdtemp(join(tmpdir(), "ycoding-real-flow-"))
+  await mkdir(join(repositoryRoot, ".cache/tmp"), { recursive: true })
+  home = await mkdtemp(join(repositoryRoot, ".cache/tmp/ycoding-real-flow-"))
   const workspace = join(home, "workspace")
   const openedWorkspace = join(home, "opened-only")
   const serverConfig = join(home, "server-config")
   const persist = join(home, "wrangler-state")
   await run("mkdir", ["-p", workspace, serverConfig, openedWorkspace])
+  await Bun.write(join(openedWorkspace, "find-this.txt"), "Catalog file search")
 
   /* -------------------------------------- deterministic local provider stand-in */
 
@@ -89,6 +94,7 @@ try {
   let providerTurn: {
     readonly tool?: { readonly id: string; readonly name: string; readonly input: Readonly<Record<string, unknown>> }
     readonly text: string
+    readonly prompt?: string
   } = {
     text: providerText,
   }
@@ -99,10 +105,14 @@ try {
     fetch: async (request) => {
       const url = new URL(request.url)
       if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 })
-      providerRequests.push(await request.json())
+      const body: unknown = await request.json()
+      providerRequests.push(body)
       const encoder = new TextEncoder()
-      const turn = providerTurn
-      providerTurn = { text: providerFollowUpText }
+      const prompt = providerTurn.prompt
+      const selected = prompt === undefined || (isRecord(body) && Array.isArray(body.messages) && body.messages.some((message) =>
+        isRecord(message) && message.role === "user" && typeof message.content === "string" && message.content.startsWith(prompt)))
+      const turn = selected ? providerTurn : { text: providerFollowUpText }
+      if (selected) providerTurn = { text: providerFollowUpText }
       const frames = turn.tool === undefined
         ? [deltaChunk({ role: "assistant" }), deltaChunk({ content: turn.text }), finishChunk("stop")]
         : (() => {
@@ -113,7 +123,7 @@ try {
               finishChunk("tool_calls"),
             ]
           })()
-      const hold = providerMode === "hold" && turn.tool === undefined
+      const hold = providerMode === "hold" && selected && turn.tool === undefined
       const stream = new ReadableStream({
         async start(controller) {
           for (const frame of frames) controller.enqueue(encoder.encode(`data: ${JSON.stringify(frame)}\n\n`))
@@ -147,6 +157,10 @@ try {
           description: "Composed-flow guardrail agent: shell allowed, guardrail rules decide.",
           mode: "primary",
           permissions: [{ action: "shell", resource: "*", effect: "allow" }],
+        },
+        "flow-child": {
+          description: "Composed-flow managed child for Team controls.",
+          mode: "subagent",
         },
       },
       providers: {
@@ -254,6 +268,7 @@ try {
     },
   })
   const googleOrigin = `http://127.0.0.1:${google.port}`
+  const vapid = await generateVapidKeys()
 
   await run(wranglerBin, ["d1", "migrations", "apply", "ycoding-prod-db", "--local", "--config", configPath, "--persist-to", persist])
   // Refuse to silently reuse a stale dev server on this port: the proof must run
@@ -289,6 +304,9 @@ try {
       `GOOGLE_TOKEN_ENDPOINT:${googleOrigin}/token`,
       "--var",
       `GOOGLE_JWKS_URI:${googleOrigin}/certs`,
+      "--var", `VAPID_PUBLIC_KEY:${vapid.VAPID_PUBLIC_KEY}`,
+      "--var", `VAPID_PRIVATE_KEY:${vapid.VAPID_PRIVATE_KEY}`,
+      "--var", "VAPID_SUBJECT:mailto:push@example.invalid",
     ],
     { cwd: repositoryRoot, stdout: "inherit", stderr: "inherit" },
   )
@@ -332,6 +350,20 @@ try {
   cookie = cookiePair(callback, "yc_session")
   expect(cookie.includes("yc_session="), "Google sign-in did not issue a browser session")
   checks.push("browser signed in through the real relay with a Google stand-in")
+
+  const pushHttp = createPushHttp({ baseURL: workerOrigin, fetch: browserFetch })
+  const pushKey = await pushHttp.key()
+  expect(pushKey.ok && pushKey.value.publicKey === vapid.VAPID_PUBLIC_KEY, "the authenticated push key route did not return this deployment's public key")
+  const receiver = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])
+  if (!(receiver instanceof Object) || !("publicKey" in receiver)) throw new Error("ECDH pair unavailable")
+  const endpoint = "https://fcm.googleapis.com/fcm/send/flow-local-only"
+  const registeredPush = await pushHttp.subscribe({ endpoint, keys: {
+    p256dh: base64UrlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", receiver.publicKey))),
+    auth: base64UrlEncode(crypto.getRandomValues(new Uint8Array(16))),
+  } })
+  expect(registeredPush.ok, `the authenticated push subscription was not stored in local D1: ${JSON.stringify(registeredPush)}`)
+  expect((await pushHttp.remove(endpoint)).ok, "the authenticated push subscription was not removed")
+  checks.push("push key, subscription, and removal reached the real Worker and local D1")
 
   /* --------------------------------------------------- real browser store */
 
@@ -399,6 +431,21 @@ try {
   expect(identity.relayURL === workerOrigin, "the CLI identity was not bound to the relay origin")
   checks.push("real CLI credential module enrolled the device against the real relay")
 
+  const retiredEnrollment = await http.createEnrollment()
+  expect(retiredEnrollment.ok, "the relay could not create a second enrollment for cleanup")
+  if (!retiredEnrollment.ok) throw new Error(retiredEnrollment.message)
+  const retiredKey = await generateDeviceKey()
+  const retired = await enroll({ relayURL: workerOrigin, enrollmentID: retiredEnrollment.value.enrollmentID,
+    code: retiredEnrollment.value.code, name: "Retired Flow Device", privateKey: retiredKey.privateKey, publicKey: retiredKey.publicKey })
+  expect((await http.revokeDevice(retired.deviceID)).ok, "the retired device could not be revoked")
+  expect((await http.removeRevokedDevices(retired.deviceID)).ok, "the revoked device could not be removed")
+  expect((await http.removeRevokedDevices(retired.deviceID)).ok, "removing the same revoked device was not idempotent")
+  expect((await http.removeRevokedDevices()).ok, "removing all remaining revoked devices failed")
+  const afterRemoval = await http.devices()
+  expect(afterRemoval.ok && afterRemoval.value.some((entry) => entry.id === enrolled.deviceID) &&
+    !afterRemoval.value.some((entry) => entry.id === retired.deviceID), "cleanup changed an enrolled device or kept a revoked device")
+  checks.push("same-origin owner removed a revoked device idempotently without deleting the enrolled device")
+
   // The credential orchestrator is an Effect that persists through Global and
   // FileSystem. Those modules are reached through `createRequire` anchored to the
   // CLI package (the repo's existing pattern), so the harness runs the real
@@ -458,10 +505,13 @@ try {
     "the connected enrolled device is not online in the browser device list",
   )
   store.connect(enrolled.deviceID)
+  const sharedWorkspace = await waitFor(() => store.state().sessionGroups.find((group) => group.directory === workspace), 20_000,
+    "the browser did not list the shared Session workspace")
+  store.selectWorkspace(sharedWorkspace.id)
   await waitFor(
     () => (store.state().advertised.includes(sessionID) ? true : undefined),
     20_000,
-    "the browser never loaded the backend Session inventory",
+    () => `the browser never loaded the backend Session inventory: ${JSON.stringify({ connection: store.state().connection, transport: store.state().transport, list: store.state().sessionListStatus, selectedWorkspace: store.state().selectedWorkspaceID, groups: store.state().sessionGroups.map((group) => group.directory), advertised: store.state().advertised, sessions: store.state().sessions.map((session) => session.id), notice: store.state().notice, statuses: browserStatuses.slice(-5), diagnostics: diagnostics.slice(-5), agent: agent?.currentState })}`,
   )
   expect(
     [sessionID, hiddenSessionID, guardSessionID].every((id) => store.state().advertised.includes(id)),
@@ -530,8 +580,60 @@ try {
   await store.loadWorkspaces()
   const candidate = store.state().workspaces.find((item) => item.directory === openedWorkspace)
   if (!candidate) throw new Error("the previously opened directory with no Sessions was not listed")
+  await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
+  const familyStatus = await probeRequest("session.status")
+  expect(familyStatus.status === "ok" && isRecord(familyStatus.value) && Array.isArray(familyStatus.value.running) && Array.isArray(familyStatus.value.attention),
+    `family status failed: ${JSON.stringify(familyStatus)}`)
+  const memberActivity = await probeRequest("session.family.activity", { sessionID, input: { sessionIDs: [] } })
+  expect(memberActivity.status === "ok" && isRecord(memberActivity.value) && Array.isArray(memberActivity.value.data) &&
+    memberActivity.value.data.length === 1 && isRecord(memberActivity.value.data[0]) &&
+    memberActivity.value.data[0].sessionID === sessionID && memberActivity.value.data[0].executing === false,
+  `family activity failed: ${JSON.stringify(memberActivity)}`)
+  const sideChatID = "ses_real_flow_btw"
+  const sideChat = await probeRequest("session.side-chat.create", { sessionID, input: { id: sideChatID } })
+  expect(sideChat.status === "ok" && isRecord(sideChat.value) && isRecord(sideChat.value.data) && sideChat.value.data.parentID === sessionID && sideChat.value.data.agent === "btw",
+    `remote side chat creation failed: ${JSON.stringify(sideChat)}`)
+  const sideChats = await probeRequest("session.side-chat.list", { sessionID })
+  expect(sideChats.status === "ok" && isRecord(sideChats.value) && Array.isArray(sideChats.value.data) && sideChats.value.data.some((item) => isRecord(item) && item.id === sideChatID),
+    `remote side chat listing failed: ${JSON.stringify(sideChats)}`)
+  const btwPrompt = await probeRequest("session.prompt", { sessionID: sideChatID, input: { id: "msg_real_flow_btw_prompt", text: "Ask a side question", resume: false } })
+  expect(btwPrompt.status === "ok", `BTW prompt was rejected: ${JSON.stringify(btwPrompt)}`)
+  const shellStarted = await server.request("/api/shell", { method: "POST", headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ command: "sleep 120", timeout: 120_000, metadata: { sessionID } }) })
+  expect(shellStarted.ok, `family shell did not start: ${shellStarted.status}`)
+  const shellBody: unknown = await shellStarted.json()
+  const shellID = isRecord(shellBody) && isRecord(shellBody.data) ? shellBody.data.id : undefined
+  expect(typeof shellID === "string", `family shell ID missing: ${JSON.stringify(shellBody)}`)
+  const shellPage = await probeRequest("session.team.shell.list", { sessionID })
+  expect(shellPage.status === "ok" && isRecord(shellPage.value) && Array.isArray(shellPage.value.data) &&
+    shellPage.value.data.some((item) => isRecord(item) && item.id === shellID && item.ownerID === sessionID), `family shell was not listed: ${JSON.stringify(shellPage)}`)
+  const shellKilled = await probeRequest("session.team.shell.kill", { sessionID, input: { shellID } })
+  expect(shellKilled.status === "ok", `family shell kill failed: ${JSON.stringify(shellKilled)}`)
+  checks.push("BTW side chat creation, listing, and prompt plus family-owned shell listing and kill crossed the real relay")
+  const selectedCatalog = await probeRequest("workspace.catalog", { input: { workspace: candidate.id } })
+  expect(selectedCatalog.status === "ok" && isRecord(selectedCatalog.value) && Array.isArray(selectedCatalog.value.agents) &&
+    Array.isArray(selectedCatalog.value.models) && !("defaultAgent" in selectedCatalog.value),
+    `workspace catalog failed: ${JSON.stringify(selectedCatalog)}`)
+  const found = await probeRequest("workspace.file.find", { input: { workspace: candidate.id, query: "find-this", limit: 5 } })
+  expect(found.status === "ok" && isRecord(found.value) && Array.isArray(found.value.files) &&
+    found.value.files.some((file) => isRecord(file) && file.path === "find-this.txt" && file.kind === "file"),
+    `workspace file search failed: ${JSON.stringify(found)}`)
+  checks.push("family status, location catalog, and bounded file search crossed the real relay")
+  const quotas = await probeRequest("usage.providers")
+  expect(quotas.status === "ok" && isRecord(quotas.value) && Array.isArray(quotas.value.data) && !("location" in quotas.value),
+    `normalized provider usage leaked placement or failed: ${JSON.stringify(quotas)}`)
+  const summary = await probeRequest("usage.summary")
+  expect(summary.status === "ok" && isRecord(summary.value) && isRecord(summary.value.data),
+    `backend usage summary failed: ${JSON.stringify(summary)}`)
+  const report = await probeRequest("usage.report", { input: { group: "model", limit: 2 } })
+  expect(report.status === "ok" && isRecord(report.value) && isRecord(report.value.data) && report.value.data.group === "model",
+    `backend usage report failed: ${JSON.stringify(report)}`)
+  const localReport = await probeRequest("usage.report", { input: { group: "day", timeZone: "Asia/Kathmandu", limit: 2 } })
+  expect(localReport.status === "ok" && isRecord(localReport.value) && isRecord(localReport.value.data) && localReport.value.data.group === "day",
+    `local-time usage report failed: ${JSON.stringify(localReport)}`)
+  checks.push("normalized provider quotas, retained summary, and grouped report crossed the real relay")
   const beforeCreate = providerRequests.length
-  const createdID = await store.createSession(candidate.id)
+  const createdID = await store.createSession({ workspaceID: candidate.id })
   if (!createdID) throw new Error(`remote creation failed: ${JSON.stringify(store.state().sessionCreation)}`)
   const created = await local.getSession(createdID, { directory: openedWorkspace })
   expect(created.parentID === undefined && created.projectID === candidate.projectID, "remote creation did not make a root in the selected project")
@@ -561,7 +663,7 @@ try {
   }
   await store.setYolo(2)
   providerFollowUpText = "Reply after the YOLO-approved shell call."
-  providerTurn = { tool: { id: "call_flow_yolo", name: "shell", input: { command: "touch yolo-approved.txt" } }, text: "" }
+  providerTurn = { tool: { id: "call_flow_yolo", name: "shell", input: { command: "touch yolo-approved.txt" } }, text: "", prompt: "Run the harmless YOLO approval check" }
   await store.sendPrompt({ text: "Run the harmless YOLO approval check", delivery: "steer" })
   await waitFor(() => existsSync(join(openedWorkspace, "yolo-approved.txt")) ? true : undefined,
     30_000, "YOLO 2 did not automatically approve the ask-permission shell call")
@@ -589,6 +691,24 @@ try {
     20_000,
     "the store never selected the shared session",
   )
+  const initialTodos = [{ content: "Inspect the remote workspace", status: "pending", priority: "high" }]
+  const savedTodos = await server.request(`/api/session/${sessionID}/todo`, {
+    method: "PUT", headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ todos: initialTodos }),
+  })
+  expect(savedTodos.ok, `the isolated Session todo update failed: ${savedTodos.status}`)
+  const remoteTodos = await probeRequest("session.todo.list", { sessionID })
+  expect(remoteTodos.status === "ok" && JSON.stringify(remoteTodos.value) === JSON.stringify({ data: initialTodos }),
+    `the scoped remote todo read did not return the Protocol list: ${JSON.stringify(remoteTodos)}`)
+  const liveTodos = [{ content: "Check live todo delivery", status: "in_progress", priority: "medium" }]
+  const liveUpdate = await server.request(`/api/session/${sessionID}/todo`, {
+    method: "PUT", headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ todos: liveTodos }),
+  })
+  expect(liveUpdate.ok, `the isolated live todo update failed: ${liveUpdate.status}`)
+  await waitFor(() => JSON.stringify(store.state().todos) === JSON.stringify(liveTodos) ? true : undefined,
+    20_000, "the selected remote Session did not receive its todo.updated event")
+  checks.push("verified-Session todo read and subscribed todo.updated event crossed the real relay")
 
   /* --------------------------------- durable exact-id admission (no duplicate) */
 
@@ -667,6 +787,7 @@ try {
       },
     },
     text: "",
+    prompt: "Ask the composed-flow question",
   }
   await store.sendPrompt({ text: "Ask the composed-flow question", delivery: "steer" })
   const pendingForm = await waitFor(
@@ -780,7 +901,7 @@ try {
 
   const raiseApproval = async (command: string, label: string, followUp: string) => {
     providerFollowUpText = followUp
-    providerTurn = { tool: { id: `call_flow_${label}`, name: "shell", input: { command } }, text: "" }
+    providerTurn = { tool: { id: `call_flow_${label}`, name: "shell", input: { command } }, text: "", prompt: `run ${command}` }
     const prompted = await probeRequest("session.prompt", {
       sessionID,
       input: { id: `msg_approval_${label}`, text: `run ${command}` },
@@ -887,7 +1008,7 @@ try {
 
   const guardrailReviewFor = async (command: string, label: string) => {
     providerFollowUpText = `Stand-in reply after guardrail ${label}.`
-    providerTurn = { tool: { id: `call_guard_${label}`, name: "shell", input: { command } }, text: "" }
+    providerTurn = { tool: { id: `call_guard_${label}`, name: "shell", input: { command } }, text: "", prompt: `run ${command}` }
     const prompted = await probeRequest("session.prompt", {
       sessionID: guardSessionID,
       input: { id: `msg_guard_${label}`, text: `run ${command}` },
@@ -1040,6 +1161,7 @@ try {
   /* --------------------------------------- interrupt through the real service */
 
   providerMode = "hold"
+  providerTurn = { text: providerText, prompt: "hold the stream open" }
   const executing = await probeRequest("session.prompt", {
     sessionID,
     input: { id: "msg_real_flow_interrupt", text: "hold the stream open" },
@@ -1064,6 +1186,186 @@ try {
     "the interrupted session stayed active",
   )
   checks.push("interrupt stopped the running step through the real local service")
+
+  await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
+  providerMode = "normal"
+  providerTurn = { tool: { id: "call_real_flow_child_question", name: "subagent_report", input: { action: "question", text: "Which environment should I verify?" } }, text: "", prompt: "Ask which environment to verify" }
+  const beforeCompetitor = providerRequests.length
+  const competingPrompt = await server.request(`/api/session/${hiddenSessionID}/prompt`, { method: "POST",
+    headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ id: "msg_real_flow_competing", text: "Answer the unrelated hidden Session" }) })
+  expect(competingPrompt.ok, `competing Session prompt failed: ${competingPrompt.status}`)
+  const competingRequest = await waitFor(() => providerRequests.slice(beforeCompetitor).find((body) =>
+    isRecord(body) && Array.isArray(body.messages) && body.messages.some((message) =>
+      isRecord(message) && message.role === "user" && typeof message.content === "string" && message.content.startsWith("Answer the unrelated hidden Session"))),
+  30_000, "the unrelated Session never reached the provider")
+  expect(isRecord(competingRequest) && Array.isArray(competingRequest.messages) &&
+    !JSON.stringify(competingRequest.tools ?? []).includes("subagent_report"), "the competing provider request was not an unrelated root request")
+  await waitFor(async () => (await local.messages(hiddenSessionID, { directory: workspace })).some((message) =>
+    message.type === "assistant" && JSON.stringify(message).includes(providerFollowUpText)) ? true : undefined,
+  30_000, "the unrelated Session did not receive the follow-up text")
+  const launchedQuestion = await server.request(`/api/session/${sessionID}/subagent`, { method: "POST",
+    headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ parentAssistantMessageID: "msg_real_flow_team_parent", toolCallID: "call_real_flow_team_question", agent: "flow-child",
+      description: "Verify the selected environment", prompt: "Ask which environment to verify", background: true }) })
+  const questionLaunchText = await launchedQuestion.text()
+  expect(launchedQuestion.ok, `managed child launch failed: ${launchedQuestion.status} ${questionLaunchText}`)
+  const questionBody: unknown = JSON.parse(questionLaunchText)
+  const questionChildID = isRecord(questionBody) && isRecord(questionBody.data) ? questionBody.data.sessionID : undefined
+  expect(typeof questionChildID === "string", `managed child ID missing: ${JSON.stringify(questionBody)}`)
+  const waitingChild = await waitFor(async () => {
+    const page = await probeRequest("session.subagent.list", { sessionID })
+    const data = page.status === "ok" && isRecord(page.value) ? page.value.data : undefined
+    return Array.isArray(data) ? data.find((item) => isRecord(item) && item.sessionID === questionChildID && item.state === "waiting" && isRecord(item.question)) : undefined
+  }, 30_000, "the real managed child never raised a parent question")
+  expect(isRecord(waitingChild) && isRecord(waitingChild.question) && typeof waitingChild.question.id === "string", "managed child question ID missing")
+  const answer = await probeRequest("session.subagent.answer", { sessionID, input: { childID: questionChildID, questionID: waitingChild.question.id, text: "staging" } })
+  expect(answer.status === "ok" && isRecord(answer.value) && isRecord(answer.value.data) && answer.value.data.sessionID === questionChildID,
+    `managed child answer did not reach the real runner: ${JSON.stringify(answer)}`)
+  const economics = await probeRequest("session.team.economics", { sessionID, input: { sessionIDs: [questionChildID] } })
+  expect(economics.status === "ok" && isRecord(economics.value) && Array.isArray(economics.value.data) &&
+    economics.value.data.some((item) => isRecord(item) && item.sessionID === questionChildID && isRecord(item.tokens) && typeof item.cost === "number"),
+    `bounded child economics failed: ${JSON.stringify(economics)}`)
+  const foreignEconomics = await probeRequest("session.team.economics", { sessionID, input: { sessionIDs: [hiddenSessionID] } })
+  expect(foreignEconomics.status === "failed" && foreignEconomics.error.code === "forbidden", "unrelated Session economics escaped root-family authority")
+  checks.push("managed child question/answer and bounded economics crossed the real relay; unrelated economics was refused")
+
+  providerMode = "hold"
+  providerTurn = { text: "Child held until cancellation.", prompt: "Wait for the parent to cancel" }
+  const launchedCancel = await server.request(`/api/session/${sessionID}/subagent`, { method: "POST",
+    headers: { "content-type": "application/json", "x-ycoding-directory": workspace },
+    body: JSON.stringify({ parentAssistantMessageID: "msg_real_flow_team_parent", toolCallID: "call_real_flow_team_cancel", agent: "flow-child",
+      description: "Stop a held child", prompt: "Wait for the parent to cancel", background: true }) })
+  const cancelLaunchText = await launchedCancel.text()
+  expect(launchedCancel.ok, `cancellable child launch failed: ${launchedCancel.status} ${cancelLaunchText}`)
+  const cancelBody: unknown = JSON.parse(cancelLaunchText)
+  const cancelChildID = isRecord(cancelBody) && isRecord(cancelBody.data) ? cancelBody.data.sessionID : undefined
+  expect(typeof cancelChildID === "string", `cancellable child ID missing: ${JSON.stringify(cancelBody)}`)
+  const cancelled = await probeRequest("session.subagent.cancel", { sessionID, input: { childID: cancelChildID } })
+  expect(cancelled.status === "ok" && isRecord(cancelled.value) && isRecord(cancelled.value.data) && cancelled.value.data.sessionID === cancelChildID,
+    `managed child cancellation failed: ${JSON.stringify(cancelled)}`)
+  releaseStream?.()
+  providerMode = "normal"
+  checks.push("managed child cancellation reached the real Session orchestration through the relay")
+
+  const pixel = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64")
+  const annotation = Buffer.from(`Comment\0${"A".repeat(102_400)}`)
+  const chunkLength = Buffer.alloc(4)
+  chunkLength.writeUInt32BE(annotation.length)
+  const chunkType = Buffer.from("tEXt")
+  const chunkCRC = Buffer.alloc(4)
+  chunkCRC.writeUInt32BE(crc32(Buffer.concat([chunkType, annotation])))
+  const png = Buffer.concat([pixel.subarray(0, pixel.length - 12), chunkLength, chunkType, annotation, chunkCRC, pixel.subarray(pixel.length - 12)])
+  await store.selectSession(sessionID)
+  const imageSent = await store.sendPrompt({ text: "Inspect uploaded PNG", delivery: "steer", files: [{ uri: `data:image/png;base64,${png.toString("base64")}`, name: "capture.png" }] })
+  expect(imageSent === true, `browser image upload failed: ${store.state().uploadError ?? "unknown"}`)
+  const imageMessage = await waitFor(async () => (await local.messages(sessionID, { directory: workspace })).find((message) => message.type === "user" && message.text === "Inspect uploaded PNG"),
+    30_000, "the uploaded image was not admitted into the local Session")
+  if (imageMessage.type !== "user") throw new Error("the uploaded image was not a user message")
+  const imageFile = imageMessage.files?.[0]
+  expect(imageFile !== undefined && imageFile.mime === "image/png" && imageFile.name === "capture.png" && imageFile.content.bytes === png.length &&
+    imageFile.content.digest === createHash("sha256").update(png).digest("hex"), "the local admitted image did not retain the source bytes and MIME")
+  checks.push("100 KiB PNG crossed browser upload chunks, relay, agent, and local attachment materialization")
+
+  if (!imageFile) throw new Error("the uploaded image has no managed reference")
+  const imageRead = await probeRequest("session.attachment.read", { sessionID, input: { digest: imageFile.content.digest } })
+  if (imageRead.status !== "ok" || !isRecord(imageRead.value) || typeof imageRead.value.data !== "string")
+    throw new Error(`managed image read failed: ${JSON.stringify(imageRead)}`)
+  expect(imageRead.value.mime === "image/png" && imageRead.value.bytes === png.length &&
+    createHash("sha256").update(Buffer.from(imageRead.value.data, "base64")).digest("hex") === imageFile.content.digest,
+  "the relay attachment read changed the managed image bytes")
+  const hostedImage = await browserFetch(`${workerOrigin}/api/remote/devices/${enrolled.deviceID}/sessions/${sessionID}/attachments/${imageFile.content.digest}`)
+  const hostedImageValue: unknown = await hostedImage.json()
+  expect(hostedImage.status === 200 && isRecord(hostedImageValue) && typeof hostedImageValue.data === "string" &&
+    createHash("sha256").update(Buffer.from(hostedImageValue.data, "base64")).digest("hex") === imageFile.content.digest,
+  "same-origin attachment stream changed or refused the managed image")
+  const unreferenced = await probeRequest("session.attachment.read", { sessionID, input: { digest: "f".repeat(64) } })
+  expect(unreferenced.status === "failed" && unreferenced.error.code === "not_found", "an unreferenced managed digest was readable")
+  checks.push("a Session-scoped managed PNG read returned exact bytes and refused an unreferenced digest")
+
+  const windowIDs: string[] = []
+  let before: string | undefined
+  let reachedOldest = false
+  for (let page = 0; page < 100; page++) {
+    const outcome = await probeRequest("session.snapshot", { sessionID, input: { limit: 1, ...(before === undefined ? {} : { before }) } })
+    if (outcome.status !== "ok" || !isRecord(outcome.value) || !Array.isArray(outcome.value.messages))
+      throw new Error(`windowed snapshot page failed: ${JSON.stringify(outcome)}`)
+    const messages = outcome.value.messages
+    if (messages.length !== 1 || !isRecord(messages[0]) || typeof messages[0].id !== "string")
+      throw new Error("windowed snapshot omitted its message")
+    windowIDs.push(messages[0].id)
+    if (typeof outcome.value.before !== "string") { reachedOldest = true; break }
+    before = outcome.value.before
+  }
+  expect(reachedOldest && windowIDs.length >= 3 && new Set(windowIDs).size === windowIDs.length && windowIDs.includes(imageMessage.id),
+    "windowed first/middle/last pages lost, duplicated, or skipped the admitted image")
+  checks.push("windowed snapshot pages chained from newest to oldest through the real relay")
+
+  const messageRead = await browserFetch(`${workerOrigin}/api/remote/devices/${enrolled.deviceID}/sessions/${sessionID}/messages/${imageMessage.id}`)
+  expect(messageRead.status === 200, `scoped message stream returned ${messageRead.status}`)
+  const recovered: unknown = await messageRead.json()
+  expect(isRecord(recovered) && recovered.id === imageMessage.id && Array.isArray(recovered.files) &&
+    isRecord(recovered.files[0]) && isRecord(recovered.files[0].content) && recovered.files[0].content.digest === imageFile.content.digest,
+  "the real relay message read did not preserve the managed image reference")
+  checks.push("same-origin indexed message stream returned the full projected item through the real relay")
+
+  const pacedBytes = Buffer.alloc(1_100_000, 42)
+  const pacedStart = performance.now()
+  const statusCount = browserStatuses.length
+  const pacing = store.sendPrompt({ text: "Review paced binary", delivery: "steer", files: [{ uri: `data:application/octet-stream;base64,${pacedBytes.toString("base64")}`, name: "paced.bin" }] })
+  await waitFor(() => store.state().upload?.percent ? true : undefined, 20_000, "the paced attachment never started uploading")
+  await store.loadWorkspaces()
+  expect(store.state().workspaceStatus === "ready" && store.state().upload !== undefined, "a concurrent store read stalled behind the paced upload")
+  const pacedSent = await pacing
+  const pacedDurationMs = Math.round(performance.now() - pacedStart)
+  expect(pacedSent === true, `paced upload failed: ${store.state().uploadError ?? "unknown"}`)
+  expect(store.state().transport.kind === "open" && !browserStatuses.slice(statusCount).some((status) => status.kind === "closed" && status.code === 1008),
+    "the paced upload tripped the relay request window")
+  console.log(`upload-1mib-ms: ${pacedDurationMs}`)
+  checks.push("1 MiB upload stayed paced across the real relay window while another store read settled")
+
+  const refusedUpload = await probeRequest("session.prompt", { sessionID: hiddenSessionID,
+    input: { id: "msg_unknown_upload", text: "Unresolved attachment", files: [{ uri: "ycoding-upload://4ab94d33-6e6b-41a3-a638-f0a6596854a9" }], resume: false } })
+  expect(refusedUpload.status === "failed" && refusedUpload.error.code === "invalid_message", "an unresolved upload reference was admitted")
+  const hiddenPending = await server.request(`/api/session/${hiddenSessionID}/pending`)
+  expect(hiddenPending.ok && !JSON.stringify(await hiddenPending.json()).includes("msg_unknown_upload"), "the invalid upload reached the local Session")
+  checks.push("an unresolved attachment reference failed before local prompt admission")
+
+  const largeText = "Oversized event stream proof ".repeat(80_000)
+  const largeID = "msg_real_flow_oversized"
+  const largePrompt = await server.request(`/api/session/${sessionID}/prompt`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-ycoding-directory": encodeURIComponent(workspace) },
+    body: JSON.stringify({ id: largeID, text: largeText }),
+  })
+  expect(largePrompt.status === 200, `local oversized prompt admission returned ${largePrompt.status}`)
+  const oversizedMarker = await waitFor(() => events.flatMap((entry) => {
+    if (!isRecord(entry) || !isRecord(entry.event) || entry.event.type !== "session.remote.oversized" || !isRecord(entry.event.data) || entry.event.data.messageID !== largeID) return []
+    return [entry.event]
+  }).at(-1), 30_000, "the subscribed client did not receive an oversized-event marker")
+  expect(isRecord(oversizedMarker.durable) && typeof oversizedMarker.durable.seq === "number" &&
+    isRecord(oversizedMarker.data) && oversizedMarker.data.truncated === true &&
+    typeof oversizedMarker.data.omittedChars === "number" && oversizedMarker.data.omittedChars > RemoteLimits.maxAgentMessageChars,
+  "oversized marker lost its durable sequence or omitted-size metadata")
+  expect(store.state().transport.kind === "open" && probe.status().kind === "open", "oversized event recycled an active relay connection")
+  checks.push("an oversized subscribed event retained its durable sequence and omitted size without disconnecting clients")
+  await waitFor(async () => (await local.messages(sessionID, { directory: workspace })).some((message) => message.type === "user" && message.id === largeID) ? true : undefined,
+    30_000, "the oversized user message was not projected")
+  const streamed = await browserFetch(`${workerOrigin}/api/remote/devices/${enrolled.deviceID}/sessions/${sessionID}/messages/${largeID}`)
+  expect(streamed.status === 200, `oversized message stream returned ${streamed.status}`)
+  const streamedMessage: unknown = await streamed.json()
+  expect(isRecord(streamedMessage) && streamedMessage.id === largeID && streamedMessage.text === largeText,
+    "the full oversized message did not survive the authenticated HTTP stream")
+  expect(probe.status().kind === "open", "the oversized message stream disconnected the relay client")
+  checks.push("a >2 MiB projected message streamed fully through authenticated HTTP without exhausting the WebSocket request window")
+
+  const absentMessage = await browserFetch(`${workerOrigin}/api/remote/devices/${enrolled.deviceID}/sessions/${sessionID}/messages/msg_not_found`)
+  expect(absentMessage.status === 404, `an unknown indexed message returned ${absentMessage.status}`)
+  if (!agent) throw new Error("the local connector was not running")
+  await agent.close()
+  await waitFor(async () => (await browserFetch(`${workerOrigin}/api/remote/devices/${enrolled.deviceID}/sessions/${sessionID}/messages/${imageMessage.id}`)).status === 503 ? true : undefined,
+    20_000, "the offline agent did not return 503 for a message stream")
+  checks.push("authenticated HTTP streams return 404 for missing messages and 503 when the local agent is offline")
 
   /* ------------------------------------------------------- logout closes client */
   const logout = await http.logout()

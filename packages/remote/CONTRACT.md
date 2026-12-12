@@ -20,12 +20,17 @@ vocabulary changes the contract for all three at once.
 | `POST` | `/api/auth/logout` | browser session | same-origin required | Revoke the browser session and close its relay sockets |
 | `GET` | `/api/me` | browser session | not required | Owner, session expiry, and device list (read-only, no `Set-Cookie`) |
 | `GET` | `/api/devices` | browser session | not required | `{ devices: RemoteDeviceInfo[] }` (pinned `DevicesResponse`) |
+| `GET` | `/api/push/key` | browser session | not required | `{ publicKey }`; `503` if VAPID is unavailable |
+| `POST` | `/api/push/subscriptions` | browser session | same-origin required | Upsert `{ endpoint, keys: { p256dh, auth } }` for this account |
+| `DELETE` | `/api/push/subscriptions` | browser session | same-origin required | Remove `{ endpoint }` for this account |
 | `POST` | `/api/devices/enrollments` | browser session | same-origin required | Mint a one-use enrollment code |
 | `POST` | `/api/devices/enroll` | enrollment code | none (native agent) | Register a device public key |
 | `POST` | `/api/devices/challenge` | none (rate limited) | none (native agent) | Mint a one-use device challenge |
 | `POST` | `/api/devices/token` | challenge signature | none (native agent) | Issue access + refresh credentials |
 | `POST` | `/api/devices/refresh` | refresh credential | none (native agent) | Rotate credentials |
 | `POST` | `/api/devices/:deviceID/revoke` | browser session | same-origin required | Revoke a device, its credentials, and its live sockets |
+| `DELETE` | `/api/devices/:deviceID` | browser session | same-origin required | Remove one revoked device record of this account; `409` for an active device |
+| `DELETE` | `/api/devices/revoked` | browser session | same-origin required | Remove every revoked device record of this account |
 | `GET` | `/ws/v3/client` | browser session cookie | same-origin required | Browser/phone relay connection |
 | `GET` | `/ws/v3/agent` | device access token | not required | Local agent relay connection |
 | `GET` | `/health` | none | not required | Database liveness probe |
@@ -70,7 +75,8 @@ JavaScript cannot set it):
 - Read-only `GET /api/*` routes **never** require `Origin` and never mutate state.
 - Mutating cookie-authenticated routes (`POST /api/auth/session/refresh`,
   `POST /api/auth/logout`, `POST /api/devices/enrollments`,
-  `POST /api/devices/:deviceID/revoke`) require a present, exactly matching
+  `POST /api/devices/:deviceID/revoke`, `DELETE /api/devices/:deviceID`,
+  `DELETE /api/devices/revoked`) require a present, exactly matching
   `Origin` (`https://<host>` for `https`, `http://<host>` on localhost
   development) and additionally reject `Sec-Fetch-Site: cross-site`.
 - Browser WebSocket upgrade `/ws/v3/client` requires the same exact same-origin
@@ -170,6 +176,12 @@ always re-checked for ownership.
 5. `POST /api/devices/:deviceID/revoke` (browser owner only) marks the device
    revoked, revokes its credentials, and notifies the device's Durable Object to
    close the agent and client sockets.
+6. `DELETE /api/devices/:deviceID` (browser owner only) removes that revoked
+   device record in one batch with its credentials, challenges, and linked
+   enrollment records, and answers `204`. The caller's own active device answers
+   `409` (revoke it first); an unknown, foreign, or already removed device answers
+   `204` without a change. `DELETE /api/devices/revoked` removes every revoked
+   device record of the owner the same way.
 
 ### 2.4 Authorization invariant
 
@@ -214,6 +226,7 @@ One JSON object per WebSocket frame, discriminated by `type`.
 | `response` | agent → relay → client | `{ type:"response", id, ok:true, value, chunk? }` or `{ type:"response", id, ok:false, error:{ code, message } }` |
 | `event` | agent → relay → clients | `{ type:"event", sessionID, event }` |
 | `sessions` | agent → relay → clients | `{ type:"sessions" }` |
+| `status` | agent → relay → clients | `{ type:"status", running:[rootSessionID,...], attention:[rootSessionID,...] }` |
 | `subscriptions` | relay → agent | `{ type:"subscriptions", clientID, sessionIDs:[...] }` |
 | `ping` | either direction | `{ type:"ping" }` |
 | `pong` | either direction | `{ type:"pong" }` |
@@ -237,6 +250,15 @@ Relay rules:
   rereading the Session groups and the selected group's first `session.list` page.
   The agent sends it for membership and list-metadata changes, not for activity
   that only advances a Session's updated time.
+- `status` is the complete current set of running root families and root families
+  with unresolved human requests. Each list contains unique Session IDs and at
+  most 500 entries. The agent sends it on connection and coalesces changed
+  execution/request state to at most one later frame per 250 ms. The relay
+  validates and broadcasts it unchanged to each device client; a new client
+  receives the latest frame from the live agent. Execution-only changes read
+  process activity without rescanning pending requests; request transitions and
+  inventory changes refresh the pending-request set before publishing.
+
 - The client's registered subscription is updated when a `session.subscribe` or
   `session.unsubscribe` response succeeds.
 - The relay is the only per-client subscription authority. After each successful
@@ -257,6 +279,28 @@ Relay rules:
   validate backend Session access but do not mutate an independent local refcount.
 - In-flight requests per client are capped; a client disconnect drops its pending
   requests, and the client must treat those outcomes as unknown.
+
+Web Push subscribes only through cookie-authenticated, same-origin HTTP writes.
+Endpoints must use HTTPS on `fcm.googleapis.com`,
+`updates.push.services.mozilla.com`, `web.push.apple.com`, a subdomain of
+`push.apple.com`, or a subdomain of `notify.windows.com`; URL credentials,
+nonstandard ports, and fragments are rejected. `p256dh` is an uncompressed
+65-byte P-256 public point and `auth` is 16 bytes, both unpadded base64url.
+An account retains at most ten subscriptions; a new one evicts the oldest.
+The relay stores only endpoint, browser encryption keys, account owner,
+created time, and consecutive failures. It deletes a 404/410 endpoint or one
+that reaches five other failed deliveries.
+
+The first `status` frame after agent connect or Durable Object restore is a
+silent push baseline. Later newly attentive roots emit `approval-requested`;
+roots leaving the running set emit `agent-completed`. The push plaintext has
+only `{ category, sessionID, deviceID }`, encrypted using RFC 8291
+`aes128gcm` and authenticated using RFC 8292 ES256 VAPID. The JWT audience is
+the endpoint origin and expires within twelve hours. Approval uses TTL 3600
+and high urgency; stopped-work uses TTL 600 and normal urgency. A Topic of at
+most 32 base64url characters derived from Session ID and category collapses
+repeats. The relay drops pushes beyond twenty events per device per minute and
+never waits for delivery before forwarding status frames.
 
 Frames from one connection are processed strictly in arrival order. A frame that
 awaits an authority check cannot let a later frame from the same peer overtake it,
@@ -285,11 +329,15 @@ increasing by exactly 1, no frame after `last`, and no chunk marker on a failed
 response. A violation closes the agent with `1008`. `packages/remote` exports
 `parseChunkedValue` for the client side.
 
-Large `session.messages` results are the expected case: the Projection API
-(`v2.message.list`, `GET /api/session/:sessionID/message`) is a single unpaginated
-response, so the local agent chunks it. `session.log` (`v2.session.log`) remains
-the incremental/paginated read via `after`, and `session.snapshot`
-(`v2.session.snapshot`) provides messages plus a watermark in one response.
+Large `session.messages` results are chunked through the relay. `session.log`
+(`v2.session.log`) remains the incremental read via `after`.
+`session.snapshot` reads the full projection when no window is requested, or
+returns newest-first pages requested with `limit` (1–200) and an opaque `before`
+cursor (at most 256 characters) in ascending message order. Each page includes
+Session metadata, `sourceEpoch`, and a watermark read atomically with its
+messages. The agent retries a window at smaller limits until its encoded
+response fits 64 chunks; one message that cannot fit returns
+`message_too_large`.
 
 ### 3.4 Operations (closed operation set)
 
@@ -300,16 +348,41 @@ grouping and Session-list filters are derived from backend metadata.
 | Remote operation | Session-scoped | Local Protocol identifier | Local route | `input` fields |
 | --- | --- | --- | --- | --- |
 | `workspace.list` | no | `v2.session.list`, `v2.project.list`, `v2.project.directories` | `GET /api/session`, `GET /api/project`, `GET /api/project/:projectID/directories` | `sessionsOnly?` |
+| `workspace.catalog` | no | Location-scoped catalog reads | `GET /api/agent`, `/api/model`, `/api/model/default`, `/api/provider`, `/api/command`, `/api/skill`, `/api/reference`, `/api/mcp/resource` | `workspace` |
+| `workspace.file.find` | no | `v2.fs.find` | `GET /api/fs/find` | `workspace`, `query`, `limit?` |
 | `session.list` | no | `v2.session.list`, `v2.session.active` | `GET /api/session`, `GET /api/session/active` | `limit?`, `order?`, `search?`, `searchFields?`, `workspace?`, `status?`, `parentID?`, `cursor?` |
 | `session.active` | no | `v2.session.active` | `GET /api/session/active` | — |
+| `usage.providers` | no | `v2.providerUsage.list` | `GET /api/provider/usage` | `refresh?` boolean |
+| `usage.summary` | no | `v2.usage.get` | `GET /api/usage` | — |
+| `usage.report` | no | `v2.usage.report` | `GET /api/usage/report` | `group`, `timeZone?`, `from?`, `to?`, `offset?`, `limit?`, `sort?`, `order?` |
+| `session.status` | no | `v2.session.active`, pending Session permission/form/guardrail reads | Local active and pending-request GET routes | — |
 | `session.get` | yes | `v2.session.get` | `GET /api/session/:sessionID` | — |
 | `session.messages` | yes | `v2.message.list` | `GET /api/session/:sessionID/message` | — |
-| `session.snapshot` | yes | `v2.session.snapshot` | `GET /api/session/:sessionID/snapshot` | — |
+| `session.compaction.list` | yes | `v2.message.list` | `GET /api/session/:sessionID/message` at the verified Session Location | — |
+| `session.snapshot` | yes | `v2.session.snapshot` | `GET /api/session/:sessionID/snapshot` | `limit?` (1–200), `before?` (requires limit; at most 256 chars) |
+| `session.attachment.read` | yes | `v2.session.attachment.read` | `GET /api/session/:sessionID/attachment/:digest` | `digest` (64 lowercase hex) |
+| `session.message.stream` | yes | `v2.session.message` | `GET /api/session/:sessionID/message/:messageID` | `messageID` (HTTP stream relay-internal request) |
+| `session.todo.list` | yes | `v2.session.todo.list` | `GET /api/session/:sessionID/todo` | — |
+| `session.catalog` | yes | Location-scoped catalog reads | Same routes as `workspace.catalog` at the verified Session Location | — |
+| `session.file.find` | yes | `v2.fs.find` | `GET /api/fs/find` at the verified Session Location | `query`, `limit?` |
 | `session.subagent.list` | yes | `v2.session.subagent.list` | `GET /api/session/:parentID/subagent` | `cursor?` |
+| `session.subagent.cancel` | yes | `v2.session.subagent.cancel` | `POST /api/session/:parentID/subagent/:childID/cancel` | `childID` |
+| `session.subagent.answer` | yes | `v2.session.subagent.answer` | `POST /api/session/:parentID/subagent/:childID/question/:questionID/answer` | `childID`, `questionID`, `text` |
+| `session.team.economics` | yes | `v2.session.get`, `v2.session.diagnostics` | Bounded child reads at each recorded Location | `sessionIDs` (1–15 unique direct managed children) |
+| `session.team.shell.list` | yes | `v2.shell.list` | `GET /api/shell` at up to 16 verified family Locations | — |
+| `session.team.shell.kill` | yes | `v2.shell.get`, `v2.shell.remove` | `GET`, `DELETE /api/shell/:id` at the verified owner Location | `shellID` |
+| `session.side-chat.list` | yes | `v2.session.list` | `GET /api/session?parentID=:rootID` | `cursor?` |
+| `session.side-chat.create` | yes | `v2.session.create`, `v2.session.snapshot`, `v2.session.synthetic` | `POST /api/session`, `GET /api/session/:rootID/snapshot`, `POST /api/session/:id/synthetic` | `id` |
+| `session.family.activity` | yes | `v2.session.active`, `v2.session.snapshot` | `GET /api/session/active`, bounded `GET /api/session/:sessionID/snapshot` for executing members only | `sessionIDs` (zero to 15 unique direct child IDs) |
 | `session.log` | yes | `v2.session.log` | `GET /api/experimental/session/:sessionID/log` | `after?` |
 | `session.subscribe` | yes | `v2.event.subscribe` | `GET /api/event` (SSE) | — |
 | `session.unsubscribe` | yes | — (tears down the agent's `v2.event.subscribe` stream for that session) | — | — |
 | `session.prompt` | yes | `v2.session.prompt` | `POST /api/session/:sessionID/prompt` | `id?`, `text`, `files?`, `agents?`, `delivery?`, `resume?` |
+| `session.attachment.upload` | yes | local agent upload buffer | none | `uploadID`, `index`, `last`, `data` |
+| `session.command` | yes | `v2.session.command` | `POST /api/session/:sessionID/command` | `id?`, `command`, `arguments?`, `files?`, `agents?`, `delivery?` |
+| `session.skill` | yes | `v2.session.skill` | `POST /api/session/:sessionID/skill` | `id?`, `skill`, `resume?` |
+| `session.switchModel` | yes | `v2.session.switchModel` | `POST /api/session/:sessionID/model` | `model` |
+| `session.switchAgent` | yes | `v2.session.switchAgent` | `POST /api/session/:sessionID/agent` | `agent` |
 | `session.interrupt` | yes | `v2.session.interrupt` | `POST /api/session/:sessionID/interrupt` | — |
 | `session.permission.list` | yes | `v2.session.permission.list` | `GET /api/session/:sessionID/permission` | — |
 | `session.permission.reply` | yes | `v2.session.permission.reply` | `POST /api/session/:sessionID/permission/:requestID/reply` | `requestID`, `reply`, `message?` |
@@ -324,16 +397,21 @@ grouping and Session-list filters are derived from backend metadata.
 | `session.autonomy.set` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `yolo`, `maxNoProgress?` |
 | `session.goal.set` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal` (non-empty string), `maxNoProgress?` |
 | `session.goal.stop` | yes | `v2.session.autonomy.set` | `PUT /api/session/:sessionID/autonomy` | `goal: null` |
-| `session.create` | no | `v2.session.create`, `v2.project.current` | `POST /api/session`, `GET /api/project/current` | `id`, `workspace` |
+| `session.create` | no | `v2.session.create`, `v2.project.current` | `POST /api/session`, `GET /api/project/current` | `id`, `workspace`, `agent?`, `model?` |
+
+`session.compaction.list` returns `{ data, truncated, completedBefore, completedCount, totalSavedTokens }`. `data` contains the latest 100 job-backed compaction messages in chronological order, each with `jobID`, `trigger`, `status`, `created` (milliseconds), and completed `metrics` or failure `code` where applicable. `truncated` marks omitted older jobs; `completedBefore` counts completed jobs omitted from `data`. `completedCount` and `totalSavedTokens` cover all completed jobs, including omitted ones; savings is the sum of `inputTokens - retainedTokens`. The connector verifies the Session against its recorded Location, excludes message content and error text, and accepts no caller-selected path, cursor, or Location.
 
 `workspace.list` returns `{ data: RemoteWorkspaceInfo[] }`, where each item is
 `{ id, projectID, directory, workspaceID?, name? }`. Without `sessionsOnly: true`,
 the backend builds the creation inventory from existing Session Locations,
 persisted ProjectDirectories, and non-global Project worktrees, then omits
 directories that are unavailable. With `sessionsOnly: true`, it returns groups
-from recorded Session Locations in the connector's inventory, including historical
-directories that are currently unavailable. A Session group is not permission to
-create a Session in an unavailable directory.
+from recorded Session Locations in the connector's inventory when their
+directories exist. Both reads exclude the global project and directories inside
+system temporary locations after realpath resolution: `os.tmpdir()`, `/tmp`,
+`/private/tmp`, `/var/tmp`, and the per-user `var/folders/.../T` directories.
+Every item has the project name when reported or the directory basename.
+A Session group is not permission to create a Session in an unavailable directory.
 `id` is a deterministic, domain-separated SHA-256 identifier over the exact
 project ID, directory, and optional Location workspace ID tuple; clients treat
 it as opaque and backend-specific. The global Project's worktree is never a
@@ -343,11 +421,17 @@ workspace choice; non-Git directories come from recorded directories and Session
 opaque ID of one backend-derived Session group; it never supplies an execution
 Location. `search` matches titles by default; `searchFields: "summary"` also
 matches agent and `provider/model#variant` labels. `status: "running" | "idle"`
-uses current backend activity; archived Sessions are not idle. Omitted status
-includes all states. `order` accepts `"asc"`, `"desc"` (default), or `"pinned"`.
+uses current backend activity: a root Session is running while any Session in
+its family runs, and a child Session by its own activity; archived Sessions are
+not idle. Omitted status
+includes all states. `order` accepts `"asc"`, `"desc"` (default), `"pinned"`, or `"active"`.
 Pinned order lists pins by ascending pin time, then unpinned Sessions by descending
 update time and ID. Its opaque cursors include the pin sort key and support both
-directions. `limit` defaults to 50 and is capped at 200. Search, group, status,
+directions. Active order places running root families first, then pins by
+descending pin time, then Sessions by descending update time and ID. Its cursors
+carry the running, pin, update, and ID sort keys in both directions; running
+membership is evaluated on each request. `limit` defaults to 50 and is capped
+at 200. Search, group, status,
 and order changes start a new cursor traversal.
 
 `session.subagent.list` reads one existing Protocol task page (at most 10 direct
@@ -358,28 +442,159 @@ the Protocol `{ data, summary, cursor }` shape and is chunked if needed. An
 agent without this operation replies `unknown_operation`, which is an
 unsupported team read rather than an empty team.
 
-`session.create` accepts exactly `{ id, workspace }`. `id` is a client-generated
+Team operations address a verified root Session; the connector verifies each
+child at its recorded Location immediately before a child operation. Cancel and
+answer require a direct managed child (not a BTW side chat) and return its
+durable task. Answer accepts a pending question ID and nonempty text of at most
+8,192 characters. An unrelated or moved child is never controlled through a
+browser-selected Location. `session.team.economics` accepts 1–15 distinct direct
+managed child IDs, verifies the entire batch before any diagnostic read, and
+returns reported cost, token counts, context usage and cache read/write/hit
+fields. Unreported cache fields stay absent.
+
+`session.team.shell.list` reads running shells from at most 16 distinct verified
+root-family Locations, returns at most 50 rows with `{ id, ownerID, command,
+status, startedAt, completedAt? }`, and reports truncation. Only shells whose
+metadata identifies a current root or direct child at that shell's Location are
+visible. Kill locates the shell under those family Locations and re-verifies its
+metadata owner before removal; missing or unrelated ownership cannot authorize
+output or removal. Output paging uses `session.shell.output` addressed to the
+verified shell owner. No shell Location comes from the browser.
+
+`session.side-chat.list` pages direct child Sessions at 50 per local page and
+returns BTW rows only, retaining the backend cursor. `session.side-chat.create`
+uses the caller's Session ID to adopt an exact retry under the root with agent
+`btw`, then admits one deterministic-ID synthetic parent-history snapshot with
+`resume: false`. The browser sends a separate prompt to that child. A partially
+settled create is reported as unknown; it is not retried automatically.
+
+`session.family.activity` addresses the verified root Session, and `sessionIDs`
+names at most 15 direct children in the current backend inventory. The local
+agent rejects unrelated IDs, reads process-local execution ownership once, and
+returns `{ data: [{ sessionID, executing, activity? }] }` in requested order,
+root first. `executing` is per Session, not the family's running indicator.
+Only executing members have a bounded eight-message snapshot read at their own
+recorded Location. Their optional `activity` has `kind` (`tool`, `thinking`, or
+`replying`), `room` (`research`, `qa`, `meeting`, `developer`, or `hold`), and a
+sanitized, at-most-80-character `text` summary. Raw input, transcript, tool
+output, paths outside the basename, and reasoning text are not forwarded.
+Idle members have no activity and require no Location message read. A connector
+without this operation yields `unknown_operation`; the browser reports activity
+as unsupported, never as inferred work.
+
+Managed child Sessions (`parentID` set, agent other than `btw`) reject
+`session.prompt`, `session.command`, `session.skill`, attachment upload, model and
+agent switches, autonomy changes, and goal changes with `subagent_read_only`.
+BTW child Sessions remain promptable. Reads, interruption, permission/form/
+guardrail replies, and the owner's root Session are unaffected.
+
+`session.create` accepts `{ id, workspace, agent?, model? }`. `id` is a client-generated
 Session ID; `workspace` must match an ID in a freshly rederived backend inventory.
 Before creation, the backend checks that the directory exists and that
 `project.current` reports the inventory's project ID. A mismatch or unavailable
 workspace is rejected with `invalid_message` and refresh/reopen guidance. The
 Location is derived only from the matched backend inventory; no browser path,
-model, agent, parent, title, URL, method, or header is accepted. Creation uses
-runtime defaults and does not prompt or wake a model. A retry adopts an existing
+parent, title, URL, method, or header is accepted. `agent` is an explicit choice;
+omitting it uses the runtime configured default. `model` is a validated
+`{ providerID, id, variant? }` reference; omitting it uses the runtime default.
+Creation does not prompt or wake a model. A retry adopts an existing
 root Session only when its project and exact Location match; mismatched placement
 is rejected with `invalid_message`. The returned and re-read Session must match
 the requested ID, project, Location, and root status before success is returned.
 
+Catalog reads use only Location-scoped local reads and fail rather than return
+partial data when a source fails. Output lists are capped at 100 agents, 500
+models, 200 commands, 200 skills, 200 references, and 200 MCP resources;
+source providers and each model's variant list are capped at 500 and 50;
+oversized lists fail with `message_too_large`. Models belong to connected,
+enabled providers. The Catalog includes agent ID/name/mode/hidden/description/
+model, model provider ID/name/model ID/name/variant IDs, an available default
+model reference, command name/description, skill ID/name/description/slash,
+reference name/file URI/description, and resource name/URI/description. It
+contains no credentials, provider headers, or raw provider payloads. The local
+API does not expose a configured default agent or model default variant, so
+neither field appears.
+
+The three global usage reads expose the local Protocol responses without raw
+provider credentials or account data. `usage.providers` uses the backend's
+default Location and accepts only an optional boolean `refresh`; its response
+is `{ data: ProviderUsage.Snapshot[] }` with the Location wrapper removed and
+each normalized snapshot unchanged. `usage.summary`
+returns `{ data: ProviderRequest.Summary }`. `usage.report` accepts the
+`ProviderRequest.ReportInput` groups `model`, `hour`, `day`, `month`, `session`,
+`project`, or `agent`, optional nonnegative UTC epoch-millisecond `from`/`to` with `from < to`,
+optional validated IANA `timeZone` for local hour/day/month buckets (omission groups in UTC),
+nonnegative `offset`, `limit` 1–200, and the Protocol sort/order values. It
+returns `{ data: ProviderRequest.Report }`; no browser-selected Location is
+accepted.
+
+File search accepts a nonempty query of at most 200 characters and a limit 1–50
+(default 20). It returns `{ files: [{ path, uri, kind }] }` with Location-relative
+forward-slash paths, file URLs, and file/directory kinds. Prompt and command
+attachments use `{ uri, name?, description?, mention? }` when a file URL
+resolves inside the Session Location after realpath, exactly matches a current
+reference/resource Catalog URI, or names a completed upload for that Session.
+The browser sends a local file in ordered `session.attachment.upload` requests:
+`uploadID` is a random UUIDv4, `index` starts at zero, `last` marks the final
+chunk, and `data` is canonical base64 of at most 28,000 characters. Each chunk
+receives a response before the next is sent, respecting the client request-rate
+window. The final response supplies `ycoding-upload://<uploadID>` for a prompt
+or command `files[].uri`. The agent resolves only complete same-Session uploads
+into canonical `data:application/octet-stream;base64,...` input for the local
+Protocol; clients cannot submit a data URL directly or select a filesystem
+Location. The agent retains at most 20 MiB decoded per file, 40 MiB decoded
+and 64 upload IDs per connection; an upload expires 10 minutes after its latest chunk or use,
+and every agent disconnect clears the buffer. Invalid, out-of-order, duplicate,
+expired, oversized, or foreign-Session references fail before a local mutation.
+`session.attachment.read` serves only a digest referenced by the verified
+Session's managed user files, in a projected user message or in an admitted
+prompt awaiting promotion, through the local attachment store. Its
+response is `{ mime, bytes, data }` with base64 `data`; reads are capped at 10
+MiB. An unreferenced, missing, damaged, or invalid stored file returns `not_found`
+with a bounded local warning for store failures; a malformed digest
+returns `invalid_message`, and an oversized file returns `message_too_large`.
+Tool-result file URIs are not attachment-store references; inline `data:` image
+content stays in the projected message.
+
+For an oversized subscribed event, the agent sends
+`{type:"event",sessionID,event:{type:"session.remote.oversized",id?,durable?,data:{sessionID,messageID?,truncated:true,omittedChars}}}`
+instead of its payload, without closing the connection. This is a remote
+invalidation, not a durable Session event; when the original event is durable,
+its aggregate ID, sequence, and version are retained exactly so the browser can
+advance its watermark without a false gap. `omittedChars` is the size of the
+original serialized event frame; the event ID is retained when valid. The
+optional message ID is taken from
+the oversized event's message ID, assistant message ID, or input ID. A client
+retrieves that indexed projected message with the same-origin, cookie-authenticated
+`GET /api/remote/devices/:deviceID/sessions/:sessionID/messages/:messageID`.
+The router verifies account/device ownership, then a per-device Durable Object
+forwards one scoped `session.message.stream` read to the local agent. Bounded
+WebSocket response chunks form the HTTP `application/json` body in a
+`ReadableStream`; the browser makes one HTTP request, not one request per chunk.
+The analogous `/attachments/:digest` route streams the bounded managed user-file
+JSON result. A missing message or attachment returns HTTP 404, and an offline
+agent returns 503. Cancelling the HTTP body detaches the relay request and
+aborts the local read. An older connector that rejects the stream operation
+returns HTTP 503 with `{error:{code:"unknown_operation"}}`; the browser offers
+an update prompt, not an alternate read path. Without a message ID the browser
+refreshes the Session window.
+The relay Worker bundles the closed operation list; the deployed Worker must
+include these operations before browser reads or uploads can reach the connector.
+`session.command` returns `{ data: SessionPending.User }`;
+successful `session.skill`, `session.switchModel`, and `session.switchAgent`
+NoContent operations return `null`.
+
 For operations mapped to one local route, response `value` is that route's HTTP
-JSON body: no field renaming or second schema. `workspace.list` is the
-agent-derived inventory described above. A `204 NoContent` response becomes
+JSON body, except `session.compaction.list`, which projects the message list into
+the bounded history above. `workspace.list` is the agent-derived inventory
+described above. A `204 NoContent` response becomes
 `{"ok":true,"value":null}`. A local error response becomes
 `{"ok":false,"error":{"code":...,"message":...}}` with a stable contract code.
 Required reconnect reads — `session.snapshot` (the Protocol `SessionProjection`
 value), `session.active` (running state for the initial view and after
 reconnect), `session.permission.list`, `session.guardrail.status`,
 `session.guardrail.request.list`, `session.form.list`,
-`session.fileChange.list`, and `session.autonomy.get` — exist so the browser can
+`session.fileChange.list`, `session.todo.list`, and `session.autonomy.get` — exist so the browser can
 rebuild running state, pending approvals, and autonomy state after a reconnect
 instead of relying on ephemeral events.
 
@@ -408,7 +623,7 @@ replies use `"once" | "always" | "reject"`, and native Form replies carry typed
 answer records. A retried reply is a new decision, not a reconciliation.
 Clients must never automatically replay any request that failed with
 `outcome_unknown` (`session.create`, `session.prompt`, `session.interrupt`, and
-every reply included); they surface the outcome as unknown and let the user
+every Team mutation and reply included); they surface the outcome as unknown and let the user
 decide.
 
 ### 3.6 Session discovery and authorization

@@ -89,8 +89,6 @@ Owns:
 - database schema, migrations, event history, and projections;
 - process-global and location-scoped runtime services.
 
-Core's ntfy attention observer is process-global so it can receive lifecycle events before a Session's Location services are warm. For each Session it resolves the Location-scoped configuration, permission, and HTTP delivery services; the observer owns no cross-Location delivery authority. Global MCP forms remain local TUI desktop/sound attention and do not enter remote ntfy delivery.
-
 Core remains independent of any specific UI.
 
 `Memory.Service` derives repository identity from the canonical Git common directory so linked worktrees share one collection, reads current configuration lazily, and owns concept validation, bounded retrieval, compare-and-swap writes, and derived files. Shared knowledge uses a separate collection under the same configured base. The built-in `memory` tool applies permissions and Session file-mutation guardrails before calling that service. It imports no UI package and exposes no separate HTTP group or hosted application. See [workspace memory](./memory.md).
@@ -156,7 +154,7 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 
 `infra/cloudflare` owns the `ycoding-cloud` Worker configuration, D1 binding, and SQLite-backed `DeviceRelay` declaration. A relay instance is addressed by `userId:deviceId`; the smoke implementation fixes those identifiers and serializes per-WebSocket role and connection metadata so hibernation never depends on ordinary JavaScript memory.
 
-The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in for the smoke protocol. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
+The local outbound WebSocket client is process-owned in `packages/cli`. It is transport-only and opt-in for the smoke protocol. The server process that hosts the local backend owns it: `packages/cli` creates one remote host per server listener, the managed service or a `--standalone` private server, and passes `packages/server` a narrow status and on/off interface that backs the authenticated `/api/remote` routes, so Server never imports the connector. Core remains the owner of durable Sessions, Location-scoped execution, tools, filesystem access, and model calls; the TUI remains a client and never owns the remote connection's agent Session.
 
 ## Runtime flow
 

@@ -56,6 +56,8 @@ For source development on macOS, run `bun run build:computer-use` explicitly bef
 
 On POSIX systems, YCoding restricts its log directory to mode `0700` and the active YCoding log file to `0600`, whether that file is new or pre-existing. Startup repairs more-permissive modes without deleting or rewriting existing log content.
 
+The server-hosted remote connector writes warning-level diagnostics to the active YCoding log file in `$XDG_DATA_HOME/ycoding/log` with `component=remote-connector`. A relay-close entry records the close code and whether the connector reconnects; failure entries omit error details, so credentials, bearer tokens, and frame payloads never reach the log.
+
 When `$XDG_CONFIG_HOME` is `~/.config`, the global JSONC source is `~/.config/ycoding/ycoding.jsonc`. Compaction helper selection reads the merged runtime configuration from this normal discovery chain; it does not use a separate helper-only configuration file.
 
 ## Runtime configuration discovery and precedence
@@ -149,20 +151,25 @@ In the browser, **New session** selects from existing repositories recorded by t
 | Command                                                                                 | Purpose                                                                                              |
 | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | `ycoding remote enroll <enrollmentID> [--name <name>] [--relay <origin>] [--replace]`   | Enroll this machine with a relay. The one-use enrollment code is read from the terminal, never argv. |
-| `ycoding remote connect [--relay <origin>] [--server <url> \| --standalone]`            | Run the foreground relay agent for all backend Sessions until Ctrl-C.                                |
-| `ycoding remote status [--server <url> \| --standalone]`                               | Show enrollment, credential validity, local server address, and backend Session count.               |
+| `ycoding remote connect [--relay <origin>] [--server <url> \| --standalone]`            | Turn on the resolved server's remote connection and return once it is on; `--standalone` stays in the foreground until Ctrl-C. |
+| `ycoding remote disconnect [--server <url> \| --standalone]`                            | Turn off the resolved server's remote connection.                                                    |
+| `ycoding remote status [--server <url> \| --standalone]`                               | Show enrollment, credential validity, local server address, backend Session count, and the remote connection state. An unenrolled machine reports only that it is not enrolled, without starting or contacting a local server. |
 | `ycoding remote sessions [--server <url> \| --standalone]`                             | List every Session in the backend through its authoritative Location.                                |
 
 `ycoding remote enroll` requires a relay origin, and `--replace` is required before an existing device identity can be overwritten. `ycoding remote connect` requires an enrolled device and refuses to bridge a local server over a LAN or public-network endpoint.
 
+The machine's remote connection belongs to the local server. The managed background service hosts it, so it stays on while that service runs, including when no TUI is open; a `--standalone` private server hosts its own connection for its lifetime. The TUI and the CLI switch and read it only through the server's authenticated `GET /api/remote` and `PUT /api/remote` (`{ enabled }`) operations, which report `off`, `connecting`, `on`, or `error` with an optional message. The TUI command palette offers one **Remote connection** toggle whose indicator is green for ● on and grey for ● off, ● connecting, or ● error; every TUI attached to the same server shows the same state, refreshed every 2 seconds. Selecting the row turns the connection off when it is on and on otherwise. Turning it on shows the owner-access notice: connecting grants the machine owner access to every existing and future Session on that backend. An unenrolled machine reports an error with the command to run, `ycoding remote enroll <enrollmentID>`. The server stores the on/off choice atomically in `remote.json` under the YCoding state directory, restores it when it starts, and stops the connection without clearing that choice when it shuts down; an unreadable stored choice reports an error instead of connecting. One connector lock under the YCoding data directory allows a single connection per machine: a server that cannot take a live lock reports an error, and a stale lock is reclaimed on the next start.
+
 Local state lives outside any repository checkout:
 
-| File                 | Location                                                                            | Contents                                                                                                                     |
-| -------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `remote.json`        | Global configuration directory: `$XDG_CONFIG_HOME/ycoding`, or `YCODING_CONFIG_DIR` | Optional relay origin. Existing Session entries are preserved but do not authorize or restrict remote access.              |
-| `remote-device.json` | Global state directory: `$XDG_STATE_HOME/ycoding`                                   | The device identity: device ID, name, relay origin, P-256 public key, P-256 private key, and the rotated refresh credential. |
+| File                    | Location                                                                            | Contents                                                                                                                     |
+| ----------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `remote.json`           | Global configuration directory: `$XDG_CONFIG_HOME/ycoding`, or `YCODING_CONFIG_DIR` | Optional relay origin. Existing Session entries are preserved but do not authorize or restrict remote access.                |
+| `remote-device.json`    | Global state directory: `$XDG_STATE_HOME/ycoding`                                   | The device identity: device ID, name, relay origin, P-256 public key, P-256 private key, and the rotated refresh credential. |
+| `remote.json`           | Global state directory: `$XDG_STATE_HOME/ycoding`                                   | The machine's remote connection on/off choice, written atomically by the local server.                                       |
+| `remote-connector.lock` | Global data directory: `$XDG_DATA_HOME/ycoding`                                     | The PID of the server process that holds this machine's remote connection.                                                   |
 
-Both files are written through a temporary file and renamed into place with mode `0600`, and a symbolic link at either path is refused instead of followed. The device private key never leaves the machine, and credentials travel only in request bodies and the WebSocket upgrade header, never in a URL, a flag, or an environment variable. A malformed file fails explicitly and is left in place for the operator. Credential requests never follow redirects, and a rejected, revoked, or expired device credential is terminal: the device must be enrolled again.
+The configuration and device files are written through a temporary file and renamed into place with mode `0600`, and a symbolic link at either path is refused instead of followed. The device private key never leaves the machine, and credentials travel only in request bodies and the WebSocket upgrade header, never in a URL, a flag, or an environment variable. A malformed file fails explicitly and is left in place for the operator. Credential requests never follow redirects, and a rejected, revoked, or expired device credential is terminal: the device must be enrolled again.
 
 Relay sign-in is restricted by a server-only allowlist. `GOOGLE_ALLOWED_EMAILS` holds comma-, whitespace-, or newline-separated Google addresses matched exactly after trimming and lowercasing, with no wildcards or domain suffixes, and it is never returned through an API, a redirect, a log, or the browser bundle. Admission requires a configured entry, a Google-verified email, and an exact match; a missing or empty list denies every Google sign-in. The relay deployment also supplies `GOOGLE_CLIENT_ID` and the `GOOGLE_CLIENT_SECRET` secret.
 
@@ -225,7 +232,6 @@ The MCP shape where server names appear directly under `mcp` is also rejected. U
 | `references`            | record                                | Named local or Git context sources.                                                         |
 | `plugins`               | array                                 | Ordered plugin additions, options, and removals.                                            |
 | `providers`             | record                                | Provider and model overrides.                                                               |
-| `ntfy`                  | object                                | Optional attention-notification tool configuration.                                         |
 | `memory`                | object                                | On-demand workspace knowledge enablement, base path, and concept/bundle limits.             |
 | `efficiency`            | object                                | Helper-model, prompt-cache, and provider-continuation policy.                               |
 | `image_analyzer`        | object                                | Image analysis fallback for text-only models.                                               |
@@ -240,27 +246,6 @@ The model-facing shell `timeout` input is not a configuration field. It accepts 
 A finite limit supplies `GOMEMLIMIT=<limit>MiB` to Go runtimes, including compatible `tsgo` builds, and appends `--max-old-space-size=<limit>` to `NODE_OPTIONS` for Node processes. Bun does not expose an inherited heap-size option equivalent to Node's, so Bun itself is governed by the sampled process-tree ceiling while child Go or Node runtimes receive their soft hints.
 
 On macOS and Linux, YCoding samples aggregate resident memory for the detached shell process group every 250 milliseconds and terminates the group with status `memory-limit` after a sample exceeds the limit. Sampling can overshoot between checks, shared pages can be counted more than once, and a command that deliberately creates a new process group can escape aggregate accounting. This is resource control, not a security boundary or a kernel hard limit. Windows rejects a finite shell memory limit because the current process abstraction cannot assign the command to a Job Object before it starts.
-
-### ntfy attention notifications
-
-The built-in provider-visible `ntfy` tool is disabled by default. Enable it for a Location with a non-blank topic:
-
-```jsonc
-{
-  "ntfy": {
-    "enabled": true,
-    "topic": "project-attention",
-  },
-}
-```
-
-Each tool execution reads the current merged Location configuration. It returns a configuration failure without requesting permission or sending HTTP unless `ntfy.enabled` is exactly `true` and `ntfy.topic` is present and non-blank. When configured, the tool requests permission for the external write, posts its one plain-text message to `https://ntfy.sh/{URL-encoded-topic}`, and accepts only successful HTTP statuses. Its delivery confirmation does not include the topic or ntfy response data. Agents use this tool for a question, confirmation/approval, or a verified completed task that needs user attention; it is not for routine progress. During active goal mode, routine autonomous decisions, background progress, retries, and auto-resolvable questions do not warrant notification. Genuine attention triggers are exhausted goal attempts, a user-owned blocker, confirmation/approval that autonomy cannot resolve, or verified task completion. Explicit tool calls use the goal and tool state already visible to the agent and do not read or mutate Session autonomy; the automatic lifecycle below reads current goal state to classify terminal attention.
-
-One process-global attention observer receives lifecycle events and resolves each Session's Location before delivery. Configuration, effective permission, and HTTP delivery remain Location-scoped. It waits 500 ms before posting unresolved Session permission, question, guardrail, or form requests, then posts at most once for that request. A reply before the checkpoint suppresses delivery. This automatic path evaluates the effective `ntfy` permission for `https://ntfy.sh/*` and sends only when it is already `allow`; `ask` and `deny` neither open a permission prompt nor post. That noninteractive allow-only rule applies only to lifecycle delivery: an agent's explicit `ntfy` tool call retains its ordinary permission assertion. Root Session terminal alerts are likewise checkpointed and coalesced across successor executions; child terminal work remains silent. Ordinary successful idle does not post automatically; a goal reaching a terminal state from active may post. A completed explicit `ntfy` tool call after that execution started suppresses an automatic successful-terminal post. This is not a general notification deduplication rule.
-
-Global MCP forms are local-only attention: the TUI may use its configured desktop notification and sound, but they do not create a remote ntfy post or a new permission authority. An ntfy post is an external HTTP attention message, not a TUI desktop notification or sound.
-
-Automatic lifecycle notifications make a transient model request using current Session context to explain the outcome or required attention. The generated plain-text message is bounded to 200 characters and sanitized before delivery. Generation failure or invalid output skips the post; there is no static fallback. The observer rechecks configuration, permission, and request/execution liveness after generation. Explicit `ntfy` tool calls send the agent-supplied message through their existing permission path.
 
 ### Field defaults and nested Schema contract
 
@@ -291,7 +276,6 @@ The field reference below expands the overview. `unset` means the field is optio
 | `references`                                      | record of `Config.Reference.Entry`                                             | unset           | Named local or Git context sources.                                                               |
 | `plugins`                                         | (`string` \| `{ package: string, options?: Record<string, unknown> }`)[]       | unset           | Ordered runtime plugin directives.                                                                |
 | `providers`                                       | record of `Config.Provider`                                                    | unset           | Provider/model overrides.                                                                         |
-| `ntfy`                                            | `{ enabled?: boolean, topic?: string }`                                        | disabled        | Built-in attention notifications; it runs only when `enabled` is `true` and `topic` is non-blank. |
 | `provider_usage`                                  | `Config.ProviderUsage`                                                         | unset           | Read-only provider-usage client bridge.                                                           |
 | `efficiency`                                      | `Config.Efficiency`                                                            | runtime-derived | Helper-model, cache, and continuation policy.                                                     |
 | `image_analyzer`                                  | `Config.ImageAnalyzer`                                                         | unset           | Vision fallback for text-only models: provider/model, prompt, and thresholds.                     |
@@ -367,13 +351,17 @@ The field reference below expands the overview. `unset` means the field is optio
 
 ### Provider-usage reporting
 
-`provider_usage` configures only the optional Codex app-server fields above. GitHub Copilot usage reporting has no `provider_usage` key and requires no separate credential; it reuses the OAuth credential already configured for the `github-copilot` provider.
+`provider_usage` configures only the optional Codex app-server fields above. Provider usage refreshes use credentials already stored for the matching YCoding integration; they do not discover credentials from another application's files, keychain, or browser cookies. GitHub Copilot reuses the OAuth credential configured for `github-copilot`.
 
 After unsuccessful Copilot model discovery, YCoding removes previously discovered Copilot model entries so stale models cannot remain selectable.
 
 Copilot model discovery identifies itself as the `vscode-chat` integration, which the Copilot models endpoint requires before returning the account's model catalog.
 
-For `github.com` accounts, the read-only, best-effort refresh queries `GET https://api.github.com/copilot_internal/user`. It normalizes paid `quota_snapshots` (including `chat`, `completions`, and legacy `premium_interactions`) and free or limited `limited_user_quotas`, `monthly_quotas`, and `limited_user_reset_date` responses. For a token-based-billing seat, it reads organization billing summaries for `aic_quantity` and `aic_gross_amount`, remembers the organization that reported AI-credit data, and re-discovers one after the remembered organization stops reporting. One GitHub AI credit is fixed at `$0.01` USD. Missing values remain absent and render as unreported, never zero.
+For `github.com` accounts, the read-only, best-effort refresh queries `GET https://api.github.com/copilot_internal/user`. A paid plan's `premium_interactions` bucket is presented as **AI credits** used against its monthly allotment; enabled, reported overage is **Extra usage**. Free-plan Chat and Completions windows appear only when a finite allowance is reported. Org-managed seats can report a personal AI-credit count without a per-seat percentage; when billing access permits, `GET /user/orgs` and the organization billing usage summary add separate **Org credits** (the whole org's gross credit quantity) and **Org spend** (the whole org's billed net amount). Billing lookup failures do not remove personal credit data. No account email, token, or raw response reaches Protocol or the TUI.
+
+OpenRouter always attempts `GET https://openrouter.ai/api/v1/credits` with its configured account key, even without management metadata. When permitted, **Credits** measures lifetime usage against purchased credits and **Balance** is remaining credit; a 401/403 on this optional call leaves balance absent while `/key` spend remains available. `/key` supplies measured Today, This Week, and This Month spend and a Key Limit only for capped keys. Its current-window used amount is the cap minus `limit_remaining`, not lifetime key usage.
+
+Claude Code OAuth exposes Session, Weekly, model-scoped weekly, and Extra usage from Anthropic's usage endpoint; Codex OAuth or a configured app-server exposes Session, Weekly, Spark, reset credits, and Extra usage. A stored xAI Grok OAuth login exposes the shared weekly pool and pay-as-you-go cap; a stored OpenCode Go key exposes its account-wide Session, Weekly, and Monthly percentages; and a stored Z.ai or Z.ai Coding Plan key exposes Session, Weekly, and Web Searches. These provider-internal metrics are best effort. The Usage view separately shows **YCoding local** Today spend from retained, priced provider requests for available Claude, OpenAI/Codex, Grok, OpenCode Go, and OpenCode Zen providers. This provider-wide local amount is not attributed to a credential profile, does not read another application's session logs, and is not an account-wide provider charge; unpriced requests cannot create a dollar amount, while a recorded $0.00 remains a measured zero. Missing values stay unreported.
 
 ## Model selectors
 
@@ -1122,7 +1110,7 @@ All other `cli.json` fields are optional and remain `unset` until configured. Th
 | `hints.onboarding`, `debug.devtools`, `debug.timing`, `animations` | boolean                                           | unset                 | Guidance, diagnostics, and animation switches.                                                      |
 | `mouse`                                                            | boolean                                           | `true`                | Terminal mouse capture.                                                                             |
 
-Attention sound names are `default`, `question`, `permission`, `error`, `done`, and `subagent_done`.
+Attention sound names are `default`, `question`, `permission`, `error`, `done`, and `subagent_done`. System notifications for attention events are requested while the terminal is blurred or before it has reported its focus, and are suppressed while it is known to be focused; delivery also depends on the terminal's notification support and the operating system's notification settings for that terminal.
 
 `terminal.copy_on_select` controls copy-on-select. When enabled (the default except on Windows), releasing a mouse selection copies it; when disabled, use `Ctrl+C` on every supported platform or `Cmd+C` on macOS, and press `Esc` to clear the selection. Selection copy consumes `Ctrl+C` and cannot exit the application. Without a selection, `Ctrl+C` keeps its prompt behavior and requires two presses to exit from an empty prompt; `Esc` never exits YCoding.
 
@@ -1228,6 +1216,8 @@ YCoding watches runtime configuration directories and explicit files. Changes ar
 Agent, command, plugin, and skill files inside watched `.ycoding` or global config directories reload even when the JSON document list itself is unchanged.
 
 Ecosystem skill roots such as `~/.claude/skills` and `~/.agents/skills` are not watched. Skill files are re-read whenever skills are listed so edits and deletions are still reflected.
+
+Project `ycoding.json`, `ycoding.jsonc`, and `.ycoding` entries are watched only when they existed at the last discovery, so one created afterwards is not detected automatically. The TUI command palette's **Refresh models and providers** command calls `POST /api/provider/refresh` for the current Location. The server rediscovers every configuration source, publishes `config.updated` even when the document list is unchanged, and reruns provider model discovery such as `openai-models` catalogs; the refreshed catalog arrives through `catalog.updated`, and the TUI then reloads that Location's model and provider lists. Environment variables are read by the running server process and do not change through a refresh.
 
 CLI/TUI `cli.json` updates are serialized, written atomically through a temporary file, and preserve existing JSONC comments.
 

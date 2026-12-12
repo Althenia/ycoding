@@ -18,6 +18,8 @@ import type {
   SessionGetOutput,
   SessionSnapshotInput,
   SessionSnapshotOutput,
+  SessionAttachmentReadInput,
+  SessionAttachmentReadOutput,
   SessionDiagnosticsInput,
   SessionDiagnosticsOutput,
   SessionAutonomyGetInput,
@@ -128,6 +130,8 @@ import type {
   GenerateTextOutput,
   ProviderListInput,
   ProviderListOutput,
+  ProviderRefreshInput,
+  ProviderRefreshOutput,
   ProviderGetInput,
   ProviderGetOutput,
   ProviderUsageListInput,
@@ -175,10 +179,14 @@ import type {
   CredentialRemoveInput,
   CredentialRemoveOutput,
   ProjectListOutput,
+  ProjectInventoryInput,
+  ProjectInventoryOutput,
   ProjectCurrentInput,
   ProjectCurrentOutput,
   ProjectDirectoriesInput,
   ProjectDirectoriesOutput,
+  ProjectForgetInput,
+  ProjectForgetOutput,
   FormRequestListInput,
   FormRequestListOutput,
   FormListInput,
@@ -342,6 +350,9 @@ import type {
   UsageGetOutput,
   UsageReportInput,
   UsageReportOutput,
+  RemoteGetOutput,
+  RemoteSetInput,
+  RemoteSetOutput,
 } from "./types"
 import { ClientError } from "./client-error"
 
@@ -617,12 +628,26 @@ export function make(options: ClientOptions) {
           {
             method: "GET",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/snapshot`,
+            query: { limit: input["limit"], before: input["before"] },
             successStatus: 200,
             declaredStatuses: [404, 400, 401],
             empty: false,
           },
           requestOptions,
         ),
+      attachment: {
+        read: (input: SessionAttachmentReadInput, requestOptions?: RequestOptions) =>
+          request<SessionAttachmentReadOutput>(
+            {
+              method: "GET",
+              path: `/api/session/${encodeURIComponent(input.sessionID)}/attachment/${encodeURIComponent(input.digest)}`,
+              successStatus: 200,
+              declaredStatuses: [404, 413, 400, 401],
+              empty: false,
+            },
+            requestOptions,
+          ),
+      },
       diagnostics: (input: SessionDiagnosticsInput, requestOptions?: RequestOptions) =>
         request<{ readonly data: SessionDiagnosticsOutput }>(
           {
@@ -965,6 +990,7 @@ export function make(options: ClientOptions) {
             path: `/api/session/${encodeURIComponent(input.sessionID)}/usage/report`,
             query: {
               group: input["group"],
+              timeZone: input["timeZone"],
               from: input["from"],
               to: input["to"],
               offset: input["offset"],
@@ -1329,6 +1355,18 @@ export function make(options: ClientOptions) {
           },
           requestOptions,
         ),
+      refresh: (input?: ProviderRefreshInput, requestOptions?: RequestOptions) =>
+        request<ProviderRefreshOutput>(
+          {
+            method: "POST",
+            path: `/api/provider/refresh`,
+            query: { location: input?.["location"] },
+            successStatus: 204,
+            declaredStatuses: [503, 401, 400],
+            empty: true,
+          },
+          requestOptions,
+        ),
       get: (input: ProviderGetInput, requestOptions?: RequestOptions) =>
         request<ProviderGetOutput>(
           {
@@ -1637,6 +1675,18 @@ export function make(options: ClientOptions) {
           { method: "GET", path: `/api/project`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
           requestOptions,
         ),
+      inventory: (input?: ProjectInventoryInput, requestOptions?: RequestOptions) =>
+        request<ProjectInventoryOutput>(
+          {
+            method: "GET",
+            path: `/api/project/inventory`,
+            query: { limit: input?.["limit"], search: input?.["search"], cursor: input?.["cursor"] },
+            successStatus: 200,
+            declaredStatuses: [400, 401],
+            empty: false,
+          },
+          requestOptions,
+        ),
       current: (input?: ProjectCurrentInput, requestOptions?: RequestOptions) =>
         request<ProjectCurrentOutput>(
           {
@@ -1658,6 +1708,18 @@ export function make(options: ClientOptions) {
             successStatus: 200,
             declaredStatuses: [401, 400],
             empty: false,
+          },
+          requestOptions,
+        ),
+      forget: (input: ProjectForgetInput, requestOptions?: RequestOptions) =>
+        request<ProjectForgetOutput>(
+          {
+            method: "DELETE",
+            path: `/api/project/${encodeURIComponent(input.projectID)}/directories`,
+            body: { directory: input["directory"] },
+            successStatus: 204,
+            declaredStatuses: [401, 400],
+            empty: true,
           },
           requestOptions,
         ),
@@ -2791,6 +2853,7 @@ export function make(options: ClientOptions) {
             path: `/api/usage/report`,
             query: {
               group: input["group"],
+              timeZone: input["timeZone"],
               from: input["from"],
               to: input["to"],
               offset: input["offset"],
@@ -2798,6 +2861,25 @@ export function make(options: ClientOptions) {
               sort: input["sort"],
               order: input["order"],
             },
+            successStatus: 200,
+            declaredStatuses: [401, 400],
+            empty: false,
+          },
+          requestOptions,
+        ).then((value) => value.data),
+    },
+    remote: {
+      get: (requestOptions?: RequestOptions) =>
+        request<{ readonly data: RemoteGetOutput }>(
+          { method: "GET", path: `/api/remote`, successStatus: 200, declaredStatuses: [401, 400], empty: false },
+          requestOptions,
+        ).then((value) => value.data),
+      set: (input: RemoteSetInput, requestOptions?: RequestOptions) =>
+        request<{ readonly data: RemoteSetOutput }>(
+          {
+            method: "PUT",
+            path: `/api/remote`,
+            body: { enabled: input["enabled"] },
             successStatus: 200,
             declaredStatuses: [401, 400],
             empty: false,

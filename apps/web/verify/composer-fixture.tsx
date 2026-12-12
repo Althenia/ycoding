@@ -1,0 +1,105 @@
+import { render } from "solid-js/web"
+import { createSignal, Show } from "solid-js"
+import { RemoteProvider } from "../src/remote/context"
+import { Composer } from "../src/remote/ui/composer"
+import { NewSessionComposer } from "../src/remote/ui/new-session"
+import { catalogKey, type CatalogView } from "../src/remote/catalog"
+import type { RemoteStore, RemoteStoreState } from "../src/remote/store"
+import { createSessionView } from "../src/remote/projection"
+import "../src/styles/tokens.css"
+import "../src/styles/base.css"
+import "../src/styles/remote.css"
+
+const catalog: CatalogView = {
+  status: "ready", defaultModel: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" },
+  agents: [
+    { id: "gsd", name: "GSD", mode: "primary", hidden: false },
+    { id: "architect", name: "architect", mode: "primary", hidden: false },
+    { id: "reviewer", name: "Reviewer", mode: "subagent", hidden: false },
+    { id: "btw", name: "BTW", mode: "subagent", hidden: false },
+  ],
+  models: [
+    { providerID: "anthropic", providerName: "Anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", variants: ["high", "max"], defaultVariant: "high" },
+    { providerID: "anthropic", providerName: "Anthropic", id: "claude-opus-5-5-fast", name: "Claude Opus 5.5 Fast", variants: ["medium", "high"], defaultVariant: "medium" },
+    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high"], defaultVariant: "high" },
+    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol-fast", name: "GPT-6 Sol Fast", variants: ["low", "high"], defaultVariant: "low" },
+    { providerID: "anthropic", providerName: "Anthropic", id: "claude-haiku-5-5", name: "Claude Haiku 5.5", variants: ["low", "high"], defaultVariant: "high" },
+    { providerID: "openai", providerName: "OpenAI", id: "gpt-6-lite", name: "GPT-6 Lite", variants: [] },
+    { providerID: "openai", providerName: "OpenAI", id: "glm-fast-latest", name: "GLM Fast Latest", variants: [] },
+    { providerID: "openai", providerName: "OpenAI", id: "quant-fp8-fast", name: "Quant FP8 Fast", variants: [] },
+    { providerID: "openai", providerName: "OpenAI", id: "effort-spectrum", name: "Effort Spectrum", variants: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "custom"], defaultVariant: "medium" },
+  ],
+  commands: [{ name: "plan", description: "Plan work" }],
+  skills: [{ id: "frontend-workflow", name: "Frontend workflow", slash: true }, { id: "audit", name: "Audit", slash: false }, ...Array.from({ length: 63 }, (_, index) => ({ id: `skill-${String(index).padStart(2, "0")}`, name: `Skill ${index}`, slash: false }))],
+  references: [{ name: "design-system", uri: "file:///workspace/design-system" }],
+  resources: [{ name: "Runbook", uri: "mcp://docs/runbook" }],
+}
+const requests: { operation: string; input: unknown }[] = []
+const workspace = { id: "work_one", projectID: "project_hash", directory: "/workspace/ycoding", name: "YCoding" }
+const other = { id: "work_two", projectID: "other_hash", directory: "/workspace/other", name: "Other repository" }
+const [state, setState] = createSignal<RemoteStoreState>({
+  connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" }, workspaceStatus: "ready", workspaces: [workspace, other],
+  selectedSessionInfo: { id: "ses_fixture", title: "Fixture", agent: "gsd", model: new URLSearchParams(location.search).get("model") === "spectrum" ? { providerID: "openai", id: "effort-spectrum", variant: "medium" } : { providerID: "openai", id: new URLSearchParams(location.search).get("model") === "fast" ? "gpt-6-sol-fast" : "gpt-6-sol", variant: "high" }, updatedAt: 1, archived: false },
+  activeSessionID: "ses_fixture", drafts: {}, mutations: [], catalogs: { [catalogKey({ sessionID: "ses_fixture" })]: catalog, [catalogKey({ workspaceID: "work_one" })]: catalog, [catalogKey({ workspaceID: "work_two" })]: catalog },
+  view: { ...createSessionView("ses_fixture"), autonomy: { mode: "normal", yolo: 0 } },
+  devices: [], advertised: [], sessions: [], sessionGroups: [], sessionQuery: "", sessionFilter: "all", sessionListStatus: "ready", sessionPageLoading: false, sessionHasNext: false, sessionHasPrevious: false,
+  teamCues: [], notifications: [], unhandledEvents: 0,
+  usage: { providers: { status: "idle" }, summary: { status: "idle" }, reports: {} },
+})
+const listeners = new Set<() => void>()
+const update = (next: RemoteStoreState) => { setState(next); listeners.forEach((listener) => listener()) }
+const store: RemoteStore = {
+  state, subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener) },
+  load: async () => {}, dispose: () => {}, loadCatalog: async () => {}, loadWorkspaces: async () => {}, loadUsage: async () => {}, loadUsageReport: async () => {},
+  findFiles: async (_target, query) => {
+    if (query === "slow") {
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      return { status: "ok", files: [{ path: "slow.txt", uri: "file:///workspace/ycoding/slow.txt", kind: "file" as const }] }
+    }
+    return { status: "ok", files: [{ path: "apps/web/src/remote/ui/composer.tsx", uri: "file:///workspace/ycoding/apps/web/src/remote/ui/composer.tsx", kind: "file" as const }].filter((item) => item.path.includes(query)) }
+  },
+  setDraft: (sessionID: string, text: string) => update({ ...state(), drafts: { ...state().drafts, [sessionID]: text } }),
+  sendPrompt: async (input: unknown) => { requests.push({ operation: "session.prompt", input }) },
+  runCommand: async (input: unknown) => { requests.push({ operation: "session.command", input }) },
+  cancelUpload: () => { requests.push({ operation: "upload.cancel", input: {} }); update({ ...state(), upload: undefined, uploadError: "Attachment upload cancelled. Files were not sent." }) },
+  interrupt: async () => { requests.push({ operation: "session.interrupt", input: {} }) },
+  createSession: async (input: unknown) => { requests.push({ operation: "session.create", input }); return "ses_created" },
+  retrySessionCreation: async () => "ses_created", dismissSessionCreation: () => {},
+  signInURL: () => "", logout: async () => {}, createEnrollment: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }), revokeDevice: async () => ({ ok: false, status: 503, kind: "http", message: "Unavailable" }),
+  connect: () => {}, disconnect: () => {}, selectSession: async () => {}, restoreSession: async () => "unavailable" as const, loadOlderMessages: async () => {}, loadOversizedMessage: async () => {}, watchTeam: () => {}, watchFamilyActivity: () => {}, loadMoreTeam: async () => {}, loadTeamControls: async () => {}, loadSelectedSubagentEconomics: async () => {}, loadMoreSideChats: async () => {},
+  cancelSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), answerSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), killTeamShell: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
+  teamShellOutput: async () => { throw new Error("Team is not available in this fixture.") }, createSideChat: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
+  selectWorkspace: () => {}, searchSessions: () => {}, nextSessionsPage: async () => {}, previousSessionsPage: async () => {},
+  reloadMessages: async () => {}, loadImageSource: async () => { throw new Error("Composer fixture does not load images") }, loadShellOutputPage: async () => {}, switchModel: async () => true, switchAgent: async () => true, retryMutation: async (id) => { requests.push({ operation: "retry", input: { id } }) }, dismissMutation: (id) => update({ ...state(), mutations: state().mutations.filter((item) => item.id !== id) }), dismissNotification: () => {}, markNotificationsRead: () => {}, clearNotifications: () => {},
+  replyPermission: async () => {}, replyGuardrail: async () => {}, replyForm: async () => {}, cancelForm: async () => {},
+  setYolo: async (level) => { requests.push({ operation: "session.autonomy.set", input: { yolo: level } }); update({ ...state(), view: { ...state().view!, autonomy: { ...state().view!.autonomy!, mode: level ? "yolo" : "normal", yolo: level } } }) },
+  setGoal: async (goal) => { requests.push({ operation: "session.goal.set", input: { goal } }); update({ ...state(), view: { ...state().view!, autonomy: { mode: "goal", yolo: state().view?.autonomy?.yolo ?? 0, goal: { text: goal, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } } } }) },
+  stopGoal: async () => { requests.push({ operation: "session.goal.stop", input: { goal: null } }); update({ ...state(), view: { ...state().view!, autonomy: { mode: "normal", yolo: state().view?.autonomy?.yolo ?? 0 } } }) }, setAutonomy: () => {},
+}
+Object.assign(window, { composerRequests: () => requests, composerState: () => state(), composerSetMutation: (status: "sending" | "unknown" | "failed" | null) => update({ ...state(), mutations: status === null ? [] : [{ id: "msg_fixture", kind: "prompt", label: "Prompt", state: status, sessionID: "ses_fixture", operation: "session.prompt", input: { text: "Review" } }] }), composerSetUpload: (percent: number) => update({ ...state(), upload: { sessionID: "ses_fixture", name: "capture.png", percent } }), composerSetStatus: (status: "idle" | "running" | "tool" | "tool-yolo" | "family-yolo" | "waiting" | "goal" | "goal-yolo" | "yolo") => update({ ...state(), view: { ...state().view!, status: status === "running" || status === "tool" || status === "tool-yolo" || status === "waiting" ? "running" : "idle", executionStarted: status === "running" ? Date.now() - 6000 : undefined, messages: status === "tool" || status === "tool-yolo" ? [{ kind: "assistant", id: "msg_tool", created: Date.now(), parts: [{ kind: "tool", callID: "call_tool", name: "shell", status: "running", content: [], started: Date.now() }] }] : [], requests: status === "waiting" ? [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: Date.now() }] : [], autonomy: status === "goal" || status === "goal-yolo" ? { mode: "goal", yolo: status === "goal-yolo" ? 2 : 0, goal: { text: "Finish task", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3 } } : { mode: status === "yolo" || status === "tool-yolo" || status === "family-yolo" ? "yolo" : "normal", yolo: status === "yolo" ? 2 : status === "tool-yolo" || status === "family-yolo" ? 3 : 0 } }, sessionStatus: status === "family-yolo" ? { running: new Set(["ses_fixture"]), attention: new Set<string>() } : undefined }) })
+Object.assign(window, { composerSwitchSession: () => update({ ...state(), activeSessionID: "ses_other", view: createSessionView("ses_other") }) })
+Object.assign(window, { composerClearAutonomy: () => update({ ...state(), view: { ...state().view!, autonomy: undefined } }) })
+Object.assign(window, { composerSetWorkspaceLoading: (loading: boolean) => update({ ...state(), workspaceStatus: loading ? "loading" : "ready" }) })
+Object.assign(window, { composerSetGoalStatus: (status: "active" | "completed" | "stopped" | "exhausted" | null) => update({ ...state(), view: { ...state().view!, autonomy: { mode: status === "active" ? "goal" : "normal", yolo: 3, ...(status ? { goal: { text: "Finish task", status, iteration: 2, noProgress: 0, maxNoProgress: 3 } } : {}) } } }) })
+Object.assign(window, { composerSetDiagnostics: (status: "known" | "unknown" | "mismatch") => {
+  const selected = state().selectedSessionInfo?.model
+  const model = status === "mismatch" ? { providerID: "anthropic", id: "claude-opus-5-5" } : selected
+  const first = model && { model, tokens: 3, durationNs: 1_000_000, tokensPerSecond: 3_000 }
+  const latest = model && { model, tokens: 12, durationNs: 2_000_000, tokensPerSecond: 6_000 }
+  update({ ...state(), view: { ...state().view!, generationSpeed: status === "unknown" || !first || !latest ? undefined : { latest, recent: [first, latest] },
+    contextWindow: status === "unknown" || !model ? undefined : { model, used: 74_000, limit: 258_000 } } })
+} })
+
+function Fixture() {
+  const [created, setCreated] = createSignal("")
+  const [running, setRunning] = createSignal(false)
+  return <RemoteProvider createStore={() => store}>
+    <main class="composer-fixture" style={{ "max-width": "900px", margin: "auto", padding: "16px" }}>
+      <button type="button" onClick={() => setRunning(!running())}>Toggle running</button>
+      <Composer sessionID="ses_fixture" running={running()} canSend />
+      <NewSessionComposer onCreated={setCreated} />
+      <Show when={created()}><output>Created {created()}</output></Show>
+    </main>
+  </RemoteProvider>
+}
+render(() => <Fixture />, document.getElementById("app")!)
