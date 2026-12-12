@@ -746,6 +746,41 @@ fn wide_board_shows_the_selected_unit_in_four_role_lanes() {
 }
 
 #[test]
+fn short_board_lanes_reveal_the_dotted_desk_below_their_shadows() {
+    for size in [(120, 40), (209, 58)] {
+        for light in [false, true] {
+            let mut app = studio();
+            app.system_light = light;
+            app.sheets.view = View::Board;
+            app.establish_decisions(decision::Kind::Permission, Vec::new());
+            let desk = view::board_rows(&app, size);
+            crate::sheet_view::painted::reset();
+            let grid = crate::testing::grid(&view::frame(&app, size));
+            let record = crate::sheet_view::painted::take();
+            let mut lanes = std::collections::BTreeMap::new();
+            for (x, y, width, height) in record.sheets {
+                let bottom = desk.start + usize::try_from(y).unwrap() + height;
+                lanes.insert(x, (width, bottom));
+            }
+            assert_eq!(lanes.len(), 4);
+            let tallest = lanes.values().map(|(_, bottom)| *bottom).max().unwrap();
+            let background = grid.row(desk.start)[0].bg;
+            let mut dots = 0;
+            for (x, (width, bottom)) in lanes {
+                assert_eq!(grid.row(bottom)[x + width / 2].symbol(), "▀");
+                for row in bottom + 1..tallest {
+                    for cell in &grid.row(row)[x..x + width] {
+                        assert_eq!(cell.bg, background, "lane at {x}, row {row}, size {size:?}");
+                        dots += usize::from(cell.symbol() == "·");
+                    }
+                }
+            }
+            assert!(dots > 0, "desk dots must continue below the shorter stacks");
+        }
+    }
+}
+
+#[test]
 fn board_wires_join_adjacent_lanes_of_the_selected_unit_only() {
     let size = (200, 50);
     let mut app = studio();

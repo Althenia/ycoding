@@ -150,6 +150,7 @@ enum Action {
     Input(InputEvent),
     Traverse(bool),
     Suggest(usize),
+    ScrollSuggestions(f32),
     Changed(String),
     FocusComposer,
     OpenRequest(RequestKey),
@@ -221,6 +222,12 @@ struct KeyboardState {
     tools: bool,
 }
 
+type CompletionAnchor = Rc<std::cell::Cell<Option<(Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)>>>;
+const SUGGESTION_HEIGHT: f32 = 36.;
+const SUGGESTION_PADDING: f32 = 8.;
+const SUGGESTION_TITLE: f32 = 22.;
+const SUGGESTION_HINTS: f32 = 24.;
+
 struct Desktop {
     _window_services: WindowServices,
     _events: gpui::Task<()>,
@@ -246,6 +253,7 @@ struct Desktop {
     composing: bool,
     draft_sync: bool,
     completion: slash::Completion,
+    suggestion_scroll: f32,
     files: view::FileSearchRequest,
     requested_composer: Option<(u64, ui::ModelSource)>,
     requested_editor: Option<crate::editor_context::Owner>,
@@ -559,6 +567,7 @@ impl Desktop {
             composing: false,
             draft_sync: false,
             completion: Default::default(),
+            suggestion_scroll: 0.,
             files: Default::default(),
             requested_composer: None,
             requested_editor: None,
@@ -1200,6 +1209,9 @@ impl Desktop {
         }
         let (trigger, items) = self.completion_items();
         self.completion.update(trigger.as_ref());
+        if trigger.is_none() {
+            self.suggestion_scroll = 0.;
+        }
         let shown = self.completion.is_open(trigger.as_ref());
         *self.completion_keys.borrow_mut() = CompletionKeys {
             open: shown,
@@ -2070,6 +2082,19 @@ impl Desktop {
                 }
             }
             Action::Suggest(index) => self.suggest(index, window, cx),
+            Action::ScrollSuggestions(delta) => {
+                let (trigger, items) = self.completion_items();
+                if self.completion.is_open(trigger.as_ref()) && !items.is_empty() {
+                    self.suggestion_scroll -= delta;
+                    let steps = (self.suggestion_scroll / SUGGESTION_HEIGHT) as isize;
+                    self.suggestion_scroll %= SUGGESTION_HEIGHT;
+                    self.completion.active = self
+                        .completion
+                        .active
+                        .saturating_add_signed(steps)
+                        .min(items.len() - 1);
+                }
+            }
             Action::Changed(field) => {
                 if self.inputs.get(&field).is_some_and(Input::is_composing) {
                     return;
@@ -3455,6 +3480,7 @@ impl Desktop {
             width
         };
         let top_bar = self.top_bar(&state, palette, bar_width, animate);
+        let anchor = CompletionAnchor::default();
         let body = if self.chrome_proposal.is_some() {
             self.chrome_panel(window, cx)
         } else if let Some(tab) = self.system {
@@ -3473,7 +3499,7 @@ impl Desktop {
                 .into_any_element()
         } else {
             match state.page {
-                Page::Chat => self.chat(window, cx, submit.clone(), palette),
+                Page::Chat => self.chat(window, cx, submit.clone(), palette, &anchor),
                 Page::Settings => self.settings_panel(window, cx, palette).into_any_element(),
                 Page::Sessions => scroll_panel(
                     "sessions-overview",
@@ -3502,7 +3528,7 @@ impl Desktop {
                                     &self.transcript_ui,
                                 ))
                                 .children(self.inline_child_answer(window, cx))
-                                .child(self.composer(palette, focused))
+                                .child(self.composer(palette, focused, &anchor))
                                 .into_any_element()
                         });
                     let tx = self.sender.clone();
@@ -3524,6 +3550,7 @@ impl Desktop {
         let strip = self.session_strip(&state, palette);
         let page = column()
             .scene_probe("reading-track")
+            .relative()
             .w_full()
             .min_w_0()
             .min_h_0()
@@ -3548,7 +3575,8 @@ impl Desktop {
                         .child(crate::view::safe_text(notice)),
                 )
             })
-            .child(body);
+            .child(body)
+            .children(self.completion_overlay(anchor, palette));
         let page = if self.chrome_proposal.is_some() {
             motion::enter(page, "interaction-in")
         } else if let Some(tab) = self.system {
@@ -3712,6 +3740,7 @@ impl Desktop {
         cx: &mut Context<Root>,
         submit: Rc<dyn Fn(Intent)>,
         palette: presentation::ShellPalette,
+        anchor: &CompletionAnchor,
     ) -> AnyElement {
         let state = self.state.clone();
         self.transcript_ui.observe(&state);
@@ -3780,6 +3809,7 @@ impl Desktop {
                     focused,
                     animate,
                     f32::from(window.viewport_size().width),
+                    anchor,
                 ))
                 .into_any_element();
         }
@@ -3843,7 +3873,7 @@ impl Desktop {
         let open = Rc::new(move |key| {
             let _ = tx.try_send(Action::OpenRequest(key));
         });
-        let composer = self.composer(palette, focused);
+        let composer = self.composer(palette, focused, anchor);
         if self
             .request
             .as_ref()
@@ -4242,7 +4272,12 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn composer(&self, palette: presentation::ShellPalette, focused: bool) -> AnyElement {
+    fn composer(
+        &self,
+        palette: presentation::ShellPalette,
+        focused: bool,
+        anchor: &CompletionAnchor,
+    ) -> AnyElement {
         let glowing = self.glow != glow::Glow::Off;
         let tx = self.sender.clone();
         let card = self
@@ -4268,13 +4303,91 @@ impl Desktop {
             self.glow_ease(),
             palette,
         ));
+        let anchor = anchor.clone();
+        dock.child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    anchor.set(Some((bounds, window.content_mask().bounds)));
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .into_any_element()
+    }
+
+    fn completion_overlay(
+        &self,
+        anchor: CompletionAnchor,
+        palette: presentation::ShellPalette,
+    ) -> Option<AnyElement> {
         let (trigger, suggestions) = self.completion_items();
-        if let Some(trigger) = trigger.filter(|trigger| {
-            self.completion.is_open(Some(trigger)) && !self.composer.is_composing()
-        }) {
-            dock = dock.child(self.completion_menu(&trigger, &suggestions, palette));
-        }
-        dock.into_any_element()
+        let trigger = trigger.filter(|trigger| self.completion.is_open(Some(trigger)))?;
+        let active = self
+            .completion
+            .active
+            .min(suggestions.len().saturating_sub(1));
+        let landing = self.state.chat.session.is_none();
+        let sender = self.sender.clone();
+        Some(
+            gpui::canvas(
+                move |page, window, cx| {
+                    let (dock, mask) = anchor.get()?;
+                    let area = page.intersect(&mask);
+                    if !dock.intersects(&area) {
+                        return None;
+                    }
+                    let gap = px(8.);
+                    let capacity = |room: gpui::Pixels| {
+                        let chrome =
+                            SUGGESTION_TITLE + SUGGESTION_HINTS + 2. * (SUGGESTION_PADDING + 1.);
+                        let usable = f32::from(room - 2. * gap) - chrome;
+                        (usable / SUGGESTION_HEIGHT).floor() as usize
+                    };
+                    let above = capacity(dock.top() - area.top()).min(if landing { 4 } else { 8 });
+                    let below =
+                        capacity(area.bottom() - dock.bottom()).min(if landing { 3 } else { 8 });
+                    let flip = above < 3 && below > above;
+                    let visible = if flip { below } else { above };
+                    if visible == 0 {
+                        return None;
+                    }
+                    let width = dock.size.width.min(area.size.width);
+                    let mut menu = Self::completion_menu(
+                        &trigger,
+                        &suggestions,
+                        palette,
+                        sender,
+                        active,
+                        visible,
+                    )
+                    .w(width)
+                    .into_any_element();
+                    let measured = menu.layout_as_root(
+                        size(width.into(), gpui::AvailableSpace::MaxContent),
+                        window,
+                        cx,
+                    );
+                    let y = if flip {
+                        dock.bottom() + gap
+                    } else {
+                        dock.top() - gap - measured.height
+                    };
+                    let x = dock.left().clamp(area.left(), area.right() - width);
+                    menu.prepaint_at(gpui::point(x, y), window, cx);
+                    Some(menu)
+                },
+                |_, menu, window, cx| {
+                    if let Some(mut menu) = menu {
+                        menu.paint(window, cx);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .into_any_element(),
+        )
     }
 
     fn glow_ease(&self) -> Option<u64> {
@@ -4473,23 +4586,15 @@ impl Desktop {
         composer.child(tools.child(attach).child(editor.flex_1()).child(send))
     }
 
-    /// The suggestion popover floats above the composer card: a raised sheet with a group
-    /// label, one row per suggestion (label, description, kind) and the keys that drive it.
-    /// Only a window of rows around the active one is built, so the active row stays visible.
     fn completion_menu(
-        &self,
         trigger: &slash::Trigger,
         suggestions: &[slash::Suggestion],
         palette: presentation::ShellPalette,
+        sender: Sender<Action>,
+        active: usize,
+        visible: usize,
     ) -> gpui::Stateful<Div> {
-        const VISIBLE: usize = 8;
-        let active = self
-            .completion
-            .active
-            .min(suggestions.len().saturating_sub(1));
-        let first = active
-            .saturating_sub(VISIBLE - 1)
-            .min(suggestions.len().saturating_sub(VISIBLE));
+        let first = active.saturating_sub(visible - 1);
         let group = match trigger.kind {
             slash::TriggerKind::Command => "COMMANDS",
             slash::TriggerKind::Skill => "SKILLS",
@@ -4507,7 +4612,7 @@ impl Desktop {
             .iter()
             .enumerate()
             .skip(first)
-            .take(VISIBLE)
+            .take(visible)
             .map(|(index, suggestion)| {
                 let selected = index == active;
                 let kind = match suggestion.kind {
@@ -4517,17 +4622,22 @@ impl Desktop {
                     slash::SuggestionKind::Directory => "folder",
                     slash::SuggestionKind::Agent => "agent",
                 };
-                self.button(
+                let tx = sender.clone();
+                let label = view::safe_text(&suggestion.label);
+                gpui_view::action_button(
                     format!("suggestion-{index}"),
-                    view::safe_text(&suggestion.label),
+                    label.clone(),
+                    label,
                     Some(selected),
-                    Action::Suggest(index),
+                    Rc::new(move || {
+                        let _ = tx.try_send(Action::Suggest(index));
+                    }),
                 )
                 .relative()
                 .flex()
                 .items_center()
                 .gap_3()
-                .h(px(32.))
+                .h(px(SUGGESTION_HEIGHT))
                 .px_3()
                 .py_0()
                 .rounded(px(6.))
@@ -4584,15 +4694,17 @@ impl Desktop {
             .debug_selector(|| "composer-completion".into())
             .role(Role::Group)
             .aria_label("Composer suggestions")
-            .absolute()
-            .left_0()
-            .right_0()
-            .bottom(gpui::relative(1.))
-            .mb_2()
+            .on_scroll({
+                let tx = sender.clone();
+                move |event, _, cx| {
+                    let delta = event.delta.pixel_delta(px(SUGGESTION_HEIGHT));
+                    let _ = tx.try_send(Action::ScrollSuggestions(f32::from(delta.y)));
+                    cx.stop_propagation();
+                }
+            })
             .flex()
             .flex_col()
-            .gap_1()
-            .p_2()
+            .p(px(SUGGESTION_PADDING))
             .rounded(px(10.))
             .bg(rgb(palette.sheet))
             .border_1()
@@ -4604,12 +4716,13 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .scene_probe("composer-completion-title")
+                    .h(px(SUGGESTION_TITLE))
                     .px_3()
-                    .py_1()
                     .border_b_1()
                     .border_color(rgb(palette.divider))
                     .child(caps(group.into()))
-                    .when(suggestions.len() > VISIBLE, |header| {
+                    .when(suggestions.len() > visible, |header| {
                         header.child(caps(format!("{} of {}", active + 1, suggestions.len())))
                     }),
             )
@@ -4617,7 +4730,9 @@ impl Desktop {
                 menu.child(
                     div()
                         .px_3()
-                        .py_2()
+                        .h(px(SUGGESTION_HEIGHT))
+                        .flex()
+                        .items_center()
                         .text_size(px(13.))
                         .text_color(rgb(palette.secondary_ink))
                         .child("No matching suggestions."),
@@ -4626,10 +4741,11 @@ impl Desktop {
             .children(rows)
             .child(
                 div()
-                    .mt_1()
-                    .pt_2()
+                    .scene_probe("composer-completion-hints")
+                    .h(px(SUGGESTION_HINTS))
+                    .flex()
+                    .items_center()
                     .px_3()
-                    .pb_1()
                     .border_t_1()
                     .border_color(rgb(palette.divider))
                     .child(caps("↑↓ MOVE   ⏎ INSERT   ESC CLOSE".into())),

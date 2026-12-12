@@ -1615,6 +1615,7 @@ impl Desktop {
         focused: bool,
         animate: bool,
         width: f32,
+        anchor: &CompletionAnchor,
     ) -> AnyElement {
         let connected = state.connection.revision().is_some();
         let read = view::displayable(&state.chat.directories, &state.connection);
@@ -1972,6 +1973,7 @@ impl Desktop {
         } else {
             div()
                 .id("landing-recent")
+                .scene_probe("landing-recent")
                 .role(Role::Group)
                 .aria_label("Recent Sessions")
                 .rounded(px(8.))
@@ -2046,7 +2048,7 @@ impl Desktop {
             .child(
                 column()
                     .gap_2()
-                    .child(self.composer(palette, focused))
+                    .child(self.composer(palette, focused, anchor))
                     .child(
                         div()
                             .text_size(px(12.))

@@ -1455,6 +1455,79 @@ fn a_refused_backend_shows_one_placed_banner_a_phase_word_and_no_invented_reposi
 }
 
 #[test]
+fn landing_slash_fits_the_visible_desk_without_moving_the_draft() {
+    for viewport in [(1000, 600), (1280, 840), (1440, 900)] {
+        let scene = capture("atelier-slash-home", viewport);
+        let menu = scene.rect("composer-completion");
+        let dock = scene.rect("composer-dock");
+        let desk = scene.rect("living-canvas");
+        let header = scene.rect("main-header");
+        let footer = scene.rect("status-footer");
+        assert!(
+            top(menu) >= top(desk).max(bottom(header)) + 8.
+                && bottom(menu) <= bottom(desk).min(top(footer)) - 8.,
+            "{viewport:?}: complete slash panel {menu:?} must clear the header {header:?} and stay inside {desk:?}"
+        );
+        assert!(
+            bottom(menu) <= top(dock) - 8. || top(menu) >= bottom(dock) + 8.,
+            "{menu:?} must clear {dock:?}"
+        );
+        assert!((left(menu) - left(dock)).abs() <= 1. && (right(menu) - right(dock)).abs() <= 1.);
+        if viewport.1 == 600 {
+            assert!(top(menu) >= bottom(dock) && bottom(menu) <= top(scene.rect("landing-recent")));
+        } else {
+            assert!(
+                bottom(menu) <= top(dock),
+                "preserve the starters when room permits"
+            );
+        }
+        let title = scene.rect("composer-completion-title");
+        let hints = scene.rect("composer-completion-hints");
+        assert_inside(title, menu, "command group and result count");
+        assert_inside(hints, menu, "navigation hints");
+        let rows = (0..12)
+            .map_while(|index| scene.geometry.get(&format!("suggestion-{index}")).copied())
+            .collect::<Vec<_>>();
+        assert!((3..=4).contains(&rows.len()), "{viewport:?}: {rows:?}");
+        assert!(
+            rows.iter().all(|row| row[3] == 36.
+                && top(*row) >= bottom(title)
+                && bottom(*row) <= top(hints))
+        );
+        assert!(rows.windows(2).all(|pair| bottom(pair[0]) <= top(pair[1])));
+        let closed = capture("atelier-home", viewport);
+        for id in ["composer-dock", "landing-brand", "landing-suggestion-1"] {
+            assert_eq!(
+                scene.rect(id),
+                closed.rect(id),
+                "{id} must not shift when the menu opens"
+            );
+        }
+    }
+}
+
+#[test]
+fn short_workspace_slash_keeps_the_whole_panel_above_the_dock() {
+    for name in [
+        "atelier-slash",
+        "atelier-slash-board",
+        "atelier-slash-timeline",
+    ] {
+        let scene = capture(name, (1000, 600));
+        let menu = scene.rect("composer-completion");
+        assert!(top(menu) >= bottom(scene.rect("main-header")) + 8.);
+        assert!(bottom(menu) <= top(scene.rect("composer-dock")) - 8.);
+        for part in [
+            "composer-completion-title",
+            "suggestion-0",
+            "composer-completion-hints",
+        ] {
+            assert_inside(scene.rect(part), menu, part);
+        }
+    }
+}
+
+#[test]
 fn the_slash_popover_floats_above_the_composer_with_described_rows() {
     for name in [
         "atelier-slash",

@@ -142,6 +142,7 @@ enum Scene {
     AtelierPaletteEmpty,
     AtelierOffline,
     AtelierSlash,
+    AtelierSlashHome,
     AtelierSlashBoard,
     AtelierSlashTimeline,
 }
@@ -246,6 +247,7 @@ impl Scene {
             "atelier-slash-board" => Ok(Self::AtelierSlashBoard),
             "atelier-slash-timeline" => Ok(Self::AtelierSlashTimeline),
             "atelier-slash" => Ok(Self::AtelierSlash),
+            "atelier-slash-home" => Ok(Self::AtelierSlashHome),
             _ => Err("unknown visual scene".into()),
         }
     }
@@ -263,7 +265,9 @@ impl Scene {
 
     fn state(self) -> State {
         match self {
-            Self::AtelierHome | Self::AtelierTools => return pages::connected(Page::Chat),
+            Self::AtelierHome | Self::AtelierSlashHome | Self::AtelierTools => {
+                return pages::connected(Page::Chat);
+            }
             Self::AtelierOffline => return pages::offline(),
             Self::AtelierHomeV2 => return home_state(),
             Self::AtelierSettings => return pages::settings(),
@@ -1167,9 +1171,10 @@ pub fn capture_frames(
                                 desktop.palette.set_query("zzz".into());
                             }
                             desktop.atelier_details = scene == Scene::AtelierFocusDetails;
-                            if matches!(scene, Scene::AtelierSlash | Scene::AtelierSlashBoard | Scene::AtelierSlashTimeline) {
-                                desktop.draft.edit("/".into());
-                                desktop.caret = 1;
+                            if matches!(scene, Scene::AtelierSlash | Scene::AtelierSlashBoard | Scene::AtelierSlashTimeline | Scene::AtelierSlashHome) {
+                                let draft = if scene == Scene::AtelierSlashHome { "/session" } else { "/" };
+                                desktop.draft.edit(draft.into());
+                                desktop.caret = draft.len();
                                 desktop.draft_sync = true;
                                 desktop.update_inputs();
                             }
@@ -2833,6 +2838,111 @@ pub fn timeline_click_journey(viewport: Option<&str>) -> Result<(), String> {
                 Some((View::Timeline, key)) if key == "shell:msg_atelier_prompt_2:0" => Ok(()),
                 other => Err(format!("unexpected Focus target: {other:?}")),
             })
+        },
+    )
+}
+
+pub fn landing_slash_journey(viewport: Option<&str>) -> Result<(), String> {
+    use objc2::{
+        msg_send,
+        runtime::{AnyObject, Bool},
+        sel,
+    };
+    let mut phase = 0;
+    let mut dock = None;
+    run_click_journey(
+        viewport,
+        Scene::AtelierSlashHome.state(),
+        "Landing slash keeps the active row visible, scrolls, dismisses and inserts.",
+        |desktop| {
+            MIRROR_COMPOSER.set(false);
+            desktop.draft.edit("/session".into());
+            desktop.caret = 8;
+            desktop.draft_sync = true;
+            desktop.update_inputs();
+        },
+        move |desktop, window, cx| {
+            if !desktop.composer.is_native_first_responder() {
+                window.focus(&desktop.composer.focus_handle(cx), cx);
+                return None;
+            }
+            let draft = probe("composer-dock")?;
+            if *dock.get_or_insert(draft) != draft {
+                return Some(Err("The composer moved while navigating suggestions".into()));
+            }
+            if phase == 3 {
+                if probe("composer-completion").is_some() || desktop.composer.text() != "/session" {
+                    return Some(Err(
+                        "Escape must close suggestions and keep the draft".into()
+                    ));
+                }
+                for text in ["", "/session"] {
+                    desktop.draft.edit(text.into());
+                    desktop.caret = text.len();
+                    desktop.draft_sync = true;
+                    desktop.update_inputs();
+                }
+                phase += 1;
+                return None;
+            }
+            if phase == 5 {
+                return Some(
+                    if desktop.composer.text() == "/status "
+                        && probe("composer-completion").is_none()
+                    {
+                        Ok(())
+                    } else {
+                        Err("Clicking a suggestion must insert it and dismiss the menu".into())
+                    },
+                );
+            }
+            let expected = [0, 11, 9, 0, 0][phase];
+            let [_, top, _, height] = probe("composer-completion")?;
+            let Some([x, y, w, h]) = probe(&format!("suggestion-{expected}")) else {
+                return Some(Err(format!(
+                    "Selected suggestion {expected} missing at phase {phase}"
+                )));
+            };
+            if desktop.completion.active != expected || y < top || y + h > top + height {
+                return Some(Err(format!(
+                    "Expected visible row {expected}, got {} at phase {phase}",
+                    desktop.completion.active
+                )));
+            }
+            match phase {
+                0 | 2 => {
+                    let selector = if phase == 0 {
+                        sel!(moveUp:)
+                    } else {
+                        sel!(cancelOperation:)
+                    };
+                    let native = desktop.composer.native_window().cast::<AnyObject>();
+                    let handled: Bool = unsafe {
+                        let editor: *mut AnyObject = msg_send![native, firstResponder];
+                        let delegate: *mut AnyObject = msg_send![editor, delegate];
+                        msg_send![delegate, textView: editor, doCommandBySelector: selector]
+                    };
+                    if !handled.as_bool() {
+                        return Some(Err("Native suggestion key was not consumed".into()));
+                    }
+                }
+                1 => {
+                    window.dispatch_event(
+                        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                            position: gpui::point(px(x + w / 2.), px(y + h / 2.)),
+                            delta: gpui::ScrollDelta::Lines(gpui::point(0., 2.)),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                }
+                _ => {
+                    let [left, top, width, height] = probe("suggestion-1")?;
+                    click_at(window, cx, left + width / 2., top + height / 2.);
+                }
+            }
+            phase += 1;
+            None
         },
     )
 }

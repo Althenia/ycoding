@@ -300,6 +300,12 @@ fn a_timeline_event_opens_its_unit_in_the_focus_sheet_at_that_event() {
 
 #[cfg(feature = "visual-fixture")]
 #[test]
+fn landing_slash_tracks_native_keyboard_scroll_escape_and_click() {
+    run_journey("--landing-slash");
+}
+
+#[cfg(feature = "visual-fixture")]
+#[test]
 fn a_landing_starter_card_fills_the_draft() {
     run_journey("--landing-click");
 }

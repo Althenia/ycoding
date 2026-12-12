@@ -1841,7 +1841,6 @@ pub(crate) fn region(
             Stack::new(items)
         })
         .collect::<Vec<_>>();
-    let cluster = stacks.iter().map(Stack::height).max().unwrap_or(0);
     let focused = stacks
         .iter()
         .find_map(|stack| stack.bottom_of(focus.as_ref()))
@@ -1896,10 +1895,6 @@ pub(crate) fn region(
             },
             false,
         );
-        for row in top..top + cluster.min(rows) {
-            canvas.band(x, row, lane_width, CHROME);
-            canvas.text(x, row, x + lane_width, &" ".repeat(lane_width), TEXT, false);
-        }
         stack.draw(
             &mut canvas,
             &mut spots,
