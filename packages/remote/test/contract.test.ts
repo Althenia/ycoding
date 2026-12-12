@@ -3,7 +3,9 @@ import {
   RemoteLimits,
   RemoteProtocolVersion,
   RemoteWebSocketPath,
+  alertTitle,
   deviceSignaturePayload,
+  isAlertTitle,
   parseAgentMessage,
   parseChallengeRequest,
   parseClientMessage,
@@ -30,6 +32,7 @@ import {
   serializeRequest,
   serializeResponse,
   serializeSessions,
+  serializeStatus,
   type RemoteNoticeFrame,
   type RemoteOperation,
 } from "../src/index"
@@ -94,6 +97,20 @@ test("manual compaction admits only a Session and a stable compaction ID", () =>
     expect(parseClientMessage(JSON.stringify({ ...frame, input })).ok).toBe(false)
 })
 
+test("prompt skills are optional bounded nonempty IDs inside the closed prompt input", () => {
+  const frame = { type: "request", id: "req_skills", operation: "session.prompt", sessionID: "ses_1", input: { id: "msg_1", text: "Review", delivery: "queue", skills: ["audit", "test"] } }
+  expect(parseClientMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  expect(parseRelayToAgentMessage(JSON.stringify(frame))).toMatchObject({ ok: true, value: frame })
+  for (const skills of [[], ["x".repeat(128)], Array.from({ length: 200 }, (_, index) => `skill_${index}`)])
+    expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...frame.input, skills } })).ok).toBe(true)
+  for (const skills of ["audit", null, [""], [" "], [1], [{ id: "audit" }], ["x".repeat(129)], Array.from({ length: 201 }, () => "audit")]) {
+    expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...frame.input, skills } })).ok).toBe(false)
+    expect(parseRelayToAgentMessage(JSON.stringify({ ...frame, input: { ...frame.input, skills } })).ok).toBe(false)
+  }
+  expect(parseClientMessage(JSON.stringify({ ...frame, input: { ...frame.input, metadata: { skills: [{ id: "audit" }] } } })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ ...frame, input: { text: "No skills" } })).ok).toBe(true)
+})
+
 test("machine keep-awake controls are global and accept only the explicit enabled flag", () => {
   const read = { type: "request", id: "req_awake", operation: "machine.keepAwake.get" }
   const write = { ...read, operation: "machine.keepAwake.set", input: { enabled: true } }
@@ -146,11 +163,12 @@ test("Team operations stay root-scoped with bounded child, shell, side-chat, and
   ] as const) expect(parseClientMessage(JSON.stringify(request(operation, input))).ok).toBe(false)
 })
 
-test("relay-only cancel frames cannot be forged by a browser", () => {
+test("cancel frames carry the sender's own correlation ID on both control surfaces", () => {
   const frame = JSON.stringify({ type: "cancel", id: "req_message" })
   expect(parseRelayToAgentMessage(frame)).toMatchObject({ ok: true, value: { type: "cancel", id: "req_message" } })
-  expect(parseClientMessage(frame).ok).toBe(false)
+  expect(parseClientMessage(frame)).toMatchObject({ ok: true, value: { type: "cancel", id: "req_message" } })
   expect(parseRelayToAgentMessage(JSON.stringify({ type: "cancel", id: "bad!" })).ok).toBe(false)
+  expect(parseClientMessage(JSON.stringify({ type: "cancel", id: "bad!" })).ok).toBe(false)
 })
 
 test("push subscription input admits only bounded known push services and key shapes", () => {
@@ -602,6 +620,35 @@ describe("remote operations", () => {
     ]) expect(parseAgentMessage(JSON.stringify(frame)).ok).toBe(false)
   })
 
+  test("carries bounded alert details only for attention roots", () => {
+    const status = { type: "status" as const, running: [], attention: ["ses_b", "ses_c"], failed: ["ses_c"],
+      details: [{ sessionID: "ses_b", title: "Fix login", need: "permission" as const }, { sessionID: "ses_c", title: "Ship release" }] }
+    expect(parseAgentMessage(serializeStatus(status))).toEqual({ ok: true, value: status })
+    expect(parseRelayToClientMessage(serializeStatus(status))).toEqual({ ok: true, value: status })
+    for (const need of ["permission", "question", "review"] as const)
+      expect(parseAgentMessage(JSON.stringify({ ...status, details: [{ sessionID: "ses_b", need }] })).ok).toBe(true)
+    for (const details of [
+      [{ sessionID: "ses_a", title: "Not in attention" }],
+      [{ sessionID: "ses_b" }, { sessionID: "ses_b" }],
+      [{ sessionID: "ses_b", need: "failed" }],
+      [{ sessionID: "ses_b", title: "" }],
+      [{ sessionID: "ses_b", title: " padded " }],
+      [{ sessionID: "ses_b", title: "line\nbreak" }],
+      [{ sessionID: "ses_b", title: "x".repeat(RemoteLimits.maxAlertTitleChars + 1) }],
+      [{ sessionID: "ses_b", prompt: "private" }],
+      { sessionID: "ses_b" },
+    ]) expect(parseAgentMessage(JSON.stringify({ ...status, details })).ok).toBe(false)
+    expect(parseAgentMessage(JSON.stringify({ ...status, details: [{ sessionID: "ses_b", title: "😀".repeat(RemoteLimits.maxAlertTitleChars) }] })).ok).toBe(true)
+  })
+
+  test("bounds a Session title for an alert", () => {
+    expect(alertTitle("  Fix\n  the\tlogin  ")).toBe("Fix the login")
+    expect(alertTitle(" \n ")).toBeUndefined()
+    const long = alertTitle("word ".repeat(100))
+    expect(long !== undefined && isAlertTitle(long) && long.endsWith("…")).toBe(true)
+    expect(Array.from(long ?? "").length).toBe(RemoteLimits.maxAlertTitleChars)
+  })
+
   test("admits every reconnect read operation and requires a session for it", () => {
     expect(parseClientMessage('{"type":"request","id":"r","operation":"session.active"}')).toEqual({
       ok: true,
@@ -764,6 +811,8 @@ describe("notice log contract", () => {
       { type: "notice.unavailable" },
       { type: "notice.offline", at: 1_790_000_000_000 },
       { type: "notice.present", items: [{ kind: "notice", notice }, { kind: "notice", notice: { ...notice, id: "ntc_2" } }, { kind: "offline", at: 1_790_000_000_000 }] },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: { title: "Fix login", need: "failed" } },
+        { kind: "notice", notice: { ...notice, id: "ntc_2" }, detail: { need: "question", repeat: true } }, { kind: "notice", notice: { ...notice, id: "ntc_3" }, detail: {} }] },
     ]
     for (const frame of frames) {
       expect(parseRelayToClientMessage(JSON.stringify(frame))).toEqual({ ok: true, value: frame })
@@ -809,6 +858,11 @@ describe("notice log contract", () => {
       { type: "notice.offline", at: 1.5 },
       { type: "notice.offline", at: "1790000000000" },
       { type: "notice.offline", at: 1, deviceID: "dev_1" },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: { need: "finished" } }] },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: { title: "two\nlines" } }] },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: { title: "Fix", prompt: "private" } }] },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: "Fix" }] },
+      { type: "notice.present", items: [{ kind: "notice", notice, detail: { repeat: false } }] },
       { type: "notice.present", items: [] },
       { type: "notice.present" },
       { type: "notice.present", items: [{ kind: "notice", notice }, { kind: "notice", notice }] },

@@ -26,17 +26,21 @@ import {
   serializeRequest,
   serializeResponse,
   serializeCancel,
+  serializePriority,
   serializeSessions,
   serializeSubscriptions,
+  type RemoteAlertDetail,
   type RemoteErrorCode,
   type RemoteNotice,
+  type RemoteNoticeCategory,
   type RemoteNoticePresentation,
   type RemoteNoticeRequest,
+  type RemotePriorityMode,
   type RemoteOperation,
   type RemoteResponse,
   type RemoteStatus,
 } from "../../../../packages/remote/src/index"
-import type { NoticeStore } from "./notice-store"
+import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome } from "../push/send"
 export type RelayConnection = {
   readonly connectionID: string
@@ -47,6 +51,7 @@ export type RelayConnection = {
   readonly credentialExpiresAt: number
   readonly subscriptions: readonly string[]
   readonly noticesSubscribed: boolean
+  readonly priority?: RemotePriorityMode
   readonly pending: readonly { readonly relayID: string; readonly clientID: string }[]
 }
 
@@ -65,6 +70,7 @@ export type RelayDeps = {
   readonly saveStatus: (status: RemoteStatus) => Promise<void>
   readonly loadOfflineCheck: () => Promise<OfflineCheck | undefined>
   readonly saveOfflineCheck: (check: OfflineCheck | undefined) => Promise<void>
+  readonly savePriority: (connectionID: string, mode: RemotePriorityMode) => void
   readonly notices: NoticeStore
   readonly saveNoticeSubscription: (connectionID: string, subscribed: boolean) => void
   readonly authorizeClientCommand: (sessionID: string, deviceID: string) => Promise<RelayAuthority>
@@ -76,6 +82,7 @@ export type RelayDeps = {
    */
   readonly authorityTtlMs: number
   readonly notifyPush?: (accountID: string, event: PushEvent) => Promise<readonly PushOutcome[]>
+  readonly agentHeartbeatAt?: (connectionID: string) => number | undefined
 }
 
 export type Relay = ReturnType<typeof createRelay>
@@ -87,6 +94,7 @@ type ClientState = {
   readonly credentialExpiresAt: number
   subscriptions: string[]
   noticesSubscribed: boolean
+  priority: RemotePriorityMode
   windowStart: number
   windowCount: number
   authorityCheckedAt: number
@@ -100,6 +108,7 @@ type AgentState = {
   violations: number
   windowStart: number
   windowCount: number
+  seenAt: number
 }
 
 type PendingRequest = {
@@ -125,6 +134,7 @@ function closeReasonFor(reason: string): string {
 }
 const sessionUnauthorizedMessage = "Session is no longer authorized"
 const deviceUnauthorizedMessage = "Device is no longer authorized"
+const agentConflictMessage = "Another YCoding connector is connected for this device"
 const forbiddenMessage = "Connection is not permitted"
 const noticeStorageMessage = "Notification storage is unavailable"
 const invalidFrameMessage = "Frame is not valid for this connection"
@@ -137,6 +147,7 @@ export function createRelay(deps: RelayDeps) {
   let previousStatus: RemoteStatus | undefined
   let pushWindowStart = deps.now()
   let pushWindowCount = 0
+  const summarized = new Set<RemoteNoticeCategory>()
   let noticeFault = deps.notices.unavailable()
   let offlineCheck: OfflineCheck | undefined
   let offlineLoaded = false
@@ -174,17 +185,27 @@ export function createRelay(deps: RelayDeps) {
     }))
   }
 
-  const recordNotices = async (operation: () => { readonly notices: readonly RemoteNotice[]; readonly total: number }): Promise<readonly RemoteNotice[]> => {
+  const recordNotices = async (operation: () => { readonly notices: readonly RemoteNotice[]; readonly total: number }): Promise<readonly RemoteNotice[] | undefined> => {
     try {
       const recorded = operation()
       for (let start = 0; start < recorded.notices.length; start += RemoteLimits.maxNoticeBatch)
         await sendToClients(serializeNoticeFrame({ type: "notice.added", notices: recorded.notices.slice(start, start + RemoteLimits.maxNoticeBatch), total: recorded.total }), true)
       return recorded.notices
     } catch {
-      if (noticeFault) return []
+      if (noticeFault) return undefined
       noticeFault = true
       try { deps.notices.markUnavailable() } catch { console.warn("Notification sync failure marker could not be stored") }
       await sendToClients(serializeNoticeFrame({ type: "notice.unavailable" }), true)
+      return undefined
+    }
+  }
+
+  const repeatNotices = (events: readonly NoticeEvent[]): readonly RemoteNotice[] => {
+    if (events.length === 0) return []
+    try {
+      return deps.notices.repeat(events)
+    } catch {
+      console.warn("Repeated attention alert could not be recorded")
       return []
     }
   }
@@ -209,27 +230,40 @@ export function createRelay(deps: RelayDeps) {
   const deliveries = new Set<Promise<void>>()
 
   const deliverAlerts = async (ownerID: string, alerts: readonly { readonly event: PushEvent; readonly item?: RemoteNoticePresentation }[]) => {
-    if (deps.now() - pushWindowStart >= 60_000) { pushWindowStart = deps.now(); pushWindowCount = 0 }
+    if (deps.now() - pushWindowStart >= 60_000) { pushWindowStart = deps.now(); pushWindowCount = 0; summarized.clear() }
     const admitted = Math.max(0, 20 - pushWindowCount)
     const notify = deps.notifyPush
     const immediate = new Map<string, RemoteNoticePresentation[]>()
-    alerts.forEach((alert, index) => {
-      const item = alert.item
-      if (notify === undefined || index >= admitted) {
-        if (item !== undefined) for (const browserSessionID of presenters().keys()) immediate.set(browserSessionID, [...immediate.get(browserSessionID) ?? [], item])
-        return
-      }
-      pushWindowCount += 1
+    const overflow = new Map<RemoteNoticeCategory, { readonly deviceID: string; readonly items: readonly RemoteNoticePresentation[] }>()
+    const dispatch = (send: NonNullable<RelayDeps["notifyPush"]>, event: PushEvent, items: readonly RemoteNoticePresentation[]) => {
       const browsers = Array.from(presenters().keys())
       const settle = async (outcomes: readonly PushOutcome[]) => {
-        if (item === undefined) return
+        if (items.length === 0) return
         await Promise.all(browsers.filter((browserSessionID) => !outcomes.some((entry) => entry.owner === browserSessionID &&
-          (entry.outcome === "accepted" || entry.outcome === "unreachable"))).map((browserSessionID) => present(browserSessionID, [item])))
+          entry.outcome === "accepted")).map((browserSessionID) => present(browserSessionID, items)))
       }
-      const delivery: Promise<void> = Promise.resolve().then(() => notify(ownerID, alert.event)).then(settle, () => settle([]))
+      const delivery: Promise<void> = Promise.resolve().then(() => send(ownerID, event)).then(settle, () => settle([]))
         .finally(() => { deliveries.delete(delivery) })
       deliveries.add(delivery)
+    }
+    alerts.forEach((alert, index) => {
+      const item = alert.item
+      const category = alert.event.category
+      if (notify !== undefined && index < admitted) {
+        pushWindowCount += 1
+        dispatch(notify, alert.event, item === undefined ? [] : [item])
+        return
+      }
+      if (notify !== undefined && item !== undefined && category !== "machine-offline" && !summarized.has(category)) {
+        overflow.set(category, { deviceID: alert.event.deviceID, items: [...overflow.get(category)?.items ?? [], item] })
+        return
+      }
+      if (item !== undefined) for (const browserSessionID of presenters().keys()) immediate.set(browserSessionID, [...immediate.get(browserSessionID) ?? [], item])
     })
+    for (const [category, entry] of overflow) {
+      summarized.add(category)
+      if (notify !== undefined) dispatch(notify, { category, deviceID: entry.deviceID, overflow: entry.items.length }, entry.items)
+    }
     await Promise.all(Array.from(immediate, ([browserSessionID, items]) => present(browserSessionID, items)))
   }
 
@@ -293,6 +327,9 @@ export function createRelay(deps: RelayDeps) {
     deps.close(connectionID, code, reason)
   }
 
+  const agentLive = (current: AgentState) =>
+    Math.max(current.seenAt, deps.agentHeartbeatAt?.(current.connectionID) ?? 0) > deps.now() - RemoteLimits.agentOfflineConfirmMs
+
   const detachAgent = (code: number, reason: string) => {
     if (!agent) return
     const connectionID = agent.connectionID
@@ -348,13 +385,25 @@ export function createRelay(deps: RelayDeps) {
     deps.send(agent.connectionID, serializeSubscriptions({ type: "subscriptions", clientID, sessionIDs }))
   }
 
+  const sendPriority = (client: ClientState) => {
+    if (!agent) return
+    deps.send(agent.connectionID, serializePriority({ type: "priority", clientID: client.connectionID, mode: client.priority }))
+  }
+
+  const announceClient = (client: ClientState) => {
+    sendSubscriptionSnapshot(client.connectionID, client.subscriptions)
+    if (client.priority === "background") sendPriority(client)
+  }
+
   const relay = {
     agentConnected: () => agent !== undefined,
 
     async restore(connections: readonly RelayConnection[]) {
       await readOfflineCheck()
-      for (const connection of connections.toSorted((a, b) => Number(b.role === "agent") - Number(a.role === "agent")))
+      for (const connection of connections.toSorted((a, b) => Number(b.role === "agent") - Number(a.role === "agent"))) {
         await relay.attach(connection)
+        if (agent?.connectionID === connection.connectionID) agent.seenAt = 0
+      }
     },
 
     nextDeadline: () => {
@@ -380,7 +429,13 @@ export function createRelay(deps: RelayDeps) {
           deps.close(connection.connectionID, RemoteCloseCode.unauthorized, deviceUnauthorizedMessage)
           return
         }
-        if (agent && agent.connectionID !== connection.connectionID) detachAgent(RemoteCloseCode.serviceRestart, "Agent connection replaced")
+        if (agent && agent.connectionID !== connection.connectionID) {
+          if (agentLive(agent)) {
+            deps.close(connection.connectionID, RemoteCloseCode.agentConflict, agentConflictMessage)
+            return
+          }
+          detachAgent(RemoteCloseCode.serviceRestart, "Agent connection replaced")
+        }
         agent = {
           connectionID: connection.connectionID,
           ownerID: connection.ownerID,
@@ -389,6 +444,7 @@ export function createRelay(deps: RelayDeps) {
           violations: 0,
           windowStart: deps.now(),
           windowCount: 0,
+          seenAt: deps.now(),
         }
         latestStatus = undefined
         if (await readOfflineCheck() !== undefined && agent?.connectionID === connection.connectionID) await writeOfflineCheck(undefined)
@@ -407,7 +463,7 @@ export function createRelay(deps: RelayDeps) {
             removeClient(client.connectionID, closeCodeFor(clientAuthority.reason), closeReasonFor(clientAuthority.reason))
             continue
           }
-          sendSubscriptionSnapshot(client.connectionID, client.subscriptions)
+          announceClient(client)
         }
         return
       }
@@ -440,6 +496,7 @@ export function createRelay(deps: RelayDeps) {
         credentialExpiresAt: connection.credentialExpiresAt,
         subscriptions,
         noticesSubscribed: connection.noticesSubscribed,
+        priority: connection.priority ?? "interactive",
         windowStart: deps.now(),
         windowCount: 0,
         authorityCheckedAt: deps.now(),
@@ -447,7 +504,7 @@ export function createRelay(deps: RelayDeps) {
       clients.set(client.connectionID, client)
       deps.send(client.connectionID, serializeSessions({ type: "sessions" }))
       if (latestStatus !== undefined) deps.send(client.connectionID, latestStatus)
-      sendSubscriptionSnapshot(client.connectionID, client.subscriptions)
+      announceClient(client)
       if (connection.pending.length > 0) {
         for (const entry of connection.pending)
           deps.send(client.connectionID, serializeError(entry.clientID, "outcome_unknown", outcomeUnknownMessage))
@@ -519,6 +576,20 @@ export function createRelay(deps: RelayDeps) {
         return
       }
       if (message.type === "pong") return
+      if (message.type === "cancel") {
+        const relayID = Array.from(pending).find(([, entry]) => entry.connectionID === connectionID && entry.clientID === message.id)?.[0]
+        if (relayID === undefined) return
+        pending.delete(relayID)
+        savePending(client)
+        if (agent) deps.send(agent.connectionID, serializeCancel(relayID))
+        return
+      }
+      if (message.type === "priority") {
+        client.priority = message.mode
+        deps.savePriority(connectionID, message.mode)
+        sendPriority(client)
+        return
+      }
       if (isNoticeRequest(message)) {
         await admitNoticeRequest(client, message)
         return
@@ -532,6 +603,7 @@ export function createRelay(deps: RelayDeps) {
         deps.close(connectionID, RemoteCloseCode.unsupported, invalidFrameMessage)
         return
       }
+      current.seenAt = deps.now()
       if (!allow(current, RemoteLimits.maxAgentMessagesPerWindow, RemoteLimits.agentRateWindowMs)) {
         detachAgent(RemoteCloseCode.policyViolation, "Agent message rate exceeded")
         return
@@ -559,8 +631,28 @@ export function createRelay(deps: RelayDeps) {
       }
       if (message.type === "completions") {
         const recorded = await recordNotices(() => deps.notices.complete(message.data, message.more))
-        await deliverAlerts(current.ownerID, recorded.map((notice) => ({ event: { category: "agent-completed", sessionID: notice.sessionID,
-          deviceID: current.deviceID, noticeID: notice.id }, item: { kind: "notice", notice } })))
+        await deliverAlerts(current.ownerID, (recorded ?? []).map((notice) => {
+          const title = message.data.find((item) => item.sessionID === notice.sessionID)?.title
+          const detail = title === undefined ? {} : { title }
+          return { event: { category: "agent-completed", sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail },
+            item: { kind: "notice", notice, ...(title === undefined ? {} : { detail }) } }
+        }))
+        return
+      }
+      if (message.type === "blocked") {
+        const event = { category: "approval-requested" as const, sessionID: message.sessionID, createdAt: deps.now(), need: "blocked" as const }
+        const appended = await recordNotices(() => deps.notices.append([event]))
+        const detail = { ...(message.title === undefined ? {} : { title: message.title }), need: "blocked" as const }
+        if (appended === undefined) {
+          await deliverAlerts(current.ownerID, [{ event: { category: event.category, sessionID: event.sessionID, deviceID: current.deviceID, ...detail } }])
+          return
+        }
+        const repeated = appended.length === 0 ? repeatNotices([event]) : []
+        await deliverAlerts(current.ownerID, [...appended, ...repeated].map((notice) => {
+          const alert = { ...detail, ...(repeated.includes(notice) ? { repeat: true as const } : {}) }
+          return { event: { category: notice.category, sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...alert },
+            item: { kind: "notice", notice, detail: alert } }
+        }))
         return
       }
       if (message.type === "status") {
@@ -571,18 +663,27 @@ export function createRelay(deps: RelayDeps) {
         previousStatus = message
         if (before !== undefined) {
           const oldAttention = new Set(before.attention)
-          const events = message.attention.filter((sessionID) => !oldAttention.has(sessionID)).map((sessionID) => ({ category: "approval-requested" as const, sessionID }))
-          const recorded = events.length === 0 ? [] : await recordNotices(() => deps.notices.append(events.map((event) => ({ ...event, createdAt: deps.now() }))))
-          await deliverAlerts(current.ownerID, events.map((event, index) => {
-            const notice = recorded[index]
-            return notice === undefined
-              ? { event: { ...event, deviceID: current.deviceID } }
-              : { event: { ...event, deviceID: current.deviceID, noticeID: notice.id }, item: { kind: "notice", notice } }
-          }))
+          const detailOf = (sessionID: string): RemoteAlertDetail => {
+            const detail = message.details?.find((item) => item.sessionID === sessionID)
+            const need = message.failed?.includes(sessionID) ? "failed" : detail?.need
+            return { ...(detail?.title === undefined ? {} : { title: detail.title }), ...(need === undefined ? {} : { need }) }
+          }
+          const events = message.attention.filter((sessionID) => !oldAttention.has(sessionID))
+            .map((sessionID) => ({ category: "approval-requested" as const, sessionID, createdAt: deps.now(), need: detailOf(sessionID).need }))
+          const appended = events.length === 0 ? [] : await recordNotices(() => deps.notices.append(events))
+          const repeated = appended === undefined ? [] : repeatNotices(events.filter((event) => !appended.some((notice) => notice.sessionID === event.sessionID)))
+          const recorded = appended === undefined ? undefined : [...appended, ...repeated]
+          await deliverAlerts(current.ownerID, recorded === undefined
+            ? events.map((event) => ({ event: { category: event.category, sessionID: event.sessionID, deviceID: current.deviceID, ...detailOf(event.sessionID) } }))
+            : recorded.map((notice) => {
+              const detail = { ...detailOf(notice.sessionID), ...(repeated.includes(notice) ? { repeat: true as const } : {}) }
+              return { event: { category: notice.category, sessionID: notice.sessionID, deviceID: current.deviceID, noticeID: notice.id, ...detail },
+                item: { kind: "notice", notice, ...(Object.keys(detail).length === 0 ? {} : { detail }) } }
+            }))
         }
         return
       }
-      if (message.type === "event") {
+      if (message.type === "event" || message.type === "events") {
         for (const client of Array.from(clients.values())) {
           if (!client.subscriptions.includes(message.sessionID)) continue
           if (deps.now() >= client.credentialExpiresAt) {

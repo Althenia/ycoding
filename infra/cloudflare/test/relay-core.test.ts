@@ -1,9 +1,9 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { RemoteLimits, RemoteProtocolVersion, parseNoticePage, type RemoteNotice, type RemoteStatus } from "../../../packages/remote/src/index"
+import { RemoteCloseCode, RemoteLimits, RemoteProtocolVersion, parseNoticePage, type RemoteNotice, type RemoteStatus } from "../../../packages/remote/src/index"
 import { createRelay, type OfflineCheck, type RelayConnection, type RelayDeps } from "../src/relay/core"
 import type { PushEvent, PushOutcome } from "../src/push/send"
-import { createNoticeStore, type NoticeStore } from "../src/relay/notice-store"
+import { attentionRepeatMs, createNoticeStore, type NoticeStore } from "../src/relay/notice-store"
 import { createNoticeStorage } from "./notice-storage"
 import { createD1AuthStore } from "../src/auth/d1-store"
 import { createAuthService } from "../src/auth/service"
@@ -14,7 +14,7 @@ type Sent = { readonly connectionID: string; readonly message: string }
 type Closed = { readonly connectionID: string; readonly code: number; readonly reason: string }
 type Authority = { ok: true } | { ok: false; reason: string }
 
-function harness(options: { readonly sessions?: readonly string[]; readonly authorityTtlMs?: number; readonly statusStore?: { value?: RemoteStatus }; readonly database?: Database; readonly noticeStore?: (store: NoticeStore) => NoticeStore; readonly withoutPush?: boolean; readonly offlineStore?: { value?: OfflineCheck }; readonly beforeCommit?: () => void; readonly pushOutcomes?: (event: PushEvent) => Promise<readonly PushOutcome[]> } = {}) {
+function harness(options: { readonly sessions?: readonly string[]; readonly authorityTtlMs?: number; readonly statusStore?: { value?: RemoteStatus }; readonly database?: Database; readonly noticeStore?: (store: NoticeStore) => NoticeStore; readonly withoutPush?: boolean; readonly offlineStore?: { value?: OfflineCheck }; readonly beforeCommit?: () => void; readonly pushOutcomes?: (event: PushEvent) => Promise<readonly PushOutcome[]>; readonly agentHeartbeatAt?: () => number | undefined } = {}) {
   let now = 1_000_000
   let idSequence = 0
   const sent: Sent[] = []
@@ -23,6 +23,7 @@ function harness(options: { readonly sessions?: readonly string[]; readonly auth
   const offlineStore = options.offlineStore ?? {}
   const storedSubscriptions = new Map<string, readonly string[]>()
   const storedPending = new Map<string, readonly { relayID: string; clientID: string }[]>()
+  const storedPriorities = new Map<string, "interactive" | "background">()
   const statusStore = options.statusStore ?? {}
   const database = options.database ?? new Database(":memory:")
   const storage = createNoticeStorage(database)
@@ -47,6 +48,7 @@ function harness(options: { readonly sessions?: readonly string[]; readonly auth
     close: (connectionID, code, reason) => closed.push({ connectionID, code, reason }),
     saveSubscriptions: (connectionID, values) => storedSubscriptions.set(connectionID, values),
     savePending: (connectionID, values) => storedPending.set(connectionID, values),
+    savePriority: (connectionID, mode) => storedPriorities.set(connectionID, mode),
     loadStatus: async () => statusStore.value,
     saveStatus: async (status) => { statusStore.value = status },
     loadOfflineCheck: async () => offlineStore.value,
@@ -59,6 +61,7 @@ function harness(options: { readonly sessions?: readonly string[]; readonly auth
     },
     authorizeAgentCommand: () => readAgentAuthority(),
     authorityTtlMs: options.authorityTtlMs ?? 0,
+    ...(options.agentHeartbeatAt === undefined ? {} : { agentHeartbeatAt: options.agentHeartbeatAt }),
     ...(options.withoutPush ? {} : { notifyPush: (accountID: string, event: PushEvent) => {
       pushed.push({ accountID, ...event } as { accountID: string } & Record<string, string>)
       return options.pushOutcomes?.(event) ?? Promise.resolve([])
@@ -73,6 +76,7 @@ function harness(options: { readonly sessions?: readonly string[]; readonly auth
     pushed,
     storedSubscriptions,
     storedPending,
+    storedPriorities,
     storedStatus: () => statusStore.value,
     storedOffline: () => offlineStore.value,
     database,
@@ -125,8 +129,9 @@ function harness(options: { readonly sessions?: readonly string[]; readonly auth
   }
 }
 
-function client(connectionID: string, browserSessionID = "sess-1", noticesSubscribed = false): RelayConnection {
+function client(connectionID: string, browserSessionID = "sess-1", noticesSubscribed = false, priority: RelayConnection["priority"] = "interactive"): RelayConnection {
   return {
+    priority,
     connectionID,
     role: "client",
     ownerID: "usr_1",
@@ -219,7 +224,8 @@ describe("relay core: explicit completion receipts", () => {
     await completions(h, Array.from({ length: 200 }, (_, index) => receipt(`ses_${index}`, index + 1)))
     expect(h.storedNotices()).toHaveLength(200)
     expect(h.noticeFramesTo("client-1").filter((frame) => frame.type === "notice.added").map((frame) => (frame.notices as RemoteNotice[]).length)).toEqual([100, 100])
-    expect(h.pushed).toHaveLength(20)
+    expect(h.pushed.filter((event) => "noticeID" in event)).toHaveLength(20)
+    expect(h.pushed.filter((event) => "overflow" in event)).toEqual([{ accountID: "usr_1", category: "agent-completed", deviceID: "dev_1", overflow: 180 }])
     await h.relay.handleClientMessage("client-1", request("read", "notice.read", undefined, { ids: ["ntc_1"] }))
     await h.relay.handleClientMessage("client-1", request("all", "notice.readAll"))
     await h.relay.agentClosed(agent("agent-1"))
@@ -292,10 +298,72 @@ describe("relay core: role separation", () => {
     expect(h.pushed).toHaveLength(1)
     for (let index = 0; index < 30; index += 1)
       await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_b", `ses_${index}`] }))
-    expect(h.pushed).toHaveLength(20)
+    expect(h.pushed).toHaveLength(21)
+    expect(h.pushed.at(-1)).toEqual({ accountID: "usr_1", category: "approval-requested", deviceID: "dev_1", overflow: 1 })
     h.advance(60_001)
     await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_new"] }))
-    expect(h.pushed).toHaveLength(21)
+    expect(h.pushed).toHaveLength(22)
+  })
+
+  test("a burst beyond the push budget sends one overflow summary instead of dropping it, and only a browser the summary missed presents each overflowed notice", async () => {
+    for (const accepted of [false, true]) {
+      const h = harness({ pushOutcomes: async (event) => accepted && "overflow" in event ? [{ owner: "sess-1", outcome: "accepted" }] : [] })
+      await attachBoth(h)
+      await h.relay.handleClientMessage("client-1", request("sub", "notice.subscribe"))
+      await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+      const burst = Array.from({ length: 25 }, (_, index) => `ses_${String(index).padStart(2, "0")}`)
+      await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: burst }))
+      await h.relay.settleDeliveries()
+      expect(h.storedNotices()).toHaveLength(25)
+      expect(h.pushed.filter((event) => "noticeID" in event).map((event) => event.noticeID)).toEqual(Array.from({ length: 20 }, (_, index) => `ntc_${index + 1}`))
+      expect(h.pushed.filter((event) => "overflow" in event)).toEqual([{ accountID: "usr_1", category: "approval-requested", deviceID: "dev_1", overflow: 5 }])
+      const overflowed = Array.from({ length: 5 }, (_, index) => `ntc_${index + 21}`)
+      expect(h.presentedTo("client-1").filter((id) => overflowed.includes(id))).toEqual(accepted ? [] : overflowed)
+    }
+  })
+
+  test("a guardrail block from the agent stores one attention notice and alerts with its Session title, re-alerting an unread notice only for a new need", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", request("sub", "notice.subscribe"))
+    const blocked = (sessionID: string) => h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "blocked", sessionID, title: "Fix login" }))
+    await blocked("ses_a")
+    await blocked("ses_a")
+    await h.relay.settleDeliveries()
+    expect(h.storedNotices().map((notice) => [notice.id, notice.category, notice.sessionID])).toEqual([["ntc_1", "approval-requested", "ses_a"]])
+    expect(h.pushed).toEqual([{ accountID: "usr_1", category: "approval-requested", sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_1", title: "Fix login", need: "blocked" }])
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_a"], details: [{ sessionID: "ses_a", need: "permission" }] }))
+    await blocked("ses_a")
+    expect(h.pushed.map((event) => [event.noticeID, event.need, event.repeat])).toEqual([["ntc_1", "blocked", undefined], ["ntc_1", "permission", true], ["ntc_1", "blocked", true]])
+    expect(h.storedNotices()).toHaveLength(1)
+    expect(h.relay.agentConnected()).toBe(true)
+  })
+
+  test("a Session that needs attention again while its notice is unread alerts again on a new need or after the repeat interval, without a second row", async () => {
+    const h = harness()
+    await attachBoth(h)
+    const status = (attention: string[], details: unknown[] = [], failed?: string[]) =>
+      h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention, details, ...(failed === undefined ? {} : { failed }) }))
+    await status([])
+    await status(["ses_a"], [{ sessionID: "ses_a", need: "permission" }])
+    await status([])
+    await status(["ses_a"], [{ sessionID: "ses_a", need: "permission" }])
+    expect(h.pushed.map((event) => [event.noticeID, event.need])).toEqual([["ntc_1", "permission"]])
+    await status([])
+    await status(["ses_a"], [{ sessionID: "ses_a", need: "question" }])
+    await status([])
+    await status(["ses_a"], [], ["ses_a"])
+    expect(h.pushed.map((event) => [event.noticeID, event.need])).toEqual([["ntc_1", "permission"], ["ntc_1", "question"], ["ntc_1", "failed"]])
+    await status([])
+    await status(["ses_a"], [], ["ses_a"])
+    expect(h.pushed).toHaveLength(3)
+    h.advance(attentionRepeatMs)
+    await status([])
+    await status(["ses_a"], [], ["ses_a"])
+    expect(h.pushed.map((event) => event.noticeID)).toEqual(["ntc_1", "ntc_1", "ntc_1", "ntc_1"])
+    expect(h.pushed.map((event) => event.repeat)).toEqual([undefined, true, true, true])
+    expect(h.storedNotices().map((notice) => notice.id)).toEqual(["ntc_1"])
   })
 
   test("a status frame with failed roots is stored and broadcast unchanged and a newly failed root still pushes approval-requested", async () => {
@@ -308,8 +376,33 @@ describe("relay core: role separation", () => {
     expect(h.storedStatus()).toEqual(frame)
     expect(h.pushed).toEqual([
       { accountID: "usr_1", category: "approval-requested", sessionID: "ses_b", deviceID: "dev_1", noticeID: "ntc_1" },
-      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_c", deviceID: "dev_1", noticeID: "ntc_2" },
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_c", deviceID: "dev_1", noticeID: "ntc_2", need: "failed" },
     ])
+  })
+
+  test("alerts carry the Session title and what each Session needs from the frame that admitted them", async () => {
+    const h = harness({ withoutPush: true })
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", request("sub", "notice.subscribe"))
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+    await completions(h, [])
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_a", "ses_b", "ses_c"], failed: ["ses_c"],
+      details: [{ sessionID: "ses_a", title: "Fix login", need: "question" }, { sessionID: "ses_c", title: "Ship release" }] }))
+    await completions(h, [{ ...receipt("ses_d", 1), title: "Write docs" }, receipt("ses_e", 1)])
+    expect(h.sent.filter((entry) => entry.connectionID === "client-1").map((entry) => JSON.parse(entry.message) as { type: string; items?: unknown[] })
+      .filter((message) => message.type === "notice.present").flatMap((message) => message.items ?? [])).toEqual([
+      { kind: "notice", notice: { id: "ntc_1", category: "approval-requested", sessionID: "ses_a", createdAt: expect.any(Number) }, detail: { title: "Fix login", need: "question" } },
+      { kind: "notice", notice: { id: "ntc_2", category: "approval-requested", sessionID: "ses_b", createdAt: expect.any(Number) } },
+      { kind: "notice", notice: { id: "ntc_3", category: "approval-requested", sessionID: "ses_c", createdAt: expect.any(Number) }, detail: { title: "Ship release", need: "failed" } },
+      { kind: "notice", notice: { id: "ntc_4", category: "agent-completed", sessionID: "ses_d", createdAt: 20_001 }, detail: { title: "Write docs" } },
+      { kind: "notice", notice: { id: "ntc_5", category: "agent-completed", sessionID: "ses_e", createdAt: 20_001 } },
+    ])
+    const pushed = harness()
+    await attachBoth(pushed)
+    await pushed.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+    await pushed.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_a"],
+      details: [{ sessionID: "ses_a", title: "Fix login", need: "review" }] }))
+    expect(pushed.pushed).toEqual([{ accountID: "usr_1", category: "approval-requested", sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_1", title: "Fix login", need: "review" }])
   })
 
   test("clearing outstanding work never implies completion and new attention still notifies", async () => {
@@ -480,10 +573,13 @@ describe("relay core: request admission", () => {
   test("enforces the client request rate limit and admits requests after the window", async () => {
     const h = harness()
     await attachBoth(h)
-    for (let index = 0; index <= RemoteLimits.maxClientRequestsPerWindow; index += 1)
+    const admitted = RemoteLimits.maxPendingRequestsPerClient - 1
+    for (let index = 0; index < admitted; index += 1)
       await h.relay.handleClientMessage("client-1", request(String(index), "session.list"))
+    for (let index = admitted; index <= RemoteLimits.maxClientRequestsPerWindow; index += 1)
+      await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: `unknown-${index}` }))
     expect(h.closed).toEqual([{ connectionID: "client-1", code: 1008, reason: "Client request rate exceeded" }])
-    expect(h.requestsTo("agent-1")).toHaveLength(RemoteLimits.maxClientRequestsPerWindow)
+    expect(h.requestsTo("agent-1")).toHaveLength(admitted)
 
     h.reset()
     h.advance(RemoteLimits.clientRateWindowMs + 1)
@@ -581,6 +677,7 @@ describe("relay core: subscriptions and events", () => {
         { type: "subscriptions", clientID: "client-retained", sessionIDs: ["ses_a", "ses_b"] },
       ])
       expect(h.closed.map((entry) => entry.connectionID)).toEqual(["client-rejected"])
+      h.advance(RemoteLimits.agentOfflineConfirmMs)
       await h.relay.attach(agent("agent-2"))
       expect(h.closed.map((entry) => entry.connectionID)).toEqual(["client-rejected", "agent-1"])
       expect(h.messagesTo("agent-2")).toEqual([
@@ -632,6 +729,7 @@ describe("relay core: subscriptions and events", () => {
     })
     const attaching = test.relay.attach(agent("agent-1"))
     await entered.promise
+    test.advance(RemoteLimits.agentOfflineConfirmMs)
     await test.relay.attach(agent("agent-2"))
     gate.resolve()
     await attaching
@@ -817,6 +915,7 @@ describe("relay core: disconnects, revocation, and expiry", () => {
     const h = harness()
     await attachBoth(h)
     await h.relay.handleClientMessage("client-1", request("1", "session.prompt", "ses_a", { id: "msg_1" }))
+    h.advance(RemoteLimits.agentOfflineConfirmMs)
     await h.relay.attach(agent("agent-2"))
     expect(h.closed).toEqual([{ connectionID: "agent-1", code: 1012, reason: "Agent connection replaced" }])
     expect(h.messagesTo("client-1")[0]).toMatchObject({ ok: false, error: { code: "outcome_unknown" } })
@@ -1132,6 +1231,64 @@ describe("relay core: notice log", () => {
     h.noticeFramesTo(connectionID).filter((frame) => frame.type === "notice.added").flatMap((frame) => frame.notices as RemoteNotice[])
   const attention = (count: number, prefix = "ses_n") => Array.from({ length: count }, (_, index) => `${prefix}${index}`)
 
+  test("repeated failure transitions keep one unread notice and one alert, while a changed need alerts again on the same notice", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await subscribe(h, "client-1")
+    await status(h, ["ses_a"], [])
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      await status(h, ["ses_a"], [])
+      await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: ["ses_a"], failed: ["ses_a"] }))
+    }
+    await h.relay.settleDeliveries()
+    expect(h.storedNotices()).toEqual([
+      { id: "ntc_1", category: "approval-requested", sessionID: "ses_a", createdAt: h.at() },
+    ])
+    expect(h.pushed).toEqual([
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_1", need: "failed" },
+    ])
+    expect(added(h, "client-1")).toEqual(h.storedNotices())
+    expect(h.presentedTo("client-1")).toEqual(["ntc_1"])
+
+    await status(h, ["ses_a"], [])
+    await status(h, [], ["ses_a", "ses_b"])
+    await h.relay.settleDeliveries()
+    expect(h.storedNotices().map((notice) => notice.sessionID)).toEqual(["ses_a", "ses_b"])
+    expect(h.pushed.slice(1)).toEqual([
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_b", deviceID: "dev_1", noticeID: "ntc_2" },
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_1", repeat: true },
+    ])
+    expect(h.presentedTo("client-1")).toEqual(["ntc_1", "ntc_2", "ntc_1"])
+
+    await readIDs(h, "client-1", ["ntc_1"])
+    await status(h, ["ses_a"], ["ses_b"])
+    await status(h, [], ["ses_a", "ses_b"])
+    await h.relay.settleDeliveries()
+    expect(h.pushed.at(-1)).toEqual({ accountID: "usr_1", category: "approval-requested", sessionID: "ses_a", deviceID: "dev_1", noticeID: "ntc_3" })
+    expect(h.pushed).toHaveLength(4)
+    expect(h.presentedTo("client-1")).toEqual(["ntc_1", "ntc_2", "ntc_1", "ntc_3"])
+  })
+
+  test("an unread attention notice prevents repeat alerts after a relay restart", async () => {
+    const database = new Database(":memory:")
+    const statusStore: { value?: RemoteStatus } = {}
+    const first = harness({ database, statusStore })
+    await attachBoth(first)
+    await status(first, ["ses_a"], [])
+    await status(first, [], ["ses_a"])
+    await status(first, ["ses_a"], [])
+    const restored = harness({ database, statusStore })
+    await attachBoth(restored)
+    await subscribe(restored, "client-1")
+    await status(restored, [], ["ses_a"])
+    await restored.relay.settleDeliveries()
+    expect(restored.storedNotices()).toEqual(first.storedNotices())
+    expect(restored.storedNotices()).toHaveLength(1)
+    expect(restored.pushed).toEqual([])
+    expect(restored.presentedTo("client-1")).toEqual([])
+    expect(added(restored, "client-1")).toEqual([])
+  })
+
   test("records attention transitions and explicit completions, broadcasting to subscribed clients only", async () => {
     const h = harness({ withoutPush: true })
     await attachBoth(h)
@@ -1206,7 +1363,8 @@ describe("relay core: notice log", () => {
     await status(h, [], [])
     h.reset()
     await status(h, [], attention(300))
-    expect(h.pushed).toHaveLength(20)
+    expect(h.pushed.filter((event) => "noticeID" in event)).toHaveLength(20)
+    expect(h.pushed.filter((event) => "overflow" in event)).toEqual([{ accountID: "usr_1", category: "approval-requested", deviceID: "dev_1", overflow: 280 }])
     expect(h.storedNotices()).toHaveLength(300)
     const frames = h.noticeFramesTo("client-1")
     expect(frames.map((frame) => (frame.notices as RemoteNotice[]).length)).toEqual([100, 100, 100])
@@ -1217,7 +1375,7 @@ describe("relay core: notice log", () => {
       await status(h, [], [])
     }
     expect(h.storedNotices().length).toBeGreaterThanOrEqual(300)
-    expect(h.pushed.length).toBeGreaterThan(20)
+    expect(h.pushed.length).toBeGreaterThan(21)
   })
 
   test("push stays limited to twenty a minute while every transition is recorded", async () => {
@@ -1225,11 +1383,12 @@ describe("relay core: notice log", () => {
     await attachBoth(h)
     await status(h, [], [])
     for (let index = 0; index < 30; index += 1) await status(h, [], attention(index + 1))
-    expect(h.pushed).toHaveLength(20)
+    expect(h.pushed.filter((event) => "noticeID" in event)).toHaveLength(20)
+    expect(h.pushed.filter((event) => "overflow" in event)).toEqual([{ accountID: "usr_1", category: "approval-requested", deviceID: "dev_1", overflow: 1 }])
     expect(h.storedNotices()).toHaveLength(30)
     h.advance(60_001)
     await status(h, [], attention(31))
-    expect(h.pushed).toHaveLength(21)
+    expect(h.pushed).toHaveLength(22)
     expect(h.storedNotices()).toHaveLength(31)
   })
 
@@ -1347,7 +1506,10 @@ describe("relay core: notice log", () => {
     await status(h, [], [])
     expect(h.storedNotices()).toHaveLength(1)
     expect(h.noticeFramesTo("client-1")).toEqual([{ type: "notice.unavailable" }])
-    expect(h.pushed.length).toBeGreaterThan(0)
+    expect(h.pushed).toEqual([
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_b", deviceID: "dev_1", noticeID: "ntc_1" },
+      { accountID: "usr_1", category: "approval-requested", sessionID: "ses_c", deviceID: "dev_1" },
+    ])
     await subscribe(h, "client-2")
     expect(pageOf(h, "client-2", "sub_client-2")).toMatchObject({ total: 1, unavailable: true })
     failing = false
@@ -1551,9 +1713,47 @@ describe("relay core: machine offline confirmation", () => {
     expect(h.pushed).toEqual([])
   })
 
+  test("a second connector cannot take over a device whose connector is live, and takes over once the first goes silent", async () => {
+    let heartbeat: number | undefined
+    const h = harness({ agentHeartbeatAt: () => heartbeat })
+    await attachBoth(h)
+    await h.relay.attach(agent("agent-2"))
+    expect(h.closed).toEqual([{ connectionID: "agent-2", code: RemoteCloseCode.agentConflict, reason: "Another YCoding connector is connected for this device" }])
+    await h.relay.agentClosed(agent("agent-2"))
+    expect(h.storedOffline()).toBeUndefined()
+    await h.relay.handleClientMessage("client-1", request("1", "session.list"))
+    expect(h.requestsTo("agent-1")).toHaveLength(1)
+    h.advance(RemoteLimits.agentOfflineConfirmMs - 1)
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "status", running: [], attention: [] }))
+    h.advance(RemoteLimits.agentOfflineConfirmMs - 1)
+    heartbeat = h.at()
+    h.advance(RemoteLimits.agentOfflineConfirmMs - 1)
+    await h.relay.attach(agent("agent-3"))
+    expect(h.closed.at(-1)).toEqual({ connectionID: "agent-3", code: RemoteCloseCode.agentConflict, reason: "Another YCoding connector is connected for this device" })
+    h.advance(1)
+    await h.relay.attach(agent("agent-4"))
+    expect(h.closed.at(-1)).toEqual({ connectionID: "agent-1", code: RemoteCloseCode.serviceRestart, reason: "Agent connection replaced" })
+    await h.relay.handleClientMessage("client-1", request("2", "session.list"))
+    expect(h.requestsTo("agent-4")).toHaveLength(1)
+  })
+
+  test("after a wake, a restored agent socket counts as live only from its own heartbeat", async () => {
+    let heartbeat: number | undefined
+    const silent = harness({ agentHeartbeatAt: () => heartbeat })
+    await silent.relay.restore([agent("agent-1")])
+    await silent.relay.attach(agent("agent-2"))
+    expect(silent.closed).toEqual([{ connectionID: "agent-1", code: RemoteCloseCode.serviceRestart, reason: "Agent connection replaced" }])
+    const pinging = harness({ agentHeartbeatAt: () => heartbeat })
+    heartbeat = pinging.at()
+    await pinging.relay.restore([agent("agent-1")])
+    await pinging.relay.attach(agent("agent-2"))
+    expect(pinging.closed).toEqual([{ connectionID: "agent-2", code: RemoteCloseCode.agentConflict, reason: "Another YCoding connector is connected for this device" }])
+  })
+
   test("a replaced agent's late close never counts as the machine going offline", async () => {
     const h = harness()
     await h.relay.attach(agent("agent-1"))
+    h.advance(RemoteLimits.agentOfflineConfirmMs)
     await h.relay.attach(agent("agent-2"))
     await h.relay.agentClosed(agent("agent-1"))
     expect(h.storedOffline()).toBeUndefined()
@@ -1826,7 +2026,7 @@ describe("relay core: one System alert owner per browser", () => {
     expect(h.noticeFramesTo("tab-2").filter((frame) => frame.type === "notice.added")).toHaveLength(1)
   })
 
-  test("each browser is judged only by the push outcomes of the subscriptions it owns", async () => {
+  test("each browser is judged only by the push outcomes of the subscriptions it owns, and only an accepted push spares its page", async () => {
     const answers: (readonly PushOutcome[])[] = [
       [{ owner: "browser-1", outcome: "accepted" }, { owner: "browser-2", outcome: "rejected" }],
       [{ owner: "browser-1", outcome: "unreachable" }, { owner: "browser-2", outcome: "expired" }, { owner: "browser-2", outcome: "accepted" }],
@@ -1837,7 +2037,7 @@ describe("relay core: one System alert owner per browser", () => {
     await status(h, ["ses_a", "ses_b"])
     await settle()
     expect(h.pushed.map((event) => event.noticeID)).toEqual(["ntc_1", "ntc_2"])
-    expect([h.presentedTo("tab-1"), h.presentedTo("tab-2"), h.presentedTo("tab-3"), h.presentedTo("tab-4")]).toEqual([[], [], ["ntc_1"], ["ntc_1", "ntc_2"]])
+    expect([h.presentedTo("tab-1"), h.presentedTo("tab-2"), h.presentedTo("tab-3"), h.presentedTo("tab-4")]).toEqual([["ntc_2"], [], ["ntc_1"], ["ntc_1", "ntc_2"]])
   })
 
   test("a push the browser's subscriptions definitely did not deliver hands the alert to its page once", async () => {
@@ -1855,13 +2055,18 @@ describe("relay core: one System alert owner per browser", () => {
     expect(h.presentedTo("tab-1")).toEqual(["ntc_1", "ntc_2", "ntc_3", "ntc_4", "ntc_5"])
   })
 
-  test("notices beyond the push window are presented at once even for a browser with push", async () => {
+  test("notices beyond the push window reach a browser with push as one summary, and any later overflow in that window is presented at once", async () => {
     const h = harness({ pushOutcomes: async () => [{ owner: "browser-1", outcome: "accepted" }] })
     await open(h, [["tab-1", "browser-1"]])
     await status(h, Array.from({ length: 22 }, (_, index) => `ses_${index}`))
     await settle()
-    expect(h.pushed).toHaveLength(20)
-    expect(h.presentedTo("tab-1")).toEqual(["ntc_21", "ntc_22"])
+    expect(h.pushed).toHaveLength(21)
+    expect(h.pushed.at(-1)).toEqual({ accountID: "usr_1", category: "approval-requested", deviceID: "dev_1", overflow: 2 })
+    expect(h.presentedTo("tab-1")).toEqual([])
+    await status(h, Array.from({ length: 23 }, (_, index) => `ses_${index}`))
+    await settle()
+    expect(h.pushed).toHaveLength(21)
+    expect(h.presentedTo("tab-1")).toEqual(["ntc_23"])
   })
 
   test("a late push failure goes to the browser's current presenter, never to a closed tab or one opened after every tab closed", async () => {
@@ -1936,5 +2141,159 @@ describe("relay core: one System alert owner per browser", () => {
     await settle()
     expect(h.presentedTo("tab-1")).toEqual(["ntc_2"])
     expect(h.presentedTo("tab-2")).toEqual(["ntc_1", "ntc_2"])
+  })
+})
+
+describe("relay core: multiplexed streams", () => {
+  const events = (sessionID: string) => JSON.stringify({ type: "events", sessionID, events: [{ seq: 1 }, { seq: 2 }] })
+
+  test("delivers an events batch verbatim to clients subscribed to that session only", async () => {
+    const h = harness({ sessions: ["ses_a", "ses_b"] })
+    await h.relay.attach(agent("agent-1"))
+    await h.relay.attach({ ...client("client-1"), subscriptions: ["ses_a"] })
+    await h.relay.attach({ ...client("client-2"), subscriptions: ["ses_b"] })
+    await h.relay.attach(client("client-3"))
+    h.reset()
+
+    await h.relay.handleAgentMessage("agent-1", events("ses_a"))
+
+    expect(h.messagesTo("client-1")).toEqual([{ type: "events", sessionID: "ses_a", events: [{ seq: 1 }, { seq: 2 }] }])
+    expect(h.messagesTo("client-2")).toEqual([])
+    expect(h.messagesTo("client-3")).toEqual([])
+  })
+
+  test("closes a subscribed client whose authority was revoked instead of delivering events", async () => {
+    const h = harness()
+    await h.relay.attach(agent("agent-1"))
+    await h.relay.attach({ ...client("client-1"), subscriptions: ["ses_a"] })
+    h.reset()
+    h.setClientAuthority({ ok: false, reason: "revoked_session" })
+
+    await h.relay.handleAgentMessage("agent-1", events("ses_a"))
+
+    expect(h.messagesTo("client-1")).toEqual([])
+    expect(h.closed.map((entry) => entry.connectionID)).toEqual(["client-1"])
+  })
+
+  test("rejects events frames from a client with the unsupported close", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", events("ses_a"))
+    expect(h.closed).toEqual([{ connectionID: "client-1", code: 1003, reason: "Frame is not valid for this connection" }])
+  })
+
+  test("cancel forwards the relay ID to the agent, drops the pending entry, and discards the late response", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", request("7", "session.list"))
+    const forwarded = h.messagesTo("agent-1").at(-1)!
+    expect(h.storedPending.get("client-1")).toEqual([{ relayID: forwarded.id as string, clientID: "7" }])
+    h.reset()
+
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: "7" }))
+
+    expect(h.messagesTo("agent-1")).toEqual([{ type: "cancel", id: forwarded.id }])
+    expect(h.messagesTo("client-1")).toEqual([])
+    expect(h.storedPending.get("client-1")).toEqual([])
+
+    await h.relay.handleAgentMessage("agent-1", response(forwarded.id as string, []))
+    expect(h.messagesTo("client-1")).toEqual([])
+  })
+
+  test("ignores a cancel for an unknown or settled request", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", request("7", "session.list"))
+    const forwarded = h.messagesTo("agent-1").at(-1)!
+    await h.relay.handleAgentMessage("agent-1", response(forwarded.id as string, []))
+    h.reset()
+
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: "7" }))
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: "missing" }))
+
+    expect(h.messagesTo("agent-1")).toEqual([])
+    expect(h.messagesTo("client-1")).toEqual([])
+    expect(h.closed).toEqual([])
+  })
+
+  test("a client can never cancel another client's request that shares its id", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.attach(client("client-2"))
+    await h.relay.handleClientMessage("client-1", request("1", "session.list"))
+    const first = h.messagesTo("agent-1").at(-1)!
+    await h.relay.handleClientMessage("client-2", request("1", "session.list"))
+    const second = h.messagesTo("agent-1").at(-1)!
+    h.reset()
+
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: "1" }))
+
+    expect(h.messagesTo("agent-1")).toEqual([{ type: "cancel", id: first.id }])
+    expect(h.storedPending.get("client-2")).toEqual([{ relayID: second.id as string, clientID: "1" }])
+    await h.relay.handleAgentMessage("agent-1", response(second.id as string, ["ok"]))
+    expect(h.messagesTo("client-2")).toEqual([{ type: "response", id: "1", ok: true, value: ["ok"] }])
+  })
+
+  test("cancel frames count against the client rate window", async () => {
+    const h = harness()
+    await attachBoth(h)
+    for (let index = 0; index <= RemoteLimits.maxClientRequestsPerWindow; index += 1)
+      await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "cancel", id: "none" }))
+    expect(h.closed).toEqual([{ connectionID: "client-1", code: 1008, reason: "Client request rate exceeded" }])
+  })
+
+  test("a priority hint is persisted and forwarded to the agent with the client identity", async () => {
+    const h = harness()
+    await attachBoth(h)
+
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "priority", mode: "background" }))
+
+    expect(h.storedPriorities.get("client-1")).toBe("background")
+    expect(h.messagesTo("agent-1")).toEqual([{ type: "priority", clientID: "client-1", mode: "background" }])
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "priority", mode: "interactive" }))
+    expect(h.storedPriorities.get("client-1")).toBe("interactive")
+    expect(h.messagesTo("agent-1").at(-1)).toEqual({ type: "priority", clientID: "client-1", mode: "interactive" })
+  })
+
+  test("rejects priority frames from the agent with the unsupported close", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "priority", clientID: "client-1", mode: "background" }))
+    expect(h.closed).toEqual([{ connectionID: "agent-1", code: 1003, reason: "Frame is not valid for this connection" }])
+  })
+
+  test("a restored background client re-sends its priority after its subscriptions when the agent attaches", async () => {
+    const h = harness()
+    await h.relay.restore([client("client-1", "sess-1", false, "background"), client("client-2"), agent("agent-1")])
+
+    expect(h.messagesTo("agent-1")).toEqual([
+      { type: "subscriptions", clientID: "client-1", sessionIDs: [] },
+      { type: "priority", clientID: "client-1", mode: "background" },
+      { type: "subscriptions", clientID: "client-2", sessionIDs: [] },
+    ])
+  })
+
+  test("a background client that attaches while the agent is connected announces its priority after its subscriptions", async () => {
+    const h = harness()
+    await h.relay.attach(agent("agent-1"))
+    h.reset()
+    await h.relay.attach(client("client-1", "sess-1", false, "background"))
+
+    expect(h.messagesTo("agent-1")).toEqual([
+      { type: "subscriptions", clientID: "client-1", sessionIDs: [] },
+      { type: "priority", clientID: "client-1", mode: "background" },
+    ])
+  })
+
+  test("a detached client's priority is never forwarded and detaching only sends the empty snapshot", async () => {
+    const h = harness()
+    await attachBoth(h)
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "priority", mode: "background" }))
+    h.reset()
+
+    h.relay.detach("client-1")
+    await h.relay.handleClientMessage("client-1", JSON.stringify({ type: "priority", mode: "interactive" }))
+
+    expect(h.messagesTo("agent-1")).toEqual([{ type: "subscriptions", clientID: "client-1", sessionIDs: [] }])
   })
 })

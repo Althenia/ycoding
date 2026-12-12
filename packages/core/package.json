@@ -13,6 +13,7 @@
     "test:unit:browser": "bun test --timeout 30000 test/browser/browser.test.ts test/browser/isolated-browser.test.ts test/browser/isolated-capture.test.ts test/browser/isolated-cdp.test.ts test/tool-browser.test.ts",
     "test:integration:computer": "bun test --timeout 60000 test-integration/computer-app.test.ts",
     "test:integration:browser": "bun test --timeout 120000 test-integration/browser/isolated-executor.test.ts test-integration/tool-browser-integration.test.ts",
+    "smoke:cursor": "bun script/cursor-smoke.ts",
     "typecheck": "tsgo --noEmit"
   },
   "exports": {
@@ -98,6 +99,7 @@
     "@ai-sdk/vercel": "2.0.39",
     "@ai-sdk/xai": "3.0.102",
     "@aws-sdk/credential-providers": "3.1057.0",
+    "@cursor/sdk": "1.0.32",
     "@effect/opentelemetry": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/sql-sqlite-bun": "catalog:",
@@ -140,6 +142,7 @@
     "mime-types": "3.0.2",
     "minimatch": "10.2.5",
     "npm-package-arg": "13.0.2",
+    "protobufjs": "7.6.5",
     "resolve.exports": "catalog:",
     "semver": "^7.6.3",
     "turndown": "7.2.0",

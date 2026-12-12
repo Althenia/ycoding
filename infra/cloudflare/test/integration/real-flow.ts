@@ -44,6 +44,7 @@ import { createPushHttp } from "../../../../apps/web/src/remote/http"
 import { generateVapidKeys } from "../../script/vapid-keys"
 import { deriveWebPushKeys } from "../../src/push/crypto"
 import { createRemoteStore } from "../../../../apps/web/src/remote/store"
+import { loadWorkspaces } from "../../../../apps/web/test/remote-queries"
 import { openChromePush } from "./chrome-push"
 import { parsePushDiagnostic, type PushDiagnostic } from "./push-diagnostic"
 import { createRemoteTransport, type RemoteTransportStatus } from "../../../../apps/web/src/remote/transport"
@@ -85,6 +86,9 @@ try {
   const persist = join(home, "wrangler-state")
   await run("mkdir", ["-p", workspace, serverConfig, openedWorkspace])
   await Bun.write(join(openedWorkspace, "find-this.txt"), "Catalog file search")
+  await mkdir(join(serverConfig, "skills", "flow-explicit"), { recursive: true })
+  const skillInstructions = "Composed-flow explicit skill instructions must be present before the first reply."
+  await Bun.write(join(serverConfig, "skills", "flow-explicit", "SKILL.md"), `---\nname: Flow explicit\nmetadata:\n  ycoding/autoinvoke: false\n---\n${skillInstructions}\n`)
 
   /* -------------------------------------- deterministic local provider stand-in */
 
@@ -396,9 +400,9 @@ try {
             browserStatuses.push(status)
             handlers.onStatus?.(status)
           },
-          onEvent: (eventSessionID, event) => {
-            events.push({ sessionID: eventSessionID, event })
-            handlers.onEvent?.(eventSessionID, event)
+          onEvents: (eventSessionID, batch) => {
+            for (const event of batch) events.push({ sessionID: eventSessionID, event })
+            handlers.onEvents?.(eventSessionID, batch)
           },
         },
         createSocket: (url) => {
@@ -591,8 +595,7 @@ try {
   expect(hidden.status === "ok", `backend Session read failed: ${JSON.stringify(hidden)}`)
   checks.push("a backend Session needs no per-Session allow operation")
 
-  await store.loadWorkspaces()
-  const candidate = store.state().workspaces.find((item) => item.directory === openedWorkspace)
+  const candidate = (await loadWorkspaces(store)).find((item) => item.directory === openedWorkspace)
   if (!candidate) throw new Error("the previously opened directory with no Sessions was not listed")
   await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
   const familyStatus = await probeRequest("session.status")
@@ -659,7 +662,7 @@ try {
   expect(store.state().view?.messages.length === 0, "the new Session was not an empty conversation")
   providerFollowUpText = "Reply in the remotely created Session."
   providerTurn = { text: providerFollowUpText }
-  await store.sendPrompt({ text: "Start in the previously opened workspace", delivery: "steer" })
+  await store.sendPrompt({ text: "Start in the previously opened workspace", delivery: "steer", skills: ["flow-explicit"] })
   await waitFor(async () => {
     const messages = await local.messages(createdID, { directory: openedWorkspace })
     return JSON.stringify(messages).includes(providerFollowUpText) ? true : undefined
@@ -667,6 +670,11 @@ try {
   await waitFor(() => JSON.stringify(store.state().view?.messages).includes(providerFollowUpText) ? true : undefined,
     20_000, "the new Session reply did not reach the browser store")
   checks.push("previously opened workspace without Sessions created an idle root, adopted an exact retry, and executed its first chat prompt")
+  const firstPromptRequest = providerRequests.slice(beforeCreate).find((body) => JSON.stringify(body).includes("Start in the previously opened workspace"))
+  expect(firstPromptRequest !== undefined && JSON.stringify(firstPromptRequest).includes(skillInstructions), "explicit remote skill content was absent from the first provider request")
+  expect((await local.messages(createdID, { directory: openedWorkspace })).filter((message) => message.type === "skill" && message.skill === "flow-explicit").length === 1,
+    "explicit remote skill did not produce exactly one durable activation")
+  checks.push("explicit skill selection crossed the browser, relay, and connector into the first provider request without a model tool decision")
 
   await Bun.sleep(RemoteLimits.clientRateWindowMs + 1)
   for (const level of [1, 2, 3, 0] as const) {
@@ -1211,7 +1219,7 @@ try {
   const finishedPush = await waitFor(async () => {
     const payloads = await Promise.all(pushRequests.slice(pushesBeforeFinish).map(async (request) =>
       ({ method: request.method, ttl: request.ttl, payload: await decryptPush(request) })))
-    return payloads.find((item) => item.method === "POST" && item.ttl === "600" &&
+    return payloads.find((item) => item.method === "POST" && item.ttl === "3600" &&
       item.payload.category === "agent-completed" && item.payload.sessionID === guardSessionID &&
       item.payload.deviceID === enrolled.deviceID && typeof item.payload.noticeID === "string")
   }, 30_000, "the hibernatable Durable Object did not complete the declared Session's encrypted push POST with its notice id")
@@ -1397,11 +1405,15 @@ try {
   const statusCount = browserStatuses.length
   const pacing = store.sendPrompt({ text: "Review paced binary", delivery: "steer", files: [{ uri: `data:application/octet-stream;base64,${pacedBytes.toString("base64")}`, name: "paced.bin" }] })
   await waitFor(() => store.state().upload?.percent ? true : undefined, 20_000, "the paced attachment never started uploading")
-  await store.loadWorkspaces()
-  expect(store.state().workspaceStatus === "ready" && store.state().upload !== undefined, "a concurrent store read stalled behind the paced upload")
+  const concurrentWorkspaces = await loadWorkspaces(store)
+  expect(concurrentWorkspaces.length > 0 && store.state().upload !== undefined, "a concurrent store read stalled behind the paced upload")
   const pacedSent = await pacing
+  expect(pacedSent === true, `paced upload was not accepted: ${store.state().uploadError ?? "unknown"}`)
+  const pacedMessage = await waitFor(async () => (await local.messages(sessionID, { directory: workspace })).find((message) => message.type === "user" && message.text === "Review paced binary"),
+    60_000, "the paced upload was accepted but never admitted into the local Session")
+  expect(pacedMessage.type === "user" && pacedMessage.files?.[0]?.content.bytes === pacedBytes.length &&
+    pacedMessage.files[0].content.digest === createHash("sha256").update(pacedBytes).digest("hex"), "the paced upload did not preserve its admitted bytes")
   const pacedDurationMs = Math.round(performance.now() - pacedStart)
-  expect(pacedSent === true, `paced upload failed: ${store.state().uploadError ?? "unknown"}`)
   expect(store.state().transport.kind === "open" && !browserStatuses.slice(statusCount).some((status) => status.kind === "closed" && status.code === 1008),
     "the paced upload tripped the relay request window")
   console.log(`upload-1mib-ms: ${pacedDurationMs}`)

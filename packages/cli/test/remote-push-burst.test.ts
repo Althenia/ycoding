@@ -46,7 +46,8 @@ test("a fast 2355-delta provider stream preserves explicit completion push witho
     send: (id, frame) => {
       if (id === "agent") input && JSON.parse(frame).type === "subscriptions" && handler?.(JSON.parse(frame))
       const index = Number(id.replace("client-", ""))
-      if (JSON.parse(frame).type === "event" && index >= 0 && index < clientEvents.length) clientEvents[index]++
+      const parsed = JSON.parse(frame)
+      if (parsed.type === "events" && index >= 0 && index < clientEvents.length) clientEvents[index] += parsed.events.length
     },
     close: (id, code, reason) => {
       if (id !== "agent") return
@@ -54,7 +55,7 @@ test("a fast 2355-delta provider stream preserves explicit completion push witho
       connected = false
       input?.onClose(code, reason)
     },
-    saveSubscriptions: () => {}, savePending: () => {},
+    saveSubscriptions: () => {}, savePriority: () => {}, savePending: () => {},
     notices: createNoticeStore(createNoticeStorage(database)),
     saveNoticeSubscription: () => {},
     loadStatus: async () => status,
@@ -69,7 +70,7 @@ test("a fast 2355-delta provider stream preserves explicit completion push witho
       pushes.push(event.category)
       const sent = sendPushToOwner({
         store: { list: async () => [subscription], upsert: async () => true, renew: async () => "missing", remove: async () => {},
-          claimTest: async () => ({ status: "missing" }), recordFailure: async () => {} },
+          claimTest: async () => ({ status: "missing" }), recordFailure: async () => {}, recordSuccess: async () => {} },
         accountID, event, publicKey, privateKey, subject: "mailto:push@example.invalid", now: Date.now,
         fetch: Object.assign(async (url: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1]) => {
           pushRequests.push(new Request(url, init))
@@ -142,7 +143,7 @@ test("a fast 2355-delta provider stream preserves explicit completion push witho
     expect(pushes).toEqual(["approval-requested", "agent-completed"])
     await Promise.all(pushSends)
     expect(pushRequests).toHaveLength(2)
-    expect(pushRequests.map((request) => request.headers.get("ttl")).sort((a, b) => String(a).localeCompare(String(b)))).toEqual(["3600", "600"])
+    expect(pushRequests.map((request) => request.headers.get("ttl")).sort((a, b) => String(a).localeCompare(String(b)))).toEqual(["3600", "3600"])
   } finally {
     await bridge.close()
     database.close()

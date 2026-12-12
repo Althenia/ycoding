@@ -1,8 +1,10 @@
 import type {
+  JSONObject,
   JSONSchema7,
   LanguageModelV3,
   LanguageModelV3CallOptions,
   LanguageModelV3StreamPart,
+  LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import { AISDK } from "@ycoding-ai/core/aisdk"
 import { ModelV2 } from "@ycoding-ai/core/model"
@@ -1367,5 +1369,152 @@ it.effect("preserves missing AI SDK cache-write telemetry", () =>
       cacheReadInputTokens: 60,
     })
     expect(response.usage?.cacheWriteInputTokens).toBeUndefined()
+  }),
+)
+
+const cursorContext = (usedTokens: number, stale = false) => ({
+  contextUsageVersion: 2,
+  source: stale ? "checkpoint-previous-turn" : "checkpoint-current-run",
+  stale,
+  usedTokens,
+  maxTokens: 200_000,
+  remainingTokens: 200_000 - usedTokens,
+})
+
+const defaultCursorStreamUsage = {
+  inputTokens: { total: 11_999, noCache: 1_999, cacheRead: 10_000, cacheWrite: 0 },
+  outputTokens: { total: 1, text: 1, reasoning: 0 },
+}
+
+const cursorFinish = (
+  cursor: JSONObject,
+  usage: LanguageModelV3Usage = defaultCursorStreamUsage,
+): LanguageModelV3StreamPart => ({
+  type: "finish",
+  finishReason: { unified: "stop", raw: undefined },
+  usage,
+  providerMetadata: { copilot: { totalNanoAiu: 0 }, cursor },
+})
+
+const cursorUsage = (cursor: JSONObject, usage?: Parameters<typeof cursorFinish>[1]) =>
+  Effect.gen(function* () {
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = { languageModel: () => streamModel([cursorFinish(cursor, usage)]) }
+    })
+    const resolved = yield* aisdk.model(model("cursor-opencode-provider"))
+    return (yield* LLMClient.generate(LLM.request({ model: resolved, prompt: "Hello" })).pipe(Effect.provide(client)))
+      .usage
+  })
+
+it.effect("reports Cursor tool-step occupancy as input without fabricated output", () =>
+  Effect.gen(function* () {
+    const usage = yield* cursorUsage({ usageVersion: 3, occupancyOnly: true, context: cursorContext(12_000) })
+
+    expect(usage?.inputTokens).toBe(12_000)
+    expect(usage?.nonCachedInputTokens).toBe(2_000)
+    expect(usage?.cacheReadInputTokens).toBe(10_000)
+    expect(usage?.cacheWriteInputTokens).toBe(0)
+    expect(usage?.outputTokens).toBeUndefined()
+    expect(usage?.reasoningTokens).toBeUndefined()
+    expect(usage?.totalTokens).toBeUndefined()
+  }),
+)
+
+it.effect("reports Cursor turn-end generation counters with current occupancy", () =>
+  Effect.gen(function* () {
+    const usage = yield* cursorUsage({
+      usageVersion: 3,
+      inputTokensRaw: 50_000,
+      outputTokensRaw: 800,
+      cacheReadRaw: 40_000,
+      cacheWriteRaw: 0,
+      reasoningTokensRaw: 200,
+      context: cursorContext(12_000),
+    })
+
+    expect(usage).toMatchObject({
+      inputTokens: 12_000,
+      nonCachedInputTokens: 2_000,
+      cacheReadInputTokens: 10_000,
+      cacheWriteInputTokens: 0,
+      outputTokens: 800,
+      reasoningTokens: 200,
+      totalTokens: 12_800,
+    })
+  }),
+)
+
+it.effect("projects oversized Cursor cache counters onto checkpoint occupancy", () =>
+  Effect.gen(function* () {
+    const usage = yield* cursorUsage(
+      {
+        usageVersion: 3,
+        inputTokensRaw: 50_000,
+        outputTokensRaw: 800,
+        cacheReadRaw: 40_000,
+        cacheWriteRaw: 5_000,
+        reasoningTokensRaw: 200,
+        context: cursorContext(12_000),
+      },
+      {
+        inputTokens: { total: 12_000, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+        outputTokens: { total: 1, text: 1, reasoning: undefined },
+      },
+    )
+
+    expect(usage).toMatchObject({
+      inputTokens: 12_000,
+      nonCachedInputTokens: 1_200,
+      cacheReadInputTokens: 9_600,
+      cacheWriteInputTokens: 1_200,
+      outputTokens: 800,
+      reasoningTokens: 200,
+    })
+  }),
+)
+
+it.effect("leaves Cursor usage unreported when no current checkpoint or counters exist", () =>
+  Effect.gen(function* () {
+    expect(yield* cursorUsage({ usageVersion: 3, occupancyOnly: true })).toBeUndefined()
+    expect(
+      yield* cursorUsage({ usageVersion: 3, occupancyOnly: true, context: cursorContext(9_000, true) }),
+    ).toBeUndefined()
+    const turnEnd = yield* cursorUsage({
+      usageVersion: 3,
+      inputTokensRaw: 0,
+      outputTokensRaw: 0,
+      cacheReadRaw: 0,
+      cacheWriteRaw: 0,
+      reasoningTokensRaw: 0,
+    })
+    expect(turnEnd).toBeUndefined()
+  }),
+)
+
+it.effect("lowers tool errors as AI SDK error output on the Cursor route only", () =>
+  Effect.gen(function* () {
+    const aisdk = yield* AISDK.Service
+    yield* aisdk.hook.sdk((event) => {
+      event.sdk = { languageModel: () => ({ provider: event.model.providerID }) }
+    })
+    const messages = [
+      Message.assistant([{ type: "tool-call", id: "cursor_s_1", name: "edit", input: { path: "a.ts" } }]),
+      Message.tool({ id: "cursor_s_1", name: "edit", result: { type: "error", value: "Permission rejected" } }),
+    ]
+    const output = (packageName: string) =>
+      Effect.gen(function* () {
+        const prepared = yield* LLMClient.prepare<LanguageModelV3CallOptions>(
+          LLM.request({ model: yield* aisdk.model(model(packageName)), cache: "none", messages }),
+        )
+        const last = prepared.body.prompt.at(-1)
+        return last?.role === "tool" ? last.content[0] : undefined
+      })
+
+    expect(yield* output("cursor-opencode-provider")).toMatchObject({
+      toolCallId: "cursor_s_1",
+      output: { type: "error-text", value: "Permission rejected" },
+    })
+    expect(yield* output("@ai-sdk/mistral")).toMatchObject({ output: { type: "text", value: "Permission rejected" } })
   }),
 )

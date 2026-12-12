@@ -9,7 +9,6 @@
  */
 import { render } from "solid-js/web"
 import { onMount } from "solid-js"
-import { RouterProvider } from "../src/router/router"
 import { ThemeProvider } from "../src/theme/theme-store"
 import { App } from "../src/app"
 import { pwaInstall } from "../src/pwa/install"
@@ -47,6 +46,9 @@ let devices: readonly RemoteDeviceInfo[] = [
 ]
 
 const accountParams = new URLSearchParams(window.location.search)
+const requestLatencyMs = Number(accountParams.get("latency") ?? 0)
+const requestLog: { readonly at: number; readonly operation: string; readonly input?: unknown }[] = []
+Object.assign(window, { requestLog })
 if (accountParams.get("presentation") !== "keep") {
   window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
   window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)
@@ -72,6 +74,9 @@ const goalGate = accountParams.get("goalGate") === "1"
 let releaseGoal: ((result: "ok" | "failed" | "unknown") => void) | undefined
 ;(window as typeof window & { remoteReleaseGoal?: (result: "ok" | "failed" | "unknown") => void }).remoteReleaseGoal = (result) => releaseGoal?.(result)
 const heldPrompts: ((result: "ok" | "failed" | "unknown") => void)[] = []
+const heldSessionLists: (() => void)[] = []
+let sessionListsHeld = true
+Object.assign(window, { remotePendingSessionLists: () => heldSessionLists.length, remoteHoldSessionLists: () => { sessionListsHeld = true }, remoteReleaseSessionList: () => { sessionListsHeld = false; heldSessionLists.splice(0).forEach((release) => release()) } })
 ;(window as typeof window & { remoteReleasePrompt?: (result?: "ok" | "failed" | "unknown") => void }).remoteReleasePrompt = (result = "ok") => heldPrompts.shift()?.(result)
 const deviceMode = accountParams.get("devices")
 const emptyBackend = remoteScenarioData?.emptyBackend ?? accountParams.get("sessions") === "empty"
@@ -140,6 +145,7 @@ const sessions = [...(remoteScenarioData?.sessions ?? defaultSessions), ...(acco
   location: { directory: "/workspace/db-pruner" }, time: { created: ago(15), updated: ago(2) }, running: true,
 }] : [])]
 const inventoryCount = Math.min(15_000, Math.max(0, Number(accountParams.get("inventoryCount") ?? 0) || 0))
+const inventoryPageRows = Math.min(400, Math.max(0, Number(accountParams.get("pageRows") ?? 0) || 0))
 const sessionListDelayMs = Number(accountParams.get("sessionListDelay") ?? 0)
 let statusRunning = new Set(inventoryCount > 0 ? ["ses_inventory_14000"] : sessions.filter((session) => session.running).map((session) =>
   "parentID" in session && typeof session.parentID === "string" ? session.parentID : session.id))
@@ -438,6 +444,7 @@ const catalog = {
     { providerID: "openai", providerName: "OpenAI", id: "gpt-6-sol", name: "GPT-6 Sol", variants: ["low", "medium", "high", "xhigh"] },
     { providerID: "openai", providerName: "OpenAI", id: "gpt-6-luna", name: "GPT-6 Luna", variants: ["none", "low", "medium", "high"] },
     { providerID: "openrouter", providerName: "OpenRouter", id: "perceptron/perceptron-mk1.5", name: "Perceptron Mk1.5", variants: [] },
+    ...(accountParams.get("largeCatalog") === "1" ? Array.from({ length: 548 }, (_, index) => ({ providerID: "test", providerName: "Catalog test", id: `model-${index + 5}`, name: `Catalog model ${index + 5}`, variants: [] })) : []),
   ],
   defaultModel: { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" },
   commands: [
@@ -711,7 +718,7 @@ function createFixtureStore(): Fixture {
       inventoryInputs.push(input ?? {})
       if (inventoryCount > 0) {
         const offset = Number(input?.cursor ?? 0)
-        const limit = Math.min(50, Number(input?.limit ?? 50))
+        const limit = inventoryPageRows > 0 ? inventoryPageRows : Math.min(50, Number(input?.limit ?? 50))
         const odd = input?.workspace === "workspace_other"
         const sought = typeof input?.search === "string" ? Number(input.search.match(/\d+$/)?.[0]) : NaN
         const ids = input?.status === "running" ? [14_000] : typeof input?.search === "string"
@@ -727,6 +734,8 @@ function createFixtureStore(): Fixture {
         })
         const result = { status: "ok" as const, value: { data, cursor: { ...(offset > 0 ? { previous: String(Math.max(0, offset - limit)) } : {}),
           ...(offset + data.length < count ? { next: String(offset + data.length) } : {}) } } }
+        if (input?.workspace !== undefined && accountParams.get("sessionListGate") === "1" && sessionListsHeld)
+          return new Promise<RemoteRequestOutcome>((resolve) => heldSessionLists.push(() => resolve(result)))
         return input?.workspace !== undefined && sessionListDelayMs > 0
           ? new Promise<RemoteRequestOutcome>((resolve) => setTimeout(() => resolve(result), sessionListDelayMs)) : result
       }
@@ -858,15 +867,20 @@ function createFixtureStore(): Fixture {
     return { status: "ok", value: null }
   }
 
+  const emitEvent = (sessionID: string, event: unknown) => handlers?.onEvents?.(sessionID, [event])
+
   const transport: RemoteTransport = {
     connect: () => {
       handlers?.onStatus?.({ kind: "open" })
       handlers?.onSessions?.()
     },
     close: () => {},
+    setPriority: () => {},
     status: (): RemoteTransportStatus => ({ kind: open ? "open" : "closed", code: open ? 1000 : 1006, reason: "", retryable: false }),
     request: async (operation, request) => {
       if (!open) return { status: "unavailable", reason: "not-connected" }
+      if (requestLatencyMs > 0) await new Promise((resolve) => setTimeout(resolve, requestLatencyMs))
+      requestLog.push({ at: Math.round(performance.now()), operation, ...(request?.input === undefined ? {} : { input: request.input }) })
       return outcome(operation, request?.input, request?.sessionID)
     },
   }
@@ -930,12 +944,12 @@ function createFixtureStore(): Fixture {
       },
     ]
     for (const [index, event] of steps.entries()) {
-      setTimeout(() => handlers?.onEvent?.(sessionID, event), index * 60)
+      setTimeout(() => emitEvent(sessionID, event), index * 60)
     }
   }
 
   const team = () => {
-    handlers?.onEvent?.(sessionID, {
+    emitEvent(sessionID, {
       id: "evt_team_delegate",
       type: "session.tool.progress",
       durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
@@ -943,7 +957,7 @@ function createFixtureStore(): Fixture {
     })
     setTimeout(() => {
       teamReported = true
-      handlers?.onEvent?.(sessionID, {
+      emitEvent(sessionID, {
         id: "evt_team_report",
         type: "session.synthetic",
         durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
@@ -974,12 +988,12 @@ function createFixtureStore(): Fixture {
 
   return {
     store, drop, stream, team, invalidateSessions: () => handlers?.onSessions?.(), missTerminal: () => {
-      handlers?.onEvent?.(sessionID, { type: "session.execution.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID } })
+      emitEvent(sessionID, { type: "session.execution.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID } })
       statusRunning = new Set()
       snapshotWatermark = nextSeq++
     }, teamCancelled: () => {
       teamCancelState = "cancelled"
-      handlers?.onEvent?.(sessionID, { id: "evt_team_cancelled", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
+      emitEvent(sessionID, { id: "evt_team_cancelled", type: "session.synthetic", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 },
         data: { sessionID, messageID: "msg_team_cancelled", text: "Subagent cancelled", metadata: { source: "subagent_notification", childID: "ses_child", type: "cancelled", revision: 3 } } })
     }, teamPrompt: async (id) => {
       const result = await outcome("session.prompt", { id: "msg_team_probe", text: "Follow up", delivery: "steer" }, id)
@@ -989,16 +1003,16 @@ function createFixtureStore(): Fixture {
     transcriptDelta: (delta) => {
       if (!probeStarted) {
         probeStarted = true
-        handlers?.onEvent?.(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", agent: "god", model } })
-        handlers?.onEvent?.(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", ordinal: 0 } })
-        handlers?.onEvent?.(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta: probeText } })
+        emitEvent(sessionID, { type: "session.step.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", agent: "god", model } })
+        emitEvent(sessionID, { type: "session.text.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { assistantMessageID: "probe_tail", ordinal: 0 } })
+        emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta: probeText } })
         messages = [...messages, { id: "probe_tail", type: "assistant", agent: "god", model, content: [{ type: "text", text: probeText }], time: { created: 30 } }]
         snapshotWatermark = nextSeq - 1
       }
       probeText += delta
       messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail"
         ? { ...message, content: [{ type: "text", text: probeText }] } : message)
-      handlers?.onEvent?.(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta } })
+      emitEvent(sessionID, { type: "session.text.delta", data: { assistantMessageID: "probe_tail", ordinal: 0, delta } })
     },
     transcriptRefresh: async () => {
       probeClock += 11_000
@@ -1011,7 +1025,7 @@ function createFixtureStore(): Fixture {
       responseCaptured = captured
       snapshotWatermark = nextSeq++
       probeClock += 11_000
-      handlers?.onEvent?.(sessionID, { type: running ? "session.execution.started" : "session.execution.succeeded", data: { sessionID } })
+      emitEvent(sessionID, { type: running ? "session.execution.started" : "session.execution.succeeded", data: { sessionID } })
       status(running ? [sessionID] : [], [])
       handlers?.onSessions?.()
       await store.reloadMessages()
@@ -1227,11 +1241,9 @@ if (accountParams.has("inspectOffice")) {
 pwaInstall.start()
 render(
   () => (
-    <RouterProvider>
-      <ThemeProvider>
-        <FixturePage />
-      </ThemeProvider>
-    </RouterProvider>
+    <ThemeProvider>
+      <FixturePage />
+    </ThemeProvider>
   ),
   root,
 )

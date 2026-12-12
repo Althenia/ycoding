@@ -11,18 +11,22 @@ import { capturedChildSessionIDs, summarizeCapturedChanges } from "@ycoding-ai/c
 import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestration-identity"
 import {
   RemoteLimits,
+  alertTitle,
   isSessionID,
   remoteError,
   requireSession,
   serializeResponse,
   type RemoteErrorCode,
   type RemoteOperation,
+  type RemotePriorityMode,
   type RemoteRequest,
   type RemoteResponse,
   type RemoteWorkspaceInfo,
   type RemoteFamilyActivity,
   type RemoteUsageReportInput,
   type RemoteCapturedChangesPage,
+  type RemoteAttentionDetail,
+  type RemoteAttentionNeed,
 } from "@ycoding-ai/remote"
 import {
   LocalFailure,
@@ -61,7 +65,7 @@ const maxPendingInputs = 200
 // remote reader pages explicitly instead of asking the device for unbounded output.
 const maxShellOutputPage = 65_536
 
-const catalogLimit = { agents: 100, models: 500, commands: 200, skills: 200, references: 200, resources: 200 }
+const catalogLimit = { agents: 100, commands: 200, skills: 200, references: 200, resources: 200 }
 type ModelSelection = NonNullable<Parameters<LocalServer["createSession"]>[3]>
 type CommandInput = Parameters<LocalServer["command"]>[2]
 
@@ -176,6 +180,10 @@ export function failureFrame(id: string, code: RemoteErrorCode, message: string)
 export type SubscriptionRegistry = {
   readonly apply: (clientID: string, sessionIDs: readonly string[]) => void
   readonly clear: () => void
+  /** Records a client's delivery preference; it lasts until that client's snapshot empties or the registry clears. */
+  readonly setPriority: (clientID: string, mode: RemotePriorityMode) => void
+  /** Whether any client subscribed to the Session wants interactive delivery; clients default to interactive. */
+  readonly interactive: (sessionID: string) => boolean
   readonly has: (sessionID: string) => boolean
   readonly count: (sessionID: string) => number
   readonly sessions: () => readonly string[]
@@ -187,18 +195,28 @@ export type SubscriptionRegistry = {
  */
 export function createSubscriptions(options: { readonly onChange?: () => void } = {}): SubscriptionRegistry {
   const clients = new Map<string, ReadonlySet<string>>()
+  const priorities = new Map<string, RemotePriorityMode>()
   const changed = () => options.onChange?.()
   return {
     apply(clientID, sessionIDs) {
-      if (sessionIDs.length === 0) clients.delete(clientID)
-      else clients.set(clientID, new Set(sessionIDs))
+      if (sessionIDs.length === 0) {
+        clients.delete(clientID)
+        priorities.delete(clientID)
+      } else clients.set(clientID, new Set(sessionIDs))
       changed()
     },
     clear() {
+      priorities.clear()
       if (clients.size === 0) return
       clients.clear()
       changed()
     },
+    setPriority(clientID, mode) {
+      priorities.set(clientID, mode)
+      changed()
+    },
+    interactive: (sessionID) =>
+      Array.from(clients).some(([clientID, sessions]) => sessions.has(sessionID) && priorities.get(clientID) !== "background"),
     has: (sessionID) => Array.from(clients.values()).some((sessions) => sessions.has(sessionID)),
     count: (sessionID) => Array.from(clients.values()).filter((sessions) => sessions.has(sessionID)).length,
     sessions: () => [...new Set(Array.from(clients.values()).flatMap((sessions) => [...sessions]))],
@@ -397,16 +415,15 @@ async function catalog(local: LocalServer, location: LocalLocation) {
     local.commandList(location), local.skillList(location), local.referenceList(location), local.resourceCatalog(location),
   ])
   for (const [items, limit] of [
-    [agents, catalogLimit.agents], [models, catalogLimit.models], [commands, catalogLimit.commands],
+    [agents, catalogLimit.agents], [commands, catalogLimit.commands],
     [skills, catalogLimit.skills], [references, catalogLimit.references], [resources.resources, catalogLimit.resources],
   ] as const) if (items.length > limit) throw new OperationError("message_too_large", "Catalog exceeds its bounded list size")
-  if (providers.length > 500 || models.some((item) => item.variants.length > 50))
-    throw new OperationError("message_too_large", "Catalog exceeds its bounded list size")
   const connected = new Map(providers.filter((provider) => provider.disabled !== true).map((provider) => [provider.id, provider.name]))
+  const offeredModels = models.filter((item) => connected.has(item.providerID) && item.enabled)
   return {
     agents: agents.map((agent) => ({ id: agent.id, name: agent.name, ...(agent.description === undefined ? {} : { description: agent.description }),
       mode: agent.mode, hidden: agent.hidden, ...(agent.model === undefined ? {} : { model: agent.model }) })),
-    models: models.filter((item) => connected.has(item.providerID) && item.enabled).map((item) => ({
+    models: offeredModels.map((item) => ({
       providerID: item.providerID, providerName: connected.get(item.providerID), id: item.id, name: item.name,
       variants: item.variants.map((variant) => variant.id),
     })),
@@ -1034,6 +1051,7 @@ function validate(request: RemoteRequest): Validated {
           text: requireString(fields.text, "text", 32_768, { allowEmpty: true }),
           ...(fields.files === undefined ? {} : { files: fileAttachments(fields.files) }),
           ...(fields.agents === undefined ? {} : { agents: agentAttachments(fields.agents) }),
+          ...(fields.skills === undefined ? {} : { metadata: { skills: promptSkills(fields.skills) } }),
           ...(fields.delivery === undefined ? {} : { delivery: delivery(fields.delivery) }),
           ...(fields.resume === undefined ? {} : { resume: requireBoolean(fields.resume, "resume") }),
         },
@@ -1265,7 +1283,7 @@ function boundedActivity(value: string, limit = 80): string {
   return points.length <= limit ? clean : `${points.slice(0, limit - 1).join("")}…`
 }
 
-export async function sessionStatus(local: LocalServer, sessions: readonly SessionInfo[], knownAttention?: readonly string[], knownFailures?: ReadonlySet<string>) {
+export async function sessionStatus(local: LocalServer, sessions: readonly SessionInfo[], knownAttention?: Readonly<Record<string, RemoteAttentionNeed>>, knownFailures?: ReadonlySet<string>) {
   const byID = new Map(sessions.map((session) => [session.id, session]))
   const rootOf = (sessionID: unknown) => {
     const session = typeof sessionID === "string" ? byID.get(sessionID) : undefined
@@ -1276,11 +1294,14 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
   const running = new Set(executing.flatMap((session) => rootSessionID(session, byID) ?? []))
   const outstanding = new Set(work.data.flatMap((id) => rootOf(id) ?? []).filter((id) => !running.has(id)))
   const failed = knownFailures ?? new Set(work.failed.flatMap((id) => rootOf(id) ?? []))
-  if (running.size > RemoteLimits.maxStatusSessions || (knownAttention !== undefined && knownAttention.length > RemoteLimits.maxStatusSessions))
+  if (running.size > RemoteLimits.maxStatusSessions || (knownAttention !== undefined && Object.keys(knownAttention).length > RemoteLimits.maxStatusSessions))
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
   if (outstanding.size > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
-  const attention = new Set<string>()
-  if (knownAttention !== undefined) for (const id of knownAttention) attention.add(id)
+  const attention = new Map<string, RemoteAttentionNeed>(Object.entries(knownAttention ?? {}))
+  const need = (rootID: string | undefined, kind: RemoteAttentionNeed) => {
+    const current = rootID === undefined ? undefined : attention.get(rootID)
+    if (rootID !== undefined && (current === undefined || attentionNeeds.indexOf(kind) < attentionNeeds.indexOf(current))) attention.set(rootID, kind)
+  }
   const executingLocations = knownAttention === undefined
     ? [...new Map(executing.map((session) => [JSON.stringify([session.location.directory, session.location.workspaceID ?? null]), locationInfo(session)])).values()]
     : []
@@ -1289,10 +1310,8 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
       const [permissions, forms] = await Promise.all([local.permissionRequests(location), local.formRequests(location)])
       if (!Array.isArray(permissions) || !Array.isArray(forms))
         throw new OperationError("internal_error", "The local Session request listing was unreadable")
-      for (const item of [...permissions, ...forms]) {
-        const rootID = rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined)
-        if (rootID !== undefined) attention.add(rootID)
-      }
+      for (const item of permissions) need(rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined), "permission")
+      for (const item of forms) need(rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined), "question")
     }))
   }
   const families = knownAttention === undefined ? [...running].flatMap((id) => byID.get(id) ?? []) : []
@@ -1301,16 +1320,29 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
       const reviews = await local.guardrailRequestList(root.id, locationInfo(root))
       if (!Array.isArray(reviews)) throw new OperationError("internal_error", "The local Session request listing was unreadable")
       if (reviews.some((item) => rootOf(typeof item === "object" && item !== null ? Reflect.get(item, "sessionID") : undefined) === root.id))
-        attention.add(root.id)
+        need(root.id, "review")
     }))
   }
   if (attention.size > RemoteLimits.maxStatusSessions)
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
-  const requestAttention = [...attention].sort()
-  const combined = [...new Set([...attention, ...failed])].sort()
+  const requestAttention = [...attention.keys()].sort()
+  const combined = [...new Set([...requestAttention, ...failed])].sort()
   if (combined.length > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
-  return { running: [...running].sort(), attention: combined, requestAttention, failed: [...failed],
+  return { running: [...running].sort(), attention: combined, requestAttention, requestNeeds: Object.fromEntries(attention), failed: [...failed],
     ...(outstanding.size === 0 ? {} : { outstanding: [...outstanding].sort() }) }
+}
+
+const attentionNeeds: readonly RemoteAttentionNeed[] = ["permission", "question", "review"]
+
+export function attentionDetails(sessions: readonly SessionInfo[], attention: readonly string[], needs: Readonly<Record<string, RemoteAttentionNeed>>): RemoteAttentionDetail[] {
+  const byID = new Map(sessions.map((session) => [session.id, session]))
+  return attention.flatMap((sessionID) => {
+    const session = byID.get(sessionID)
+    const title = session === undefined ? undefined : alertTitle(session.title)
+    const kind = needs[sessionID]
+    if (title === undefined && kind === undefined) return []
+    return [{ sessionID, ...(title === undefined ? {} : { title }), ...(kind === undefined ? {} : { need: kind }) }]
+  })
 }
 
 function rootSessionID(session: SessionInfo, byID: ReadonlyMap<string, SessionInfo>): string | undefined {
@@ -1508,7 +1540,7 @@ const allowedFields: Readonly<Record<string, readonly string[]>> = {
   "session.shell.output": ["shellID", "cursor", "limit"],
   "session.subscribe": [],
   "session.unsubscribe": [],
-  "session.prompt": ["id", "text", "files", "agents", "delivery", "resume"],
+  "session.prompt": ["id", "text", "files", "agents", "delivery", "resume", "skills"],
   "session.interrupt": [],
   "session.permission.reply": ["requestID", "reply", "message"],
   "session.guardrail.reply": ["requestID", "reply"],
@@ -1668,6 +1700,16 @@ function agentAttachments(value: unknown) {
       name: requireString(record.name, "agents.name", 256),
       ...(record.mention === undefined ? {} : { mention: mention(record.mention) }),
     }
+  })
+}
+
+function promptSkills(value: unknown) {
+  if (!Array.isArray(value) || value.length > RemoteLimits.maxPromptSkills)
+    throw new OperationError("invalid_message", 'The "skills" field must be a bounded array of skill IDs')
+  return value.map((value: unknown) => {
+    const id = requireString(value, "skills", 128)
+    if (!id.trim()) throw new OperationError("invalid_message", 'The "skills" field requires nonempty skill IDs')
+    return { id }
   })
 }
 

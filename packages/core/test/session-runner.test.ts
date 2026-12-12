@@ -107,7 +107,9 @@ import { ProviderV2 } from "@ycoding-ai/core/provider"
 import { Cause, Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, LayerMap, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, lte } from "drizzle-orm"
-import { chmod, writeFile } from "fs/promises"
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "fs/promises"
+import { tmpdir } from "os"
+import path from "path"
 import { AttachmentStore } from "@ycoding-ai/core/attachment-store"
 import { testEffect } from "./lib/effect"
 import { registerToolPlugin } from "./lib/tool"
@@ -423,7 +425,7 @@ const permissionFail = Tool.make({
 const permission = Layer.succeed(
   PermissionV2.Service,
   PermissionV2.Service.of({
-    evaluateEffective: () => Effect.die(new Error("unused PermissionV2.evaluateEffective")),
+    evaluateEffective: () => Effect.sync(() => skillAccess),
     assert: () => Effect.die("unused"),
     ask: () => Effect.die("unused"),
     reply: () => Effect.die("unused"),
@@ -497,6 +499,32 @@ let systemRemoved = false
 let systemUnavailable = false
 let systemLoadHook = Effect.void
 const skillBaselines = new Map<AgentV2.ID, string>()
+let skillAccess: "allow" | "deny" = "allow"
+const registerExplicitSkill = (id: string, content: string, location = `${runnerDirectory}/${id}.md`) =>
+  Effect.gen(function* () {
+    const skills = yield* SkillV2.Service
+    const locations = yield* LocationServiceMap.Service
+    const local = yield* SkillV2.Service.pipe(
+      Effect.provide(locations.get(Location.Ref.make({ directory: runnerDirectory }))),
+    )
+    yield* Effect.forEach(
+      [skills, local],
+      (service) =>
+        service.transform((draft) =>
+          draft.source({
+            type: "embedded",
+            skill: SkillV2.Info.make({
+              id: SkillV2.ID.make(id),
+              name: SkillV2.Name.make(id),
+              autoinvoke: false,
+              location: AbsolutePath.make(location),
+              content,
+            }),
+          }),
+        ),
+      { discard: true },
+    )
+  })
 const systemContext = Layer.mock(InstructionBuiltIns.Service, {
   load: () =>
     Effect.sync(() =>
@@ -783,6 +811,8 @@ const it = testEffect(
       InstructionDiscovery.node,
       InstructionEntry.node,
       SkillInstructions.node,
+      SkillV2.node,
+      LocationServiceMap.node,
       ReferenceInstructions.node,
       Config.node,
       Snapshot.node,
@@ -865,6 +895,7 @@ const setup = Effect.gen(function* () {
   compactionWakeHook = Effect.void
   compactionSummary = false
   skillBaselines.clear()
+  skillAccess = "allow"
   responses = undefined
   streamFailure = undefined
   responseStream = undefined
@@ -1239,6 +1270,242 @@ const verifyPartialFlushOnInterruption = (kind: FragmentKind) =>
   })
 
 describe("SessionRunnerLLM", () => {
+  it.effect("loads every explicit skill in one prompt before the first model request", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("first-audit", "Inspect the first boundary.")
+      yield* registerExplicitSkill("second-audit", "Inspect the second boundary.")
+      yield* registerExplicitSkill("third-audit", "Inspect the third boundary.")
+      const input = yield* session.prompt({
+        sessionID,
+        text: "Use $first-audit $second-audit $third-audit $first-audit, then report.",
+        resume: false,
+      })
+      expect(input.data.metadata).toMatchObject({
+        skills: [{ id: "first-audit" }, { id: "second-audit" }, { id: "third-audit" }],
+      })
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(1)
+      const prompt = JSON.stringify(requests[0]!.messages)
+      expect(prompt).toContain("Inspect the first boundary.")
+      expect(prompt).toContain("Inspect the second boundary.")
+      expect(prompt).toContain("Inspect the third boundary.")
+      expect(
+        (yield* session.context(sessionID)).flatMap((message) => (message.type === "skill" ? [message.skill] : [])),
+      ).toEqual(["first-audit", "second-audit", "third-audit"].map((id) => SkillV2.ID.make(id)))
+    }),
+  )
+
+  it.effect("loads explicit skill instructions before the first model request without a tool decision", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("explicit-audit", "Inspect every changed boundary before implementation.")
+      const input = yield* session.prompt({ sessionID, text: "Use $explicit-audit, then report", resume: false })
+      expect(input.data.metadata).toMatchObject({ skills: [{ id: "explicit-audit", name: "explicit-audit" }] })
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(1)
+      expect(JSON.stringify(requests[0]!.messages)).toContain("Inspect every changed boundary before implementation.")
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toHaveLength(1)
+      yield* session.prompt({ sessionID, id: input.id, text: "A retry cannot replace $another-skill", resume: false })
+      yield* session.prompt({ sessionID, text: "$explicit-audit again", resume: false })
+      yield* session.resume(sessionID)
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toHaveLength(1)
+    }),
+  )
+
+  it.effect("loads an explicit skill with its identity, base directory, and supporting files", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const directory = yield* Effect.acquireRelease(
+        Effect.promise(() => mkdtemp(path.join(tmpdir(), "ycoding-explicit-skill-"))),
+        (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+      )
+      const checklist = path.join(directory, "references", "checklist.md")
+      yield* Effect.promise(async () => {
+        await mkdir(path.dirname(checklist))
+        await writeFile(path.join(directory, "SKILL.md"), "---\nname: directory-audit\n---\nRead references/checklist.md first.\n")
+        await writeFile(checklist, "1. Measure before changing code.\n")
+      })
+      yield* registerExplicitSkill(
+        "directory-audit",
+        "Read references/checklist.md first.",
+        path.join(directory, "SKILL.md"),
+      )
+      yield* session.prompt({ sessionID, text: "Use $directory-audit now", resume: false })
+      yield* session.resume(sessionID)
+      const skill = (yield* session.context(sessionID)).find(
+        (message): message is Extract<SessionMessage.Info, { type: "skill" }> => message.type === "skill",
+      )
+      expect(skill?.text).toContain('<skill_content name="directory-audit">')
+      expect(skill?.text).toContain("Read references/checklist.md first.")
+      expect(skill?.text).toContain(`Base directory for this skill: ${directory}`)
+      expect(skill?.text).toContain(`<file>${checklist}</file>`)
+      expect(requests).toHaveLength(1)
+      expect(JSON.stringify(requests[0]!.messages)).toContain(`Base directory for this skill: ${directory}`)
+      const order = (messages: ReadonlyArray<SessionMessage.Info>) =>
+        messages.flatMap((message) => (message.type === "user" || message.type === "skill" ? [message.type] : []))
+      expect(order(yield* session.context(sessionID))).toEqual(["user", "skill"])
+      expect(order(yield* session.messages({ sessionID, order: "asc" }))).toEqual(["user", "skill"])
+      const prompt = JSON.stringify(requests[0]!.messages)
+      expect(prompt.indexOf("Use $directory-audit now")).toBeLessThan(prompt.indexOf('<skill_content name=\\"directory-audit\\">'))
+    }),
+  )
+
+  it.effect("does not duplicate client preactivation and reactivates after an agent switch", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("client-audit", "Client audit full instructions")
+      yield* session.skill({ sessionID, skill: SkillV2.ID.make("client-audit"), resume: false })
+      yield* session.prompt({ sessionID, text: "$client-audit", resume: false })
+      yield* session.resume(sessionID)
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toHaveLength(1)
+      yield* session.switchAgent({ sessionID, agent: AgentV2.ID.make("build") })
+      yield* session.prompt({ sessionID, text: "$client-audit", resume: false })
+      yield* session.resume(sessionID)
+      const messages = yield* session.context(sessionID)
+      expect(messages.filter((message) => message.type === "skill")).toHaveLength(2)
+      expect(messages.findLastIndex((message) => message.type === "skill")).toBeGreaterThan(
+        messages.findLastIndex((message) => message.type === "agent-switched"),
+      )
+      expect(JSON.stringify(requests.at(-1)!.messages)).toContain("Client audit full instructions")
+    }),
+  )
+
+  it.effect("rejects denied explicit skills without activating them or starting a model request", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("denied-audit", "Denied audit instructions")
+      skillAccess = "deny"
+      const input = yield* session.prompt({
+        sessionID,
+        text: "Audit this change",
+        resume: false,
+        metadata: { skills: [{ id: "denied-audit", name: "Denied audit" }] },
+      })
+      const error = yield* session.resume(sessionID).pipe(Effect.flip)
+      expect(error).toMatchObject({
+        error: { type: "permission.rejected", message: "Permission denied: skill (denied-audit)" },
+      })
+      expect(requests).toEqual([])
+      expect((yield* session.pending(sessionID)).map((pending) => pending.id)).toEqual([input.id])
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toEqual([])
+    }),
+  )
+
+  it.effect("reactivates a requested skill after completed compaction without restoring other skills", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("compacted-audit", "Compacted audit full instructions")
+      yield* registerExplicitSkill("other-audit", "Other audit instructions")
+      yield* session.prompt({ sessionID, text: "$compacted-audit $other-audit", resume: false })
+      yield* session.resume(sessionID)
+      compactionSummary = true
+      yield* session.compact({ sessionID })
+      yield* session.prompt({ sessionID, text: "$compacted-audit", resume: false })
+      yield* session.resume(sessionID)
+      const messages = yield* session.context(sessionID)
+      const compaction = messages.findLastIndex(
+        (message) => message.type === "compaction" && message.status === "completed",
+      )
+      expect(compaction).toBeGreaterThanOrEqual(0)
+      expect(
+        messages
+          .slice(compaction + 1)
+          .filter((message) => message.type === "skill")
+          .map((message) => message.skill),
+      ).toEqual([SkillV2.ID.make("compacted-audit")])
+      expect(JSON.stringify(requests.at(-1)!.messages)).toContain("Compacted audit full instructions")
+      expect(JSON.stringify(requests.at(-1)!.messages)).not.toContain("Other audit instructions")
+    }),
+  )
+
+  it.effect("keeps requested skill content in the first request after mandatory history compaction", () =>
+    Effect.gen(function* () {
+      const session = yield* setupOverflowRecovery
+      yield* registerExplicitSkill("mandatory-audit", "Mandatory audit full instructions")
+      currentModel = Model.make({
+        id: "history-recovery",
+        provider: "fake",
+        route: OpenAIChat.route.with({ limits: { context: 7_000, output: 500 } }),
+      })
+      compactionSummary = true
+      yield* session.prompt({ sessionID, text: "$mandatory-audit continue after history", resume: false })
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(1)
+      expect(yield* recordedEventTypes(sessionID)).toContain("session.compaction.admitted.2")
+      expect(JSON.stringify(requests[0]!.messages)).toContain("Mandatory audit full instructions")
+    }),
+  )
+
+  it.effect("keeps queued skill activation at its own idle promotion boundary", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* registerExplicitSkill("queue-audit", "Queued audit instructions")
+      yield* session.prompt({
+        sessionID,
+        text: "Audit when idle",
+        delivery: "queue",
+        resume: false,
+        metadata: { skills: [{ id: "queue-audit", name: "Queued audit" }] },
+      })
+      yield* session.prompt({ sessionID, text: "Steer first", resume: false })
+      yield* session.resume(sessionID)
+      expect(requests).toHaveLength(2)
+      expect(JSON.stringify(requests[0]!.messages)).not.toContain("Queued audit instructions")
+      expect(JSON.stringify(requests[1]!.messages)).toContain("Queued audit instructions")
+    }),
+  )
+
+  it.effect("fails an unavailable explicitly selected skill before promotion or model execution", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      const input = yield* session.prompt({
+        sessionID,
+        text: "Audit this change",
+        resume: false,
+        metadata: { skills: [{ id: "unavailable-audit", name: "Unavailable audit" }] },
+      })
+      const error = yield* session.resume(sessionID).pipe(Effect.flip)
+      expect(error.message).toContain("unavailable-audit")
+      expect(requests).toEqual([])
+      expect((yield* session.pending(sessionID)).map((pending) => pending.id)).toEqual([input.id])
+      expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toEqual([])
+    }),
+  )
+
+  for (const delivery of ["steer", "queue"] as const)
+    it.effect(`loads a metadata-only skill ${delivery} only at its active drain promotion boundary`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        yield* registerExplicitSkill("safe-audit", "Safe boundary audit instructions")
+        yield* admit(session, "Start ordinary work")
+        responses = [
+          reply.tool("call-before-skill", "echo", { text: "ordinary work" }),
+          reply.text("Ordinary continuation", "text-ordinary"),
+          reply.text("Skill response", "text-skill"),
+        ]
+        streamGate = yield* Deferred.make<void>()
+        streamStarted = yield* Deferred.make<void>()
+        const running = yield* session.resume(sessionID).pipe(Effect.forkChild)
+        yield* Deferred.await(streamStarted)
+        yield* session.prompt({
+          sessionID,
+          text: "Audit this change",
+          delivery,
+          metadata: { skills: [{ id: "safe-audit", name: "Safe audit" }] },
+        })
+        expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toEqual([])
+        expect(JSON.stringify(requests[0]!.messages)).not.toContain("Safe boundary audit instructions")
+        yield* Deferred.succeed(streamGate, undefined)
+        yield* Fiber.join(running)
+        expect(requests).toHaveLength(delivery === "queue" ? 3 : 2)
+        if (delivery === "queue")
+          expect(JSON.stringify(requests[1]!.messages)).not.toContain("Safe boundary audit instructions")
+        expect(JSON.stringify(requests.at(-1)!.messages)).toContain("Safe boundary audit instructions")
+        expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toHaveLength(1)
+      }),
+    )
+
   it.effect("accepts verified work through the real runner, tool settlement and execution coordinator", () =>
     Effect.gen(function* () {
       const session = yield* setup
@@ -4483,6 +4750,25 @@ describe("SessionRunnerLLM", () => {
           ],
         },
       ])
+    }),
+  )
+
+  it.effect("ends a tool continuation request with the provider-issued tool result and session header", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      yield* admit(session, "Read through a held provider run")
+      const callID = `cursor_${sessionID}_3`
+
+      responses = [reply.tool(callID, "echo", { text: "held" }), reply.text("Done", "text-held-done")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      expect(requests[1]?.http?.headers?.["X-Session-Id"]).toBe(sessionID)
+      expect(requests[1]?.messages.at(-1)).toMatchObject({
+        role: "tool",
+        content: [{ type: "tool-result", id: callID, result: { type: "text", value: "held" } }],
+      })
     }),
   )
 

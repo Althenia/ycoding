@@ -198,12 +198,14 @@ export const RemoteLimits = {
   maxAttachmentBytes: 20 * 1024 * 1024,
   maxConnectionAttachmentBytes: 40 * 1024 * 1024,
   maxAttachmentUploads: 64,
+  maxPromptSkills: 200,
   attachmentTtlMs: 10 * 60_000,
   maxAgentMessageChars: 262_144,
   maxPendingRequestsPerClient: 32,
   maxSessionListPage: 200,
   maxCompletionBatch: 200,
   maxStatusSessions: 500,
+  maxAlertTitleChars: 120,
   maxFamilyMembers: 16,
   maxCompactionHistory: 100,
   maxSubscriptionsPerClient: 64,
@@ -213,12 +215,14 @@ export const RemoteLimits = {
   maxSessionIDChars: 128,
   maxErrorCodeChars: 64,
   maxErrorMessageChars: 512,
-  maxClientRequestsPerWindow: 30,
+  maxClientRequestsPerWindow: 120,
   clientRateWindowMs: 10_000,
   maxAgentMessagesPerWindow: 500,
   agentRateWindowMs: 10_000,
   /** Bounded chunk count per response; larger values are a policy violation. */
   maxChunksPerResponse: 64,
+  /** Events one `events` frame may carry for a session. */
+  maxEventBatch: 64,
   /** Consecutive out-of-policy agent frames tolerated before the agent is closed. */
   maxAgentViolations: 8,
   agentHeartbeatIntervalMs: 20_000,
@@ -246,6 +250,7 @@ export const RemoteCloseCode = {
   serviceRestart: 1012,
   unauthorized: 4401,
   forbidden: 4403,
+  agentConflict: 4409,
 } as const
 
 export type RemoteErrorCode =
@@ -309,10 +314,25 @@ export type RemoteFailedResponse = { readonly type: "response"; readonly id: str
 export type RemoteResponse = RemoteSucceededResponse | RemoteFailedResponse
 
 export type RemoteEvent = { readonly type: "event"; readonly sessionID: string; readonly event: unknown }
+/**
+ * Ordered events for one session coalesced into one frame. The agent batches
+ * per session so control frames and other sessions' streams interleave instead
+ * of queueing behind a burst; the client applies a batch atomically.
+ */
+export type RemoteEventBatch = { readonly type: "events"; readonly sessionID: string; readonly events: readonly unknown[] }
+/** Delivery preference for this client's event stream; `background` allows longer coalescing. */
+export type RemotePriorityMode = "interactive" | "background"
+export type RemotePriorityHint = { readonly type: "priority"; readonly mode: RemotePriorityMode }
+export type RemotePriority = { readonly type: "priority"; readonly clientID: string; readonly mode: RemotePriorityMode }
 /** Bounded invalidation: clients page the authoritative backend list after receipt. */
 export type RemoteSessions = { readonly type: "sessions" }
-export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[] }
-export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string }
+export type RemoteAttentionNeed = "permission" | "question" | "review"
+export type RemoteAttentionDetail = { readonly sessionID: string; readonly title?: string; readonly need?: RemoteAttentionNeed }
+export type RemoteStatus = { readonly type: "status"; readonly running: readonly string[]; readonly attention: readonly string[]; readonly outstanding?: readonly string[]; readonly failed?: readonly string[];
+  readonly details?: readonly RemoteAttentionDetail[] }
+export type RemoteWorkCompletion = { readonly id: string; readonly seq: number; readonly created: number; readonly sessionID: string; readonly title?: string }
+export type RemoteAlertDetail = { readonly title?: string; readonly need?: RemoteAttentionNeed | "failed" | "blocked"; readonly repeat?: true }
+export type RemoteBlocked = { readonly type: "blocked"; readonly sessionID: string; readonly title?: string }
 export type RemoteCompletions = { readonly type: "completions"; readonly data: readonly RemoteWorkCompletion[]; readonly more: boolean }
 export type RemoteSubscriptions = {
   readonly type: "subscriptions"
@@ -351,16 +371,16 @@ export type RemoteNoticeFrame =
   | { readonly type: "notice.offline"; readonly at: number }
   | { readonly type: "notice.present"; readonly items: readonly RemoteNoticePresentation[] }
 
-export type RemoteNoticePresentation = { readonly kind: "notice"; readonly notice: RemoteNotice } | { readonly kind: "offline"; readonly at: number }
+export type RemoteNoticePresentation = { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail } | { readonly kind: "offline"; readonly at: number }
 
 /** Frames accepted from a browser connection. */
-export type RemoteClientMessage = RemoteRequest | RemoteNoticeRequest | RemoteHeartbeat
+export type RemoteClientMessage = RemoteRequest | RemoteNoticeRequest | RemoteHeartbeat | RemoteCancel | RemotePriorityHint
 /** Frames accepted from a local agent connection. */
-export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteCompletions | RemoteHeartbeat
+export type RemoteAgentMessage = RemoteResponse | RemoteEvent | RemoteEventBatch | RemoteSessions | RemoteStatus | RemoteCompletions | RemoteBlocked | RemoteHeartbeat
 /** Frames the relay sends to a browser connection. */
-export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteSessions | RemoteStatus | RemoteHeartbeat | RemoteNoticeFrame
+export type RemoteRelayToClient = RemoteResponse | RemoteEvent | RemoteEventBatch | RemoteSessions | RemoteStatus | RemoteHeartbeat | RemoteNoticeFrame
 /** Frames the relay sends to a local agent connection. */
-export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel
+export type RemoteRelayToAgent = RemoteRequest | RemoteSubscriptions | RemoteHeartbeat | RemoteCancel | RemotePriority
 
 export type ParseResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -399,14 +419,28 @@ export function serializeSessions(sessions: RemoteSessions): string {
   return JSON.stringify(sessions)
 }
 
+export function serializeEvents(batch: RemoteEventBatch): string {
+  return JSON.stringify({ type: "events", sessionID: batch.sessionID, events: [...batch.events] })
+}
+
+export function serializePriority(frame: RemotePriorityHint | RemotePriority): string {
+  return "clientID" in frame
+    ? JSON.stringify({ type: "priority", clientID: frame.clientID, mode: frame.mode })
+    : JSON.stringify({ type: "priority", mode: frame.mode })
+}
+
 export function serializeStatus(status: RemoteStatus): string {
   return JSON.stringify(status)
+}
+
+export function serializeBlocked(frame: RemoteBlocked): string {
+  return JSON.stringify({ type: frame.type, sessionID: frame.sessionID, ...(frame.title === undefined ? {} : { title: frame.title }) })
 }
 
 export function serializeCompletions(frame: RemoteCompletions): string {
   return JSON.stringify({
     type: frame.type,
-    data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID })),
+    data: frame.data.map((item) => ({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(item.title === undefined ? {} : { title: item.title }) })),
     more: frame.more,
   })
 }
@@ -420,7 +454,9 @@ export function serializeNoticeFrame(frame: RemoteNoticeFrame): string {
   if (frame.type === "notice.added") return JSON.stringify({ type: frame.type, notices: frame.notices.map(noticeWire), total: frame.total })
   if (frame.type === "notice.offline") return JSON.stringify({ type: frame.type, at: frame.at })
   if (frame.type === "notice.present")
-    return JSON.stringify({ type: frame.type, items: frame.items.map((item) => item.kind === "notice" ? { kind: item.kind, notice: noticeWire(item.notice) } : { kind: item.kind, at: item.at }) })
+    return JSON.stringify({ type: frame.type, items: frame.items.map((item) => item.kind === "notice"
+      ? { kind: item.kind, notice: noticeWire(item.notice), ...(item.detail === undefined ? {} : { detail: alertDetailWire(item.detail) }) }
+      : { kind: item.kind, at: item.at }) })
   return JSON.stringify({ type: frame.type })
 }
 
@@ -469,7 +505,7 @@ export function parseRelayToClientMessage(raw: string): ParseResult<RemoteRelayT
   if (isRecord(frame.value) && typeof frame.value.type === "string" && frame.value.type.startsWith("notice.")) return parseNoticeFrame(frame.value)
   const parsed = parseAgentFrame(frame.value)
   if (!parsed.ok) return parsed
-  if (parsed.value.type === "completions") return invalid()
+  if (parsed.value.type === "completions" || parsed.value.type === "blocked") return invalid()
   return { ok: true, value: parsed.value }
 }
 
@@ -494,12 +530,29 @@ export function parseRelayToAgentMessage(raw: string): ParseResult<RemoteRelayTo
     return id.ok ? { ok: true, value: { type: "cancel", id: id.value } } : id
   }
   if (frame.value.type === "subscriptions") return parseSubscriptions(frame.value)
+  if (frame.value.type === "priority") {
+    const keys = withOnlyKeys(frame.value, ["type", "clientID", "mode"], frame.value)
+    if (!keys.ok) return keys
+    if (!isClientID(frame.value.clientID) || !isPriorityMode(frame.value.mode)) return invalid()
+    return { ok: true, value: { type: "priority", clientID: frame.value.clientID, mode: frame.value.mode } }
+  }
   return invalid()
 }
 
 function parseClientFrame(frame: unknown): ParseResult<RemoteClientMessage> {
   if (!isRecord(frame)) return invalid()
   if (frame.type === "ping" || frame.type === "pong") return withOnlyKeys(frame, ["type"], { type: frame.type })
+  if (frame.type === "cancel") {
+    const keys = withOnlyKeys(frame, ["type", "id"], frame)
+    if (!keys.ok) return keys
+    const id = requireID(frame.id)
+    return id.ok ? { ok: true, value: { type: "cancel", id: id.value } } : id
+  }
+  if (frame.type === "priority") {
+    const keys = withOnlyKeys(frame, ["type", "mode"], frame)
+    if (!keys.ok) return keys
+    return isPriorityMode(frame.mode) ? { ok: true, value: { type: "priority", mode: frame.mode } } : invalid()
+  }
   if (frame.type !== "request") return invalid()
   if (typeof frame.operation === "string" && (remoteNoticeOperations as readonly string[]).includes(frame.operation)) return parseNoticeRequest(frame)
   return parseRequest(frame)
@@ -510,9 +563,11 @@ function parseAgentFrame(frame: unknown): ParseResult<RemoteAgentMessage> {
   if (frame.type === "ping" || frame.type === "pong") return withOnlyKeys(frame, ["type"], { type: frame.type })
   if (frame.type === "response") return parseResponse(frame)
   if (frame.type === "event") return parseEvent(frame)
+  if (frame.type === "events") return parseEventBatch(frame)
   if (frame.type === "sessions") return parseSessions(frame)
   if (frame.type === "status") return parseStatus(frame)
   if (frame.type === "completions") return parseCompletions(frame)
+  if (frame.type === "blocked") return parseBlocked(frame)
   return invalid()
 }
 
@@ -522,15 +577,24 @@ function parseCompletions(frame: Record<string, unknown>): ParseResult<RemoteCom
   if (!Array.isArray(frame.data) || frame.data.length > RemoteLimits.maxCompletionBatch || typeof frame.more !== "boolean") return invalid()
   const data: RemoteWorkCompletion[] = []
   for (const item of frame.data) {
-    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID"].includes(key)) ||
+    if (!isRecord(item) || Object.keys(item).some((key) => !["id", "seq", "created", "sessionID", "title"].includes(key)) ||
       typeof item.id !== "string" || !/^evt_[A-Za-z0-9_-]+$/.test(item.id) || item.id.length > 128 ||
       typeof item.seq !== "number" || !Number.isSafeInteger(item.seq) || item.seq < 1 ||
       typeof item.created !== "number" || !Number.isSafeInteger(item.created) || item.created < 0 ||
-      !isSessionID(item.sessionID) || item.sessionID.length > RemoteLimits.maxSessionIDChars) return invalid()
-    data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID })
+      !isSessionID(item.sessionID) || item.sessionID.length > RemoteLimits.maxSessionIDChars ||
+      (item.title !== undefined && !isAlertTitle(item.title))) return invalid()
+    data.push({ id: item.id, seq: item.seq, created: item.created, sessionID: item.sessionID, ...(isAlertTitle(item.title) ? { title: item.title } : {}) })
   }
   if (new Set(data.map((item) => item.sessionID)).size !== data.length) return invalid()
   return { ok: true, value: { type: "completions", data, more: frame.more } }
+}
+
+function parseBlocked(frame: Record<string, unknown>): ParseResult<RemoteBlocked> {
+  const keys = withOnlyKeys(frame, ["type", "sessionID", "title"], frame.type)
+  if (!keys.ok) return keys
+  const sessionID = frame.sessionID
+  if (!isSessionID(sessionID) || sessionID.length > RemoteLimits.maxSessionIDChars || (frame.title !== undefined && !isAlertTitle(frame.title))) return invalid()
+  return { ok: true, value: { type: "blocked", sessionID, ...(isAlertTitle(frame.title) ? { title: frame.title } : {}) } }
 }
 
 function parseRequest(frame: Record<string, unknown>): ParseResult<RemoteRequest> {
@@ -632,6 +696,10 @@ function validOperationInput(operation: RemoteOperation, input: unknown): boolea
     (input.id === undefined || (typeof input.id === "string" && /^msg_[A-Za-z0-9_-]+$/.test(input.id) && input.id.length <= 128)) &&
     (input.resume === undefined || typeof input.resume === "boolean") &&
     Object.keys(input).every((key) => key === "skill" || key === "id" || key === "resume")
+  if (operation === "session.prompt") return input === undefined || isRecord(input) &&
+    Object.keys(input).every((key) => ["id", "text", "files", "agents", "delivery", "resume", "skills"].includes(key)) &&
+    (input.skills === undefined || Array.isArray(input.skills) && input.skills.length <= RemoteLimits.maxPromptSkills &&
+      input.skills.every((id: unknown) => validName(id) && typeof id === "string" && id.trim().length > 0))
   if (operation === "session.command") return isRecord(input) && typeof input.command === "string" && input.command.length > 0 &&
     Object.keys(input).every((key) => ["id", "command", "arguments", "files", "agents", "delivery"].includes(key))
   if (operation !== "session.create") return true
@@ -715,12 +783,20 @@ function parseEvent(frame: Record<string, unknown>): ParseResult<RemoteEvent> {
   return { ok: true, value: { type: "event", sessionID: frame.sessionID, event: frame.event } }
 }
 
+function parseEventBatch(frame: Record<string, unknown>): ParseResult<RemoteEventBatch> {
+  const keys = withOnlyKeys(frame, ["type", "sessionID", "events"], frame.type)
+  if (!keys.ok) return keys
+  if (!isSessionID(frame.sessionID)) return invalid()
+  if (!Array.isArray(frame.events) || frame.events.length === 0 || frame.events.length > RemoteLimits.maxEventBatch) return invalid()
+  return { ok: true, value: { type: "events", sessionID: frame.sessionID, events: frame.events } }
+}
+
 function parseSessions(frame: Record<string, unknown>): ParseResult<RemoteSessions> {
   return withOnlyKeys(frame, ["type"], { type: "sessions" })
 }
 
 function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> {
-  const keys = withOnlyKeys(frame, ["type", "running", "attention", "outstanding", "failed"], frame.type)
+  const keys = withOnlyKeys(frame, ["type", "running", "attention", "outstanding", "failed", "details"], frame.type)
   if (!keys.ok) return keys
   if (!Array.isArray(frame.running) || !Array.isArray(frame.attention) ||
     frame.running.length > RemoteLimits.maxStatusSessions || frame.attention.length > RemoteLimits.maxStatusSessions ||
@@ -732,9 +808,56 @@ function parseStatus(frame: Record<string, unknown>): ParseResult<RemoteStatus> 
   if (frame.failed !== undefined && (!Array.isArray(frame.failed) || frame.failed.length > RemoteLimits.maxStatusSessions ||
     !frame.failed.every(isSessionID) || new Set(frame.failed).size !== frame.failed.length ||
     !frame.failed.every((id) => attention.includes(id)))) return invalid()
+  const details = frame.details === undefined ? undefined : parseAttentionDetails(frame.details, attention)
+  if (details === null) return invalid()
   return { ok: true, value: { type: "status", running: frame.running, attention: frame.attention,
     ...(frame.outstanding === undefined ? {} : { outstanding: frame.outstanding }),
-    ...(frame.failed === undefined ? {} : { failed: frame.failed }) } }
+    ...(frame.failed === undefined ? {} : { failed: frame.failed }),
+    ...(details === undefined ? {} : { details }) } }
+}
+
+function parseAttentionDetails(value: unknown, attention: readonly string[]): readonly RemoteAttentionDetail[] | null {
+  if (!Array.isArray(value) || value.length > attention.length) return null
+  const details: RemoteAttentionDetail[] = []
+  for (const item of value) {
+    if (!isRecord(item) || !withOnlyKeys(item, ["sessionID", "title", "need"], item).ok) return null
+    const sessionID = item.sessionID
+    const title = isAlertTitle(item.title) ? item.title : undefined
+    const need = isAttentionNeed(item.need) ? item.need : undefined
+    if (!isSessionID(sessionID) || !attention.includes(sessionID) || details.some((detail) => detail.sessionID === sessionID) ||
+      (item.title !== undefined && title === undefined) || (item.need !== undefined && need === undefined)) return null
+    details.push({ sessionID, ...(title === undefined ? {} : { title }), ...(need === undefined ? {} : { need }) })
+  }
+  return details
+}
+
+function parseAlertDetail(value: unknown): RemoteAlertDetail | undefined {
+  if (!isRecord(value) || !withOnlyKeys(value, ["title", "need", "repeat"], value).ok) return undefined
+  const title = isAlertTitle(value.title) ? value.title : undefined
+  const need = value.need === "failed" || value.need === "blocked" || isAttentionNeed(value.need) ? value.need : undefined
+  if ((value.title !== undefined && title === undefined) || (value.need !== undefined && need === undefined) || (value.repeat !== undefined && value.repeat !== true)) return undefined
+  return alertDetailWire({ title, need, ...(value.repeat === true ? { repeat: true } : {}) })
+}
+
+function alertDetailWire(detail: RemoteAlertDetail): RemoteAlertDetail {
+  return { ...(detail.title === undefined ? {} : { title: detail.title }), ...(detail.need === undefined ? {} : { need: detail.need }),
+    ...(detail.repeat === true ? { repeat: true } : {}) }
+}
+
+function isAttentionNeed(value: unknown): value is RemoteAttentionNeed {
+  return value === "permission" || value === "question" || value === "review"
+}
+
+export function isAlertTitle(value: unknown): value is string {
+  return typeof value === "string" && value.trim() === value && value.length > 0 &&
+    Array.from(value).length <= RemoteLimits.maxAlertTitleChars && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/.test(value)
+}
+
+export function alertTitle(value: string): string | undefined {
+  const clean = value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim()
+  const points = Array.from(clean)
+  const bounded = points.length <= RemoteLimits.maxAlertTitleChars ? clean : `${points.slice(0, RemoteLimits.maxAlertTitleChars - 1).join("").trimEnd()}…`
+  return bounded.length === 0 ? undefined : bounded
 }
 
 const noticeIDPattern = /^ntc_[1-9][0-9]{0,14}$/
@@ -805,10 +928,12 @@ function parsePresentations(values: unknown): ParseResult<RemoteNoticeFrame> {
       items.push({ kind: "offline", at })
       continue
     }
-    if (value.kind !== "notice" || !withOnlyKeys(value, ["kind", "notice"], value).ok) return invalid()
+    if (value.kind !== "notice" || !withOnlyKeys(value, ["kind", "notice", "detail"], value).ok) return invalid()
     const notice = parseNotice(value.notice)
-    if (!notice.ok || items.some((item) => item.kind === "notice" && item.notice.id === notice.value.id)) return invalid()
-    items.push({ kind: "notice", notice: notice.value })
+    const detail = value.detail === undefined ? undefined : parseAlertDetail(value.detail)
+    if (!notice.ok || (value.detail !== undefined && detail === undefined) ||
+      items.some((item) => item.kind === "notice" && item.notice.id === notice.value.id)) return invalid()
+    items.push({ kind: "notice", notice: notice.value, ...(detail === undefined ? {} : { detail }) })
   }
   return { ok: true, value: { type: "notice.present", items } }
 }
@@ -843,8 +968,7 @@ function parseNoticeIDs(value: unknown): ParseResult<readonly string[]> {
 function parseSubscriptions(frame: Record<string, unknown>): ParseResult<RemoteSubscriptions> {
   const keys = withOnlyKeys(frame, ["type", "clientID", "sessionIDs"], frame.type)
   if (!keys.ok) return keys
-  if (typeof frame.clientID !== "string" || frame.clientID.length === 0 || frame.clientID.length > 64) return invalid()
-  if (!/^[A-Za-z0-9_-]+$/.test(frame.clientID)) return invalid()
+  if (!isClientID(frame.clientID)) return invalid()
   if (!Array.isArray(frame.sessionIDs) || frame.sessionIDs.length > RemoteLimits.maxSubscriptionsPerClient) return invalid()
   const sessionIDs: string[] = []
   for (const value of frame.sessionIDs) {
@@ -852,6 +976,14 @@ function parseSubscriptions(frame: Record<string, unknown>): ParseResult<RemoteS
     if (!sessionIDs.includes(value)) sessionIDs.push(value)
   }
   return { ok: true, value: { type: "subscriptions", clientID: frame.clientID, sessionIDs } }
+}
+
+function isClientID(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 64 && /^[A-Za-z0-9_-]+$/.test(value)
+}
+
+function isPriorityMode(value: unknown): value is RemotePriorityMode {
+  return value === "interactive" || value === "background"
 }
 
 function parseError(value: unknown): ParseResult<RemoteError> {

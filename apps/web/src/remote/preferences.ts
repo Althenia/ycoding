@@ -1,9 +1,19 @@
 import type { PushCategories } from "@ycoding-ai/remote"
+import { Store } from "@tanstack/solid-store"
 import { browserStorage, readStored, writeStored, type StorageLike } from "../lib/storage"
 import type { CatalogView } from "./catalog"
 import type { ModelRefView } from "./projection"
 
 const PREFERRED_MODEL_KEY = "ycoding.remote.preferred-model"
+const REMEMBERED_MACHINE_KEY = "ycoding.remote.machine"
+
+export function readRememberedMachine(storage: StorageLike | null | undefined = browserStorage()): string | undefined {
+  return readStored(storage, REMEMBERED_MACHINE_KEY, (raw) => raw || undefined)
+}
+
+export function writeRememberedMachine(storage: StorageLike | null | undefined = browserStorage(), deviceID: string): boolean {
+  return writeStored(storage, REMEMBERED_MACHINE_KEY, deviceID)
+}
 
 export function readPreferredModel(storage: StorageLike | null | undefined = browserStorage()): ModelRefView | undefined {
   const value = readStored(storage, PREFERRED_MODEL_KEY, (raw) => {
@@ -83,6 +93,18 @@ export function toggleNotificationChannel(
   return {
     ...preferences,
     [category]: { ...preferences[category], [channel]: !preferences[category][channel] },
+  }
+}
+
+/** Browser-persisted notification switches: every change is written through to storage, and `reload` adopts what another tab stored. */
+export function createNotificationPreferences(storage: StorageLike | null | undefined = browserStorage()) {
+  const store = new Store(readNotificationPreferences(storage))
+  store.subscribe((preferences) => writeNotificationPreferences(storage, preferences))
+  return {
+    store,
+    toggle: (category: NotificationCategory, channel: NotificationChannel) =>
+      store.setState(() => toggleNotificationChannel(readNotificationPreferences(storage), category, channel)),
+    reload: () => store.setState(() => readNotificationPreferences(storage)),
   }
 }
 

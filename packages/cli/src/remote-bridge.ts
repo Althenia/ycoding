@@ -4,11 +4,13 @@ import {
   RemoteCloseCode,
   RemoteLimits,
   parseRelayToAgentMessage,
-  serializeEvent,
+  alertTitle,
+  type RemoteAttentionNeed,
   type RemoteRequest,
   serializeResponse,
   serializeSessions,
   serializeStatus,
+  serializeBlocked,
   serializeCompletions,
 } from "@ycoding-ai/remote"
 import { DeviceAuthorizationError } from "./remote-credentials"
@@ -16,6 +18,7 @@ import { agentURL } from "./remote-config"
 import {
   createSessionRegistry,
   createAttachmentUploads,
+  attentionDetails,
   createSubscriptions,
   executeRemoteOperation,
   sessionStatus,
@@ -23,6 +26,7 @@ import {
   type SubscriptionRegistry,
 } from "./remote-operations"
 import type { LocalEventStream, LocalServer } from "./remote-local"
+import { RemoteScheduler } from "./remote-scheduler"
 import { CloudflareRemoteTransport } from "./remote-transport"
 
 // The local relay agent. It dials out to the relay over WSS and never listens,
@@ -39,6 +43,8 @@ export type RelayConnection = {
   readonly send: (value: string) => Promise<void>
   readonly onMessage: (handler: (frame: unknown) => void) => void
   readonly disconnect: (code?: number, reason?: string) => Promise<void>
+  /** Bytes queued on the socket and not yet written; bulk slices wait while it is high. */
+  readonly bufferedAmount?: number
 }
 
 export type ConnectionInput = {
@@ -63,6 +69,7 @@ export type RemoteBridgeOptions = {
   readonly eventRetryInitialMs?: number
   readonly eventRetryMaxMs?: number
   readonly authRetryWindowMs?: number
+  readonly conflictRetryMs?: number
   readonly now?: () => number
   readonly onDiagnostic?: (message: string) => void
   readonly onTerminal?: (message: string) => void
@@ -73,6 +80,7 @@ const defaults = {
   eventRetryInitialMs: 1_000,
   eventRetryMaxMs: 30_000,
   authRetryWindowMs: 30_000,
+  conflictRetryMs: 60_000,
   rotateBeforeExpiryMs: 60_000,
 }
 
@@ -81,12 +89,8 @@ export type BridgeState = "idle" | "live" | "terminal" | "closed"
 const terminalCloseCodes: readonly number[] = [RemoteCloseCode.unauthorized, RemoteCloseCode.forbidden]
 const maxPendingEvents = 4_096
 const agentFrameIntervalMs = 25
-
-type PendingEvent = {
-  readonly event: unknown
-  readonly connection: RelayConnection
-  readonly streamGeneration: number
-}
+const interactiveCoalesceMs = 40
+const backgroundCoalesceMs = 750
 
 export class RemoteAgent {
   private readonly registry: SessionRegistry
@@ -110,25 +114,24 @@ export class RemoteAgent {
   private statusRetryAttempt = 0
   private statusDirty = false
   private completionTimer?: ReturnType<typeof setTimeout>
+  private conflictTimer?: ReturnType<typeof setTimeout>
   private completionReading?: object
   private completionDirty = false
   private completionRetryAttempt = 0
   private lastStatus?: string
-  private attentionStatus?: readonly string[]
+  private attentionStatus?: Readonly<Record<string, RemoteAttentionNeed>>
   private attentionGeneration = 0
   private failedRoots = new Set<string>()
   private failureChanges = new Map<string, boolean>()
   private failuresHydrated = false
+  private failureGeneration = 0
   private eventStop?: () => Promise<void>
   private eventStarting = false
   private eventStreamGeneration = 0
-  private readonly pendingEvents: PendingEvent[] = []
   private readonly inFlight = new Map<string, AbortController>()
-  private eventDraining = false
   private eventRetryAttempt = 0
   private terminalReason?: string
-  private sendQueue: Promise<void> = Promise.resolve()
-  private nextSendAt = 0
+  private readonly scheduler: RemoteScheduler.Scheduler
 
   constructor(private readonly options: RemoteBridgeOptions) {
     this.now = options.now ?? Date.now
@@ -138,9 +141,15 @@ export class RemoteAgent {
     this.authRetryWindowMs = options.authRetryWindowMs ?? defaults.authRetryWindowMs
     this.registry = createSessionRegistry({
       local: options.local,
-      onChange: () => { void this.advertise(); this.attentionStatus = undefined; this.attentionGeneration++; this.failuresHydrated = false; this.scheduleStatus() },
+      onChange: () => { void this.advertise(); this.attentionStatus = undefined; this.attentionGeneration++; this.failuresHydrated = false; this.failureGeneration++; this.scheduleStatus() },
     })
     this.subscriptions = createSubscriptions()
+    this.scheduler = new RemoteScheduler.Scheduler({
+      intervalMs: agentFrameIntervalMs,
+      now: this.now,
+      transmit: (frame) => this.transmit(frame),
+      bufferedAmount: () => this.connection?.bufferedAmount,
+    })
   }
 
   get currentState(): BridgeState {
@@ -167,7 +176,7 @@ export class RemoteAgent {
     if (this.state === "closed") return
     this.state = "closed"
     this.clearTimers()
-    this.pendingEvents.splice(0)
+    this.scheduler.reset()
     this.abortRequests()
     this.uploads.clear()
     await this.stopEventStream()
@@ -192,8 +201,7 @@ export class RemoteAgent {
         this.resetStatusRetry()
         this.resetCompletionRetry()
         this.statusOwner = {}
-        this.sendQueue = Promise.resolve()
-        this.nextSendAt = 0
+        this.scheduler.reset()
         this.subscriptions.clear()
         this.uploads.clear()
         this.uploads = createAttachmentUploads()
@@ -204,6 +212,7 @@ export class RemoteAgent {
         this.failedRoots.clear()
         this.failureChanges.clear()
         this.failuresHydrated = false
+        this.failureGeneration++
         this.statusReading = undefined
         this.statusDirty = false
         this.completionReading = undefined
@@ -240,6 +249,12 @@ export class RemoteAgent {
     }
     if (parsed.value.type === "subscriptions") {
       this.subscriptions.apply(parsed.value.clientID, parsed.value.sessionIDs)
+      this.retimeEvents()
+      return
+    }
+    if (parsed.value.type === "priority") {
+      this.subscriptions.setPriority(parsed.value.clientID, parsed.value.mode)
+      this.retimeEvents()
       return
     }
     if (parsed.value.type === "cancel") { this.inFlight.get(parsed.value.id)?.abort(); return }
@@ -261,10 +276,14 @@ export class RemoteAgent {
         local: this.options.local,
       })
       if (this.connection !== owner || controller.signal.aborted) return
-      for (const frame of frames) {
-        if (controller.signal.aborted) return
-        await this.send(serializeResponse(frame), owner)
-      }
+      const live = this.live(owner)
+      if (live === undefined) return
+      const active = () => !controller.signal.aborted && live()
+      await Promise.all(frames.map((frame) =>
+        frame.ok && frame.chunk !== undefined
+          ? this.scheduler.bulk(request, serializeResponse(frame), active)
+          : this.scheduler.control(serializeResponse(frame), active),
+      ))
       if (frames.some((frame) => frame.ok) &&
         (request.operation === "session.goal.stop" || request.operation === "session.goal.set" || request.operation === "session.autonomy.set"))
         this.scheduleStatus()
@@ -278,27 +297,37 @@ export class RemoteAgent {
     this.inFlight.clear()
   }
 
-  private async send(frame: string, connection = this.connection) {
+  private send(frame: string, connection = this.connection) {
+    const live = this.live(connection)
+    return live === undefined ? Promise.resolve(false) : this.scheduler.control(frame, live)
+  }
+
+  private live(connection: RelayConnection | undefined) {
     const owner = this.statusOwner
-    if (connection === undefined || owner === undefined || this.connection !== connection || this.state !== "live") return false
-    const sent = this.sendQueue.then(async () => {
-      if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return false
-      const delay = this.nextSendAt - this.now()
-      if (delay > 0) await new Promise<void>((resolve) => setTimeout(resolve, delay))
-      if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return false
-      try {
-        await connection.send(frame)
-        this.nextSendAt = this.now() + agentFrameIntervalMs
-        return true
-      } catch {
-        // A dropped relay connection makes the outcome indeterminate; the client
-        // owns that decision and the agent never replays the request.
-        this.diagnostic("the relay connection dropped before the frame was delivered")
-        return false
-      }
-    })
-    this.sendQueue = sent.then(() => undefined)
-    return sent
+    if (connection === undefined || owner === undefined || this.connection !== connection || this.state !== "live") return undefined
+    return () => this.connection === connection && this.statusOwner === owner && this.state === "live"
+  }
+
+  private async transmit(frame: string) {
+    const connection = this.connection
+    if (connection === undefined) return false
+    try {
+      await connection.send(frame)
+      return true
+    } catch {
+      // A dropped relay connection makes the outcome indeterminate; the client
+      // owns that decision and the agent never replays the request.
+      this.diagnostic("the relay connection dropped before the frame was delivered")
+      return false
+    }
+  }
+
+  private retimeEvents() {
+    this.scheduler.retime((sessionID) => this.coalesceMs(sessionID))
+  }
+
+  private coalesceMs(sessionID: string) {
+    return this.subscriptions.interactive(sessionID) ? interactiveCoalesceMs : backgroundCoalesceMs
   }
 
   private async advertise() {
@@ -329,27 +358,33 @@ export class RemoteAgent {
     }
     this.statusReading = connection
     const generation = this.attentionGeneration
+    const hydration = this.failuresHydrated ? undefined : this.failureGeneration
     try {
-      const status = await sessionStatus(this.options.local, this.registry.snapshot(), this.attentionStatus,
-        this.failuresHydrated ? this.failedRoots : undefined)
+      const sessions = this.registry.snapshot()
+      const status = await sessionStatus(this.options.local, sessions, this.attentionStatus,
+        hydration === undefined ? this.failedRoots : undefined)
       if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return
       this.statusRetryAttempt = 0
-      if (!this.failuresHydrated && generation === this.attentionGeneration) {
+      if (hydration !== undefined) {
         this.failedRoots = new Set(status.failed)
         for (const [root, failed] of this.failureChanges) {
           if (failed) this.failedRoots.add(root)
           else this.failedRoots.delete(root)
         }
-        this.failureChanges.clear()
-        this.failuresHydrated = true
+        if (hydration === this.failureGeneration) {
+          this.failureChanges.clear()
+          this.failuresHydrated = true
+        }
       }
-      if (generation === this.attentionGeneration) this.attentionStatus = status.requestAttention
+      if (generation === this.attentionGeneration) this.attentionStatus = status.requestNeeds
       const attention = [...new Set([...status.requestAttention, ...this.failedRoots])].sort()
       if (attention.length > RemoteLimits.maxStatusSessions) throw new Error("Session status exceeds the bounded root count")
       const failed = [...this.failedRoots].filter((root) => !status.requestAttention.includes(root)).sort()
+      const details = attentionDetails(sessions, attention, status.requestNeeds)
       const frame = serializeStatus({ type: "status", running: status.running, attention,
         ...(status.outstanding === undefined ? {} : { outstanding: status.outstanding }),
-        ...(failed.length === 0 ? {} : { failed }) })
+        ...(failed.length === 0 ? {} : { failed }),
+        ...(details.length === 0 ? {} : { details }) })
       if (frame !== this.lastStatus) {
         if (await this.send(frame, connection)) this.lastStatus = frame
       }
@@ -405,7 +440,12 @@ export class RemoteAgent {
         if (this.connection !== connection || this.statusOwner !== owner || this.state !== "live") return
         if (page.next !== undefined && (page.next !== page.data.at(-1)?.sessionID || (after !== undefined && page.next <= after)))
           throw new Error("Completion pagination did not advance")
-        if (!await this.send(serializeCompletions({ type: "completions", data: page.data, more: page.next !== undefined }), connection))
+        const titles = new Map(this.registry.snapshot().map((session) => [session.id, session.title]))
+        const data = page.data.map((item) => {
+          const title = alertTitle(titles.get(item.sessionID) ?? "")
+          return title === undefined ? item : { ...item, title }
+        })
+        if (!await this.send(serializeCompletions({ type: "completions", data, more: page.next !== undefined }), connection))
           throw new Error("Completion receipt delivery interrupted")
         if (page.next === undefined) break
         after = page.next
@@ -515,6 +555,7 @@ export class RemoteAgent {
           this.attentionStatus = undefined
           this.attentionGeneration++
         }
+        if (type.startsWith("guardrail.decided")) this.reportBlock(Reflect.get(event, "data"))
         this.scheduleStatus()
       }
       if (typeof type === "string" && (type.startsWith("session.step.ended") || type.startsWith("session.step.failed") ||
@@ -530,65 +571,31 @@ export class RemoteAgent {
         this.diagnostic(`could not refresh remote Sessions: ${describe(error)}`),
       )
     }
-    if (this.pendingEvents.length >= maxPendingEvents) {
-      this.pendingEvents.splice(0)
+    this.enqueueEvent(event, connection, streamGeneration)
+  }
+
+  private enqueueEvent(event: unknown, connection: RelayConnection, streamGeneration: number) {
+    const sessionID = eventSessionID(event)
+    const live = this.live(connection)
+    if (sessionID === undefined || live === undefined || this.eventStreamGeneration !== streamGeneration || !this.subscriptions.has(sessionID)) return
+    if (this.scheduler.queuedEvents >= maxPendingEvents) {
+      this.scheduler.reset()
       this.diagnostic("the remote event authorization queue filled; closing for client reconciliation")
       void this.recycleConnection("Remote event authorization queue exceeded its bound")
       return
     }
-    this.pendingEvents.push({ event, connection, streamGeneration })
-    if (!this.eventDraining) void this.drainEvents()
-  }
-
-  private async drainEvents() {
-    if (this.eventDraining) return
-    this.eventDraining = true
-    try {
-      for (;;) {
-        const pending = this.pendingEvents.shift()
-        if (pending === undefined) return
-        await this.forwardAuthorizedEvent(pending)
-      }
-    } finally {
-      this.eventDraining = false
-      if (this.pendingEvents.length > 0) void this.drainEvents()
-    }
-  }
-
-  private async forwardAuthorizedEvent(pending: PendingEvent) {
-    const sessionID = eventSessionID(pending.event)
-    if (sessionID === undefined) return
-    if (!this.subscriptions.has(sessionID)) return
-    if (
-      this.state !== "live" ||
-      this.connection !== pending.connection ||
-      this.eventStreamGeneration !== pending.streamGeneration ||
-      !this.subscriptions.has(sessionID)
+    const chars = JSON.stringify(event).length
+    const frameLength = RemoteScheduler.eventsFrameLength(sessionID, chars)
+    const bounded = frameLength > RemoteLimits.maxAgentMessageChars ? oversizedMarker(event, sessionID, frameLength) : event
+    if (bounded !== event) this.diagnostic(`forwarding a bounded invalidation for an oversized ${sessionID} event frame`)
+    this.scheduler.event(
+      sessionID,
+      bounded,
+      bounded === event ? chars : JSON.stringify(bounded).length,
+      streamGeneration,
+      () => live() && this.eventStreamGeneration === streamGeneration && this.subscriptions.has(sessionID),
+      this.coalesceMs(sessionID),
     )
-      return
-    const frame = serializeEvent({ type: "event", sessionID, event: pending.event })
-    if (frame.length > RemoteLimits.maxAgentMessageChars) {
-      const data = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "data") : undefined
-      const originalID = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "id") : undefined
-      const eventID = typeof originalID === "string" && /^evt_[A-Za-z0-9_-]+$/.test(originalID) && originalID.length <= 128 ? originalID : undefined
-      const candidates = data && typeof data === "object" ? [Reflect.get(data, "messageID"), Reflect.get(data, "assistantMessageID"), Reflect.get(data, "inputID")] : []
-      const messageID = candidates.find((value): value is string => typeof value === "string" && /^msg_[A-Za-z0-9_-]+$/.test(value) && value.length <= 128)
-      const durable = typeof pending.event === "object" && pending.event !== null ? Reflect.get(pending.event, "durable") : undefined
-      const seq: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "seq") : undefined
-      const version: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "version") : undefined
-      const markerDurable = durable && typeof durable === "object" && Reflect.get(durable, "aggregateID") === sessionID &&
-        typeof seq === "number" && Number.isSafeInteger(seq) && typeof version === "number" && Number.isSafeInteger(version)
-        ? { aggregateID: sessionID, seq, version }
-        : undefined
-      this.diagnostic(`forwarding a bounded invalidation for an oversized ${sessionID} event frame`)
-      await this.send(serializeEvent({ type: "event", sessionID, event: {
-        type: "session.remote.oversized", ...(eventID === undefined ? {} : { id: eventID }),
-        ...(markerDurable === undefined ? {} : { durable: markerDurable }),
-        data: { sessionID, ...(messageID === undefined ? {} : { messageID }), truncated: true, omittedChars: frame.length },
-      } }), pending.connection)
-      return
-    }
-    await this.send(frame, pending.connection)
   }
 
   private scheduleRefresh() {
@@ -605,13 +612,44 @@ export class RemoteAgent {
     this.statusOwner = undefined
     this.resetStatusRetry()
     this.resetCompletionRetry()
+    const conflict = code === RemoteCloseCode.agentConflict
     const reconnect = code === undefined || !terminalCloseCodes.includes(code) ||
       this.now() - this.lastAuthAttempt >= this.authRetryWindowMs
-    this.diagnostic(`relay connection closed (code ${code ?? "unreported"}${reason ? `, reason: ${reason}` : ""}); ${reconnect ? "reconnecting" : "not reconnecting"}`)
+    this.diagnostic(`relay connection closed (code ${code ?? "unreported"}${reason ? `, reason: ${reason}` : ""}); ${conflict
+      ? `another connector is live for this device; retrying in ${Math.round((this.options.conflictRetryMs ?? defaults.conflictRetryMs) / 1_000)} s`
+      : reconnect ? "reconnecting" : "not reconnecting"}`)
     this.subscriptions.clear()
+    this.scheduler.reset()
     this.uploads.clear()
     this.abortRequests()
     if (code !== undefined && terminalCloseCodes.includes(code)) void this.rotateConnection()
+    if (conflict) void this.deferConnection()
+  }
+
+  private reportBlock(data: unknown) {
+    if (typeof data !== "object" || data === null || Reflect.get(data, "decision") !== "deny") return
+    const sessionID = Reflect.get(data, "sessionID")
+    const root = typeof sessionID === "string" ? this.registry.root(sessionID) : undefined
+    if (root === undefined) return
+    const title = alertTitle(this.registry.snapshot().find((session) => session.id === root)?.title ?? "")
+    void this.send(serializeBlocked({ type: "blocked", sessionID: root, ...(title === undefined ? {} : { title }) }))
+  }
+
+  private async deferConnection() {
+    if (this.state !== "live") return
+    const previous = this.connection
+    this.connection = undefined
+    try {
+      await previous?.disconnect(RemoteCloseCode.normal, "Another connector is live")
+    } catch (error) {
+      this.diagnostic(`could not close the conflicting relay connection: ${describe(error)}`)
+    }
+    if (this.conflictTimer !== undefined) return
+    this.conflictTimer = setTimeout(() => {
+      this.conflictTimer = undefined
+      if (this.state !== "live" || this.connection !== undefined) return
+      void this.openConnection().catch((error: unknown) => this.diagnostic(`could not reconnect to the relay: ${describe(error)}`))
+    }, this.options.conflictRetryMs ?? defaults.conflictRetryMs)
   }
 
   /**
@@ -627,7 +665,7 @@ export class RemoteAgent {
     this.resetCompletionRetry()
     this.connection = undefined
     this.uploads.clear()
-    this.pendingEvents.splice(0)
+    this.scheduler.reset()
     this.abortRequests()
     try {
       await previous?.disconnect(RemoteCloseCode.tooLarge, reason)
@@ -660,7 +698,7 @@ export class RemoteAgent {
     this.resetCompletionRetry()
     this.connection = undefined
     this.uploads.clear()
-    this.pendingEvents.splice(0)
+    this.scheduler.reset()
     this.abortRequests()
     try {
       await previous?.disconnect(RemoteCloseCode.normal, "Rotating the device credential")
@@ -679,7 +717,7 @@ export class RemoteAgent {
     this.state = "terminal"
     this.terminalReason = message
     this.clearTimers()
-    this.pendingEvents.splice(0)
+    this.scheduler.reset()
     this.uploads.clear()
     this.abortRequests()
     void this.stopEventStream().catch((error) =>
@@ -702,6 +740,8 @@ export class RemoteAgent {
 
   private clearTimers() {
     if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    if (this.conflictTimer) clearTimeout(this.conflictTimer)
+    this.conflictTimer = undefined
     if (this.retryTimer) clearTimeout(this.retryTimer)
     this.statusOwner = undefined
     this.resetStatusRetry()
@@ -747,6 +787,26 @@ function eventSessionID(event: unknown) {
   }
   const sessionID = Reflect.get(data, "sessionID")
   return typeof sessionID === "string" ? sessionID : undefined
+}
+
+function oversizedMarker(event: unknown, sessionID: string, omittedChars: number) {
+  const data = typeof event === "object" && event !== null ? Reflect.get(event, "data") : undefined
+  const originalID = typeof event === "object" && event !== null ? Reflect.get(event, "id") : undefined
+  const eventID = typeof originalID === "string" && /^evt_[A-Za-z0-9_-]+$/.test(originalID) && originalID.length <= 128 ? originalID : undefined
+  const candidates = data && typeof data === "object" ? [Reflect.get(data, "messageID"), Reflect.get(data, "assistantMessageID"), Reflect.get(data, "inputID")] : []
+  const messageID = candidates.find((value): value is string => typeof value === "string" && /^msg_[A-Za-z0-9_-]+$/.test(value) && value.length <= 128)
+  const durable = typeof event === "object" && event !== null ? Reflect.get(event, "durable") : undefined
+  const seq: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "seq") : undefined
+  const version: unknown = durable && typeof durable === "object" ? Reflect.get(durable, "version") : undefined
+  const markerDurable = durable && typeof durable === "object" && Reflect.get(durable, "aggregateID") === sessionID &&
+    typeof seq === "number" && Number.isSafeInteger(seq) && typeof version === "number" && Number.isSafeInteger(version)
+    ? { aggregateID: sessionID, seq, version }
+    : undefined
+  return {
+    type: "session.remote.oversized", ...(eventID === undefined ? {} : { id: eventID }),
+    ...(markerDurable === undefined ? {} : { durable: markerDurable }),
+    data: { sessionID, ...(messageID === undefined ? {} : { messageID }), truncated: true, omittedChars },
+  }
 }
 
 function isSessionInventoryEvent(event: unknown) {

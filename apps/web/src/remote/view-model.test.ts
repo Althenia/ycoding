@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { ShellOutputFetch, ShellOutputView } from "./projection"
 import {
+  promptReceipt,
   REMOTE_CAPABILITY_NAMES,
   accountReadState,
   accountSectionView,
@@ -18,12 +19,28 @@ import {
   sessionStateChips,
   shellOutputPaging,
   sessionProjectLabel,
+  connectionLabel,
   summarizeConnection,
   workspaceLabels,
   type AccountReadState,
   type RemoteConnectionState,
   type RemoteSessionSummary,
 } from "./view-model"
+
+test("prompt receipts distinguish sending from failed and unknown delivery", () => {
+  expect(promptReceipt("pending", "steer", { state: "sending" }).label).toBe("Sending prompt")
+  expect(promptReceipt("pending", "queue", { state: "unknown" }).label).toBe("Outcome unknown")
+  expect(promptReceipt("pending", "queue", { state: "failed" }).label).toBe("Send failed")
+})
+
+test("prompt receipts preserve queue and read facts over late send outcomes", () => {
+  expect(promptReceipt("pending", "queue").text).toBe("Queued")
+  expect(promptReceipt("pending", "steer").text).toBe("Processing · steer")
+  expect(promptReceipt("promoted", "steer").label).toBe("Sent, not yet read")
+  for (const state of ["sending", "failed", "unknown"] as const) {
+    expect(promptReceipt("consumed", "steer", { state })).toEqual({ label: "Read by YCoding", text: "Read", mark: "✓✓" })
+  }
+})
 
 const connectionStates: readonly RemoteConnectionState[] = [
   { kind: "loading" },
@@ -100,6 +117,20 @@ describe("capturedChangesVisible", () => {
       expect(capturedChangesVisible(status, messages, "msg_reply_1")).toBe(true)
     }
     expect(capturedChangesVisible(undefined, messages, "msg_reply_1")).toBe(false)
+  })
+})
+
+describe("connectionLabel", () => {
+  const connected = { kind: "connected", deviceName: "Studio Mac" } as const
+
+  test("appends the measured round trip to the connected label", () => {
+    expect(connectionLabel(connected, { kind: "open", rttMs: 42 })).toBe("Connected · 42 ms")
+  })
+
+  test("leaves the label unchanged without a sample or an open transport", () => {
+    expect(connectionLabel(connected, { kind: "open" })).toBe("Connected")
+    expect(connectionLabel(connected, { kind: "reconnecting", attempt: 1, delayMs: 500 })).toBe("Connected")
+    expect(connectionLabel({ kind: "connecting" }, { kind: "open", rttMs: 42 })).toBe("Connecting")
   })
 })
 
