@@ -486,6 +486,7 @@ pub struct ContextReport {
     pub retained_messages: usize,
     pub model: String,
     pub provider: String,
+    pub variant: Option<String>,
     pub stale: Option<&'static str>,
 }
 
@@ -1455,7 +1456,7 @@ mod tests {
 
         let mut items = vec![json!({
             "type": "assistant",
-            "model": {"id": "claude-opus-5", "providerID": "anthropic"},
+            "model": {"id": "claude-opus-5", "providerID": "anthropic", "variant":"high"},
             "tokens": {
                 "input": 100_000,
                 "output": 40_000,
@@ -1466,6 +1467,7 @@ mod tests {
             "diagnostics": {"contextLimit": 500_000}
         })];
         let report = context_report(&items).unwrap().unwrap();
+        assert_eq!(report.variant.as_deref(), Some("high"));
         assert_eq!(report.used, 450_000);
         assert_eq!(report.limit, 500_000);
         assert_eq!(report.stale, None);

@@ -4,17 +4,18 @@ import { renderToString } from "solid-js/web"
 import { RemoteProvider } from "../context"
 import { createRemoteHttp } from "../http"
 import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
-import { createRemoteStore } from "../store"
+import { createRemoteStore, type PendingMutation } from "../store"
+import { MiniComposer } from "./composer"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
 import { ReviewItemCard } from "./review-box"
 import { foldRecallEvents } from "../presentation/cue-recall"
 
-function render(view: () => JSX.Element, running = false): string {
+function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = []): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
   Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
   const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Transcript rendering must not connect") } })
   try {
-    store.container.setState((current) => ({ ...current, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
+    store.container.setState((current) => ({ ...current, mutations, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
     return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{view()}</RemoteProvider>)
   } finally {
     store.dispose()
@@ -26,6 +27,20 @@ function render(view: () => JSX.Element, running = false): string {
 const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review the change", state: "consumed", delivery: "queue", created: 1 }
 const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
 const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
+
+for (const state of ["unknown", "failed"] as const) test(`${state} model switch shows its held receipt and manual recovery without changing the editor`, () => {
+  const label = state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"
+  const pending = { ...user, state: "pending" } as const
+  const mutation: PendingMutation = { id: pending.id, sessionID: "ses_a", operation: "session.prompt", kind: "prompt", label: "Prompt",
+    state, phase: "preparing", detail: `${label}. Check the Session before retrying.`, input: { text: pending.text } }
+  const html = render(() => <><MessageRow message={() => pending} /><MiniComposer target={{ sessionID: "ses_a" }} text="Newer draft" onText={() => {}} onSubmit={() => {}} /></>, false, [mutation])
+  expect(html).toContain(`aria-label="${label}"`)
+  expect(html).toContain(mutation.detail!)
+  expect(html).not.toContain("delivery-status__dots")
+  expect(html).toContain("Retry model switch and send")
+  expect(html).toContain("Discard unsent")
+  expect(html).toContain("Newer draft")
+})
 
 test("transient activity renders a polite Working live state and no markup at idle", () => {
   const active = render(() => <TranscriptActivityRow />, true)

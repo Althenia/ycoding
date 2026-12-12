@@ -59,30 +59,17 @@ pub(crate) struct State {
     pub top: Option<(String, usize)>,
     pub details: bool,
     pub chosen: bool,
-    pub seen: Option<String>,
 }
 
 impl State {
-    /// Opens a Session the first time it is shown: wide terminals start on the Board, narrow
-    /// ones on the Focus Sheet, unless the user has chosen a view.
-    pub(crate) fn adapt(&mut self, session: &str, width: usize) {
-        if self.seen.as_deref() == Some(session) {
-            return;
-        }
-        self.seen = Some(session.to_owned());
-        self.focus = None;
-        self.unit = None;
-        self.pinned = false;
-        self.from_board = false;
-        self.composing = false;
-        self.event = None;
-        self.top = None;
+    pub(crate) fn adapt(&mut self, width: usize) {
         if !self.chosen {
             self.view = if width >= BOARD_MIN_WIDTH {
                 View::Board
             } else {
                 View::Focus
             };
+            self.chosen = true;
         }
     }
 }
@@ -1528,35 +1515,6 @@ mod tests {
             Some(Key::Agent("u1".into()))
         );
         assert_eq!(board.resolve(Some(&Key::Agent("gone".into()))), Some(agent));
-    }
-
-    #[test]
-    fn sessions_open_on_the_board_when_wide_and_in_focus_when_narrow() {
-        let mut state = State::default();
-        state.adapt("a", BOARD_MIN_WIDTH);
-        assert_eq!(state.view, View::Board);
-        state.focus = Some(Key::Folio);
-        state.adapt("a", 80);
-        assert_eq!(
-            state.view,
-            View::Board,
-            "a resize never flips an open Session"
-        );
-        assert!(state.focus.is_some());
-        state.adapt("b", BOARD_MIN_WIDTH - 1);
-        assert_eq!(state.view, View::Focus);
-        assert_eq!(state.focus, None);
-        let mut chosen = State {
-            chosen: true,
-            view: View::Focus,
-            ..State::default()
-        };
-        chosen.adapt("c", 200);
-        assert_eq!(
-            chosen.view,
-            View::Focus,
-            "an explicit view survives a new Session"
-        );
     }
 
     #[test]

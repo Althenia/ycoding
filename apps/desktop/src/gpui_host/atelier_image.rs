@@ -1,5 +1,3 @@
-use std::cell::RefCell;
-
 use gpui::{AnyElement, ImageFormat, ObjectFit, Stateful, img};
 
 use super::*;
@@ -11,10 +9,6 @@ use crate::{
 
 const FRAME_HEIGHT: f32 = 172.;
 const RATIO: f32 = 16. / 9.;
-
-thread_local! {
-    static DECODED: RefCell<Option<(String, Arc<gpui::Image>)>> = const { RefCell::new(None) };
-}
 
 pub(super) fn candidate(unit: &Unit) -> Option<&Attachment> {
     unit.attachments
@@ -39,11 +33,9 @@ pub(super) fn target<'a>(state: &'a State, unit: &'a Unit) -> Option<Target<'a>>
         .connection
         .revision()
         .filter(|revision| *revision == messages.revision)?;
-    let preview = state.chat.image_preview.as_ref().filter(|preview| {
-        preview.session_id == session_id
-            && preview.message_id == unit.id
-            && preview.digest == attachment.digest
-    });
+    let preview = state
+        .chat
+        .image_preview(revision, &unit.id, &attachment.digest);
     Some(Target {
         attachment,
         revision,
@@ -60,19 +52,95 @@ fn format(mime: &str) -> Option<ImageFormat> {
     }
 }
 
-fn decoded(cx: &mut App, digest: &str, mime: &str, bytes: &[u8]) -> Option<Arc<gpui::Image>> {
-    DECODED.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if let Some((key, image)) = cache.as_ref()
-            && key == digest
-        {
+impl gpui_view::TranscriptUi {
+    pub(crate) fn managed_image(
+        &self,
+        digest: &str,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Option<Arc<gpui::Image>> {
+        let mut cache = self.previews.borrow_mut();
+        if let Some(image) = cache.images.get(digest) {
             return Some(image.clone());
         }
         let image = Arc::new(gpui::Image::from_bytes(format(mime)?, bytes.to_vec()));
-        if let Some((_, previous)) = cache.replace((digest.to_owned(), image.clone())) {
-            previous.remove_asset(cx);
-        }
+        cache.images.insert(digest.to_owned(), image.clone());
         Some(image)
+    }
+
+    pub(super) fn sync_previews(
+        &self,
+        state: &State,
+        mode: crate::atelier::View,
+        application: &dyn Application,
+        cx: &mut App,
+    ) {
+        let mut cache = self.previews.borrow_mut();
+        let previews = &state.chat.image_previews;
+        cache.images.retain(|digest, image| {
+            let keep = previews.iter().any(|preview| {
+                preview.digest == *digest && matches!(preview.status, ImageStatus::Ready { .. })
+            });
+            if !keep {
+                image.clone().remove_asset(cx);
+            }
+            keep
+        });
+        let next = next_preview(state, mode);
+        if next != cache.pending
+            && next
+                .as_ref()
+                .is_none_or(|intent| application.submit(intent.clone()).is_ok())
+        {
+            cache.pending = next;
+        }
+    }
+}
+
+fn next_preview(state: &State, mode: crate::atelier::View) -> Option<Intent> {
+    use crate::atelier::View;
+    let session_id = state.chat.selected_session.as_ref()?;
+    let Read::Ready(messages) = &state.chat.transcript else {
+        return None;
+    };
+    let revision = state.connection.revision()?;
+    if mode == View::Timeline
+        || messages.revision != revision
+        || state.chat.image_previews.iter().any(|preview| {
+            preview.revision == revision
+                && preview.session_id == *session_id
+                && matches!(preview.status, ImageStatus::Loading)
+        })
+    {
+        return None;
+    }
+    let mut targets = ui::image_targets(&messages.value).into_iter();
+    let target = if mode == View::Canvas {
+        let newest = messages
+            .value
+            .iter()
+            .rev()
+            .find(|message| message.from_user)?;
+        targets.next().filter(|target| {
+            target.message == newest.id
+                && state
+                    .chat
+                    .image_preview(revision, target.message, target.digest)
+                    .is_none()
+        })?
+    } else {
+        targets.find(|target| {
+            state
+                .chat
+                .image_preview(revision, target.message, target.digest)
+                .is_none()
+        })?
+    };
+    Some(Intent::PreviewImage {
+        revision,
+        session_id: session_id.clone(),
+        message_id: target.message.into(),
+        digest: target.digest.into(),
     })
 }
 
@@ -98,6 +166,49 @@ fn local_image(value: &str, directory: &str) -> Option<PathBuf> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     (path.is_absolute() && matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
         .then_some(path)
+}
+
+fn local_thumbnails(draft: &DraftEditor, directory: &str) -> Vec<(String, PathBuf)> {
+    let picked = draft.picks().iter().filter_map(|pick| match pick {
+        slash::MentionPick::File { display, uri } => Some((display.as_str(), uri.as_str())),
+        _ => None,
+    });
+    let text = picked.clone().fold(
+        std::borrow::Cow::Borrowed(draft.text()),
+        |text, (display, _)| std::borrow::Cow::Owned(text.replacen(display, "\n", 1)),
+    );
+    let compact = draft
+        .pastes()
+        .iter()
+        .filter(|paste| !paste.text.contains('\n'))
+        .map(|paste| (paste.label.as_str(), paste.text.trim()));
+    let paths = text
+        .lines()
+        .map(str::trim)
+        .flat_map(|line| {
+            let words = line.split_whitespace();
+            let whole = line.starts_with(['/', '\'', '"', '~'])
+                && !words.clone().skip(1).any(|word| {
+                    word.starts_with(['/', '~', '\'', '"']) || word.starts_with("file://")
+                })
+                && local_image(line, directory).is_some();
+            whole.then_some(line).into_iter().chain(
+                words.filter(move |word| !whole && !word.starts_with('@') && word.contains('.')),
+            )
+        })
+        .map(|word| (word, word));
+    let mut sources = Vec::new();
+    for (marker, file) in picked.chain(compact).chain(paths) {
+        if let Some(path) = local_image(file, directory)
+            && !sources.iter().any(|(seen, _)| seen == marker)
+        {
+            sources.push((marker.to_owned(), path));
+            if sources.len() == 20 {
+                break;
+            }
+        }
+    }
+    sources
 }
 
 impl Desktop {
@@ -126,59 +237,37 @@ impl Desktop {
                 });
             self.thumbnails.push(thumbnail);
         }
-        let text = self.draft.text();
-        let directory = self.mention_directory().to_owned();
-        let picked = self.draft.picks().iter().filter_map(|pick| match pick {
-            slash::MentionPick::File { display, uri } => Some((display.as_str(), uri.as_str())),
-            _ => None,
-        });
-        let compact = self
-            .draft
-            .pastes()
-            .iter()
-            .filter(|paste| !paste.text.contains('\n'))
-            .map(|paste| (paste.label.as_str(), paste.text.trim()));
-        let paths = text
-            .lines()
-            .map(str::trim)
-            .flat_map(|line| {
-                let words = line.split_whitespace();
-                let whole = line.starts_with(['/', '\'', '"', '~'])
-                    && !words.clone().skip(1).any(|word| {
-                        word.starts_with(['/', '~', '\'', '"']) || word.starts_with("file://")
-                    })
-                    && local_image(line, &directory).is_some();
-                whole.then_some(line).into_iter().chain(
-                    words
-                        .filter(move |word| !whole && !word.starts_with('@') && word.contains('.')),
-                )
-            })
-            .map(|word| (word, word));
-        for (marker, file) in picked.chain(compact).chain(paths) {
+        for (marker, path) in local_thumbnails(&self.draft, self.mention_directory()) {
             if self.thumbnails.len() >= 20 {
                 break;
             }
             if self.thumbnails.iter().any(|image| image.marker == marker) {
                 continue;
             }
-            let Some(path) = local_image(file, &directory) else {
+            if let Some(index) = old.iter().position(|entry| {
+                entry.marker == marker && matches!(&entry.source, gpui::ImageSource::Resource(gpui::Resource::Path(previous)) if previous.as_ref() == path)
+            }) {
+                self.thumbnails.push(old.swap_remove(index));
                 continue;
-            };
+            }
             let label = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let source = gpui::ImageSource::from(path);
-            old.retain(|entry| entry.marker != marker || entry.bytes.is_some());
             self.thumbnails.push(Thumbnail {
-                marker: marker.into(),
+                marker,
                 bytes: None,
-                source,
+                source: path.into(),
                 label,
             });
         }
         for entry in old {
+            if let gpui::ImageSource::Resource(previous) = &entry.source
+                && self.thumbnails.iter().any(|image| matches!(&image.source, gpui::ImageSource::Resource(current) if previous == current))
+            {
+                continue;
+            }
             entry.source.remove_asset(cx);
         }
     }
@@ -288,13 +377,7 @@ impl Desktop {
                 .text_color(rgb(palette.secondary_ink))
                 .child(text)
         };
-        let status = match target.preview.map(|preview| &preview.status) {
-            None => {
-                let _ = self.application.submit(intent.clone());
-                None
-            }
-            Some(status) => Some(status),
-        };
+        let status = target.preview.map(|preview| &preview.status);
         Some(match status {
             None | Some(ImageStatus::Loading) => note(frame, format!("Loading image {name}"))
                 .role(Role::Image)
@@ -324,7 +407,9 @@ impl Desktop {
                     .into_any_element()
             }
             Some(ImageStatus::Ready { mime, bytes }) => {
-                let image = decoded(cx, &target.attachment.digest, mime, bytes)?;
+                let image =
+                    self.transcript_ui
+                        .managed_image(&target.attachment.digest, mime, bytes)?;
                 let unavailable = format!("Image unavailable: {name}");
                 frame
                     .role(Role::Image)
@@ -410,6 +495,21 @@ mod tests {
     }
 
     #[test]
+    fn dropped_image_with_spaces_does_not_preview_a_second_relative_path() {
+        let mut draft = DraftEditor::default();
+        let path = PathBuf::from("/drop/two words.png");
+        draft.drop_files(std::slice::from_ref(&path), 0, 0).unwrap();
+        draft.edit(format!("{}next.jpg", draft.text()));
+        assert_eq!(
+            local_thumbnails(&draft, "/workspace"),
+            vec![
+                ("@two words.png".into(), path),
+                ("next.jpg".into(), PathBuf::from("/workspace/next.jpg")),
+            ]
+        );
+    }
+
+    #[test]
     fn local_image_paths_accept_finder_urls_and_ignore_network_and_text_files() {
         for path in [
             "file:///tmp/pasted%20shot.PNG",
@@ -485,6 +585,7 @@ mod tests {
         )]);
         let mut state = state(3, 3);
         let preview = |session: &str, message: &str, digest: &str| ImagePreview {
+            revision: 3,
             session_id: session.into(),
             message_id: message.into(),
             digest: digest.into(),
@@ -495,11 +596,71 @@ mod tests {
             preview("ses_a", "msg_other", &"d".repeat(64)),
             preview("ses_a", "msg_prompt", &"e".repeat(64)),
         ] {
-            state.chat.image_preview = Some(other);
+            state.chat.image_previews = vec![other];
             assert!(target(&state, &unit).unwrap().preview.is_none());
         }
-        state.chat.image_preview = Some(preview("ses_a", "msg_prompt", &"d".repeat(64)));
+        state.chat.image_previews = vec![preview("ses_a", "msg_prompt", &"d".repeat(64))];
         assert!(target(&state, &unit).unwrap().preview.is_some());
+    }
+
+    #[test]
+    fn focus_preview_reads_are_serial_bounded_and_do_not_cycle_with_board() {
+        use crate::atelier::View;
+        let mut state = state(3, 3);
+        let Read::Ready(messages) = &mut state.chat.transcript else {
+            unreachable!()
+        };
+        messages.value.push(Message {
+            id: "prompt".into(),
+            created: 1,
+            from_user: true,
+            streaming: false,
+            text: "Look".into(),
+            author: "You".into(),
+            delivery: ui::DeliveryStatus::Read,
+            parts: ["a", "a", "b", "c"]
+                .map(|digest| MessagePart::Attachment {
+                    name: format!("{digest}.png"),
+                    mime: "image/png".into(),
+                    digest: digest.repeat(64),
+                    bytes: ui::IMAGE_PREVIEW_MAX_BYTES,
+                })
+                .into(),
+        });
+        let read = |digest: &str| {
+            Some(Intent::PreviewImage {
+                revision: 3,
+                session_id: "ses_a".into(),
+                message_id: "prompt".into(),
+                digest: digest.repeat(64),
+            })
+        };
+        assert_eq!(next_preview(&state, View::Canvas), read("a"));
+        assert_eq!(next_preview(&state, View::Focus), read("a"));
+        let preview = ImagePreview {
+            revision: 3,
+            session_id: "ses_a".into(),
+            message_id: "prompt".into(),
+            digest: "a".repeat(64),
+            status: ImageStatus::Loading,
+        };
+        state.chat.image_previews.push(preview.clone());
+        assert_eq!(next_preview(&state, View::Focus), None);
+        state.chat.image_previews[0].status = ImageStatus::Failed("Unavailable".into());
+        assert_eq!(next_preview(&state, View::Canvas), None);
+        assert_eq!(next_preview(&state, View::Timeline), None);
+        assert_eq!(next_preview(&state, View::Focus), read("b"));
+        state.chat.image_previews.push(ImagePreview {
+            digest: "b".repeat(64),
+            status: ImageStatus::Ready {
+                mime: "image/png".into(),
+                bytes: vec![0; ui::IMAGE_PREVIEW_MAX_BYTES as usize].into(),
+            },
+            ..preview
+        });
+        assert_eq!(next_preview(&state, View::Focus), None);
+        state.chat.image_previews[1].revision = 2;
+        assert_eq!(next_preview(&state, View::Focus), read("b"));
     }
 
     #[test]

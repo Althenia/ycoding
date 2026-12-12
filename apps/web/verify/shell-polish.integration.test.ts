@@ -101,19 +101,19 @@ for (const theme of ["light", "dark"] as const) {
           const controls = [...panel.querySelectorAll('.companion__header button, .companion__tabs button, .team-view__tabs button')]
           return {
             paper: style('.companion__header').backgroundColor === getComputedStyle(panel).backgroundColor,
-            serif: style('.companion__activity-heading h2').fontFamily.includes('Newsreader'),
+            pixel: style('.companion__activity-heading h2').fontFamily.startsWith('"Geist Pixel Square",'),
             plain: style('.companion__activity-heading button').borderTopWidth === '0px' && style('[aria-label="Expand Team"]').backgroundColor === 'rgba(0, 0, 0, 0)',
             open: style('#team-panel-subagents .team-view__list').overflowY === 'visible',
             noHorizontalOverflow: panel.scrollWidth <= panel.clientWidth,
             touchTargets: controls.every(button => button.getBoundingClientRect().width >= 44 && button.getBoundingClientRect().height >= 44),
           }
-        })()`)).toEqual({ paper: true, serif: true, plain: true, open: true, noHorizontalOverflow: true, touchTargets: true })
+        })()`)).toEqual({ paper: true, pixel: true, plain: true, open: true, noHorizontalOverflow: true, touchTargets: true })
         await page.evaluate(`document.querySelector('#companion-tab-activity').focus()`)
         await page.pressKey("ArrowRight", "ArrowRight", 39)
         expect(await page.evaluate(`document.activeElement.id`)).toBe("companion-tab-running")
         expect(await page.evaluate(`(() => {
           const running = document.querySelector('#companion-running:not([hidden])')
-          return running !== null && getComputedStyle(running.querySelector('h3')).fontFamily.includes('Newsreader') && [...running.querySelectorAll('.team-view__list')].every(list => getComputedStyle(list).overflowY === 'visible')
+          return running !== null && getComputedStyle(running.querySelector('h3')).fontFamily.startsWith('"Geist Pixel Square",') && [...running.querySelectorAll('.team-view__list')].every(list => getComputedStyle(list).overflowY === 'visible')
         })()`)).toBe(true)
       } finally { await page.close() }
     }, 30_000)
@@ -167,7 +167,7 @@ for (const theme of ["light", "dark"] as const) {
           expect(layout.capacity).toBe("/ 128K tokens")
           expect(layout.label).toBe("104,000 remaining · 19% used")
           for (const font of [layout.labelFont, layout.noteFont]) {
-            expect(font).toContain("Geist")
+            expect(font).toStartWith('"Geist Pixel Square",')
             expect(font).not.toContain("Mono")
           }
           expect(layout.noteLines).toBe(1)

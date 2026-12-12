@@ -1701,6 +1701,7 @@ impl Local {
         let mut promoted_input_ids = Vec::new();
         let mut skill_traces = Vec::new();
         let mut active_acp = None;
+        let mut step_guard = None;
         loop {
             if !force
                 && !self
@@ -1725,9 +1726,13 @@ impl Local {
             if !force && !eligible {
                 return Ok(());
             }
-            let _step = super::step_boundary::for_client(&services.store.client)
-                .step_guard(&request.session_id)
-                .await;
+            if step_guard.is_none() {
+                step_guard = Some(
+                    super::step_boundary::for_client(&services.store.client)
+                        .step_guard(&request.session_id)
+                        .await,
+                );
+            }
             let session = services
                 .store
                 .get_async(&request.session_id)
@@ -4163,6 +4168,7 @@ impl Local {
             recovery = decision == react::Decision::Recover;
             recovery_used |= recovery;
             continuation = force;
+            drop(step_guard.take());
         }
     }
 

@@ -195,32 +195,36 @@ pub(crate) fn items(facts: &Facts<'_>) -> (Vec<Item>, Vec<Item>) {
             Tone::Accent,
         ));
     }
+    if let Some(hit) = facts.cache_tenths {
+        right.extend([
+            Item::new(
+                "companion-context",
+                Some("ctx"),
+                facts
+                    .context
+                    .map_or_else(|| "unreported".into(), |percent| format!("{percent}%")),
+                if facts.context.is_some() {
+                    Tone::Sage
+                } else {
+                    Tone::Plain
+                },
+            ),
+            Item::new(
+                "footer-cache",
+                Some("cache"),
+                match hit {
+                    Some(tenths) => format!("{}%", tenths / 10),
+                    _ => "unreported".into(),
+                },
+                if hit.is_some() {
+                    Tone::Accent
+                } else {
+                    Tone::Plain
+                },
+            ),
+        ]);
+    }
     right.extend([
-        Item::new(
-            "companion-context",
-            Some("ctx"),
-            facts
-                .context
-                .map_or_else(|| "unreported".into(), |percent| format!("{percent}%")),
-            if facts.context.is_some() {
-                Tone::Sage
-            } else {
-                Tone::Plain
-            },
-        ),
-        Item::new(
-            "footer-cache",
-            Some("cache"),
-            match facts.cache_tenths {
-                Some(Some(tenths)) => format!("{}%", tenths / 10),
-                _ => "unreported".into(),
-            },
-            if matches!(facts.cache_tenths, Some(Some(_))) {
-                Tone::Accent
-            } else {
-                Tone::Plain
-            },
-        ),
         Item::new("footer-usage", None, "Usage", Tone::Strong),
         Item::new("commands", None, "Commands", Tone::Strong),
     ]);
@@ -249,8 +253,20 @@ impl Desktop {
             .filter(|report| report.stale.is_none());
         let catalog = view::displayable(&state.models, &state.connection)
             .filter(|catalog| catalog.source == self.model_source());
+        let reported = context
+            .filter(|report| selected.is_some() && !report.model.is_empty())
+            .map(|report| ui::ModelChoice {
+                identity: ui::ModelIdentity {
+                    id: report.model.clone(),
+                    provider_id: report.provider.clone(),
+                },
+                profile: None,
+                variant: report.variant.clone(),
+            });
         let choice = if selected.is_some() {
-            catalog.and_then(|catalog| catalog.current.as_ref())
+            catalog
+                .and_then(|catalog| catalog.current.as_ref())
+                .or(reported.as_ref())
         } else {
             self.staged_model_choice()
                 .or_else(|| catalog.and_then(|catalog| catalog.default.as_ref()))
@@ -272,11 +288,14 @@ impl Desktop {
                 let name = crate::model_picker::display_name(&catalog.items, item);
                 view::safe_text(&format!("{provider}/{name}"))
             })
-            .or_else(|| choice.map(|choice| view::safe_text(&choice.identity.id)))
             .or_else(|| {
-                context
-                    .filter(|report| !report.model.is_empty())
-                    .map(|report| view::safe_text(&report.model))
+                choice.map(|choice| {
+                    let provider = management::provider_display_name(
+                        &choice.identity.provider_id,
+                        view::visible(&state.system, state.connection.revision()),
+                    );
+                    view::safe_text(&format!("{provider}/{}", choice.identity.id))
+                })
             });
         let speed =
             selected_model.and_then(|(_, item)| item.speed.as_ref().map(|speed| speed.tier));
@@ -301,7 +320,9 @@ impl Desktop {
         Facts {
             agent,
             model,
-            effort: choice.and_then(|choice| choice.variant.clone()),
+            effort: choice
+                .and_then(|choice| choice.variant.as_deref())
+                .map(view::safe_text),
             speed,
             policy: selected.and(self.current_companion_policy()),
             draft_approval,
@@ -556,8 +577,13 @@ mod tests {
         let (left, right) = items(&Facts::default());
         assert_eq!(texts(&left), ["Default agent"]);
         assert!(left.iter().all(|item| item.id != "composer-model"));
+        assert_eq!(texts(&right), ["Usage", "Commands"]);
+        let (_, session) = items(&Facts {
+            cache_tenths: Some(None),
+            ..Facts::default()
+        });
         assert_eq!(
-            texts(&right),
+            texts(&session),
             ["ctx unreported", "cache unreported", "Usage", "Commands"]
         );
         assert!(
@@ -591,6 +617,7 @@ mod tests {
             policy: Some(&policy),
             shells: Some(2),
             context: Some(10),
+            cache_tenths: Some(None),
             ..Facts::default()
         });
         let wide = fit(left.clone(), &right, 1600.);

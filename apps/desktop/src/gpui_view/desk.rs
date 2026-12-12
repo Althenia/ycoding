@@ -8,7 +8,7 @@ use gpui::{
 use crate::presentation::ShellPalette;
 
 pub(super) const MONO: &str = "Menlo";
-pub(super) const SERIF: &str = "Georgia";
+pub(super) const SERIF: &str = "Geist Pixel";
 const FOCUS_COBALT: u32 = 0x4f86f7;
 
 pub(super) fn is_dark(palette: ShellPalette) -> bool {

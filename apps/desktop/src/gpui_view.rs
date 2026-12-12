@@ -1091,7 +1091,7 @@ pub fn pending_inputs(
                             .text_size(px(12.))
                             .child(match item.delivery {
                                 PendingDelivery::Queue => "Queued",
-                                PendingDelivery::Steer => "Steering",
+                                PendingDelivery::Steer => "Steering · next step",
                             }),
                     );
                 if !state.chat.pending_input_busy {
@@ -1099,6 +1099,11 @@ pub fn pending_inputs(
                         ("Remove", PendingInputAction::Remove),
                         ("Steer", PendingInputAction::Steer),
                     ] {
+                        if action == PendingInputAction::Steer
+                            && item.delivery == PendingDelivery::Steer
+                        {
+                            continue;
+                        }
                         let button_id = format!("{label}-{}", item.id);
                         let aria = format!("{label} pending message");
                         if let Some(revision) = actionable_revision {

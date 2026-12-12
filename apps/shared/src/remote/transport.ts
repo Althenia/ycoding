@@ -712,6 +712,12 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             reason?: unknown
             kind?: string
           }
+          if (decision.payload.typeName === "ycoding.v5.ModelSwitchBlockedError") {
+            entry.resolve({ status: "failed", error: {
+              code: "invalid_message", message: "This conversation exceeds the selected model’s context window.",
+            } })
+            continue
+          }
           if (decision.payload.typeName === "ycoding.v5.MessageDeleteRefusedError") {
             if (record.reason !== "read" && record.reason !== "not_owned") throw new Error("Unknown message deletion refusal")
             const error: RemoteError = record.reason === "read"

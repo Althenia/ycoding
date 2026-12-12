@@ -94,6 +94,7 @@ pub(super) fn card(
     let open = Rc::new(open);
     div()
         .id("companion-window-card")
+        .font_family("Geist Pixel")
         .scene_probe("companion-window-card")
         .debug_selector(|| "companion-window-card".into())
         .role(Role::Group)
@@ -126,7 +127,7 @@ pub(super) fn card(
                         .child(
                             div()
                                 .debug_selector(|| "companion-window-title".into())
-                                .font_family("Georgia")
+                                .font_family("Geist Pixel")
                                 .text_size(px(28.))
                                 .line_height(px(34.))
                                 .truncate()

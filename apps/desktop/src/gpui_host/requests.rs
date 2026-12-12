@@ -1277,7 +1277,7 @@ impl Desktop {
 fn headline(text: &str, palette: presentation::ShellPalette) -> Div {
     div()
         .pt_2()
-        .font_family("Georgia")
+        .font_family("Geist Pixel")
         .text_size(px(22.))
         .line_height(px(30.))
         .text_color(rgb(palette.ink))

@@ -246,6 +246,63 @@ impl DraftEditor {
             .then_some("Keep one occurrence of each pasted image marker before sending.")
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn drop_files(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        caret: usize,
+        selection: usize,
+    ) -> Result<usize, &'static str> {
+        if self.locked() || paths.is_empty() || paths.len() > 20 {
+            return Err("Drop up to 20 files into an editable draft.");
+        }
+        let start = crate::slash::byte_offset(&self.text, caret);
+        let end = crate::slash::byte_offset(&self.text, caret.saturating_add(selection));
+        let mut text = self.text.clone();
+        text.replace_range(start..end, "");
+        let mut picks: Vec<_> = self
+            .picks
+            .iter()
+            .filter(|pick| text.contains(pick.display()))
+            .cloned()
+            .collect();
+        let mut inserted = String::new();
+        for path in paths {
+            let invalid = "Choose an absolute file path with a valid file name.";
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .filter(|name| !name.chars().any(char::is_control))
+                .ok_or(invalid)?;
+            let uri = url::Url::from_file_path(path)
+                .map_err(|_| invalid)?
+                .to_string();
+            let mut display = format!("@{name}");
+            if text.contains(&display) || inserted.contains(&display) {
+                display = format!("@{}", path.to_str().ok_or(invalid)?);
+            }
+            inserted.push_str(&display);
+            inserted.push(' ');
+            picks.push(MentionPick::File { display, uri });
+        }
+        text.insert_str(start, &inserted);
+        let files = crate::slash::prompt_mentions(&text, &picks)?.0;
+        if files.len()
+            + self
+                .images
+                .iter()
+                .filter(|image| text.contains(&image.marker))
+                .count()
+            > 20
+        {
+            return Err("A draft can include at most 20 files.");
+        }
+        let next = crate::slash::utf16_offset(&text, start + inserted.len());
+        self.edit(text);
+        self.picks = picks;
+        Ok(next)
+    }
+
     pub fn picks(&self) -> &[MentionPick] {
         &self.picks
     }
@@ -995,8 +1052,6 @@ pub fn switch_model(
     let catalog = visible(&state.models, current)?;
     let session = state.chat.session.as_ref()?;
     if current != Some(revision)
-        || catalog.running
-        || session.running
         || session.id != session_id
         || catalog.source != ModelSource::Session(session_id.into())
     {

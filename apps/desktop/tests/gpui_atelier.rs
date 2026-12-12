@@ -537,6 +537,8 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
 
     let home = capture("atelier-home", (1440, 900));
     assert!(home.has("landing"));
+    assert!(home.has("composer-model"));
+    assert!(!home.has("companion-context") && !home.has("footer-cache"));
     for absent in [
         "atelier-desk",
         "atelier-minimap",
@@ -551,6 +553,10 @@ fn only_the_active_view_page_and_open_overlays_are_built() {
 
     let settings = capture("atelier-settings", (1440, 900));
     assert!(settings.has("settings-body"));
+    assert!(settings.has("toggle-latency-log"));
+    assert!(!settings.has("latency-samples"));
+    assert!(settings.has("toggle-monitoring"));
+    assert!(!settings.has("monitoring-log"));
     for absent in [
         "landing",
         "atelier-desk",
@@ -1369,7 +1375,10 @@ fn the_slash_popover_floats_above_the_composer_with_described_rows() {
             bottom(menu) <= top(dock),
             "{name}: {menu:?} floats above {dock:?}"
         );
-        assert!(menu[2] <= 600., "{name}: a popover, not a full-width strip");
+        assert!(
+            (left(menu) - left(dock)).abs() <= 1. && (right(menu) - right(dock)).abs() <= 1.,
+            "{name}: {menu:?} must align with {dock:?}"
+        );
         let rows: Vec<Rect> = (0..8)
             .map(|index| scene.rect(&format!("suggestion-{index}")))
             .collect();

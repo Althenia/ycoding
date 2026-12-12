@@ -22,6 +22,20 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.1.1",
+    date: "2026-12-12",
+    title: "New chats open in Focus",
+    tags: ["Added", "Changed", "Fixed"],
+    changes: [
+      { tag: "Added", text: "Drop files into the composer without sending them. In the terminal, this works when the terminal pastes local file paths or file URLs." },
+      { tag: "Added", text: "Choose a model while a chat is running. The current request finishes before the switch takes effect." },
+      { tag: "Changed", text: "New chats open in Focus. Sending another message keeps your chosen view." },
+      { tag: "Changed", text: "Desktop and the web app use Geist Pixel Square. The landing page shows your model without context or cache figures." },
+      { tag: "Fixed", text: "Review requests stay available while a model switch is pending. An unconfirmed switch is not automatically repeated." },
+      { tag: "Fixed", text: "On wide screens, web replies use the available conversation width instead of wrapping halfway across the page." },
+    ],
+  },
+  {
     version: "0.1.0",
     date: "2026-12-12",
     title: "Coding Sessions in the terminal and on the web",

@@ -806,20 +806,6 @@ impl Desktop {
             };
         };
 
-        let monitoring = column()
-            .gap(px(4.))
-            .child(caps("Operational monitoring", palette));
-        machine = machine.child(match &current.monitoring {
-            Read::Ready(lines) => lines.iter().fold(monitoring, |region, line| {
-                region.child(caption(view::safe_text(line), palette))
-            }),
-            Read::Failed(error) => monitoring.child(hint(
-                format!("Monitoring degraded: {}", view::safe_text(error)),
-                palette,
-            )),
-            Read::Loading => monitoring.child(caption("Monitoring loading…", palette)),
-            Read::Unavailable => monitoring.child(caption("Monitoring unavailable.", palette)),
-        });
         let enabled = !state.backend_settings_busy && !state.backend_settings_review;
         machine = match &current.keep_awake {
             Read::Ready(value) => {
@@ -912,11 +898,36 @@ impl Desktop {
                 diagnostics = diagnostics.child(hint("No latency samples reported.", palette))
             }
             Read::Ready(samples) => {
-                let mut list = column().gap(px(2.));
-                for sample in samples {
-                    let kind = view::safe_text(&sample.kind);
-                    list =
-                        list.child(
+                diagnostics = diagnostics.child(
+                    div().flex().child(secondary(
+                        self.button(
+                            "toggle-latency-log",
+                            format!(
+                                "{} samples ({})",
+                                if self.latency_log_open {
+                                    "Hide"
+                                } else {
+                                    "Show"
+                                },
+                                samples.len()
+                            ),
+                            Some(self.latency_log_open),
+                            Action::ToggleLatencyLog,
+                        )
+                        .scene_probe("toggle-latency-log"),
+                        palette,
+                    )),
+                );
+                if self.latency_log_open {
+                    let mut list = column()
+                        .scene_probe("latency-samples")
+                        .id("latency-samples")
+                        .max_h(px(160.))
+                        .overflow_y_scroll()
+                        .gap(px(2.));
+                    for sample in samples {
+                        let kind = view::safe_text(&sample.kind);
+                        list = list.child(
                             div()
                                 .font_family(MONO)
                                 .text_size(px(12.))
@@ -926,8 +937,9 @@ impl Desktop {
                                     |ms| format!("{kind} · {ms:.1} ms"),
                                 )),
                         );
+                    }
+                    diagnostics = diagnostics.child(list);
                 }
-                diagnostics = diagnostics.child(list);
             }
             Read::Failed(error) => {
                 diagnostics = diagnostics.child(hint(view::safe_text(error), palette))
@@ -935,6 +947,47 @@ impl Desktop {
             _ => {}
         }
 
+        diagnostics = diagnostics.child(match &current.monitoring {
+            Read::Ready(lines) => column()
+                .gap(px(4.))
+                .child(
+                    div().flex().child(secondary(
+                        self.button(
+                            "toggle-monitoring",
+                            if self.monitoring_open {
+                                "Hide operational monitoring"
+                            } else {
+                                "Show operational monitoring"
+                            },
+                            Some(self.monitoring_open),
+                            Action::ToggleMonitoring,
+                        )
+                        .scene_probe("toggle-monitoring"),
+                        palette,
+                    )),
+                )
+                .when(self.monitoring_open, |section| {
+                    section.child(
+                        column()
+                            .scene_probe("monitoring-log")
+                            .id("monitoring-log")
+                            .max_h(px(192.))
+                            .overflow_y_scroll()
+                            .gap(px(4.))
+                            .children(
+                                lines
+                                    .iter()
+                                    .map(|line| caption(view::safe_text(line), palette)),
+                            ),
+                    )
+                }),
+            Read::Failed(error) => column().child(hint(
+                format!("Monitoring degraded: {}", view::safe_text(error)),
+                palette,
+            )),
+            Read::Loading => column().child(caption("Monitoring loading…", palette)),
+            Read::Unavailable => column().child(caption("Monitoring unavailable.", palette)),
+        });
         let mut permissions = column().gap(px(8.));
         if state.chat.session.is_none() {
             permissions = permissions.child(div().flex().child(secondary(
@@ -996,7 +1049,7 @@ impl Desktop {
             machine,
             diagnostics: Some(settings_section(
                 "settings-diagnostics",
-                "Latency diagnostics",
+                "Diagnostics",
                 palette,
                 diagnostics,
             )),
@@ -1178,9 +1231,7 @@ impl Desktop {
             if let Some(intent) = view::switch_model(&self.state, revision, session, choice) {
                 return self.write(intent);
             } else {
-                self.notice = Some(
-                    "Stop any running chat and refresh the model list before switching.".into(),
-                );
+                self.notice = Some("Refresh the model list and choose an available model.".into());
             }
         } else if !self.draft.locked()
             && view::visible(&self.state.models, Some(revision)).is_some_and(|catalog| {
@@ -1771,7 +1822,7 @@ impl Desktop {
         let (label, enabled) = match &source {
             ui::ModelSource::Session(session) => {
                 if catalog.running || state.chat.session.as_ref().is_some_and(|row| row.running) {
-                    note = Some("Stop the chat before switching models.");
+                    note = Some("Applies after the current step.");
                 }
                 (
                     "Switch model",
@@ -2049,7 +2100,7 @@ impl Desktop {
                             .pb_2()
                             .child(
                                 div()
-                                    .font_family("Georgia")
+                                    .font_family("Geist Pixel")
                                     .text_size(px(17.))
                                     .text_color(rgb(palette.ink))
                                     .child(tab.label()),
@@ -3161,7 +3212,7 @@ fn page_column(_palette: ShellPalette) -> Div {
 
 pub(super) fn page_title(text: &'static str, palette: ShellPalette) -> Div {
     div()
-        .font_family("Georgia")
+        .font_family("Geist Pixel")
         .text_size(px(24.))
         .line_height(px(32.))
         .text_color(rgb(palette.ink))
@@ -3218,7 +3269,7 @@ fn settings_section(
         .border_color(rgb(palette.divider))
         .child(
             div()
-                .font_family("Georgia")
+                .font_family("Geist Pixel")
                 .text_size(px(20.))
                 .line_height(px(28.))
                 .text_color(rgb(palette.ink))

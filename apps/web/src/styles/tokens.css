@@ -19,6 +19,14 @@
  */
 
 @font-face {
+  font-family: "Geist Pixel Square";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("../../../../assets/brand/fonts/GeistPixel-Square.woff2") format("woff2");
+}
+
+@font-face {
   font-family: "Geist";
   font-style: normal;
   font-weight: 100 900;
@@ -166,6 +174,8 @@
   --yc-font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
   /* sheet titles and display headings only */
   --yc-font-serif: "Newsreader", "Iowan Old Style", Charter, Georgia, serif;
+  --yc-font-app: "Geist Pixel Square", var(--yc-font-sans);
+  --yc-font-app-heading: "Geist Pixel Square", var(--yc-font-serif);
 
   --yc-cursor-surface: default;
   --yc-cursor-action: pointer;
@@ -303,6 +313,11 @@
   --yc-z-scrim: 90;
   --yc-z-overlay: 100;
   --yc-z-toast: 110;
+}
+
+body:has(.app, .sign-in) {
+  --yc-font-sans: var(--yc-font-app);
+  --yc-font-serif: var(--yc-font-app-heading);
 }
 
 [data-theme="dark"] {

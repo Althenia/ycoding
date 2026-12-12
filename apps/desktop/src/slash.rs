@@ -546,12 +546,11 @@ pub fn mention_payload(
         };
         match pick {
             MentionPick::File { uri, .. } => {
-                let path = uri.strip_prefix("file://").unwrap_or(uri);
-                let name = path
-                    .split('/')
-                    .rfind(|segment| !segment.is_empty())
-                    .unwrap_or(path)
-                    .to_owned();
+                let name = url::Url::parse(uri)
+                    .ok()
+                    .and_then(|url| url.to_file_path().ok())
+                    .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+                    .unwrap_or_default();
                 files.push(MentionedFile {
                     uri: uri.clone(),
                     name,

@@ -35,6 +35,7 @@ Filenames, URIs, Markdown, tool output and image bytes never control terminal by
 
 - Reads use `arboard` on macOS, Windows and Linux (files first, then image, then text). A format probe that fails, such as an X11 owner answering `text/uri-list` with another type, does not stop the read: the next format is tried, and the first failure is reported only when no format has content. Images are re-encoded to PNG; file attachments keep their original bytes. No subprocess or scripting bridge is used.
 - With Ghostty 1.4 the backend enables paste events (mode 5522). A paste event, `Ctrl+V` and a bracketed paste are each handled exactly once; a paste event reads the local native clipboard, also when the runtime is remote.
+- A terminal file drop reaches the focused composer as paste, never as inferred keystrokes. Paste accepts local paths and `file:` URIs, one per line or separated by spaces or tabs. A literal path takes precedence; quotes and Unix backslash escapes can protect spaces. Only a complete list of supported files becomes ordered draft attachments. Mixed or malformed text stays text with normalized line endings. The same type checks and per-file and aggregate byte limits apply as for clipboard files.
 - A draft owns text plus ordered attachments with thumbnails; attachments can be previewed and removed. Drafts are kept per Session while switching. Bytes are transferred only on submit, through the existing `session.attachment.upload` chunks (managed) or inline `data:` URIs when under the inline budget. No wire contract changes.
 
 ## Acceptance

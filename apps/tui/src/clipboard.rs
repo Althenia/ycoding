@@ -124,13 +124,7 @@ fn settle<T>(result: io::Result<Option<T>>, failure: &mut Option<io::Error>) -> 
 
 pub(crate) fn from_text(text: String) -> io::Result<Content> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let entries: Option<Vec<_>> = normalized
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| inspect(&resolve(line)?))
-        .collect();
-    match entries {
+    match pasted_entries(&normalized) {
         Some(entries) if !entries.is_empty() => Ok(Content::Files(load_all(entries)?)),
         _ if normalized.is_empty() => Ok(Content::Empty),
         _ => Ok(Content::Text(normalized)),
@@ -159,33 +153,53 @@ fn native(path: &Path) -> PathBuf {
     }
 }
 
-fn resolve(input: &str) -> Option<PathBuf> {
-    let literal = Path::new(input);
-    let input = input.trim_matches(['\'', '"']);
-    if input.starts_with("file:") {
-        return url::Url::parse(input).ok()?.to_file_path().ok();
-    }
-    if literal.exists() {
-        return Some(literal.to_path_buf());
-    }
-    if cfg!(windows) || Path::new(input).exists() {
-        return Some(input.into());
-    }
-    let mut unescaped = String::new();
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match chars.peek() {
-            Some(&next)
-                if ch == '\\'
-                    && (next.is_ascii_whitespace() || "\\'\"$`!#&()[]{};*?<>|~".contains(next)) =>
-            {
-                unescaped.push(next);
-                chars.next();
+fn pasted_entries(text: &str) -> Option<Vec<Result<Pending, Refusal>>> {
+    let mut entries = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(entry) = inspect_text(line) {
+            entries.push(entry);
+            continue;
+        }
+        let mut chars = line.chars().peekable();
+        while chars.peek().is_some() {
+            let mut token = String::new();
+            let mut quote = None;
+            while let Some(ch) = chars.next() {
+                match ch {
+                    ' ' | '\t' if quote.is_none() => break,
+                    '\'' | '"' if quote.is_none() => quote = Some(ch),
+                    _ if quote == Some(ch) => quote = None,
+                    '\\' if cfg!(unix) && quote != Some('\'') => {
+                        if let Some(next) = chars.next_if(|&next| {
+                            next.is_ascii_whitespace() || "\\'\"$`!#&()[]{};*?<>|~".contains(next)
+                        }) {
+                            token.push(next);
+                        } else {
+                            token.push(ch);
+                        }
+                    }
+                    _ => token.push(ch),
+                }
             }
-            _ => unescaped.push(ch),
+            if quote.is_some() {
+                return None;
+            }
+            entries.push(inspect_text(&token)?);
+            while chars.next_if(|&ch| matches!(ch, ' ' | '\t')).is_some() {}
         }
     }
-    Some(unescaped.into())
+    Some(entries)
+}
+
+fn inspect_text(input: &str) -> Option<Result<Pending, Refusal>> {
+    if !input.starts_with("file:") {
+        return inspect(Path::new(input));
+    }
+    let uri = url::Url::parse(input).ok()?;
+    if uri.has_host() || uri.query().is_some() || uri.fragment().is_some() {
+        return None;
+    }
+    inspect(&uri.to_file_path().ok()?)
 }
 
 fn declared(path: &Path) -> Option<(&'static str, bool)> {
@@ -796,6 +810,13 @@ mod tests {
             .join("\n");
         let error = from_text(text).unwrap_err();
         assert_eq!(refusal(&error), &Refusal::TotalTooLarge { count: 4 });
+        let quoted = paths
+            .iter()
+            .map(|path| format!("\"{}\"", path.display()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let error = from_text(quoted).unwrap_err();
+        assert_eq!(refusal(&error), &Refusal::TotalTooLarge { count: 4 });
         let mut three = Memory {
             files: Some(paths[..3].to_vec()),
             ..Memory::default()
@@ -949,6 +970,55 @@ mod tests {
             };
             let error = read_from(&mut source).unwrap_err();
             assert_eq!(refusal(&error), &Refusal::ImageDimensions { width, height });
+        }
+    }
+
+    #[test]
+    fn file_drop_accepts_quoted_paths_escaped_spaces_and_uri_lists() {
+        let scratch = Scratch::new();
+        let first = scratch.file("one file.pdf", b"first");
+        let second = scratch.file("two (界).png", PNG);
+        let a = first.display();
+        let b = second.display();
+        let expected = from_paths(&[first.clone(), second.clone()]).unwrap();
+        for text in [
+            format!("'{a}' \"{b}\" "),
+            format!("{a}\r\n{b}"),
+            format!(
+                "{} {}",
+                url::Url::from_file_path(&first).unwrap(),
+                url::Url::from_file_path(&second).unwrap()
+            ),
+            #[cfg(unix)]
+            format!(
+                "{} {}",
+                a.to_string().replace(' ', "\\ "),
+                b.to_string()
+                    .replace(' ', "\\ ")
+                    .replace('(', "\\(")
+                    .replace(')', "\\)")
+            ),
+        ] {
+            assert_eq!(from_text(text).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn file_drop_preserves_mixed_or_malformed_text_as_a_whole() {
+        let scratch = Scratch::new();
+        let path = scratch.file("one file.pdf", b"first");
+        let a = path.display();
+        let uri = url::Url::from_file_path(&path).unwrap();
+        for text in [
+            format!("\"{a}\" and notes"),
+            format!("\"{a}\"\nmissing.png"),
+            format!("'{a}\""),
+            format!("'{a}"),
+            format!("{uri} # notes"),
+            format!("{uri}?query"),
+            format!("{uri} https://example.test/file.pdf"),
+        ] {
+            assert_eq!(from_text(text.clone()).unwrap(), Content::Text(text));
         }
     }
 

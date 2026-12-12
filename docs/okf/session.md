@@ -23,7 +23,7 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-11T14:08:13Z'
+  at: '2026-12-12T10:27:04Z'
 verified: []
 ---
 
@@ -42,6 +42,8 @@ YCoding prompts steer by default, and a `queue` input stays pending until its Se
 ## Steps
 
 One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
+
+`session.switchModel` waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
 
 A silent, truncated or safely recoverable malformed provider response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
 

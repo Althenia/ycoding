@@ -631,7 +631,7 @@ impl Desktop {
                                 )
                                 .child(
                                     div()
-                                        .font_family("Georgia")
+                                        .font_family("Geist Pixel")
                                         .text_size(px(26.))
                                         .line_height(px(34.))
                                         .text_color(rgb(palette.ink))
@@ -971,7 +971,7 @@ impl Desktop {
             .p(px(28.))
             .child(
                 div()
-                    .font_family("Georgia")
+                    .font_family("Geist Pixel")
                     .text_size(px(24.))
                     .line_height(px(32.))
                     .text_color(rgb(palette.ink))

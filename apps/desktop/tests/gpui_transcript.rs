@@ -782,15 +782,19 @@ fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
     }
 }
 
+#[derive(Default)]
 struct FocusSheet {
     state: ui::State,
     session: Vec<ui::Message>,
+    details: bool,
+    saved: Rc<RefCell<Vec<Saved>>>,
     interaction: gpui_view::TranscriptUi,
 }
 
 impl Render for FocusSheet {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let units = ycoding_desktop::atelier::units(&self.session, true);
+        let saved = self.saved.clone();
         gpui::div()
             .size_full()
             .flex()
@@ -798,16 +802,158 @@ impl Render for FocusSheet {
             .child(gpui_view::focus_sheet(
                 &self.state,
                 &units,
+                self.details,
                 None,
                 Some(gpui::div().child("Decision dock").into_any_element()),
                 Presentation::default(),
                 ycoding_desktop::presentation::shell_palette("dark", true),
                 false,
                 Rc::new(|_: Intent| {}),
-                Rc::new(|_, _, _, _| {}),
+                Rc::new(move |revision, session, message, digest| {
+                    saved
+                        .borrow_mut()
+                        .push((revision, session, message, digest));
+                }),
                 &self.interaction,
             ))
     }
+}
+
+#[gpui::test]
+fn focus_optimistic_new_chat_precedes_session_selection(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.chat.outbox.push(ui::OutboxMessage {
+        session_id: "ses_new".into(),
+        id: "msg_new".into(),
+        text: "Review paging".into(),
+        status: ui::DeliveryStatus::Sending,
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        ..Default::default()
+    });
+    assert!(cx.debug_bounds("focus-prompt-msg_new").is_some());
+    assert!(cx.debug_bounds("delivery-sending-msg_new").is_some());
+}
+
+#[gpui::test]
+fn focus_prompts_use_body_lines_and_keep_delivery_without_details(cx: &mut TestAppContext) {
+    let session = vec![
+        message("short", true, "Review paging"),
+        message("reply", false, "Done"),
+        message("multi", true, "First line\nSecond line"),
+    ];
+    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    for (id, height) in [("transcript-4-short-0", 24.), ("transcript-4-multi-0", 48.)] {
+        assert_eq!(cx.debug_bounds(id).unwrap().size.height, gpui::px(height));
+    }
+    assert!(cx.debug_bounds("delivery-sent-short").is_some());
+    assert!(cx.debug_bounds("focus-stats-short").is_none());
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.details = true;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("focus-stats-short").is_some());
+    assert!(cx.debug_bounds("delivery-sent-short").is_some());
+}
+
+#[gpui::test]
+fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
+    let text = "[Image 2] [Image 7] Compare with [Image 1]";
+    let mut prompt = message("photos", true, text);
+    prompt.parts.push(ui::MessagePart::Text(text.into()));
+    let images = [
+        (
+            2,
+            include_bytes!("../../../assets/brand/ycoding-icon-192.png").as_slice(),
+        ),
+        (
+            7,
+            include_bytes!("../../../assets/brand/ycoding-mark-256.png").as_slice(),
+        ),
+    ];
+    for (n, bytes) in images {
+        prompt.parts.push(ui::MessagePart::Attachment {
+            name: format!("Image {n}.png"),
+            mime: "image/png".into(),
+            bytes: bytes.len() as u64,
+            digest: n.to_string().repeat(64),
+        });
+    }
+    let session = vec![prompt];
+    let mut state = interactive_state(session.clone());
+    state.chat.selected_session = Some("ses_photos".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_photos".into(),
+        title: "Photos".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 1,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.image_previews = images
+        .map(|(n, bytes)| ui::ImagePreview {
+            revision: 4,
+            session_id: "ses_photos".into(),
+            message_id: "photos".into(),
+            digest: n.to_string().repeat(64),
+            status: ui::ImageStatus::Ready {
+                mime: "image/png".into(),
+                bytes: bytes.into(),
+            },
+        })
+        .into();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let interaction = gpui_view::TranscriptUi::default();
+    let ui = interaction.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        interaction: ui,
+        saved: output,
+        details: false,
+    });
+    cx.run_until_parked();
+    for (_, bytes) in images {
+        let source = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            bytes.to_vec(),
+        ));
+        assert!(cx.update(|window, cx| source.get_render_image(window, cx).is_some()));
+    }
+    interaction.select_all();
+    assert_eq!(interaction.selected_markdown().as_deref(), Some(text));
+    let first = cx
+        .debug_bounds("focus-image-photos-0")
+        .expect("first thumbnail");
+    let second = cx
+        .debug_bounds("focus-image-photos-1")
+        .expect("second thumbnail");
+    assert_eq!(first.size, gpui::size(gpui::px(160.), gpui::px(120.)));
+    assert_eq!(first.top(), second.top());
+    assert!(first.right() < second.left());
+    let save = cx
+        .debug_bounds(format!("save-photos-{}", "7".repeat(64)).leak())
+        .unwrap();
+    cx.simulate_click(save.center(), Default::default());
+    assert_eq!(
+        *saved.borrow(),
+        vec![(4, "ses_photos".into(), "photos".into(), "7".repeat(64))]
+    );
 }
 
 #[gpui::test]
@@ -824,7 +970,7 @@ fn focus_long_prompts_and_reply_text_use_the_same_page_edges(cx: &mut TestAppCon
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state: interactive_state(session.clone()),
         session,
-        interaction: Default::default(),
+        ..Default::default()
     });
     for width in [1760., 1000.] {
         cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
@@ -852,7 +998,7 @@ fn focus_contains_every_prompt_in_a_long_session(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state: interactive_state(session.clone()),
         session,
-        interaction: Default::default(),
+        ..Default::default()
     });
     let first = cx.debug_bounds("focus-prompt-question-0").unwrap();
     let last = cx.debug_bounds("focus-prompt-question-35").unwrap();
@@ -896,7 +1042,8 @@ fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
     let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
         state,
         session,
-        interaction: Default::default(),
+        details: true,
+        ..Default::default()
     });
     let headline = cx.debug_bounds("focus-prompt-msg_prompt").unwrap();
     assert!(cx.debug_bounds("focus-prompt-msg_first").unwrap().bottom() < headline.top());

@@ -218,7 +218,8 @@ test("shared conversation and composer compositions render their semantic contai
   expect(user).toContain('class="transcript-message transcript-message--user"')
   expect(user).toContain('class="transcript-message__bubble"')
   expect(user).toContain('class="transcript-message__receipt"')
-  const composer = renderToString(() => createComponent(SharedComposerSurface, { ariaLabel: "Message", field: "Draft", controls: "Model" }))
+  const composer = renderToString(() => createComponent(SharedComposerSurface, { ariaLabel: "Message", tray: "Attachments", field: "Draft", controls: "Model" }))
+  expect(composer).toMatch(/Attachments.*class="composer__body".*Draft/)
   for (const text of ["<form", 'aria-label="Message"', 'class="composer__body"', 'class="mini-composer__input-wrap"', 'class="composer__controls"']) expect(composer).toContain(text)
 })
 

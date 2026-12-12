@@ -729,6 +729,22 @@ test.each([
   } finally { f.transport.close() }
 })
 
+test("a context-blocked model switch is a refusal, not a transient backend failure", async () => {
+  const f = transportFixture()
+  try {
+    const targetModel = { providerID: "synthetic", id: "small" }
+    const result = f.transport.request("session.switchModel", { sessionID: "ses_a", input: { model: targetModel } })
+    f.sockets[0]!.error(f.sockets[0]!.dispatches[0]!, "ycoding.v5.ModelSwitchBlockedError", {
+      _tag: "ModelSwitchBlockedError", status: "blocked", reason: "context-window-exceeded",
+      currentModel: { providerID: "synthetic", id: "large" }, targetModel,
+      currentContextTokens: 9000, targetSafeInputTokens: 8000, requiredReductionTokens: 1000,
+    })
+    expect(await result).toEqual({ status: "failed", error: {
+      code: "invalid_message", message: "This conversation exceeds the selected model’s context window.",
+    } })
+  } finally { f.transport.close() }
+})
+
 test("maps typed service unavailability without treating the agent as offline", async () => {
   const f = transportFixture()
   try {

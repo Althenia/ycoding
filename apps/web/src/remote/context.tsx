@@ -9,6 +9,7 @@ import { createRemoteHttp, type SignInProvider } from "./http"
 import { createRemoteQueries, createRemoteQueryClient, type QueryScope, type RemoteQueries } from "./queries"
 import { createRemoteStore, type RemoteStore, type RemoteStoreState } from "./store"
 import { createRemoteTransport } from "./transport"
+import { heldModelSwitch } from "./view-model"
 
 export type RemoteContextValue = {
   readonly store: RemoteStore
@@ -64,7 +65,8 @@ export function RemoteProvider(props: { readonly children: JSX.Element; readonly
   onCleanup(appUpdate.holdWhile(() => {
     const current = store.container.state
     return current.upload !== undefined || Object.values(current.drafts).some(text => text.trim() !== "")
-      || current.mutations.some(item => item.state === "sending" && (item.kind === "prompt" || item.kind === "command" || item.kind === "form"))
+      || current.mutations.some(item => item.state === "sending" && (item.kind === "prompt" || item.kind === "command" || item.kind === "form")
+        || heldModelSwitch(item))
   }))
   onCleanup(() => store.dispose())
 

@@ -675,6 +675,53 @@ fn guardrail_shows_only_allowed_choices_before_explicit_confirmation() {
 }
 
 #[test]
+fn pending_model_switch_allows_one_correlated_decision() {
+    let size = (110, 30);
+    let mut app = live_session();
+    sync_live_session(&mut app, 4, true, vec![]);
+    app.draft.insert("prompt after switch");
+    assert!(matches!(app.edit(Key::Enter, size), Action::Send(_)));
+    let model = json!({"providerID":"test","id":"next"});
+    app.preferred_models.insert(app.id.clone(), model.clone());
+    let switch = app.begin_model_switch("ses_live").unwrap();
+    assert_eq!(switch.operation, "session.switchModel");
+    assert_eq!(
+        switch.request,
+        json!({"params":{"sessionID":"ses_live"},"payload":{"model":model}})
+    );
+    let pending = decision::Pending::parse(
+        decision::Kind::Permission,
+        "ses_live",
+        &json!({"id":"per_wait","sessionID":"ses_live","action":"read","resources":["fixture"]}),
+    )
+    .unwrap();
+    sync_live_session(&mut app, 4, true, vec![pending]);
+    app.edit(Key::Tab, size);
+    let Action::Control(id, call, label) = app.edit(Key::Enter, size) else {
+        panic!("expected decision")
+    };
+    assert_eq!(call.operation, "session.permission.reject");
+    assert_eq!(
+        call.request["params"],
+        json!({"sessionID":"ses_live","requestID":"per_wait"})
+    );
+    assert!(!app.can_write());
+    assert!(app.control_ready(&id, &call));
+    app.busy = Some(Mutation::Control(id.clone(), label));
+    assert!(!app.control_ready(&id, &call));
+    assert!(matches!(app.edit(Key::Enter, size), Action::None));
+    assert_eq!(app.receipt.as_ref().unwrap().state, SendState::Queued);
+    app.settle_model_switch(Ok(json!({"data":{}})));
+    assert!(!app.control_ready(&id, &call));
+    assert!(!app.preferred_models.contains_key(&app.id));
+    app.busy = None;
+    sync_live_session(&mut app, 5, true, vec![]);
+    assert!(
+        matches!(app.prepare_retry_head(Instant::now()),OutboxDispatch::AdmitHead(id) if id == "ses_live")
+    );
+}
+
+#[test]
 fn decision_enter_repeat_never_submits_a_request_or_the_preserved_prompt() {
     let size = (100, 28);
     let mut app = live_session();

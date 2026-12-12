@@ -4,9 +4,9 @@ import { RELEASES, changeTagCounts, releaseYears } from "./changelog"
 const tags = ["Added", "Changed", "Fixed"] as const
 
 describe("release entries", () => {
-  test("lists the current releases newest first, starting with the 0.1.0 baseline", async () => {
+  test("lists the current releases newest first", async () => {
     const versions = RELEASES.map((entry) => entry.version)
-    expect(versions).toEqual(["0.1.0"])
+    expect(versions).toEqual(["0.1.1", "0.1.0"])
     expect(releaseYears(RELEASES)).toEqual(["2026"])
     const directory = new URL("../../../../docs/releases/", import.meta.url)
     const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
@@ -26,7 +26,7 @@ describe("release entries", () => {
     }
   })
 
-  test("counts the initial features by category", () => {
-    expect(changeTagCounts(RELEASES)).toEqual({ Added: 3, Changed: 0, Fixed: 0 })
+  test("counts the changes by category", () => {
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 5, Changed: 2, Fixed: 2 })
   })
 })

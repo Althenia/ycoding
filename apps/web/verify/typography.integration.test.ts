@@ -22,7 +22,7 @@ test("Latin variable normal and italic faces load from same-origin canonical ass
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/typography-fixture.html`)
     await wait(page, `document.querySelector('[data-sans]') !== null`)
-    const faces = await page.evaluate(`(async () => { await Promise.all(['400 16px "Geist"','italic 400 16px "Geist"','700 16px "JetBrains Mono"','italic 700 16px "JetBrains Mono"'].map((font)=>document.fonts.load(font,'YCoding abc XYZ 0123456789'))); return [...document.fonts].filter((face)=>face.family.includes('Geist')||face.family.includes('JetBrains Mono')).map((face)=>({family:face.family,weight:face.weight,style:face.style,status:face.status})); })()`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, family: (decodeString)(record["family"]), weight: (decodeString)(record["weight"]), style: (decodeString)(record["style"]), status: (decodeString)(record["status"]) } }))
+    const faces = await page.evaluate(`(async () => { await Promise.all(['400 16px "Geist"','italic 400 16px "Geist"','700 16px "JetBrains Mono"','italic 700 16px "JetBrains Mono"'].map((font)=>document.fonts.load(font,'YCoding abc XYZ 0123456789'))); return [...document.fonts].filter((face)=>face.family.replaceAll('"','')==='Geist'||face.family.includes('JetBrains Mono')).map((face)=>({family:face.family,weight:face.weight,style:face.style,status:face.status})); })()`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, family: (decodeString)(record["family"]), weight: (decodeString)(record["weight"]), style: (decodeString)(record["style"]), status: (decodeString)(record["status"]) } }))
     expect(faces).toHaveLength(4)
     expect(faces.every((face) => face.status === "loaded" && face.weight === (face.family.includes("Mono") ? "100 800" : "100 900"))).toBe(true)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('[data-sans]')).fontFamily`)).toStartWith("Geist,")
@@ -62,13 +62,13 @@ test("genuinely late Office fonts refresh existing vertical metrics and textures
     await page.navigate(`http://127.0.0.1:${port}/verify/office-engine.html?state=tool&inspectEngine=1`)
     expect(requests.pending()).toBe(2)
     expect(await page.evaluate(`document.querySelector('.office-canvas-host canvas') === null`)).toBe(true)
-    expect(await page.evaluate(`[...document.fonts].filter((face)=>(face.family.includes('Geist')||face.family.includes('JetBrains Mono'))&&face.style==='normal').every((face)=>face.status==='loading')`)).toBe(true)
+    expect(await page.evaluate(`[...document.fonts].filter((face)=>(face.family.replaceAll('"','')==='Geist'||face.family.includes('JetBrains Mono'))&&face.style==='normal').every((face)=>face.status==='loading')`)).toBe(true)
     await wait(page, `window.__officeGame?.scene?.getScene('office')?.objects?.size > 0`)
     expect(await page.evaluate(`window.fontListeners`)).toBe(1)
     await page.evaluate(`(() => { const scene=window.__officeGame.scene.getScene('office'); window.fontTexts=[scene.badge,...[...scene.objects.values()].flatMap((actor)=>[actor.label,actor.bubble,actor.marker])]; window.fallbackMetrics=window.fontTexts.map((text)=>text.style.getTextMetrics()); })()`)
     await requests.release()
     await page.evaluate(`document.fonts.ready`)
-    expect(await page.evaluate(`[...document.fonts].filter((face)=>(face.family.includes('Geist')||face.family.includes('JetBrains Mono'))&&face.style==='normal').every((face)=>face.status==='loaded')`)).toBe(true)
+    expect(await page.evaluate(`[...document.fonts].filter((face)=>(face.family.replaceAll('"','')==='Geist'||face.family.includes('JetBrains Mono'))&&face.style==='normal').every((face)=>face.status==='loaded')`)).toBe(true)
     const comparisons = await page.evaluate(`(() => { const scene=window.__officeGame.scene.getScene('office'); return window.fontTexts.map((text,index)=>{ const style=text.style.toJSON(); delete style.metrics; const fresh=scene.add.text(0,0,text.text,style).setPadding(text.padding); const actual=text.style.getTextMetrics(),expected=fresh.style.getTextMetrics(); const result={metricsEqual:JSON.stringify(actual)===JSON.stringify(expected),textureEqual:text.canvas.toDataURL()===fresh.canvas.toDataURL(),changed:JSON.stringify(window.fallbackMetrics[index])!==JSON.stringify(expected),actual,expected}; fresh.destroy(); return result; }); })()`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, metricsEqual: (decodeBoolean)(record["metricsEqual"]), textureEqual: (decodeBoolean)(record["textureEqual"]), changed: (decodeBoolean)(record["changed"]), actual: ((value: unknown) => value)(record["actual"]), expected: ((value: unknown) => value)(record["expected"]) } }))
     expect(comparisons.some((text) => text.changed)).toBe(true)
     expect(comparisons.every((text) => text.metricsEqual), JSON.stringify(comparisons)).toBe(true)
@@ -95,7 +95,7 @@ test("an Office removed during its font wait cannot mount a late renderer", asyn
   } finally { await page.close() }
 })
 
-for (const width of [320, 1280]) for (const theme of ["light", "dark"]) test(`Geist public and remote layouts preserve owned roles without overflow at ${width}px ${theme}`, async () => {
+for (const width of [320, 1280]) for (const theme of ["light", "dark"]) test(`Public and Geist Pixel Square app layouts preserve owned roles without overflow at ${width}px ${theme}`, async () => {
   const page = await browser.openPage()
   try {
     await page.setViewport(width, 844); await page.setCoarsePointer(width < 768)
@@ -103,13 +103,19 @@ for (const width of [320, 1280]) for (const theme of ["light", "dark"]) test(`Ge
     await wait(page, `document.querySelector('.marketing') !== null`)
     await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}; document.fonts.ready`)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-    expect((await page.platformFonts(".hero h1")).some((font) => font.isCustomFont && font.familyName.includes("Geist"))).toBe(true)
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}&responseProbe=1`)
-    await wait(page, `document.querySelector('.composer__input') !== null`)
+    expect((await page.platformFonts(".hero h1")).some((font) => font.isCustomFont && font.familyName.includes("Newsreader"))).toBe(true)
+    expect((await page.platformFonts(".hero__support")).some((font) => font.isCustomFont && font.familyName === "Geist")).toBe(true)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}&sessionView=focus&details=folded`)
+    await wait(page, `document.querySelector('.composer__input') !== null && document.querySelector('.transcript-md p') !== null`)
     await page.evaluate(`document.fonts.ready`)
     expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).fontFamily`)).toContain("Geist")
+    expect(await page.evaluate(`getComputedStyle(document.querySelector('.composer__input')).fontFamily`)).toStartWith('"Geist Pixel Square",')
+    expect((await page.platformFonts(".transcript-md p")).some(font => font.isCustomFont && font.glyphCount > 0 && font.familyName.includes("Geist Pixel"))).toBe(true)
     expect((await page.platformFonts(width < 768 ? ".composer__mobile-trigger" : ".top-bar__repository")).some((font) => font.isCustomFont && font.familyName.includes("JetBrains Mono"))).toBe(true)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&theme=${theme}&noSelection=1`)
+    await wait(page, `document.querySelector('.landing__ask') !== null`)
+    await page.evaluate(`document.fonts.ready`)
+    expect((await page.platformFonts(".landing__ask")).some(font => font.isCustomFont && font.glyphCount > 0 && font.familyName.includes("Geist Pixel"))).toBe(true)
   } finally { await page.close() }
 })
 
@@ -118,6 +124,6 @@ test("the Office engine uses settled token-selected font families rather than ca
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/office-engine.html?state=tool&inspectEngine=1`)
     await wait(page, `window.__officeGame?.scene?.getScene('office')?.objects?.size > 0`)
-    expect(await page.evaluate(`(() => { const scene=window.__officeGame.scene.getScene('office'); const actor=[...scene.objects.values()][0]; return {label:actor.label.style.fontFamily,bubble:actor.bubble.style.fontFamily,sansLoaded:[...document.fonts].some((face)=>face.family.includes('Geist')&&face.status==='loaded'),monoLoaded:[...document.fonts].some((face)=>face.family.includes('JetBrains Mono')&&face.status==='loaded')}; })()`)).toMatchObject({ label: expect.stringContaining("JetBrains Mono"), bubble: expect.stringContaining("Geist"), sansLoaded: true, monoLoaded: true })
+    expect(await page.evaluate(`(() => { const scene=window.__officeGame.scene.getScene('office'); const actor=[...scene.objects.values()][0]; return {label:actor.label.style.fontFamily,bubble:actor.bubble.style.fontFamily,sansLoaded:[...document.fonts].some((face)=>face.family.replaceAll('"','')==='Geist'&&face.status==='loaded'),monoLoaded:[...document.fonts].some((face)=>face.family.includes('JetBrains Mono')&&face.status==='loaded')}; })()`)).toMatchObject({ label: expect.stringContaining("JetBrains Mono"), bubble: expect.stringContaining("Geist"), sansLoaded: true, monoLoaded: true })
   } finally { await page.close() }
 })

@@ -63,12 +63,12 @@ async fn scripted(
     async_channel::Receiver<JsonValue>,
     ycoding_core::exec::TaskHandle<()>,
 ) {
-    scripted_with(replies, || ()).await
+    scripted_with(replies, || std::future::ready(())).await
 }
 
-async fn scripted_with(
+async fn scripted_with<F: Future<Output = ()>>(
     replies: Vec<(u16, String)>,
-    on_request: impl Fn() + 'static,
+    on_request: impl Fn() -> F + 'static,
 ) -> (
     String,
     async_channel::Receiver<JsonValue>,
@@ -121,7 +121,7 @@ async fn scripted_with(
                 );
             }
             send.try_send(body).unwrap();
-            on_request();
+            on_request().await;
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -198,7 +198,7 @@ fn selection(model: &str) -> ycoding_schema::model::Ref {
 }
 
 #[compio::test]
-async fn ingress_switch_validates_before_interrupt_and_serializes_successful_selections() {
+async fn ingress_switch_validates_and_serializes_successful_selections() {
     let store = support::store();
     let service = Service::new(store.client());
     select_current(&service, "gpt-reasoning").await;
@@ -335,8 +335,121 @@ async fn ingress_switch_compacts_once_then_refits_before_publishing_the_model() 
 }
 
 #[compio::test]
-async fn ingress_switch_refuses_a_nonpositive_target_budget_without_interrupting_and_cancels_work_for_a_valid_target()
- {
+async fn ingress_switch_waits_through_fallback_and_applies_before_the_next_step() {
+    use futures_util::FutureExt;
+
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    select_current(&service, "gpt-reasoning").await;
+    admit(&service, "First request").await;
+    let (release, hold) = async_channel::bounded::<()>(1);
+    let (endpoint, requests, server) = scripted_with(
+        vec![
+            (
+                429,
+                r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#.into(),
+            ),
+            (200, sse("First answer")),
+            (200, sse("Second answer")),
+        ],
+        move || {
+            let hold = hold.clone();
+            async move {
+                let _ = hold.recv().await;
+            }
+        },
+    )
+    .await;
+    let mut configured = services(&store, &endpoint, Default::default(), None);
+    configure_model_limit(&mut configured, "gpt-tiny", 20_000, 100);
+    configured.configuration = Some(test_configuration(
+        r#"{"model_fallbacks":{"openai/gpt-reasoning":["openai/gpt-tiny"]}}"#,
+    ));
+    let runner = Local::new(configured);
+    let coordinator = Coordinator::new(Arc::new(runner.clone()));
+    let id = session::Id::new("ses_one").unwrap();
+    let target = selection(r#"{"providerID":"openai","id":"gpt-helper"}"#);
+    let switch = async {
+        let first = requests.recv().await.unwrap();
+        assert_eq!(wire_field(&first, "model"), "gpt-reasoning");
+        let mut switching = Box::pin(runner.switch_model(&coordinator, &id, &target, None));
+        assert!(futures_util::poll!(&mut switching).is_pending());
+        coordinator
+            .transition(&id)
+            .now_or_never()
+            .expect("active tools must still be able to obtain a transition")
+            .unwrap();
+        w40_admit(&service, "msg_next", "Second request").await;
+        assert_eq!(count(&events(&store), "session.model.selected.1"), 1);
+        drop(release);
+        assert_eq!(switching.await.unwrap(), Outcome::Switched);
+    };
+    let (ran, ()) = within(async { futures_util::join!(coordinator.run(&id), switch) }).await;
+    ran.unwrap();
+    within(server).await.unwrap();
+    let fallback = requests.recv().await.unwrap();
+    let next = requests.recv().await.unwrap();
+    assert_eq!(wire_field(&fallback, "model"), "gpt-tiny");
+    assert_eq!(wire_field(&next, "model"), "gpt-helper");
+    assert!(text_of(next).contains("Second request"));
+    let recorded = events(&store);
+    let order = recorded
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| name.starts_with("session.step.") || *name == "session.model.selected.1")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        order,
+        [
+            "session.model.selected.1",
+            "session.step.started.1",
+            "session.step.rerouted.1",
+            "session.step.ended.1",
+            "session.model.selected.1",
+            "session.step.started.1",
+            "session.step.ended.1",
+        ]
+    );
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn ingress_switch_releases_cancelled_and_conflicting_selections_without_waking_idle() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    select_current(&service, "gpt-reasoning").await;
+    let runner = local(&store, "http://127.0.0.1:1");
+    let coordinator = Coordinator::new(Arc::new(Busy(see::sync::channel(false).0)));
+    let id = session::Id::new("ses_one").unwrap();
+    let target = selection(r#"{"providerID":"openai","id":"gpt-helper"}"#);
+    let boundary = ycoding_core::session::step_boundary::for_client(&store.client());
+    let step = boundary.step_guard(&id).await;
+    let mut switching = Box::pin(runner.switch_model(&coordinator, &id, &target, None));
+    assert!(futures_util::poll!(&mut switching).is_pending());
+    drop(switching);
+    drop(step);
+    drop(within(boundary.step_guard(&id)).await);
+    let other = coordinator.transition(&id).await.unwrap();
+    assert!(matches!(
+        within(runner.switch_model(&coordinator, &id, &target, None)).await,
+        Err(IngressError::Invalid(_))
+    ));
+    drop(other);
+    assert_eq!(count(&events(&store), "session.model.selected.1"), 1);
+    assert_eq!(
+        within(runner.switch_model(&coordinator, &id, &target, None))
+            .await
+            .unwrap(),
+        Outcome::Switched
+    );
+    assert_eq!(count(&events(&store), "session.model.selected.1"), 2);
+    assert!(!coordinator.is_active(&id));
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn ingress_switch_preserves_active_work_for_refused_and_valid_targets() {
     let store = support::store();
     let service = Service::new(store.client());
     select_current(&service, "gpt-reasoning").await;
@@ -367,7 +480,7 @@ async fn ingress_switch_refuses_a_nonpositive_target_budget_without_interrupting
         .unwrap(),
         Outcome::Switched
     );
-    assert!(!coordinator.active().contains(&id));
+    assert!(coordinator.active().contains(&id));
     assert_eq!(
         service.get(&id).unwrap().unwrap().model.unwrap().id,
         "gpt-helper".into()
@@ -3614,7 +3727,10 @@ async fn a_mandatory_compaction_that_fails_non_deterministically_ends_the_gate_w
     };
     let (endpoint, _requests, _server) = scripted_with(
         (0..3).map(|_| (200, helper_reply(2))).collect(),
-        advance_revision,
+        move || {
+            advance_revision();
+            std::future::ready(())
+        },
     )
     .await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));

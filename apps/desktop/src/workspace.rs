@@ -1271,14 +1271,18 @@ impl Workspace {
     ) -> Result<(), WorkspaceError> {
         validate_session(session_id)?;
         let lease = self.lease(Some(revision), true)?;
-        if !self
+        let delivery = self
             .pending_inputs_at(&lease, session_id)
             .await?
-            .iter()
-            .any(|item| item.id == message_id)
-        {
-            return Err(WorkspaceError::NotSent(
+            .into_iter()
+            .find(|item| item.id == message_id)
+            .ok_or(WorkspaceError::NotSent(
                 "That message is no longer pending.",
+            ))?
+            .delivery;
+        if action == PendingInputAction::Steer && delivery == PendingDelivery::Steer {
+            return Err(WorkspaceError::NotSent(
+                "That message is already steering for the next step.",
             ));
         }
         self.mutate(
@@ -2277,19 +2281,9 @@ impl Workspace {
             .models_at(&lease, &Source::Session(id.into()))
             .await
             .map_err(not_sent)?;
-        if list.running {
-            return Err(WorkspaceError::NotSent(
-                "Stop the chat before switching models.",
-            ));
-        }
         if !list.items.iter().any(|item| item.accepts(&choice)) {
             return Err(WorkspaceError::NotSent(
                 "Choose a listed model, variant and profile.",
-            ));
-        }
-        if self.running_at(&lease, id).await.map_err(not_sent)? {
-            return Err(WorkspaceError::NotSent(
-                "Stop the chat before switching models.",
             ));
         }
         self.mutate(

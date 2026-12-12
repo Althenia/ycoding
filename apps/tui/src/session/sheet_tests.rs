@@ -776,12 +776,52 @@ fn narrow_boards_stack_the_selected_unit_and_sessions_open_in_focus() {
         assert!(gate_y > shell_y, "{board}");
         assert!(board.contains("MINIMAP"), "the ribbon stays:\n{board}");
     }
-    let mut state = crate::sheet::State::default();
-    state.adapt("ses_sheet", 119);
-    assert_eq!(state.view, View::Focus);
-    let mut state = crate::sheet::State::default();
-    state.adapt("ses_sheet", 120);
-    assert_eq!(state.view, View::Board);
+    for (width, expected) in [(119, View::Focus), (120, View::Board), (200, View::Board)] {
+        let mut app = fixture();
+        app.sheets.adapt(width);
+        assert_eq!(app.sheets.view, expected);
+        app.sheets.adapt(80);
+        assert_eq!(app.sheets.view, expected);
+    }
+}
+
+#[test]
+fn new_sessions_start_in_focus_and_restore_each_view_on_return() {
+    for view in [View::Board, View::Timeline] {
+        let mut app = fixture();
+        app.switch_view(view);
+        app.sheets.focus = Some(crate::sheet::Key::Folio);
+        for size in [(160, 48), (80, 24)] {
+            app.sheets.adapt(size.0);
+            assert_eq!(app.sheets.view, view);
+            assert_eq!(app.sheets.focus, Some(crate::sheet::Key::Folio));
+        }
+        app.landing();
+        app.draft.insert("Start a new chat");
+        assert!(matches!(
+            app.edit(Key::Enter, (160, 48)),
+            Action::Create(Some(_))
+        ));
+        let id = app.pending_create_id.clone().unwrap();
+        app.open_session(id.clone(), true);
+        app.sheets.adapt(160);
+        assert_eq!(app.sheets.view, View::Focus);
+        assert_eq!(app.sheets.focus, None);
+        let shown = screen(&app, (160, 48));
+        assert!(shown.contains("BOARD   FOCUS   TIMELINE"), "{shown}");
+        app.edit(Key::Char('2'), (160, 48));
+        assert_eq!(app.draft.text(), "2");
+        app.switch("ses_sheet".into());
+        app.sheets.adapt(80);
+        assert_eq!(app.sheets.view, view);
+        app.switch(id);
+        app.sheets.adapt(160);
+        assert_eq!(app.sheets.view, View::Focus);
+        assert_eq!(app.draft.text(), "2");
+        app.switch("ses_other".into());
+        app.sheets.adapt(160);
+        assert_eq!(app.sheets.view, View::Board);
+    }
 }
 
 #[test]
@@ -2625,6 +2665,32 @@ mod pointer {
                     "{command:?} in {view:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn landing_model_is_selectable_without_session_telemetry() {
+        let mut app = fixture();
+        app.landing();
+        app.diagnostics =
+            Some(json!({"context":{"percent":33.0},"cache":{"readReported":true,"hitRatio":0.62}}));
+        app.models =
+            vec![json!({"providerID":"acme","id":"one","name":"One","enabled":true,"variants":[]})];
+        let size = (160, 48);
+        let (action, _) = tap(&mut app, size, |intent| {
+            *intent == Intent::Run(Command::Models)
+        });
+        assert!(matches!(action, Action::Models));
+        app.edit(Key::Enter, size);
+        for size in [(80, 24), (160, 48)] {
+            let frame = view::frame(&app, size);
+            let footer = &frame.lines[size.1 - crate::atelier::bar_rows(size.1) + 1].text;
+            assert!(footer.contains("ϟ acme/One"), "{footer}");
+            assert!(
+                !footer.contains("ctx") && !footer.contains("cache"),
+                "{footer}"
+            );
+            assert!(find(&app, size, |intent| *intent == Intent::Run(Command::Models)).is_some());
         }
     }
 

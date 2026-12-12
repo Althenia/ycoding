@@ -878,36 +878,58 @@ async fn run(
                         message_id,
                         digest,
                     } => {
-                        let declared =
-                            preview_declaration(&lock(&snapshot), revision, &message_id, &digest);
-                        let current =
-                            lock(&snapshot)
-                                .chat
-                                .image_preview
-                                .as_ref()
-                                .is_some_and(|preview| {
-                                    preview.session_id == session_id
-                                        && preview.message_id == message_id
-                                        && preview.digest == digest
-                                        && !matches!(preview.status, ui::ImageStatus::Failed(_))
-                                });
-                        let Some(declared) = declared.filter(|_| {
-                            workspace.revision() == Some(revision)
-                                && view.selected.as_deref() == Some(session_id.as_str())
-                                && !current
-                        }) else {
+                        if workspace.revision() != Some(revision)
+                            || view.selected.as_ref() != Some(&session_id)
+                            || view.image_job.is_some()
+                        {
                             continue;
-                        };
-                        view.cancel_image();
-                        let token = view.image_request;
-                        update(&snapshot, |state| {
-                            state.chat.image_preview = Some(ui::ImagePreview {
+                        }
+                        let declared = {
+                            let mut state = lock(&snapshot);
+                            let chat = &state.chat;
+                            if chat.selected_session.as_ref() != Some(&session_id)
+                                || chat
+                                    .image_preview(revision, &message_id, &digest)
+                                    .is_some_and(|preview| {
+                                        !matches!(preview.status, ui::ImageStatus::Failed(_))
+                                    })
+                            {
+                                continue;
+                            }
+                            let chat = &mut Arc::make_mut(&mut state).chat;
+                            let ui::Read::Ready(messages) = &chat.transcript else {
+                                continue;
+                            };
+                            if messages.revision != revision {
+                                continue;
+                            }
+                            let targets = ui::image_targets(&messages.value);
+                            let Some(target) = targets.iter().find(|target| {
+                                target.message == message_id && target.digest == digest
+                            }) else {
+                                continue;
+                            };
+                            chat.image_previews.retain(|preview| {
+                                preview.revision == revision
+                                    && preview.session_id == session_id
+                                    && (preview.message_id != message_id
+                                        || preview.digest != digest)
+                                    && targets.iter().any(|target| {
+                                        target.message == preview.message_id
+                                            && target.digest == preview.digest
+                                    })
+                            });
+                            chat.image_previews.push(ui::ImagePreview {
+                                revision,
                                 session_id: session_id.clone(),
                                 message_id: message_id.clone(),
                                 digest: digest.clone(),
                                 status: ui::ImageStatus::Loading,
                             });
-                        });
+                            (target.mime.to_owned(), target.bytes)
+                        };
+                        view.image_request = view.image_request.wrapping_add(1);
+                        let token = view.image_request;
                         let workspace = workspace.clone();
                         view.image_job = Some(jobs.spawn(async move {
                             let outcome = workspace
@@ -4323,27 +4345,13 @@ fn preview_declaration(
     let ui::Read::Ready(messages) = &state.chat.transcript else {
         return None;
     };
-    (messages.revision == revision)
-        .then(|| {
-            messages
-                .value
-                .iter()
-                .find(|message| message.id == message_id && message.from_user)?
-                .parts
-                .iter()
-                .find_map(|part| match part {
-                    ui::MessagePart::Attachment {
-                        digest: value,
-                        mime,
-                        bytes,
-                        ..
-                    } if value == digest && ui::previewable_image(mime, *bytes) => {
-                        Some((mime.clone(), *bytes))
-                    }
-                    _ => None,
-                })
-        })
-        .flatten()
+    if messages.revision != revision {
+        return None;
+    }
+    ui::image_targets(&messages.value)
+        .into_iter()
+        .find(|target| target.message == message_id && target.digest == digest)
+        .map(|target| (target.mime.to_owned(), target.bytes))
 }
 
 fn finish_image(
@@ -4380,11 +4388,19 @@ fn finish_image(
         Err(error) => ui::ImageStatus::Failed(error.to_string()),
     };
     update(snapshot, |state| {
-        if let Some(preview) = &mut state.chat.image_preview
-            && (&preview.session_id, &preview.message_id, &preview.digest)
-                == (&key.0, &key.1, &key.2)
-        {
-            preview.status = status;
+        if let Some(index) = state.chat.image_previews.iter().position(|preview| {
+            preview.revision == revision
+                && (&preview.session_id, &preview.message_id, &preview.digest)
+                    == (&key.0, &key.1, &key.2)
+                && matches!(preview.status, ui::ImageStatus::Loading)
+        }) {
+            if state.chat.selected_session.as_ref() == Some(&key.0)
+                && preview_declaration(state, revision, &key.1, &key.2).as_ref() == Some(&declared)
+            {
+                state.chat.image_previews[index].status = status;
+            } else {
+                state.chat.image_previews.swap_remove(index);
+            }
         }
     });
 }
@@ -5606,6 +5622,12 @@ async fn refresh_with_overlay(
         .await;
         let apply_header = |state: &mut ui::State, session: workspace::SessionRecord| {
             state.chat.tool_session = Some(session_tools::Session::from(&session));
+            if let ui::Read::Ready(catalog) = &mut state.models
+                && catalog.revision == request.revision
+                && matches!(&catalog.value.source, ui::ModelSource::Session(owner) if owner == &session.item.id)
+            {
+                catalog.value.current = session.model_choice.map(ui_model_choice);
+            }
             state.chat.revert = ui::Read::Ready(ui::AtRevision {
                 revision: request.revision,
                 value: session.item.revert.clone(),
@@ -5690,9 +5712,7 @@ async fn refresh_with_overlay(
             }
             state.chat.transcript_refresh_error = None;
             state.chat.transcript = to_read(transcript, |(mut transcript, prepend, header)| {
-                if request.reads.chat {
-                    apply_header(state, header);
-                }
+                apply_header(state, header);
                 let recent = state.recent_models.get_or_insert_with(|| ui::AtRevision {
                     revision: request.revision,
                     value: Vec::new(),
@@ -8818,6 +8838,7 @@ mod workspace_page_tests {
                 retained_messages: 1,
                 model: "gpt-5".into(),
                 provider: "openai".into(),
+                variant: None,
                 stale: None,
             }),
         });
@@ -9790,18 +9811,18 @@ mod workspace_page_tests {
         let status = || {
             lock(&snapshot)
                 .chat
-                .image_preview
-                .as_ref()
+                .image_previews
+                .first()
                 .map(|preview| preview.status.clone())
         };
-        update(&snapshot, |state| {
-            state.chat.image_preview = Some(ui::ImagePreview {
-                session_id: "ses_a".into(),
-                message_id: "msg_user".into(),
-                digest: "a".repeat(64),
-                status: ui::ImageStatus::Loading,
-            });
-        });
+        let loading = || ui::ImagePreview {
+            revision: 1,
+            session_id: "ses_a".into(),
+            message_id: "msg_user".into(),
+            digest: "a".repeat(64),
+            status: ui::ImageStatus::Loading,
+        };
+        update(&snapshot, |state| state.chat.image_previews.push(loading()));
         let mut view = View {
             selected: Some("ses_a".into()),
             image_request: 2,
@@ -9838,6 +9859,30 @@ mod workspace_page_tests {
         );
         assert_eq!(status(), Some(ui::ImageStatus::Loading));
         view.selected = Some("ses_a".into());
+        finish_image(
+            &workspace,
+            &snapshot,
+            &mut view,
+            (2, 1),
+            key(),
+            declared(),
+            Ok(ok()),
+        );
+        assert!(
+            !matches!(status(), Some(ui::ImageStatus::Ready { .. })),
+            "a removed image must not publish after its transcript is replaced"
+        );
+        update(&snapshot, |state| {
+            let mut current = preview_state(1, "msg_user", true);
+            state.chat.image_previews = vec![loading()];
+            if let ui::Read::Ready(messages) = &mut current.chat.transcript
+                && let ui::MessagePart::Attachment { bytes, .. } = &mut messages.value[0].parts[0]
+            {
+                *bytes = png.len() as u64;
+            }
+            state.chat.transcript = current.chat.transcript;
+            state.chat.selected_session = current.chat.selected_session;
+        });
         for wrong in [
             asset("image/gif", png.clone()),
             asset("image/png", png[..png.len() - 1].to_vec()),
@@ -9855,7 +9900,7 @@ mod workspace_page_tests {
             );
             assert!(matches!(status(), Some(ui::ImageStatus::Failed(_))));
             update(&snapshot, |state| {
-                state.chat.image_preview.as_mut().unwrap().status = ui::ImageStatus::Loading;
+                state.chat.image_previews[0].status = ui::ImageStatus::Loading;
             });
         }
         let other = ("ses_a".to_owned(), "msg_other".to_owned(), "a".repeat(64));
@@ -12377,6 +12422,79 @@ mod workspace_page_tests {
             ["current"]
         );
         assert_eq!(state.chat.transcript_pages.as_ref().unwrap().prepend, 1);
+    }
+
+    #[compio::test]
+    async fn transcript_header_updates_only_the_current_session_model_catalog() {
+        use workspace_support::{assert_request_data, operation, success};
+        let client = workspace_support::Script::new(|request| {
+            Box::pin(async move {
+                assert_eq!(operation(&request).diagnostic_name, "session.snapshot");
+                assert_request_data(
+                    &request,
+                    json!({"params":{"sessionID":"ses_example"},"query":{"limit":100}}),
+                );
+                let mut response = transcript_snapshot(json!([]), None);
+                response["data"]["session"]["model"] =
+                    json!({"id":"selected","providerID":"provider","variant":"high"});
+                Ok(success(request, response))
+            })
+        });
+        let workspace = Workspace::default();
+        workspace.connect(2, client).unwrap();
+        for (revision, id, expected) in [
+            (1, "ses_example", None),
+            (2, "ses_other", None),
+            (2, "ses_example", Some("high")),
+        ] {
+            let snapshot = Snapshot::default();
+            let mut view = View {
+                selected: Some("ses_example".into()),
+                ..View::default()
+            };
+            connection_ready(&mut view, &snapshot, 2, "test".into(), 1, ui::Mode::Shared);
+            update(&snapshot, |state| {
+                state.models = ui::Read::Ready(ui::AtRevision {
+                    revision,
+                    value: ui::ModelCatalog {
+                        source: ui::ModelSource::Session(id.into()),
+                        current: None,
+                        default: None,
+                        items: vec![],
+                        running: false,
+                    },
+                });
+            });
+            refresh(
+                workspace.clone(),
+                snapshot.clone(),
+                Refresh {
+                    revision: 2,
+                    reads: Reads {
+                        transcript: true,
+                        ..Default::default()
+                    },
+                    selected: view.selected,
+                    search: String::new(),
+                    cursor: None,
+                    page: ui::Page::Chat,
+                },
+            )
+            .await;
+            let state = lock(&snapshot);
+            assert!(matches!(state.chat.transcript, ui::Read::Ready(_)));
+            let ui::Read::Ready(catalog) = &state.models else {
+                panic!("missing catalog")
+            };
+            assert_eq!(
+                catalog
+                    .value
+                    .current
+                    .as_ref()
+                    .and_then(|choice| choice.variant.as_deref()),
+                expected
+            );
+        }
     }
 
     #[compio::test]

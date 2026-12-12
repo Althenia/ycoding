@@ -491,10 +491,17 @@ impl Model {
 
 #[derive(Clone)]
 pub struct TranscriptUi {
+    pub(crate) previews: Rc<RefCell<ManagedImages>>,
     scroll: ScrollHandle,
     model: Rc<RefCell<Model>>,
     bottom_inset: std::cell::Cell<f32>,
     revealed: Rc<RefCell<std::collections::HashSet<SharedString>>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ManagedImages {
+    pub images: HashMap<String, std::sync::Arc<gpui::Image>>,
+    pub pending: Option<Intent>,
 }
 
 impl Default for TranscriptUi {
@@ -506,6 +513,7 @@ impl Default for TranscriptUi {
 impl TranscriptUi {
     pub fn new(scroll: ScrollHandle) -> Self {
         Self {
+            previews: Rc::default(),
             scroll,
             model: Rc::default(),
             bottom_inset: std::cell::Cell::new(0.),

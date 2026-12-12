@@ -5,6 +5,13 @@ test("selected Session prose fills the same track as tools while user bubbles st
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   const capped = sheet.rules.filter((rule) => rule.header.includes("transcript-md") && Object.values(rule.declarations).some((value) => value.includes("--yc-measure")))
   expect(capped).toEqual([])
+  const spine = parseStylesheet("spine-node.css", await Bun.file(new URL("./spine-node.css", import.meta.url)).text())
+  const constrained = [...sheet.rules, ...spine.rules].filter(rule =>
+    /\.transcript-(message__text|md)$/.test(rule.header) &&
+    Object.entries(rule.declarations).some(([property, value]) => /^(max-)?(width|inline-size)$/.test(property) && !["auto", "none", "100%"].includes(value)))
+  expect(constrained.map(rule => [rule.header, rule.declarations])).toEqual([])
+  expect(rulesFor(sheet, ".transcript-message__text")["min-inline-size"]).toBe("0")
+  expect(rulesFor(sheet, ".transcript-md")).toMatchObject({ "min-inline-size": "0", "overflow-wrap": "anywhere" })
   const user = declarationsWhere(sheet, (rule) => rule.header === ".transcript-message--user" && rule.conditions.length === 0)
   expect(user["max-inline-size"]).toBe("min(560px,88%)")
   expect(user["justify-self"]).toBe("end")

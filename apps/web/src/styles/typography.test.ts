@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
 import { declarationsOf, declarationsWhere, readStylesheet } from "./css-rules"
 
-const fontAssets = ["../../../../assets/brand/fonts/Geist", "../../../../assets/brand/fonts/Geist-Italic", "../assets/fonts/Newsreader", "../assets/fonts/JetBrainsMono", "../assets/fonts/JetBrainsMono-Italic"] as const
+const fontAssets = ["../../../../assets/brand/fonts/GeistPixel-Square", "../../../../assets/brand/fonts/Geist", "../../../../assets/brand/fonts/Geist-Italic", "../assets/fonts/Newsreader", "../assets/fonts/JetBrainsMono", "../assets/fonts/JetBrainsMono-Italic"] as const
 
-test("variable normal and italic faces reuse same-origin font bytes with readable swap fallback", async () => {
+test("the app face and variable normal and italic faces reuse same-origin font bytes with readable swap fallback", async () => {
   const faces = [...(await Bun.file(new URL("tokens.css", import.meta.url)).text()).matchAll(/@font-face\s*\{([^}]+)\}/g)].map((match) => declarationsOf(match[1]!))
   expect(faces.map((face) => ({ family: face["font-family"], style: face["font-style"], weight: face["font-weight"], display: face["font-display"] }))).toEqual([
+    { family: '"Geist Pixel Square"', style: "normal", weight: "400", display: "swap" },
     { family: '"Geist"', style: "normal", weight: "100 900", display: "swap" },
     { family: '"Geist"', style: "italic", weight: "100 900", display: "swap" },
     { family: '"Newsreader"', style: "normal", weight: "200 800", display: "swap" },
@@ -18,11 +19,35 @@ test("variable normal and italic faces reuse same-origin font bytes with readabl
   }
 })
 
-test("prose selects Geist, sheet titles select Newsreader and compact code metadata selects JetBrains Mono with owned platform fallbacks", async () => {
+test("public prose selects Geist, sheet titles select Newsreader and compact code metadata selects JetBrains Mono with owned platform fallbacks", async () => {
   const root = declarationsWhere(await readStylesheet("tokens.css"), (rule) => rule.header === ":root")
   expect(root["--yc-font-sans"]).toBe('"Geist", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif')
   expect(root["--yc-font-mono"]).toBe('"JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace')
   expect(root["--yc-font-serif"]).toBe('"Newsreader", "Iowan Old Style", Charter, Georgia, serif')
+})
+
+test("Geist Pixel Square scopes the app and its portals without replacing public or mono fallbacks", async () => {
+  const tokens = await readStylesheet("tokens.css")
+  const root = declarationsWhere(tokens, rule => rule.header === ":root" && rule.conditions.length === 0)
+  expect(root["--yc-font-app"]).toBe('"Geist Pixel Square", var(--yc-font-sans)')
+  expect(root["--yc-font-app-heading"]).toBe('"Geist Pixel Square", var(--yc-font-serif)')
+  const app = declarationsWhere(tokens, rule => rule.header === "body:has(.app, .sign-in)")
+  expect(app).toEqual({ "--yc-font-sans": "var(--yc-font-app)", "--yc-font-serif": "var(--yc-font-app-heading)" })
+  expect(declarationsWhere(await readStylesheet("base.css"), rule => rule.header === "body")["font-family"]).toBe("var(--yc-font-sans)")
+})
+
+test("app input, transcript, landing and heading roles keep code and metadata monospaced", async () => {
+  const role = async (file: string, selector: string) => {
+    const rule = declarationsWhere(await readStylesheet(`../remote/ui/${file}.css`), item => item.header === selector && item.conditions.length === 0)
+    return rule["font-family"] ?? rule.font
+  }
+  expect(await role("composer", ".composer :is(.composer__input, .composer__input:focus-visible)")).toContain("var(--yc-font-sans)")
+  expect(await role("top-bar", ".top-bar__repository")).toBe("var(--yc-font-mono)")
+  expect(await role("transcript", ".transcript-md")).toBe("var(--yc-font-sans)")
+  expect(await role("transcript", ".transcript-md__heading")).toBe("var(--yc-font-serif)")
+  expect(await role("landing", ".landing .new-session-composer__headline")).toContain("var(--yc-font-serif)")
+  for (const selector of [".transcript-md :not(pre)>code", ".transcript-md__code code", ".transcript-message__footer"])
+    expect(await role("transcript", selector)).toContain("var(--yc-font-mono)")
 })
 
 test("Newsreader ships its SIL OFL license beside the self-hosted face", async () => {
@@ -31,7 +56,7 @@ test("Newsreader ships its SIL OFL license beside the self-hosted face", async (
   expect(license).toContain("SIL Open Font License, Version 1.1")
 })
 
-test("only sheet titles, display and section headings, the question legend and the public wordmark select the serif face", async () => {
+test("only sheet titles, display and section headings, the question legend and the public wordmark select the heading role", async () => {
   const glob = new Bun.Glob("src/**/*.css")
   const root = new URL("../..", import.meta.url).pathname
   const users: string[] = []
@@ -53,7 +78,7 @@ test("only sheet titles, display and section headings, the question legend and t
   expect(users.filter((selector) => !sheetHeadings.has(selector) && !/(title|headline|\bh[1-4]\b|folio|wordmark|data-spine="prompt")/.test(selector))).toEqual([])
 })
 
-test("all five canonical font faces enter the existing HTML resource-discovery contract", async () => {
+test("the public HTML discovers the five variable faces without preloading an app-only font", async () => {
   const html = await Bun.file(new URL("../../index.html", import.meta.url)).text()
   const links = [...html.matchAll(/<link\b[^>]*\bas="font"[^>]*>/g)].map((match) => match[0])
   expect(links).toHaveLength(5)

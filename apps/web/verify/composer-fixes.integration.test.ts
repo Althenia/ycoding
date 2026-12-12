@@ -40,6 +40,50 @@ async function click(page: Page, selector: string) {
 async function type(page: Page, text: string) {
   for (const character of text) await page.pressKey(character, "Key", character.charCodeAt(0), character)
 }
+for (const landing of [true, false]) test(`${landing ? "landing" : "Session"} file drops show a removable tray above the card and suggestions match its width`, async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(shell(landing ? "&noSelection=1" : ""))
+    const owner = landing ? ".route-panel:not([inert]) .new-session-composer" : ".composer-resident:not([inert])"
+    const field = `${owner} .composer__input`
+    await wait(page, `document.querySelector('${field}:not(:disabled)')?.offsetWidth > 0`)
+    await click(page, field)
+    await type(page, "draft")
+    const drop = (itemsOnly: boolean) => page.evaluate(`(() => {
+      const input = document.querySelector('${field}')
+      const data = new DataTransfer()
+      data.items.add(new File([Uint8Array.from(atob('${png}'), c => c.charCodeAt(0))], 'drop.png', { type: 'image/png' }))
+      if (${itemsOnly}) Object.defineProperty(data, 'files', { value: [] })
+      return ['dragover','drop'].map(type => !input.dispatchEvent(new DragEvent(type, { bubbles:true, cancelable:true, dataTransfer:data })))
+    })()`)
+    for (const itemsOnly of [false, true]) {
+      expect(await drop(itemsOnly)).toEqual([true, true])
+      await wait(page, `document.querySelector('${owner} .composer__attachments img')?.naturalWidth > 0`)
+      expect(await page.evaluate(`(() => {
+        const form = document.querySelector('${field}').form
+        const tray = form.querySelector('.composer__attachments')
+        return tray.getBoundingClientRect().bottom <= form.querySelector('.composer__body').getBoundingClientRect().top
+      })()`)).toBe(true)
+      await click(page, `${owner} button[aria-label="Remove drop.png"]`)
+      expect(await page.evaluate(`document.querySelector('${owner} .composer__attachments')`)).toBeNull()
+    }
+    expect(await page.evaluate(`document.querySelector('${field}').value`)).toBe("draft")
+    expect(await page.evaluate(`window.remoteMutationReport().some(item => ['session.prompt','session.create'].includes(item.operation))`)).toBe(false)
+    await page.evaluate(`(() => { const input = document.querySelector('${field}'); input.focus(); input.value = '/'; input.dispatchEvent(new Event('input', {bubbles:true})) })()`)
+    await wait(page, `document.querySelector('${owner} .mini-composer__suggestions') !== null`)
+    await page.evaluate(`Promise.all(document.querySelector('${owner} .mini-composer__suggestions').getAnimations().map(animation => animation.finished))`)
+    for (const width of [1440, 390]) {
+      await page.setViewport(width, 844)
+      expect(await page.evaluate(`(() => {
+        const form = document.querySelector('${field}').form
+        const card = form.querySelector('.composer__body').getBoundingClientRect()
+        const panel = form.querySelector('.mini-composer__suggestions').getBoundingClientRect()
+        return Math.abs(card.left - panel.left) < 1 && Math.abs(card.right - panel.right) < 1
+      })()`)).toBe(true)
+    }
+  } finally { await page.close() }
+}, 30_000)
+
 test("expanded Session and landing capsules route paste to their own selection and attachment tray", async () => {
   const page = await browser!.openPage()
   try {

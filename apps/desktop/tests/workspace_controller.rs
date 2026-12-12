@@ -345,12 +345,18 @@ async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision(
             .await
             .is_err()
     );
+    assert!(matches!(
+        workspace
+            .change_pending_input(1, SESSION, SECOND, PendingInputAction::Steer)
+            .await,
+        Err(WorkspaceError::NotSent(_))
+    ));
     workspace
-        .change_pending_input(1, SESSION, FIRST, PendingInputAction::Remove)
+        .change_pending_input(1, SESSION, SECOND, PendingInputAction::Remove)
         .await
         .unwrap();
     workspace
-        .change_pending_input(1, SESSION, SECOND, PendingInputAction::Steer)
+        .change_pending_input(1, SESSION, FIRST, PendingInputAction::Steer)
         .await
         .unwrap();
     let mutations: Vec<_> = client
@@ -373,7 +379,7 @@ async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision(
             get(&request_data(&mutations[0]), "params"),
             "messageID"
         )),
-        FIRST
+        SECOND
     );
     assert_eq!(
         operation(&mutations[1]).diagnostic_name,
@@ -384,7 +390,7 @@ async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision(
             get(&request_data(&mutations[1]), "params"),
             "messageID"
         )),
-        SECOND
+        FIRST
     );
 }
 
@@ -755,6 +761,65 @@ async fn directory_status_resolves_decisions_to_their_root_and_fences_stale_revi
     assert_eq!(waiting.unwrap(), ["ses_root".to_owned()].into());
     assert_eq!(workspace.directory_activity(2).await, (None, None));
     assert_eq!(client.calls().len(), 4);
+}
+
+#[compio::test]
+async fn active_session_switches_once_with_the_listed_effort_without_sending_stop() {
+    use ycoding_desktop::workspace::{ModelChoice, ModelIdentity};
+    let client = Script::new(|request| {
+        Box::pin(async move {
+            let location = json!({"directory":"/synthetic","project":{"id":"prj_example","directory":"/synthetic"}});
+            let model = json!({"id":"code","modelID":"api-code","providerID":"fixture","name":"Code","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}});
+            let result = match operation(&request).diagnostic_name.as_str() {
+                "session.get" => {
+                    json!({"data":{"id":"ses_active","projectID":"prj_example","scope":"bound","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Active","location":{"directory":"/synthetic"}}})
+                }
+                "session.active" => json!({"data":{"ses_active":{"type":"running"}}}),
+                "model.list" => json!({"location":location,"data":[model]}),
+                "model.default" => {
+                    let mut selected = model;
+                    selected["selection"] = json!({"id":"code","providerID":"fixture"});
+                    json!({"location":location,"data":selected})
+                }
+                "session.switchModel" => {
+                    let body = request_data(&request);
+                    assert_eq!(
+                        get(get(&body, "params"), "sessionID"),
+                        &json_domain(json!("ses_active"))
+                    );
+                    assert_eq!(
+                        get(get(&body, "payload"), "model"),
+                        &json_domain(json!({"id":"code","providerID":"fixture","variant":"high"}))
+                    );
+                    json!({"data":{}})
+                }
+                other => panic!("unexpected {other}"),
+            };
+            Ok(success(request, result))
+        })
+    });
+    let workspace = Workspace::default();
+    workspace.connect(1, client.clone()).unwrap();
+    let choice = ModelChoice {
+        identity: ModelIdentity {
+            id: "code".into(),
+            provider_id: "fixture".into(),
+        },
+        variant: Some("high".into()),
+        profile: None,
+    };
+    workspace
+        .switch_model(1, "ses_active", choice)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .calls()
+            .iter()
+            .filter(|request| operation(request).diagnostic_name == "session.switchModel")
+            .count(),
+        1
+    );
 }
 
 #[compio::test]

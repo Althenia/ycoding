@@ -983,7 +983,36 @@ pub struct Chat {
     pub files: Read<AtRevision<Vec<crate::workspace::FileChange>>>,
     pub directories: Read<AtRevision<Vec<Directory>>>,
     pub outbox: Vec<OutboxMessage>,
-    pub image_preview: Option<ImagePreview>,
+    pub image_previews: Vec<ImagePreview>,
+}
+
+impl Chat {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn pending_prompts<'a>(
+        &'a self,
+        messages: &'a [Message],
+    ) -> impl Iterator<Item = &'a OutboxMessage> + Clone {
+        self.outbox.iter().filter(move |item| {
+            self.selected_session
+                .as_ref()
+                .is_none_or(|session| session == &item.session_id)
+                && !messages.iter().any(|message| message.id == item.id)
+        })
+    }
+
+    pub(crate) fn image_preview(
+        &self,
+        revision: u64,
+        message: &str,
+        digest: &str,
+    ) -> Option<&ImagePreview> {
+        self.image_previews.iter().find(|preview| {
+            preview.revision == revision
+                && self.selected_session.as_ref() == Some(&preview.session_id)
+                && preview.message_id == message
+                && preview.digest == digest
+        })
+    }
 }
 
 pub const IMAGE_PREVIEW_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -991,6 +1020,46 @@ pub const IMAGE_PREVIEW_MAX_PIXELS: u64 = 16 * 1000 * 1000;
 
 pub fn previewable_image(mime: &str, bytes: u64) -> bool {
     matches!(mime, "image/png" | "image/jpeg") && bytes > 0 && bytes <= IMAGE_PREVIEW_MAX_BYTES
+}
+
+pub(crate) struct ImageTarget<'a> {
+    pub message: &'a str,
+    pub digest: &'a str,
+    pub mime: &'a str,
+    pub bytes: u64,
+}
+
+pub(crate) fn image_targets(messages: &[Message]) -> Vec<ImageTarget<'_>> {
+    let mut targets = Vec::new();
+    let mut remaining = DraftImage::MAX_TOTAL_BYTES as u64;
+    for message in messages.iter().rev().filter(|message| message.from_user) {
+        for part in &message.parts {
+            if let MessagePart::Attachment {
+                digest,
+                mime,
+                bytes,
+                ..
+            } = part
+                && *bytes <= remaining
+                && previewable_image(mime, *bytes)
+                && !targets.iter().any(|target: &ImageTarget| {
+                    target.message == message.id && target.digest == digest
+                })
+            {
+                targets.push(ImageTarget {
+                    message: &message.id,
+                    digest,
+                    mime,
+                    bytes: *bytes,
+                });
+                remaining -= bytes;
+                if targets.len() == 20 || remaining == 0 {
+                    return targets;
+                }
+            }
+        }
+    }
+    targets
 }
 
 /// Admits only a single-frame PNG or JPEG whose header declares a bounded pixel count, so the
@@ -1136,6 +1205,7 @@ mod image_preview_tests {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ImagePreview {
+    pub revision: u64,
     pub session_id: String,
     pub message_id: String,
     pub digest: String,

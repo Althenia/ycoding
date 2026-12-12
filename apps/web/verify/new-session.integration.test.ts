@@ -8,6 +8,54 @@ if (!browserPath) throw new Error("Set YCODING_WEB_CHROME to an installed Chromi
 let server: ReturnType<typeof Bun.spawn> | undefined
 let browser: Awaited<ReturnType<typeof launchBrowser>> | undefined
 
+test("landing model is selectable before a repository without inheriting the previous Session footer", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
+    await wait(page, `document.querySelector('.composer-resident [data-key="cache"]') !== null`)
+    await openSheet(page)
+    await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="Repository"]:not(:disabled)') !== null`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.status-footer [data-key]')].map(item => item.dataset.key)`)).toEqual(["usage", "commands"])
+    const trigger = ".new-session-composer .model-control__trigger"
+    await wait(page, `document.querySelector('${trigger}:not(:disabled)')?.offsetWidth > 0`)
+    expect(await page.evaluate(`document.querySelector('${trigger}').innerText`)).toContain("Claude Opus 5.5")
+    await page.evaluate(`document.querySelector('${trigger}').click()`)
+    await wait(page, `document.querySelector('.model-control__model') !== null`)
+    await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('GPT-6 Luna')).click()`)
+    await wait(page, `document.querySelector('${trigger}').innerText.includes('GPT-6 Luna')`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__send').disabled`)).toBe(true)
+    expect(await page.evaluate(`window.remoteMutationReport().some(item => item.operation === 'session.create')`)).toBe(false)
+    await pickLandingRepository(page, "Other repository")
+    await wait(page, `document.querySelector('${trigger}:not(:disabled)')?.innerText.includes('GPT-6 Luna')`)
+    await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__send').click()`)
+    await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.create')`)
+    expect(await page.evaluate(`window.remoteMutationReport().find(item => item.operation === 'session.create').input`)).toMatchObject({ workspace: "workspace_other", model: { providerID: "openai", id: "gpt-6-luna" } })
+  } finally {
+    await page.evaluate(`localStorage.removeItem('ycoding.remote.preferred-model'); localStorage.removeItem('ycoding.remote.recent-models')`)
+    await page.close()
+  }
+}, 30_000)
+
+for (const presentation of ["conversation", "office"]) test(`new chats open in Focus without replacing saved ${presentation} choices`, async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&sessionView=timeline&presentation=${presentation}`)
+    await pickLandingRepository(page, "YCoding")
+    await page.evaluate(`document.querySelector('.new-session-composer .mini-composer__send').click()`)
+    await wait(page, `document.querySelector('.atelier-tabs, .presentation-switch') !== null`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.atelier-tabs [role=tab]')].map(tab => tab.textContent.trim())`)).toEqual(["Board", "Focus", "Timeline"])
+    expect(await page.evaluate(`document.querySelector('.atelier-tabs [aria-selected=true]')?.id`)).toBe("atelier-tab-focus")
+    expect(await page.evaluate(`document.querySelector('.presentation-switch')`)).toBeNull()
+    expect(await page.evaluate(`[localStorage.getItem('ycoding.remote.view'), localStorage.getItem('ycoding.remote.presentation')]`)).toEqual(["timeline", presentation])
+    await openSheet(page)
+    await wait(page, `[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].some(row => row.textContent.includes('Stream remote output safely'))`)
+    await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find(row => row.textContent.includes('Stream remote output safely')).click()`)
+    await wait(page, `document.querySelector('.top-bar__title')?.textContent.includes('Stream remote output safely')`)
+    await wait(page, presentation === "office" ? `document.querySelector('.presentation-switch') !== null` : `document.querySelector('#atelier-tab-timeline[aria-selected=true]') !== null`)
+  } finally { await page.close() }
+}, 30_000)
+
 test("new chat retains its draft across navigation and preserves it when choosing a required repository", async () => {
   const page = await browser!.openPage()
   try {

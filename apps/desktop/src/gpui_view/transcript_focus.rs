@@ -43,7 +43,6 @@ struct Tool {
     label: String,
     millis: Option<u64>,
     child: Option<String>,
-    running: bool,
 }
 
 enum Entry<'a> {
@@ -104,7 +103,7 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
         } if *id == item.id => Some((name, status, input, *time, structured, error)),
         _ => None,
     });
-    let (family, failed, label, millis, child, running) = match part {
+    let (family, failed, label, millis, child) = match part {
         Some((name, status, input, time, structured, error)) => (
             name.clone(),
             error.is_some() || matches!(status.as_str(), "failed" | "error"),
@@ -113,7 +112,6 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
                 .zip(time.ran.or(time.created))
                 .and_then(|(end, start)| (end > start).then_some(end - start)),
             crate::atelier::child_session(structured.as_deref()),
-            matches!(status.as_str(), "running" | "pending"),
         ),
         None => (
             item.display_name.clone(),
@@ -121,7 +119,6 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
             None,
             None,
             None,
-            false,
         ),
     };
     let kind = if failed || item.error.is_some() {
@@ -138,7 +135,6 @@ fn tool(message: &ui::Message, item: ToolItem) -> Tool {
         family,
         millis,
         child,
-        running,
     }
 }
 
@@ -148,6 +144,8 @@ fn entries<'a>(
     presentation: Presentation,
     gates: &[&'a ui::PendingRequest],
 ) -> Vec<Entry<'a>> {
+    #[cfg(test)]
+    tests::PROJECTIONS.update(|count| count + 1);
     let separate = Presentation {
         grouping: Grouping::Separate,
         ..presentation
@@ -222,11 +220,23 @@ fn entries<'a>(
 
 /// The label of the newest running tool, for the live row above the composer.
 pub fn running_tool(messages: &[ui::Message]) -> Option<String> {
-    entries(messages, &[], Presentation::default(), &[])
-        .into_iter()
+    messages
+        .iter()
         .rev()
-        .find_map(|entry| match entry {
-            Entry::Tool { tool, .. } if tool.running => Some(tool.label),
+        .filter(|message| !message.from_user)
+        .flat_map(|message| message.parts.iter().rev())
+        .find_map(|part| match part {
+            ui::MessagePart::Tool {
+                name,
+                input,
+                status,
+                executed,
+                ..
+            } if matches!(status.as_str(), "running" | "pending") => {
+                let label = input_field(input)
+                    .unwrap_or_else(|| crate::view::format_tool_name(name, *executed).0);
+                Some(crate::view::safe_text(&label))
+            }
             _ => None,
         })
 }
@@ -485,17 +495,124 @@ fn prompt_texts(message: &ui::Message) -> Vec<(usize, String)> {
     if message.parts.is_empty() {
         return vec![(0, crate::view::safe_text(&message.text))];
     }
+    let markers = message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            ui::MessagePart::Attachment { name, mime, .. } if mime.starts_with("image/") => {
+                Some(name)
+            }
+            _ => None,
+        })
+        .enumerate()
+        .map(|(index, name)| {
+            let number = name
+                .strip_prefix("Image ")
+                .and_then(|stem| stem.strip_suffix(".png"))
+                .filter(|number| {
+                    !number.starts_with('0') && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .and_then(|number| number.parse::<usize>().ok())
+                .unwrap_or(index + 1);
+            format!("[Image {number}]")
+        })
+        .collect::<Vec<_>>();
     message
         .parts
         .iter()
         .enumerate()
         .filter_map(|(index, part)| match part {
             ui::MessagePart::Text(text) if !text.trim().is_empty() => {
-                Some((index, crate::view::safe_text(text)))
+                let mut text = crate::view::safe_text(text);
+                for marker in &markers {
+                    if let Some(at) = text.find(marker)
+                        && text.rfind(marker) == Some(at)
+                    {
+                        let end = at + marker.len();
+                        let space = usize::from(text[end..].starts_with(' '));
+                        let before =
+                            usize::from(end + space == text.len() && text[..at].ends_with(' '));
+                        text.replace_range(at - before..end + space, "");
+                    }
+                }
+                (!text.trim().is_empty()).then_some((index, text))
             }
             _ => None,
         })
         .collect()
+}
+
+fn prompt_images(
+    state: &ui::State,
+    message: &ui::Message,
+    revision: Option<u64>,
+    interaction: &TranscriptUi,
+    palette: ShellPalette,
+) -> Option<Div> {
+    let mut images = div().flex().flex_wrap().gap_2().min_w_0();
+    let mut count = 0;
+    for part in &message.parts {
+        let ui::MessagePart::Attachment {
+            name,
+            mime,
+            digest,
+            bytes,
+        } = part
+        else {
+            continue;
+        };
+        if !ui::previewable_image(mime, *bytes) {
+            continue;
+        }
+        let name = crate::view::safe_text(name);
+        let id = format!("focus-image-{}-{count}", message.id);
+        count += 1;
+        let frame = div()
+            .id(id.clone())
+            .scene_probe(&id)
+            .debug_selector(move || id)
+            .role(Role::Image)
+            .aria_label(format!("Image: {name}"))
+            .flex_none()
+            .w(px(160.))
+            .h(px(120.))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .bg(rgb(palette.recess))
+            .text_color(rgb(palette.secondary_ink))
+            .text_size(px(12.));
+        let fallback = move || {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_2()
+                .child(name.clone())
+                .into_any_element()
+        };
+        let image = revision
+            .and_then(|revision| state.chat.image_preview(revision, &message.id, digest))
+            .and_then(|preview| match &preview.status {
+                ui::ImageStatus::Ready {
+                    mime: kind,
+                    bytes: data,
+                } if kind == mime && data.len() as u64 == *bytes => {
+                    interaction.managed_image(digest, mime, data)
+                }
+                _ => None,
+            });
+        images = images.child(match image {
+            Some(image) => frame.child(
+                gpui::img(image)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .with_fallback(fallback),
+            ),
+            None => frame.child(fallback()),
+        });
+    }
+    (count > 0).then_some(images)
 }
 
 fn mono_caps(text: impl Into<String>, color: u32) -> Div {
@@ -811,6 +928,7 @@ fn shimmer(palette: ShellPalette, beat: Beat) -> gpui::Canvas<()> {
 pub fn focus_sheet(
     state: &ui::State,
     units: &[Unit],
+    details: bool,
     jump: Option<String>,
     dock: Option<AnyElement>,
     presentation: Presentation,
@@ -820,13 +938,7 @@ pub fn focus_sheet(
     save_attachment: Rc<dyn Fn(u64, String, String, String)>,
     interaction: &TranscriptUi,
 ) -> AnyElement {
-    if units.is_empty()
-        && !state
-            .chat
-            .outbox
-            .iter()
-            .any(|item| state.chat.selected_session.as_ref() == Some(&item.session_id))
-    {
+    if units.is_empty() && state.chat.pending_prompts(&[]).next().is_none() {
         return div()
             .flex()
             .flex_col()
@@ -891,12 +1003,7 @@ pub fn focus_sheet(
     let mut list = entries(values, records, presentation, &gates);
     let outgoing = state
         .chat
-        .outbox
-        .iter()
-        .filter(|item| {
-            state.chat.selected_session.as_ref() == Some(&item.session_id)
-                && !values.iter().any(|message| message.id == item.id)
-        })
+        .pending_prompts(values)
         .map(|item| ui::Message {
             id: item.id.clone(),
             text: item.text.clone(),
@@ -984,16 +1091,9 @@ pub fn focus_sheet(
                 let texts = prompt_texts(message);
                 let meta = prompts
                     .get(message.id.as_str())
+                    .filter(|_| details)
                     .map(|unit| meta(unit))
                     .unwrap_or_default();
-                let (font_size, line_height) = match texts.as_slice() {
-                    [(_, text)]
-                        if text.chars().nth(160).is_none() && !text.contains(['\n', '\r']) =>
-                    {
-                        (30., 40.)
-                    }
-                    _ => (19., 30.),
-                };
                 let mut quote = div()
                     .id(format!("bubble-{}", message.id))
                     .scene_probe("focus-prompt-text")
@@ -1007,17 +1107,29 @@ pub fn focus_sheet(
                     .flex_col()
                     .gap_2()
                     .min_w_0()
-                    .font_family(desk::SERIF)
-                    .text_size(px(font_size))
-                    .line_height(px(line_height))
-                    .text_color(rgb(palette.ink));
+                    .text_size(px(15.))
+                    .line_height(px(24.))
+                    .text_color(rgb(palette.ink))
+                    .children(prompt_images(
+                        state,
+                        message,
+                        actionable,
+                        interaction,
+                        palette,
+                    ));
                 for (index, text) in texts {
                     let id = format!("transcript-{revision}-{}-{index}", message.id);
                     let (markdown, links) = crate::reasoning_markdown::plain_text_links(&text);
                     let key = index.to_string();
+                    let source = match message.parts.get(index) {
+                        Some(ui::MessagePart::Text(original)) if original != &text => {
+                            crate::view::safe_text(original)
+                        }
+                        _ => text.clone(),
+                    };
                     quote = quote.child(TranscriptText {
                         id: id.into(),
-                        scope: Some(scoper.scope(&key, &key, text.clone(), None)),
+                        scope: Some(scoper.scope(&key, &key, source, None)),
                         text: text.into(),
                         markdown,
                         links,
@@ -1056,7 +1168,7 @@ pub fn focus_sheet(
                             })
                             .child(quote)
                             .when(!attachments.is_empty(), |column| {
-                                column.child(div().flex().flex_col().gap_1().children(attachments))
+                                column.child(div().flex().flex_wrap().gap_2().children(attachments))
                             })
                             .child(
                                 div()
@@ -1064,7 +1176,11 @@ pub fn focus_sheet(
                                     .items_center()
                                     .gap_3()
                                     .when(!meta.is_empty(), |line| {
-                                        line.child(mono_caps(meta.clone(), palette.tertiary_ink))
+                                        let id = format!("focus-stats-{}", message.id);
+                                        line.child(
+                                            mono_caps(meta, palette.tertiary_ink)
+                                                .debug_selector(move || id),
+                                        )
                                     })
                                     .child(delivery_status_view(
                                         &message.id,
@@ -1398,6 +1514,116 @@ pub fn gate_decision(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static PROJECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn tool_message(status: &str, name: &str, input: &str) -> ui::Message {
+        ui::Message {
+            id: format!("msg_{name}"),
+            text: String::new(),
+            author: "Agent".into(),
+            delivery: ui::DeliveryStatus::Read,
+            from_user: false,
+            streaming: false,
+            created: 1,
+            parts: vec![ui::MessagePart::Tool {
+                id: format!("call_{name}"),
+                name: name.into(),
+                status: status.into(),
+                input: input.into(),
+                content: vec![],
+                executed: None,
+                time: ui::ToolTime::default(),
+                structured: None,
+                result: None,
+                error: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn live_label_uses_the_newest_active_tool_without_rebuilding_the_transcript() {
+        let mut messages = vec![
+            tool_message("running", "mcp__docs__lookup", "{}"),
+            tool_message("pending", "read", r#"{"path":"src/lib.rs"}"#),
+            tool_message("completed", "shell", r#"{"command":"cargo check"}"#),
+        ];
+        PROJECTIONS.set(0);
+        assert_eq!(running_tool(&messages).as_deref(), Some("src/lib.rs"));
+        messages[1]
+            .parts
+            .extend(tool_message("running", "search", r#"{"query":"token=example"}"#).parts);
+        assert_eq!(running_tool(&messages).as_deref(), Some("token=[REDACTED]"));
+        messages[1].from_user = true;
+        assert_eq!(running_tool(&messages).as_deref(), Some("docs / lookup"));
+        assert_eq!(running_tool(&messages[1..]), None);
+        assert_eq!(
+            PROJECTIONS.get(),
+            0,
+            "the live row needs no transcript projection"
+        );
+    }
+
+    #[test]
+    fn prompt_texts_hide_only_attached_image_markers_for_display() {
+        let text = "[Image 7] compare [Image 2] with [Image 1] and [Image 8]";
+        let mut message = ui::Message {
+            id: "msg".into(),
+            text: text.into(),
+            author: "You".into(),
+            delivery: ui::DeliveryStatus::Sent,
+            from_user: true,
+            streaming: false,
+            created: 1,
+            parts: vec![ui::MessagePart::Text(text.into())],
+        };
+        for (name, mime) in [
+            ("Image 2.png", "image/png"),
+            ("Image 7.png", "image/png"),
+            ("Image 8.png", "text/plain"),
+            ("other.png", "image/png"),
+        ] {
+            message.parts.push(ui::MessagePart::Attachment {
+                name: name.into(),
+                mime: mime.into(),
+                digest: name.into(),
+                bytes: 60,
+            });
+        }
+        assert_eq!(
+            prompt_texts(&message),
+            vec![(0, "compare with [Image 1] and [Image 8]".into())]
+        );
+        assert_eq!(message.text, text);
+        message.parts.truncate(1);
+        assert_eq!(prompt_texts(&message), vec![(0, text.into())]);
+        for (name, mime) in [
+            ("notes.txt", "text/plain"),
+            ("clipboard.png", "image/png"),
+            ("shot.jpg", "image/jpeg"),
+        ] {
+            message.parts.push(ui::MessagePart::Attachment {
+                name: name.into(),
+                mime: mime.into(),
+                digest: name.into(),
+                bytes: 60,
+            });
+        }
+        message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 2] Compare [Image 3]".into());
+        assert_eq!(
+            prompt_texts(&message),
+            vec![(0, "Compare [Image 3]".into())]
+        );
+        message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 1]".into());
+        assert_eq!(
+            prompt_texts(&message),
+            vec![(0, "[Image 1] [Image 1]".into())]
+        );
+        message.parts[0] = ui::MessagePart::Text("[Image 1] [Image 2]".into());
+        assert!(prompt_texts(&message).is_empty());
+    }
 
     #[test]
     fn a_pending_gate_breathes_only_with_animation_and_an_idle_folio_requests_no_frame() {

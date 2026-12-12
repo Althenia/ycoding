@@ -146,8 +146,16 @@ const receiptLabels = { sending: "Sending", queued: "Sent", processing: "Sent", 
 const receiptDetails = { sending: "Sending prompt", queued: "Queued for processing", processing: "Processing prompt", sent: "Sent, not yet read", read: "Read by YCoding", failed: "Send failed", unknown: "Outcome unknown" } as const
 const promptReceiptOf = (state: PromptReceiptState): PromptReceipt => ({ state, label: receiptLabels[state], detail: receiptDetails[state] })
 
-export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state">, processing = false): PromptReceipt {
+export function heldModelSwitch(mutation: Pick<PendingMutation, "state" | "phase">) {
+  return mutation.phase === "preparing" && mutation.state !== "sending"
+}
+
+export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state" | "phase" | "detail">, processing = false): PromptReceipt {
   if (state === "consumed") return promptReceiptOf("read")
+  if (mutation && heldModelSwitch(mutation)) {
+    const label = mutation.state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"
+    return { state: mutation.state, label, detail: mutation.detail ?? label }
+  }
   if (mutation !== undefined) return promptReceiptOf("sending")
   if (state === "pending") return promptReceiptOf(delivery === "queue" ? "queued" : "processing")
   if (processing) return promptReceiptOf("processing")

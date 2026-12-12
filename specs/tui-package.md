@@ -16,6 +16,10 @@ The TUI consumes the native Client contract. Shared wire values belong in Schema
 
 The terminal executable creates or discovers the local service and connects through the native Client. The TUI does not own durable Session persistence.
 
+## Model selection
+
+Choosing a model in an open Session stages it for the next prompt. When a switch is required, prompt admission waits for `session.switchModel`. The call can wait for a Step boundary without blocking a pending decision. An unconfirmed switch is not replayed: the TUI retains the unsent prompt and any later edits, and waits for a snapshot confirming the target or a different selection.
+
 ## Product identity
 
 User-facing product copy is `YCoding`. Commands and paths use `ycoding`. Terminal titles use `YCoding` or the `YC` prefix.

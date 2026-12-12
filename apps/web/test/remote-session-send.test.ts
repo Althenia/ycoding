@@ -273,6 +273,108 @@ describe("remote Session nonblocking sends", () => {
     } finally { await context.stop() }
   })
 
+  for (const scenario of [
+    { kind: "prompt", code: "outcome_unknown", rebind: true },
+    { kind: "command", code: "outcome_unknown", rebind: false },
+    { kind: "prompt", code: "forbidden", rebind: false },
+    { kind: "prompt", code: "forbidden", rebind: true },
+    { kind: "command", code: "invalid_message", rebind: false },
+  ] as const) test(`${scenario.code}: model ${scenario.rebind ? "rebind" : "switch"} holds the submitted ${scenario.kind} across reconnect until manual recovery`, async () => {
+    const kind = scenario.kind
+    const state = scenario.code === "outcome_unknown" ? "unknown" : "failed"
+    const message = state === "unknown" ? "Lost model switch" : "Switch refused"
+    const target = { id: "next", providerID: "synthetic", profile: "work" }
+    const held = gate()
+    let switches = 0
+    const context = await harness((request) => {
+      if (request.operation === "session.switchModel" && ++switches === 1) return held.promise
+      if (request.operation === "session.snapshot") return { ok: true, value: {
+        sourceEpoch: "epoch_1", session: { ...snapshotInfo, id: request.sessionID, ...(scenario.rebind ? { model: target } : {}) }, messages: [],
+        watermark: { type: "log.synced", aggregateID: request.sessionID, seq: 0 },
+      } }
+      if (request.operation === "session.attachment.upload") return { ok: true, value: { uri: `ycoding-upload://${String(request.input?.uploadID)}` } }
+      return "default"
+    })
+    try {
+      const files = [{ uri: "data:text/plain;base64,SGk=", name: "hello.txt" }]
+      const accepted = kind === "prompt"
+        ? await context.store.sendPrompt({ text: "Original draft", delivery: "queue", model: target, forceModelSwitch: scenario.rebind, files })
+        : await context.store.runCommand({ command: "review", arguments: "Original draft", delivery: "steer", model: { providerID: "synthetic", id: "next" }, files })
+      expect(accepted).toBe(true)
+      const id = context.store.state().mutations[0]!.id
+      await waitFor(() => switches === 1)
+      context.store.setDraft("ses_a", "Newer draft")
+      held.resolve({ ok: false, code: scenario.code, message })
+      const mutation = () => context.store.state().mutations.find(entry => entry.id === id)
+      const admissions = () => context.relay.requests.filter(request => request.operation === `session.${kind}`)
+      await waitFor(() => mutation()?.state === state || switches > 1)
+      expect(switches).toBe(1)
+      expect(mutation()).toMatchObject({ state, phase: "preparing", input: { files } })
+      expect(mutation()?.detail).toContain(state === "unknown" ? "Model switch unconfirmed" : `Model switch refused. ${message}`)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(admissions()).toHaveLength(0)
+      context.relay.dropConnections(1012, "offline")
+      await waitFor(() => context.relay.connections >= 2 && context.store.state().live?.verified === true && context.store.state().transport.kind === "open")
+      await context.store.reloadMessages()
+      expect(switches).toBe(1)
+      expect(admissions()).toHaveLength(0)
+      expect(mutation()?.state).toBe(state)
+      expect(context.store.state().mutationToasts ?? []).toEqual([])
+      expect(context.store.state().view?.messages.find(message => message.id === id)).toMatchObject({ state: "pending", text: expect.stringContaining("Original draft") })
+      expect(context.store.state().drafts.ses_a).toBe("Newer draft")
+      const uploads = () => context.relay.requests.filter(request => request.operation === "session.attachment.upload")
+      expect(uploads()).toHaveLength(1)
+      if (kind === "prompt") {
+        await context.store.retryMutation(id)
+        expect(switches).toBe(2)
+        expect(admissions()).toHaveLength(1)
+        expect(admissions()[0]?.input).toMatchObject({ id, text: "Original draft", files: [{ name: "hello.txt", uri: expect.stringMatching(/^ycoding-upload:/) }] })
+      } else {
+        context.store.dismissMutation(id)
+        expect(context.store.state().view?.messages.some(message => message.id === id)).toBe(false)
+        expect(admissions()).toHaveLength(0)
+      }
+      expect(uploads()).toHaveLength(kind === "prompt" ? 2 : 1)
+      expect(mutation()).toBeUndefined()
+      expect(context.store.state().drafts.ses_a).toBe("Newer draft")
+    } finally { held.resolve("default"); await context.stop() }
+  })
+
+  test("losing the connection during a model switch cannot replay it on resume", async () => {
+    const held = gate()
+    const context = await harness(request => request.operation === "session.switchModel" ? held.promise : "default")
+    try {
+      await context.store.sendPrompt({ text: "Do not repeat", delivery: "steer", model: { providerID: "synthetic", id: "next" } })
+      const switches = () => context.relay.requests.filter(request => request.operation === "session.switchModel")
+      await waitFor(() => switches().length === 1)
+      context.relay.dropConnections(1012, "offline")
+      await waitFor(() => context.relay.connections >= 2 && context.store.state().transport.kind === "open" && context.store.state().live?.verified === true)
+      await context.store.reloadMessages()
+      expect(context.store.state().mutations).toMatchObject([{ state: "unknown", phase: "preparing", input: { text: "Do not repeat" } }])
+      expect(switches()).toHaveLength(1)
+      expect(context.relay.requests.some(request => request.operation === "session.prompt")).toBe(false)
+    } finally { held.resolve("default"); await context.stop() }
+  })
+
+  test("a permission decision settles independently while a model switch waits", async () => {
+    const held = gate()
+    const context = await harness(request => request.operation === "session.switchModel" ? held.promise : "default")
+    try {
+      await context.store.sendPrompt({ text: "Waiting", delivery: "steer", model: { providerID: "synthetic", id: "next" } })
+      await waitFor(() => context.relay.requests.some(request => request.operation === "session.switchModel"))
+      context.relay.pushEvent("ses_a", { type: "permission.asked", data: { id: "per_1", action: "edit", resources: ["src/**"] } })
+      await waitFor(() => context.store.state().view?.requests.some(item => item.id === "per_1") === true)
+      const reply = context.store.replyPermission("per_1", "once")
+      await waitFor(() => context.store.state().view?.requests.length === 0)
+      await reply
+      expect(context.relay.requests.filter(request => request.operation === "session.permission.reply")).toMatchObject([{ sessionID: "ses_a", input: { requestID: "per_1", reply: "once" } }])
+      expect(context.relay.requests.some(request => request.operation === "session.prompt")).toBe(false)
+      held.resolve("default")
+      await waitFor(() => context.store.state().mutations.length === 0)
+      expect(context.relay.requests.filter(request => request.operation === "session.prompt")).toHaveLength(1)
+    } finally { held.resolve("default"); await context.stop() }
+  })
+
   test("does not use a former Session's model confirmation after navigation", async () => {
     const target = { id: "model-next", providerID: "synthetic" }
     const reading = Promise.withResolvers<"reading">()

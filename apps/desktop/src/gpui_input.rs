@@ -21,6 +21,7 @@ use objc2::{
 pub enum InputEvent {
     Changed(String),
     TextPasted(String),
+    FilesDropped(Vec<std::path::PathBuf>),
     CopyPasted { selected: String, cut: bool },
     ImagePasted(Result<std::sync::Arc<[u8]>, &'static str>),
     SelectionChanged { location: usize, length: usize },
@@ -96,6 +97,11 @@ struct NativeRect {
 unsafe impl Encode for NativeRect {
     const ENCODING: Encoding =
         Encoding::Struct("CGRect", &[NativePoint::ENCODING, NativeSize::ENCODING]);
+}
+
+#[cfg(feature = "visual-fixture")]
+unsafe impl objc2::encode::RefEncode for NativeRange {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
 }
 
 unsafe impl Encode for NativeRange {
@@ -344,6 +350,46 @@ unsafe fn pasteboard_image_from(
     }
 }
 
+extern "C" fn perform_drop(editor: &AnyObject, _: Sel, info: *mut AnyObject) -> Bool {
+    unsafe {
+        let board: *mut AnyObject = msg_send![info, draggingPasteboard];
+        let items: *mut AnyObject = msg_send![board, pasteboardItems];
+        let kind = native_string("public.file-url");
+        let count: usize = msg_send![items, count];
+        let mut paths = Vec::new();
+        for index in 0..count.min(21) {
+            let item: *mut AnyObject = msg_send![items, objectAtIndex: index];
+            let value: *mut AnyObject = msg_send![item, stringForType: &*kind];
+            if value.is_null() {
+                continue;
+            }
+            let Some(path) = url::Url::parse(&string(value))
+                .ok()
+                .and_then(|url| url.to_file_path().ok())
+            else {
+                return Bool::NO;
+            };
+            paths.push(path);
+        }
+        if paths.is_empty() {
+            return msg_send![super(editor, class!(NSTextView)), performDragOperation: info];
+        }
+        let editable: Bool = msg_send![editor, isEditable];
+        let composing: Bool = msg_send![editor, hasMarkedText];
+        let handler = HANDLERS.with(|handlers| {
+            handlers
+                .borrow()
+                .get(&(editor as *const AnyObject as usize))
+                .cloned()
+        });
+        Bool::new(
+            editable.as_bool()
+                && !composing.as_bool()
+                && handler.is_some_and(|handler| handler(InputEvent::FilesDropped(paths))),
+        )
+    }
+}
+
 fn composer_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
@@ -357,6 +403,10 @@ fn composer_class() -> &'static AnyClass {
             class.add_method(
                 sel!(readSelectionFromPasteboard:type:),
                 read_selection as extern "C" fn(_, Sel, *mut AnyObject, *mut AnyObject) -> Bool,
+            );
+            class.add_method(
+                sel!(performDragOperation:),
+                perform_drop as extern "C" fn(_, Sel, *mut AnyObject) -> Bool,
             );
             class.add_method(sel!(copy:), copy as extern "C" fn(_, Sel, *mut AnyObject));
             class.add_method(sel!(cut:), cut as extern "C" fn(_, Sel, *mut AnyObject));
@@ -479,6 +529,7 @@ pub struct Input {
     native: NativeView,
     scroll: Retained<AnyObject>,
     editor: Retained<AnyObject>,
+    font: Retained<AnyObject>,
     _delegate: Retained<AnyObject>,
     placeholder: RefCell<String>,
     composer: bool,
@@ -489,6 +540,33 @@ fn native_color(rgb: u32) -> Retained<AnyObject> {
     let [red, green, blue] = [16, 8, 0].map(|shift| f64::from((rgb >> shift) & 0xff) / 255.);
     unsafe {
         msg_send![class!(NSColor), colorWithSRGBRed: red, green: green, blue: blue, alpha: 1.0_f64]
+    }
+}
+
+pub(crate) const COMPOSER_HEIGHT: f32 = 44.;
+pub(crate) const PIXEL: &[u8] = include_bytes!("../../../assets/brand/fonts/GeistPixel-Square.ttf");
+
+#[link(name = "CoreText", kind = "framework")]
+unsafe extern "C" {
+    fn CTFontManagerCreateFontDescriptorFromData(data: *mut AnyObject) -> *mut AnyObject;
+    fn CTFontCreateWithFontDescriptor(
+        descriptor: *const AnyObject,
+        size: f64,
+        matrix: *const c_void,
+    ) -> *mut AnyObject;
+}
+
+fn interface_font() -> Result<Retained<AnyObject>, String> {
+    unsafe {
+        let data: *mut AnyObject = msg_send![class!(NSData), dataWithBytes: PIXEL.as_ptr().cast::<c_void>(), length: PIXEL.len()];
+        let descriptor = Retained::from_raw(CTFontManagerCreateFontDescriptorFromData(data))
+            .ok_or("Cannot read Geist Pixel Square")?;
+        Retained::from_raw(CTFontCreateWithFontDescriptor(
+            &*descriptor,
+            13.,
+            std::ptr::null(),
+        ))
+        .ok_or_else(|| "Cannot load Geist Pixel Square".into())
     }
 }
 
@@ -541,21 +619,27 @@ impl Input {
         let scroll: Retained<AnyObject> = unsafe { msg_send![scroll_class(), new] };
         let delegate: Retained<AnyObject> = unsafe { msg_send![delegate_class(), new] };
         let label_string = native_string(label);
+        let font = interface_font()?;
         unsafe {
             let _: () = msg_send![&*editor, setRichText: Bool::NO];
             let _: () = msg_send![&*editor, setAllowsUndo: Bool::YES];
             let _: () = msg_send![&*editor, setAutomaticQuoteSubstitutionEnabled: Bool::NO];
             let _: () = msg_send![&*editor, setAutomaticDashSubstitutionEnabled: Bool::NO];
             let _: () = msg_send![&*editor, setAccessibilityLabel: &*label_string];
-            let font: *mut AnyObject = msg_send![class!(NSFont), systemFontOfSize: 13.0_f64];
-            let _: () = msg_send![&*editor, setFont: font];
+            let _: () = msg_send![&*editor, setFont: &*font];
             let _: () = msg_send![&*editor, setHorizontallyResizable: Bool::NO];
             let _: () = msg_send![&*editor, setVerticallyResizable: Bool::YES];
             let _: () = msg_send![&*editor, setAutoresizingMask: 2_usize];
             let _: () =
                 msg_send![&*editor, setMaxSize: NativeSize { width: f64::MAX, height: f64::MAX }];
-            let _: () =
-                msg_send![&*editor, setTextContainerInset: NativeSize { width: 5.0, height: 4.0 }];
+            let inset = if image_paste {
+                let layout: *mut AnyObject = msg_send![&*editor, layoutManager];
+                let line: f64 = msg_send![layout, defaultLineHeightForFont: &*font];
+                ((f64::from(COMPOSER_HEIGHT) - line) / 2.).max(0.)
+            } else {
+                4.
+            };
+            let _: () = msg_send![&*editor, setTextContainerInset: NativeSize { width: 5.0, height: inset }];
             let container: *mut AnyObject = msg_send![&*editor, textContainer];
             let _: () = msg_send![container, setWidthTracksTextView: Bool::YES];
             let _: () =
@@ -563,6 +647,12 @@ impl Input {
             let _: () = msg_send![&*scroll, setHasVerticalScroller: Bool::new(multiline)];
             let _: () = msg_send![&*scroll, setAutohidesScrollers: Bool::YES];
             let _: () = msg_send![&*scroll, setDocumentView: &*editor];
+            if image_paste {
+                let types: *mut AnyObject = msg_send![&*editor, registeredDraggedTypes];
+                let file = native_string("public.file-url");
+                let types: *mut AnyObject = msg_send![types, arrayByAddingObject: &*file];
+                let _: () = msg_send![&*editor, registerForDraggedTypes: types];
+            }
         }
         let native = unsafe { NativeView::new(NonNull::from(&*scroll).cast(), window, cx) }
             .map_err(|error| error.to_string())?;
@@ -578,6 +668,7 @@ impl Input {
             native,
             scroll,
             editor,
+            font,
             _delegate: delegate,
             placeholder: RefCell::new(String::new()),
             composer: image_paste,
@@ -676,6 +767,50 @@ impl Input {
         window.cast()
     }
     #[cfg(feature = "visual-fixture")]
+    pub(crate) fn check_composer_alignment(&self) -> Result<(), String> {
+        unsafe {
+            let layout: *mut AnyObject = msg_send![&*self.editor, layoutManager];
+            let container: *mut AnyObject = msg_send![&*self.editor, textContainer];
+            let _: () = msg_send![layout, ensureLayoutForTextContainer: container];
+            let line: NativeRect = if self.text().is_empty() {
+                msg_send![layout, extraLineFragmentRect]
+            } else {
+                msg_send![layout, usedRectForTextContainer: container]
+            };
+            let origin: NativePoint = msg_send![&*self.editor, textContainerOrigin];
+            let viewport: NativeRect = msg_send![&*self.editor, visibleRect];
+            let center = origin.y + line.origin.y + line.size.height / 2. - viewport.origin.y;
+            let height = viewport.size.height;
+            let font: *mut AnyObject = if let Some(index) =
+                self.text().encode_utf16().count().checked_sub(1)
+            {
+                let storage: *mut AnyObject = msg_send![&*self.editor, textStorage];
+                let key = native_string("NSFont");
+                msg_send![storage, attribute: &*key, atIndex: index, effectiveRange: std::ptr::null_mut::<NativeRange>()]
+            } else {
+                msg_send![&*self.editor, font]
+            };
+            let name: *mut AnyObject = msg_send![font, fontName];
+            if string(name) != "GeistPixel-Square" {
+                return Err(format!("Wrong composer font: {}", string(name)));
+            }
+            println!(
+                "GeistPixel-Square: center={center}pt viewport={height}pt line={}pt",
+                line.size.height
+            );
+            if line.size.height <= 0.
+                || (height - 44.).abs() > 1.
+                || (center - height / 2.).abs() > 1.
+            {
+                return Err(format!(
+                    "Native line center {center}pt in {height}pt composer"
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "visual-fixture")]
     pub(crate) fn is_native_first_responder(&self) -> bool {
         let window = self.native_window().cast::<AnyObject>();
         if window.is_null() {
@@ -731,6 +866,7 @@ impl Input {
         let text = native_string(value);
         unsafe {
             let _: () = msg_send![&*self.editor, setString: &*text];
+            let _: () = msg_send![&*self.editor, setFont: &*self.font];
         }
         true
     }

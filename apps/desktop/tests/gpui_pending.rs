@@ -78,7 +78,12 @@ fn pending_actions_are_keyboard_accessible(cx: &mut TestAppContext) {
         .unwrap();
     assert_eq!(remove.top(), steer.top());
     assert!(remove.right() <= steer.left());
-    assert!(cx.debug_bounds("Steer-msg_second").unwrap().bottom() <= remove.top() + gpui::px(84.));
+    assert!(cx.debug_bounds("Steer-msg_second").is_none());
+    assert!(cx.debug_bounds("Remove-msg_second").unwrap().bottom() <= remove.top() + gpui::px(84.));
+    cx.simulate_click(steer.center(), Default::default());
+    assert!(
+        matches!(actions.take().as_slice(), [Intent::ChangePendingInput { revision: 7, action: ui::PendingInputAction::Steer, message_id, .. }] if message_id == "msg_12345678-1234-4abc-8def-123456789abc")
+    );
     cx.update(|window, cx| window.focus_next(cx));
     cx.simulate_keystrokes("enter");
     assert!(matches!(

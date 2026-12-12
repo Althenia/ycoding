@@ -16,6 +16,27 @@ test("without a stored choice wide screens open the Board and phones open Focus,
   dispose()
 }))
 
+test("a newly created Session starts in Focus without replacing the stored preference", () => createRoot((dispose) => {
+  const storage = memory({ [ATELIER_VIEW_KEY]: "timeline" })
+  const [session, setSession] = createSignal("old")
+  const left: string[] = []
+  const store = createAtelierView(() => false, storage, (from) => left.push(from), session)
+  expect(store.view()).toBe("timeline")
+  setSession("created")
+  store.focusCreated("created")
+  expect(store.view()).toBe("focus")
+  expect(storage.getItem(ATELIER_VIEW_KEY)).toBe("timeline")
+  setSession("old")
+  expect(store.view()).toBe("timeline")
+  setSession("another")
+  store.focusCreated("another")
+  store.set("board")
+  expect(left).toEqual(["focus"])
+  expect(store.view()).toBe("board")
+  expect(storage.getItem(ATELIER_VIEW_KEY)).toBe("board")
+  dispose()
+}))
+
 test("a chosen view is stored per browser and wins at every width", () => createRoot((dispose) => {
   const storage = memory()
   const [phone, setPhone] = createSignal(false)

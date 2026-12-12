@@ -55,9 +55,28 @@ fn typed(app: &mut App, text: &str, size: (usize, usize)) {
 
 #[test]
 fn landing_autocomplete_matches_the_visible_composer_edges() {
+    autocomplete_edges(|| oracle_app(Selection::Home));
+}
+
+#[test]
+fn session_autocomplete_matches_the_visible_composer_edges() {
+    use crate::sheet::View;
+    for view in [View::Focus, View::Board, View::Timeline] {
+        autocomplete_edges(|| {
+            let mut app = oracle_app(Selection::Exact(SESSION.into()));
+            app.switch_view(view);
+            if view != View::Focus {
+                app.edit(Key::Char('i'), (110, 50));
+            }
+            app
+        });
+    }
+}
+
+fn autocomplete_edges(app: impl Fn() -> App) {
     for size in [(80, 24), (110, 50), (133, 40), (211, 51)] {
         for trigger in ["/ss", "@", "#", "$"] {
-            let mut app = oracle_app(Selection::Home);
+            let mut app = app();
             typed(&mut app, trigger, size);
             let frame = view::frame(&app, size);
             let grid = crate::testing::grid(&frame);

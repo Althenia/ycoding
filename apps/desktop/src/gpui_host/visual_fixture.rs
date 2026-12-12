@@ -277,8 +277,9 @@ impl Scene {
         }
         if self == Self::AtelierModel {
             let mut state = Self::AtelierPaletteCalm.state();
-            state.chat.session.as_mut().unwrap().running = false;
+            state.chat.session.as_mut().unwrap().running = true;
             if let Read::Ready(catalog) = &mut state.models {
+                catalog.value.running = true;
                 let item = &mut catalog.value.items[0];
                 item.profiles.push(ui::ModelProfile {
                     name: "Work".into(),
@@ -421,6 +422,7 @@ impl Scene {
                     breakdown: Vec::new(),
                     retained_messages: 2,
                     model: "fixture-model".into(),
+                    variant: Some("high".into()),
                     provider: "fixture-provider".into(),
                     stale: None,
                 }),
@@ -817,7 +819,8 @@ fn atelier_state() -> State {
         revision: 1,
         value: Vec::new(),
     });
-    state.chat.image_preview = Some(ui::ImagePreview {
+    state.chat.image_previews = vec![ui::ImagePreview {
+        revision: 1,
         session_id: SESSION_ID.into(),
         message_id: "msg_atelier_prompt_2".into(),
         digest,
@@ -825,7 +828,7 @@ fn atelier_state() -> State {
             mime: "image/png".into(),
             bytes: png.into(),
         },
-    });
+    }];
     let owner = model::Owner::current(&state).expect("atelier fixture owner");
     let mut companion = model::Snapshot::new(owner);
     companion.context = fixture_context();
@@ -889,6 +892,9 @@ const HOME_HOUR: u32 = 19;
 
 fn home_state() -> State {
     let mut state = pages::connected(Page::Chat);
+    state.models = pages::models(ui::ModelSource::Directory(Some(
+        "/workspace/ycoding".into(),
+    )));
     if let Read::Ready(sessions) = &mut state.sessions {
         for (row, ago) in sessions.value.items.iter_mut().zip([
             40_000,
@@ -2419,6 +2425,23 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
                 window.focus(&editor.focus_handle(cx), cx);
                 return None;
             }
+            if phase <= 1
+                && let Err(error) = editor.check_composer_alignment()
+            {
+                return Some(Err(error));
+            }
+            if phase == 0 {
+                let registered: Bool = unsafe {
+                    let native = editor.native_window().cast::<AnyObject>();
+                    let responder: *mut AnyObject = msg_send![native, firstResponder];
+                    let types: *mut AnyObject = msg_send![responder, registeredDraggedTypes];
+                    let kind: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"public.file-url".as_ptr()];
+                    msg_send![types, containsObject: kind]
+                };
+                if !registered.as_bool() {
+                    return Some(Err("Native composer does not accept file drags".into()));
+                }
+            }
             if phase == 0 && !(editor.set_text("🧪replace!") && editor.set_selection(2, 7)) {
                 return Some(Err("Cannot seed selection".into()));
             }
@@ -2432,8 +2455,11 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
             {
                 return Some(Err("Image not retained in native draft".into()));
             }
-            if phase == 2 && probe("draft-image-0").is_none() {
-                return Some(Err("Missing pasted image thumbnail".into()));
+            if phase == 2 {
+                let [_, y, _, height] = probe("draft-image-0")?;
+                if y + height > probe("composer-dock")?[1] {
+                    return Some(Err("Thumbnail overlaps the composer card".into()));
+                }
             }
             if phase == 3 && desktop.notice.is_none() {
                 return Some(Err("Invalid PNG was not reported".into()));
@@ -2517,11 +2543,96 @@ pub fn composer_paste(viewport: Option<&str>) -> Result<(), String> {
                 return None;
             }
             if phase == 11 {
+                if desktop.thumbnails.len() != 3 || probe("draft-image-2").is_none() {
+                    return Some(Err(
+                        "Relative and adjacent file paths need separate previews".into(),
+                    ));
+                }
+                editor.set_selection(0, editor.text().encode_utf16().count());
+                let [x, y, _, h] = probe("composer-dock")?;
+                let position = gpui::point(px(x + 10.), px(y + h / 2.));
+                let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+                let paths = gpui::ExternalPaths(
+                    [
+                        root.join("../../assets/brand/ycoding-icon-192.png"),
+                        root.join("Cargo.toml"),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+                for event in [
+                    gpui::FileDropEvent::Entered { position, paths },
+                    gpui::FileDropEvent::Submit { position },
+                ] {
+                    window.dispatch_event(gpui::PlatformInput::FileDrop(event), cx);
+                }
+                phase += 1;
+                return None;
+            }
+            if phase == 12 {
+                let files = slash::prompt_mentions(desktop.draft.text(), desktop.draft.picks())
+                    .unwrap()
+                    .0;
+                if files.len() != 2
+                    || files[0]["name"] != "ycoding-icon-192.png"
+                    || files[1]["name"] != "Cargo.toml"
+                    || desktop.thumbnails.len() != 1
+                    || probe("draft-image-0").is_none()
+                    || desktop.draft.text().contains("shot.png")
+                {
+                    return Some(Err(
+                        "Composer card did not accept both files at the selection".into(),
+                    ));
+                }
+                editor.set_selection(0, editor.text().encode_utf16().count());
+                let accepted: Bool = unsafe {
+                    use objc2::{
+                        rc::Retained,
+                        runtime::{ClassBuilder, Sel},
+                        sel,
+                    };
+                    thread_local! {
+                        static BOARD: std::cell::Cell<*mut AnyObject> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+                    }
+                    extern "C" fn pasteboard(_: &AnyObject, _: Sel) -> *mut AnyObject {
+                        BOARD.get()
+                    }
+                    let mut info =
+                        ClassBuilder::new(c"YCodingFixtureDrag", class!(NSObject)).unwrap();
+                    info.add_method(
+                        sel!(draggingPasteboard),
+                        pasteboard as extern "C" fn(_, Sel) -> *mut AnyObject,
+                    );
+                    let info: Retained<AnyObject> = msg_send![info.register(), new];
+                    let board: *mut AnyObject =
+                        msg_send![class!(NSPasteboard), pasteboardWithUniqueName];
+                    let _: isize = msg_send![board, clearContents];
+                    let kind: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"public.file-url".as_ptr()];
+                    let path: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"file:///synthetic/two%20words.png".as_ptr()];
+                    let stored: Bool = msg_send![board, setString: path, forType: kind];
+                    BOARD.set(board);
+                    let native = editor.native_window().cast::<AnyObject>();
+                    let responder: *mut AnyObject = msg_send![native, firstResponder];
+                    let dropped: Bool = msg_send![responder, performDragOperation: &*info];
+                    BOARD.set(std::ptr::null_mut());
+                    let _: () = msg_send![board, releaseGlobally];
+                    Bool::new(stored.as_bool() && dropped.as_bool())
+                };
+                if !accepted.as_bool() {
+                    return Some(Err("Native editor refused file drop".into()));
+                }
+                phase += 1;
+                return None;
+            }
+            if phase == 13 {
                 return Some(
-                    if desktop.thumbnails.len() == 3 && probe("draft-image-2").is_some() {
+                    if editor.text() == "@two words.png "
+                        && desktop.draft.picks().len() == 1
+                        && desktop.thumbnails.len() == 1
+                    {
                         Ok(())
                     } else {
-                        Err("Relative and adjacent file paths need separate previews".into())
+                        Err("Native editor did not replace the selection with one image".into())
                     },
                 );
             }
@@ -2630,15 +2741,38 @@ pub fn landing_click_journey(viewport: Option<&str>) -> Result<(), String> {
         viewport,
         Scene::AtelierHomeV2.state(),
         "A starter card fills the draft.",
-        |desktop| desktop.draft.directory = Some("/workspace/ycoding".into()),
+        |desktop| {
+            MIRROR_COMPOSER.set(false);
+            desktop.draft.directory = Some("/workspace/ycoding".into());
+            desktop.update_inputs();
+        },
         move |desktop, window, cx| {
+            if let Err(error) = desktop.composer.check_composer_alignment() {
+                return Some(Err(error));
+            }
             if !clicked {
+                let facts = desktop.footer_facts();
+                if facts.model.as_deref() != Some("fixture/Fixture model")
+                    || facts.effort.as_deref() != Some("high")
+                    || desktop.requested_models.as_ref() != Some(&(1, desktop.model_source()))
+                {
+                    return Some(Err("Missing landing model request".into()));
+                }
                 let [x, y, width, height] = probe("landing-suggestion-1")?;
                 click_at(window, cx, x + width / 2., y + height / 2.);
                 clicked = true;
                 return None;
             }
-            (desktop.draft.text() == "Fix the failing test").then_some(Ok(()))
+            if desktop.draft.text() != "Fix the failing test" {
+                return None;
+            }
+            desktop.atelier_view = crate::atelier::View::Canvas;
+            desktop.send_draft(None);
+            Some(if desktop.atelier_view == crate::atelier::View::Focus {
+                Ok(())
+            } else {
+                Err("New chat did not enter Focus".into())
+            })
         },
     )
 }

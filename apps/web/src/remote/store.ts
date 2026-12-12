@@ -88,7 +88,7 @@ import type {
   RemoteTransportStatus,
 } from "./transport"
 import { createLatencyDiagnostics, outcomeCause } from "./latency"
-import { boundPlacement, childQuestionBlocked, hasWaitingSession, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
+import { boundPlacement, childQuestionBlocked, hasWaitingSession, heldModelSwitch, liveCauseText, relayCloseText, sessionActivityGroup, sessionListRefreshNotice, standalonePlacement, type RemoteConnectionState } from "./view-model"
 import { createInteractionControl, interactionEventGeneration, readInteractionStatus, type InteractionView } from "./interaction-control"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -426,6 +426,7 @@ const sessionsFrameWindowMs = 750
 const retainedSessionPages = 3
 const maxStatusReadRetries = 5
 const maxFormReadRetries = 5
+const transientModelSwitchFailures: ReadonlySet<string> = new Set(["internal_error", "service_unavailable", "agent_unavailable", "rate_limited", "timeout", "not_subscribed"])
 const permanentFormReadFailures: ReadonlySet<string> = new Set(["unknown_operation", "invalid_message", "session_not_allowed", "not_found", "unauthorized", "forbidden"])
 const historyPageSize = 100
 const conditionalHeadSupported = remotePayloadCodecs.get("session.snapshot")?.request.schema.fields.some((field) =>
@@ -2122,8 +2123,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (mutation === undefined) return
     if (progress !== undefined) progress.mutation = { ...mutation, state: mutationState, detail }
     if (progress !== undefined && progress.deviceID !== container.state.activeDeviceID) return
+    const mutations = container.state.mutations.map((entry) => entry.id === id ? { ...entry, state: mutationState, detail } : entry)
+    if (progress !== undefined) {
+      setState({ mutations })
+      return
+    }
     setState({
-      mutations: container.state.mutations.map((entry) => (entry.id === id ? { ...entry, state: mutationState, detail } : entry)),
+      mutations,
       mutationToasts: [...(container.state.mutationToasts ?? []).filter((entry) => entry.id !== id), { id, label: mutation.label, state: mutationState === "unknown" ? "unknown" as const : "failed" as const, detail, sessionID: mutation.sessionID }].slice(-3),
     })
   }
@@ -3632,8 +3638,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
   }
 
-  const progressSend = (progress: SendProgress): Promise<void> => {
+  const progressSend = (progress: SendProgress, manual = false): Promise<void> => {
     if (progress.running) return progress.running
+    if (!manual && heldModelSwitch(progress.mutation)) return Promise.resolve()
     const sessionID = progress.mutation.sessionID
     const token = selectionToken
     const key = JSON.stringify([progress.deviceID, sessionID])
@@ -3649,7 +3656,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         if (!owns()) return
         progress.cancelRetry?.()
         progress.cancelRetry = undefined
-        setState({ mutations: container.state.mutations.map((entry) => entry.id === progress.mutation.id ? { ...entry, state: "sending", detail: undefined } : entry) })
+        progress.mutation = { ...progress.mutation, state: "sending", detail: undefined }
+        setState({ mutations: container.state.mutations.map((entry) => entry.id === progress.mutation.id ? progress.mutation : entry) })
         if (progress.uploadedAt !== undefined && now() - progress.uploadedAt >= RemoteLimits.attachmentTtlMs && progress.files?.some((file) => file.uri.startsWith("data:"))) progress.uploadsReady = false
         if (!progress.uploadsReady) {
           progress.uploaded = await prepareUploads(sessionID, progress.files, token, progress.mutation.id)
@@ -3688,6 +3696,13 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           prerequisite.completed = false
           prerequisite.attempted = true
           const outcome = await request({ ...progress.mutation, state: "sending", phase: "preparing" }, { sessionID, operation: prerequisite.operation, input: prerequisite.input, retain: true })
+          if (prerequisite.operation === "session.switchModel" && (outcome.status === "unknown" ||
+            outcome.status === "failed" && !transientModelSwitchFailures.has(outcome.error.code))) {
+            if (sends.get(progress.mutation.id) === progress) finishMutation(progress.mutation.id, outcome.status, outcome.status === "unknown"
+              ? `Model switch unconfirmed. ${outcome.error.message} Check the Session before retrying.`
+              : `Model switch refused. ${outcome.error.message}`)
+            return
+          }
           if (outcome.status !== "ok") {
             if (owns()) scheduleSendRetry(progress)
             return
@@ -5079,7 +5094,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         progress.cancelRetry?.()
         progress.cancelRetry = undefined
         progress.retryAttempt = 0
-        await progressSend(progress)
+        await progressSend(progress, true)
         return
       }
       const mutation = container.state.mutations.find((entry) => entry.id === id)

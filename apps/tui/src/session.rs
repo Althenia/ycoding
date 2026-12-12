@@ -263,13 +263,15 @@ pub(crate) struct App {
     pub services: crate::services::State,
     epoch: String,
     busy: Option<Mutation>,
+    switching_model: Option<Value>,
+    model_failures: BTreeMap<String, (Value, String)>,
     auto_prompt: Option<(String, String, Prompt)>,
     home_copy_prompt: Option<(u64, Prompt)>,
     uncertain: BTreeSet<Identity>,
     autonomy_writes: BTreeMap<Identity, AutonomyFence>,
     read_autonomy_defaults: bool,
     saved: BTreeMap<String, Editor>,
-    saved_composers: BTreeMap<String, crate::composer::State>,
+    saved_composers: BTreeMap<String, (crate::composer::State, crate::sheet::View)>,
     saved_previews: BTreeMap<String, Value>,
     views: Views,
     selection: Selection,
@@ -391,7 +393,6 @@ enum Identity {
     Create(String),
     Interrupt(String),
     KillShell(String, String),
-    Model(String, String),
     Agent(String, String),
     Autonomy(String, String),
     AutonomyDefault(&'static str, &'static str),
@@ -860,6 +861,7 @@ struct ChildAnswerOwner {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Mutation {
     Create(Identity),
+    SwitchModel,
     Admitted,
     EditorContext(Value),
     Woken,
@@ -1888,6 +1890,7 @@ impl App {
     }
 
     fn park_outbox(&mut self) {
+        self.settle_model_switch(Err(Settlement::Unknown));
         let Some(session) = self.id.clone() else {
             return;
         };
@@ -1946,7 +1949,9 @@ impl App {
         };
         match state {
             SendState::Queued => {
-                if self.send_retry_at.is_some_and(|at| now < at) {
+                if self.model_switch_problem().is_some()
+                    || self.send_retry_at.is_some_and(|at| now < at)
+                {
                     return OutboxDispatch::None;
                 }
                 OutboxDispatch::AdmitHead(session)
@@ -2432,6 +2437,8 @@ impl App {
             services: crate::services::State::default(),
             epoch: String::new(),
             busy: None,
+            switching_model: None,
+            model_failures: BTreeMap::new(),
             auto_prompt: None,
             home_copy_prompt: None,
             uncertain: BTreeSet::new(),
@@ -2813,6 +2820,10 @@ impl App {
     }
 
     pub(crate) fn switch(&mut self, id: String) {
+        self.open_session(id, false);
+    }
+
+    fn open_session(&mut self, id: String, created: bool) {
         self.dot_thread = None;
         if self.id.as_ref() == Some(&id) {
             self.modal = Modal::None;
@@ -2851,11 +2862,12 @@ impl App {
                 previous.clone(),
                 std::mem::replace(&mut self.draft, Editor::tracked()),
             );
-            self.saved_composers
-                .insert(previous.clone(), std::mem::take(&mut self.composer));
             self.park_view(previous);
         }
-        self.composer = self.saved_composers.remove(&id).unwrap_or_default();
+        let saved = self.saved_composers.remove(&id);
+        let chosen = created || saved.is_some();
+        let (composer, view) = saved.unwrap_or_default();
+        self.composer = composer;
         if let Some((page, cache)) = warm_composer {
             crate::composer::seed_warm(&mut self.composer, page, cache);
         }
@@ -2864,6 +2876,8 @@ impl App {
             self.draft = draft;
         }
         self.reset();
+        self.sheets.view = view;
+        self.sheets.chosen = chosen;
         self.restore_view(&id);
         if let Some(active) = self
             .composer
@@ -2925,8 +2939,6 @@ impl App {
                 previous.clone(),
                 std::mem::replace(&mut self.draft, Editor::tracked()),
             );
-            self.saved_composers
-                .insert(previous.clone(), std::mem::take(&mut self.composer));
             self.park_view(previous);
         }
         self.reset();
@@ -2936,6 +2948,10 @@ impl App {
     /// Keeps the last view of the Session being left so a switch back shows it at once while
     /// the normal snapshot and control reads reconcile it.
     fn park_view(&mut self, id: String) {
+        self.saved_composers.insert(
+            id.clone(),
+            (std::mem::take(&mut self.composer), self.sheets.view),
+        );
         if wire::field(&self.transcript.info, "id") != Some(id.as_str()) {
             return;
         }
@@ -3172,6 +3188,10 @@ impl App {
         self.child_answer_completed = None;
         self.changes_status.clear();
         self.transcript = Transcript::default();
+        self.sheets = crate::sheet::State {
+            details: self.sheets.details,
+            ..Default::default()
+        };
         self.find = crate::find::State::default();
         self.session_preview = None;
         self.diagnostics = None;
@@ -3302,6 +3322,7 @@ impl App {
         self.clipboard_pending = false;
         self.clipboard_notice = None;
         let operation = self.busy.take();
+        self.settle_model_switch(Err(Settlement::Unknown));
         self.upload_disconnected(Instant::now());
         self.send_retry_at = None;
         self.pending_create_retry_at = None;
@@ -3317,8 +3338,8 @@ impl App {
                 self.auto_prompt = None;
             }
         } else if let Some(Mutation::Control(identity, _)) = operation {
-            let preserve_for_outbox = self.has_unsent_submissions()
-                && matches!(identity, Identity::Agent(..) | Identity::Model(..));
+            let preserve_for_outbox =
+                self.has_unsent_submissions() && matches!(identity, Identity::Agent(..));
             if !preserve_for_outbox {
                 self.mark_autonomy_uncertain(&identity);
                 self.uncertain.insert(identity);
@@ -3342,11 +3363,16 @@ impl App {
     }
 
     pub(crate) fn can_write(&self) -> bool {
+        self.can_review() && self.switching_model.is_none()
+    }
+
+    pub(crate) fn can_review(&self) -> bool {
         self.online && self.fresh && self.busy.is_none()
     }
 
     fn review_delete_target(&self, id: &decision::Identity) -> Option<&decision::Pending> {
-        if !self.can_write() || crate::composer::visible(self) != Some(crate::composer::Tab::Review)
+        if !self.can_review()
+            || crate::composer::visible(self) != Some(crate::composer::Tab::Review)
         {
             return None;
         }
@@ -7854,6 +7880,9 @@ impl App {
         if crate::composer::worker(self) {
             return Action::None;
         }
+        if self.model_switch_problem().is_some() {
+            return Action::None;
+        }
         if self.review_oldest() {
             self.status("Review the pending request before sending a prompt", false);
             return Action::None;
@@ -7951,6 +7980,13 @@ impl App {
             self.transcript.latest(id, epoch, snapshot)?;
         }
         self.prediction.apply_snapshot(id.to_owned(), prediction);
+        if self
+            .model_failures
+            .get(id)
+            .is_some_and(|(target, _)| self.transcript.info["model"] == *target)
+        {
+            self.model_failures.remove(id);
+        }
         self.session_preview = None;
         if self.receipt.is_none()
             && self
@@ -8501,6 +8537,9 @@ impl App {
     }
 
     fn retry_allowed(&self) -> bool {
+        if self.model_switch_problem().is_some() {
+            return false;
+        }
         self.receipt
             .as_ref()
             .is_some_and(|receipt| match receipt.state {
@@ -8919,8 +8958,8 @@ fn present(
     size: (usize, usize),
     measure: bool,
 ) -> io::Result<Option<Duration>> {
-    if let Some(id) = app.id.clone() {
-        app.sheets.adapt(&id, size.0);
+    if app.id.is_some() {
+        app.sheets.adapt(size.0);
     }
     let geometry = terminal.geometry();
     app.pictures.cell_px = (geometry.cell_width, geometry.cell_height);
@@ -9198,14 +9237,54 @@ fn session_call(operation: &'static str, id: &str, payload: Value) -> Call {
     }
 }
 
-fn settled_model(app: &mut App, session: &str, serialized: &str) {
-    let Ok(model) = serde_json::from_str::<Value>(serialized) else {
-        return;
-    };
-    crate::cycle::commit(app, &model);
-    let key = Some(session.to_owned());
-    if app.preferred_models.get(&key) == Some(&model) {
-        app.preferred_models.remove(&key);
+impl App {
+    pub(crate) fn model_switch_problem(&self) -> Option<&str> {
+        let (model, problem) = self.model_failures.get(self.id.as_ref()?)?;
+        (self.preferred_models.get(&self.id) == Some(model)).then_some(problem)
+    }
+
+    fn commit_model(&mut self, model: &Value) {
+        crate::cycle::commit(self, model);
+        if self.preferred_models.get(&self.id) == Some(model) {
+            self.preferred_models.remove(&self.id);
+        }
+    }
+
+    fn begin_model_switch(&mut self, session: &str) -> Option<Call> {
+        let model = self.preferred_models.get(&self.id)?.clone();
+        if self.transcript.info["model"] == model {
+            self.commit_model(&model);
+            return None;
+        }
+        let call = session_call("session.switchModel", session, json!({"model":model}));
+        self.switching_model = Some(model);
+        Some(call)
+    }
+
+    fn settle_model_switch(&mut self, result: Result<Value, Settlement>) {
+        let (Some(model), Some(session)) = (self.switching_model.take(), self.id.as_ref()) else {
+            return;
+        };
+        let problem = match result {
+            Ok(_) => {
+                self.model_failures.remove(session);
+                self.commit_model(&model);
+                return;
+            }
+            Err(Settlement::Unknown) => "Model switch unconfirmed · prompt retained".into(),
+            Err(Settlement::Rejected(reason)) => format!("Model switch refused: {reason}"),
+            Err(Settlement::Unsent) => "Model switch not sent · prompt retained".into(),
+        };
+        self.model_failures
+            .insert(session.clone(), (model, problem));
+        self.auto_prompt = None;
+        self.send_retry_at = None;
+        if self.outbox.is_empty()
+            && self.draft.text().is_empty()
+            && let Some(receipt) = self.receipt.take_if(|r| r.state == SendState::Queued)
+        {
+            self.draft = receipt.prompt.editor;
+        }
     }
 }
 
@@ -9288,24 +9367,28 @@ fn write(
             Scope::GlobalForm(location) => Some(location.clone()),
             _ => None,
         };
-        let result = match timeout(
-            Duration::from_secs(5),
-            client.call(call.operation, call.scope, wire::encode(call.request)),
-        )
-        .await
-        {
+        let request = client.call(call.operation, call.scope, wire::encode(call.request));
+        let response = if mutation == Mutation::SwitchModel {
+            Ok(request.await)
+        } else {
+            timeout(Duration::from_secs(5), request).await
+        };
+        let result = match response {
             Ok(Ok(value)) => wire::decode(value).map_err(|_| Settlement::Unknown),
             Ok(Err(Error::Server { type_name, payload })) => {
                 let value = wire::decode(payload).unwrap_or_default();
-                if (matches!(mutation, Mutation::Admitted | Mutation::Woken)
-                    && (type_name == "ycoding.v5.ServiceUnavailableError"
-                        || value["kind"] == "unavailable"))
+                if (matches!(
+                    mutation,
+                    Mutation::Admitted | Mutation::Woken | Mutation::SwitchModel
+                ) && (type_name == "ycoding.v5.ServiceUnavailableError"
+                    || value["kind"] == "unavailable"))
                     || (matches!(
                         mutation,
-                        Mutation::Control(
-                            Identity::Autonomy(..) | Identity::AutonomyDefault(..),
-                            _
-                        )
+                        Mutation::SwitchModel
+                            | Mutation::Control(
+                                Identity::Autonomy(..) | Identity::AutonomyDefault(..),
+                                _
+                            )
                     ) && matches!(
                         type_name.as_str(),
                         "ycoding.v5.UnknownError" | "ycoding.v5.ServiceUnavailableError"
@@ -9357,18 +9440,10 @@ fn admit_head(
         app.preferred_agents.remove(&app.id);
     }
     if prompt.skill.is_none()
-        && let Some(model) = app.preferred_models.get(&app.id)
+        && let Some(call) = app.begin_model_switch(&session)
     {
-        if app.transcript.info["model"] != *model {
-            let identity = Identity::Model(session.clone(), model.to_string());
-            let call = session_call("session.switchModel", &session, json!({"model":model}));
-            let mutation = Mutation::Control(identity, "Switch model");
-            app.busy = Some(mutation.clone());
-            write(jobs, client, session_gen, mutation, call);
-            return Ok(());
-        }
-        let model = model.clone();
-        settled_model(app, &session, &model.to_string());
+        write(jobs, client, session_gen, Mutation::SwitchModel, call);
+        return Ok(());
     }
     if let PromptAction::Editor(text, prompt) = prompt_action(app, prompt) {
         let call = editor_context_call(&session, new_id("msg")?, text);
@@ -9434,24 +9509,15 @@ fn admit(
         }
         app.preferred_agents.remove(&app.id);
     }
+    if app.model_switch_problem().is_some() {
+        return Ok(());
+    }
     if prompt.skill.is_none()
-        && let Some(model) = app.preferred_models.get(&app.id)
+        && let Some(call) = app.begin_model_switch(&session)
     {
-        if app.transcript.info["model"] != *model {
-            let identity = Identity::Model(session.clone(), model.to_string());
-            if app.uncertain.contains(&identity) {
-                app.status("Model switch is unresolved; refresh before sending", true);
-                return Ok(());
-            }
-            let call = session_call("session.switchModel", &session, json!({"model":model}));
-            let mutation = Mutation::Control(identity, "Switch model");
-            app.busy = Some(mutation.clone());
-            app.auto_prompt = Some((app.epoch.clone(), session.clone(), prompt));
-            write(jobs, client, session_gen, mutation, call);
-            return Ok(());
-        }
-        let model = model.clone();
-        settled_model(app, &session, &model.to_string());
+        app.auto_prompt = Some((app.epoch.clone(), session, prompt));
+        write(jobs, client, session_gen, Mutation::SwitchModel, call);
+        return Ok(());
     }
     let prompt = match prompt_action(app, prompt) {
         PromptAction::Editor(text, prompt) => {
@@ -9610,6 +9676,7 @@ enum Flow {
 
 enum Transition {
     Switch(String),
+    Created(String),
     Home(String),
     Landing,
     Resume { before_location: Option<Location> },
@@ -10001,8 +10068,9 @@ async fn apply_transition(
     state: &mut LiveState,
     transition: Transition,
 ) -> io::Result<Option<Flow>> {
+    let created = matches!(transition, Transition::Created(_));
     match transition {
-        Transition::Switch(id) => {
+        Transition::Switch(id) | Transition::Created(id) => {
             if app.id.as_ref() == Some(&id) {
                 app.dot_thread = None;
                 app.modal = Modal::None;
@@ -10037,7 +10105,7 @@ async fn apply_transition(
                     }
                     Some(preview)
                 };
-            app.switch(id);
+            app.open_session(id, created);
             app.session_preview = preview;
             crate::actions::arrive(app);
             on_session_switched(app, state, jobs, client);
@@ -11553,6 +11621,11 @@ async fn connected(
                         if session_gen != state.session_gen { continue; }
                         state.needs_sync |= app.settle_child_answer(&owner, revision, &text, result);
                     }
+                    Reply::Write(session_gen,Mutation::SwitchModel,_,result)=>{
+                        if session_gen != state.session_gen { continue; }
+                        app.settle_model_switch(result);
+                        state.needs_sync=true;
+                    }
                     Reply::Write(session_gen,mutation,form_location,result)=>{
                         if let Some(location) = &form_location {
                             if location != &state.bound_location { continue; }
@@ -11576,7 +11649,7 @@ async fn connected(
                                     app.saved_previews
                                         .insert(id.to_owned(), result["data"].clone());
                                     crate::actions::created(app,id);
-                                    transition=Some(Transition::Switch(id.to_owned()));
+                                    transition=Some(Transition::Created(id.to_owned()));
                                 } else if app.has_unsent_submissions() {
                                     let delay = send_retry_backoff(app.pending_create_retries);
                                     app.pending_create_retries = app.pending_create_retries.saturating_add(1);
@@ -11620,18 +11693,17 @@ async fn connected(
                                     app.decisions.retain(|request| request.identity != *id);
                                     app.decision_settled(id);
                                 }
-                                if let Identity::Model(session,model)=&identity {settled_model(app,session,model);}
                                 if matches!(&identity,Identity::Agent(..)) {app.preferred_agents.remove(&app.id);}
                                 if form_location.is_none() {app.status(format!("{label} accepted"),false);}
                             }
                             (Mutation::Control(identity,label),Err(error))=>{
                                 app.settle_pending_edit(&identity,false);
-                                if app.has_unsent_submissions() && matches!(&identity, Identity::Model(..) | Identity::Agent(..)) {
+                                if app.has_unsent_submissions() && matches!(&identity, Identity::Agent(..)) {
                                     app.schedule_send_retry(Instant::now());
                                     state.needs_sync |= app.id.is_some();
                                     continue;
                                 }
-                                if matches!(&identity,Identity::Model(..)|Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
+                                if matches!(&identity,Identity::Agent(..)|Identity::Autonomy(..)) {app.auto_prompt=None;}
                                 if let Identity::Decision(id) = &identity
                                     && let Some(draft) = app.decision_draft.as_mut()
                                         .filter(|draft| &draft.request.identity == id)
@@ -11661,7 +11733,7 @@ async fn connected(
                                     app.status(format!("{label} {}",error.description()),true);
                                 }
                             }
-                            (Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
+                            (Mutation::SwitchModel | Mutation::ChildAnswer { .. } | Mutation::EditorContext(_), _) => unreachable!(),
                         }
                     }
                 }
@@ -13897,19 +13969,27 @@ mod tests {
                 bytes: vec![1],
             },
             crate::clipboard::File {
-                name: "named.jpg".into(),
+                name: "two.jpg".into(),
                 mime: "image/jpeg",
                 bytes: vec![2],
             },
         ]);
         app.draft.insert("please");
-        let frame = view::frame(&app, (110, 30));
-        assert!(
-            frame
+        for size in [(80, 24), (110, 30), (160, 48)] {
+            let frame = view::frame(&app, size);
+            let row = frame
                 .lines
                 .iter()
-                .any(|line| line.text.contains("Review [Image 1] [Image 2] please"))
-        );
+                .position(|line| line.text.contains("Review [Image 1] [Image 2] please"))
+                .unwrap();
+            assert!(frame.lines[row - 3].text.contains("2 two.jpg"));
+            assert_eq!(
+                frame.lines[row - 3 - crate::pictures::THUMB_ROWS]
+                    .images
+                    .len(),
+                2
+            );
+        }
         assert_eq!(app.draft.attachment_mentions().len(), 2);
     }
 
@@ -17869,6 +17949,98 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_model_switch_retains_prompt_and_never_replays() {
+        let mut app = transcript_app("ses_model", Vec::new());
+        let size = (160, 48);
+        app.draft.insert("retain this ");
+        app.draft.attach(vec![crate::clipboard::File {
+            name: "one.pdf".into(),
+            mime: "application/pdf",
+            bytes: vec![1, 2, 3],
+        }]);
+        let model = json!({"providerID":"test","id":"next"});
+        app.preferred_models.insert(app.id.clone(), model);
+        assert!(matches!(app.edit(Key::Enter, size), Action::Send(_)));
+        assert!(app.begin_model_switch("ses_model").is_some());
+        app.disconnected("Connection lost");
+        app.online = true;
+        app.transcript.info = json!({"id":"ses_model"});
+        app.establish_controls(SessionControls {
+            pending: vec![],
+            running: false,
+        });
+        assert!(matches!(
+            app.prepare_retry_head(Instant::now()),
+            OutboxDispatch::None
+        ));
+        assert!(app.draft.text().contains("retain this"));
+        assert_eq!(app.draft.attachments()[0].bytes, [1, 2, 3]);
+        assert!(!app.can_retry_send());
+        assert!(matches!(app.edit(Key::Enter, size), Action::None));
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|row| row.text.contains("Model switch unconfirmed"))
+        );
+    }
+
+    #[test]
+    fn model_switch_error_preserves_newer_draft_and_stops_outbox_across_sessions() {
+        for result in [
+            Settlement::Unknown,
+            Settlement::Rejected("unavailable model".into()),
+            Settlement::Unsent,
+        ] {
+            let mut app = transcript_app("ses_model", Vec::new());
+            let model = json!({"providerID":"test","id":"next"});
+            app.preferred_models.insert(app.id.clone(), model.clone());
+            app.draft.insert("queued for next model");
+            assert!(matches!(app.send(Delivery::Steer), Action::Send(_)));
+            let id = app.receipt.as_ref().unwrap().id.clone();
+            assert!(app.begin_model_switch("ses_model").is_some());
+            app.draft.insert("newer draft");
+            app.settle_model_switch(Err(result));
+            assert!(app.send_retry_at.is_none());
+            assert!(app.model_switch_problem().is_some());
+            app.switch("ses_other".into());
+            assert!(app.model_switch_problem().is_none());
+            app.switch("ses_model".into());
+            app.establish_controls(SessionControls {
+                pending: vec![],
+                running: false,
+            });
+            assert_eq!(app.draft.text(), "newer draft");
+            assert_eq!(app.receipt.as_ref().unwrap().id, id);
+            assert_eq!(
+                app.receipt.as_ref().unwrap().text(),
+                "queued for next model"
+            );
+            assert!(matches!(
+                app.prepare_retry_head(Instant::now()),
+                OutboxDispatch::None
+            ));
+            assert!(!app.can_retry_send());
+            app.establish_snapshot(
+                json!({
+                    "sourceEpoch":"epoch",
+                    "session":{"id":"ses_model","model":model,"location":{"directory":"/synthetic"}},
+                    "watermark":{"aggregateID":"ses_model","seq":1},
+                    "messages":[]
+                }),
+                "epoch",
+                "ses_model",
+            ).unwrap();
+            assert!(app.model_switch_problem().is_none());
+            assert!(matches!(
+                app.prepare_retry_head(Instant::now()),
+                OutboxDispatch::AdmitHead(_)
+            ));
+            assert!(app.begin_model_switch("ses_model").is_none());
+        }
+    }
+
+    #[test]
     fn model_settlement_records_the_accepted_model_without_discarding_a_newer_choice() {
         let mut app = App::new(
             Location {
@@ -17880,11 +18052,8 @@ mod tests {
         app.actions.models = Some(crate::cycle::Preference::default());
         app.preferred_models
             .insert(app.id.clone(), json!({"providerID":"p","id":"new"}));
-        settled_model(
-            &mut app,
-            "ses_test",
-            &json!({"providerID":"p","id":"old","variant":"fast"}).to_string(),
-        );
+        app.switching_model = Some(json!({"providerID":"p","id":"old","variant":"fast"}));
+        app.settle_model_switch(Ok(json!({"data":{}})));
         assert_eq!(app.preferred_models[&Some("ses_test".into())]["id"], "new");
         assert_eq!(
             app.actions.models.as_ref().unwrap().recent,
@@ -18627,6 +18796,51 @@ mod tests {
             Action::None
         ));
         assert!(app.draft.text().is_empty());
+    }
+
+    #[test]
+    fn bracketed_file_drop_attaches_in_order_but_typing_stays_text() {
+        let dir = std::env::temp_dir().join(new_id("tui-test").unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("first file.pdf");
+        let second = dir.join("two.png");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"\x89PNG\r\n\x1a\n").unwrap();
+        let drop = format!(
+            "\"{}\" {} ",
+            first.display(),
+            url::Url::from_file_path(&second).unwrap()
+        );
+        let mut app = App::new(
+            Location {
+                directory: "/repo".into(),
+                workspace_id: None,
+            },
+            Selection::Home,
+        );
+        let size = (110, 30);
+        for key in terminal::decode_input(drop.as_bytes()) {
+            assert!(matches!(app.edit(key, size), Action::None));
+        }
+        assert!(app.draft.attachments().is_empty());
+        assert_eq!(app.draft.text(), drop);
+        app.draft = Editor::tracked();
+        let paste = format!("\x1b[200~{drop}\x1b[201~");
+        for key in terminal::decode_input(paste.as_bytes()) {
+            assert!(matches!(app.edit(key, size), Action::None));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        let files = app.draft.attachments();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "first file.pdf");
+        assert_eq!(files[1].name, "two.png");
+        assert!(
+            view::frame(&app, size)
+                .lines
+                .iter()
+                .any(|row| row.text.contains("two.png"))
+        );
+        assert!(app.receipt.is_none());
     }
 
     #[test]

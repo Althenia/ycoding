@@ -84,7 +84,7 @@ describe("quiet workspace", () => {
       expect(typography.capacity.fontSize).toBe("12px")
       expect(typography.capacity.fontFamily).toBe(typography.mono)
       expect(typography.capacity.color).not.toBe(typography.primary)
-      expect(typography.eyebrow.fontFamily).toContain("Newsreader")
+      expect(typography.eyebrow.fontFamily).toStartWith('"Geist Pixel Square",')
       expect(typography.eyebrow.textTransform).toBe("none")
       expect(typography.eyebrowText).toBe("Active window")
       expect(typography.totalText).toBe("24K")

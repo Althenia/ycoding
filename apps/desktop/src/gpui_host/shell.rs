@@ -869,14 +869,18 @@ impl Desktop {
                     )
                     .child(switcher),
             )
-            .when(session.is_some(), |bar| {
-                bar.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .child(self.view_tabs(palette, animate)),
-                )
-            })
+            .when(
+                session.is_some()
+                    || (chat && state.dot_thread.is_none() && !state.chat.outbox.is_empty()),
+                |bar| {
+                    bar.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .child(self.view_tabs(palette, animate)),
+                    )
+                },
+            )
             .child(
                 side()
                     .justify_end()
@@ -2001,7 +2005,7 @@ impl Desktop {
                     .flex_wrap()
                     .justify_center()
                     .gap_x_3()
-                    .font_family("Georgia")
+                    .font_family("Geist Pixel")
                     .text_size(px(greeting_size))
                     .line_height(px(line))
                     .child(
@@ -2029,7 +2033,7 @@ impl Desktop {
             .child(
                 column()
                     .gap_2()
-                    .child(self.composer_in(palette, focused))
+                    .child(self.composer(palette, focused))
                     .child(
                         div()
                             .text_size(px(12.))

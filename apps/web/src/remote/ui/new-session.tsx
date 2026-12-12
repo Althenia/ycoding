@@ -41,6 +41,11 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
   const workspaces = () => listed().data ?? []
   const workspaceStatus = () => listed().isFetching ? "loading" : listed().isError ? "error" : listed().isSuccess ? "ready" : "idle"
   const workspace = () => workspaces().find((item) => item.id === workspaceID())
+  const previewWorkspace = createMemo(() => {
+    if (workspace() || props.workspaceID !== undefined || !connected()) return undefined
+    const selected = workspaces().find((item) => item.id === state().selectedWorkspaceID)
+    return selected?.id ?? workspaces()[0]?.id
+  })
   const labels = () => workspaceLabels(workspaces())
   const selectedWorkspaceName = () => {
     const selected = workspace()
@@ -129,7 +134,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
         </Show>
         <button type="button" class="new-session-composer__refresh" classList={{ "new-session-composer__refresh--primary": display().refreshHighlight }} aria-label="Refresh repositories" data-tooltip="Refresh repositories" disabled={!connected() || workspaceStatus() === "loading"} onClick={() => void listed().refetch()}><Icon name="refresh" /></button>
       </div>
-      <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} sendDescription={display().sendBlockedReason} allowEmpty onSubmit={create} />
+      <MiniComposer phoneSummary registerPaletteModel={props.registerPaletteModel} modelPreviewWorkspaceID={previewWorkspace()} target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} sendDescription={display().sendBlockedReason} allowEmpty onSubmit={create} />
     </div>
     <p id={helperId} class="field__hint new-session-composer__helper" classList={{ "new-session-composer__helper--blocked": display().repositoryHighlight || display().refreshHighlight }} role={display().messageTone}>
       {display().message}<Show when={originUnavailable()}> <Link to="/remote" class="text-link">Choose another repository</Link>.</Show>

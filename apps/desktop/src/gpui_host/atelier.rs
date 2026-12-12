@@ -17,7 +17,7 @@ impl Desktop {
     pub(super) fn atelier_workspace(&self) -> bool {
         self.state.page == Page::Chat
             && self.state.dot_thread.is_none()
-            && self.state.chat.session.is_some()
+            && (self.state.chat.session.is_some() || !self.state.chat.outbox.is_empty())
             && matches!(self.pane, Pane::Transcript | Pane::Models)
             && self.chrome_proposal.is_none()
     }
@@ -32,6 +32,8 @@ impl Desktop {
         composer: AnyElement,
     ) -> AnyElement {
         let confirmed = view::displayable(&state.chat.transcript, &state.connection);
+        self.transcript_ui
+            .sync_previews(state, self.atelier_view, self.application.as_ref(), cx);
         let units = atelier::units(
             confirmed.map_or(&[], Vec::as_slice),
             state.chat.session.as_ref().is_some_and(|row| row.running),
@@ -200,10 +202,9 @@ impl Desktop {
             };
         let spool = gpui_view::pending_inputs(state, palette, submit.clone(), &self.transcript_ui)
             .into_any_element();
-        let pending = state.chat.outbox.iter().filter(|item| {
-            state.chat.selected_session.as_ref() == Some(&item.session_id)
-                && !confirmed.is_some_and(|messages| messages.iter().any(|msg| msg.id == item.id))
-        });
+        let pending = state
+            .chat
+            .pending_prompts(confirmed.map_or(&[], Vec::as_slice));
         let has_history = !units.is_empty() || pending.clone().next().is_some();
         let spool =
             if self.atelier_view != View::Focus && has_history && !state.chat.outbox.is_empty() {
@@ -589,6 +590,7 @@ impl Desktop {
                     gpui_view::focus_sheet(
                         &display,
                         &units,
+                        self.atelier_details,
                         self.focus_jump.take(),
                         dock.map(IntoElement::into_any_element),
                         self.appearance,
@@ -1469,7 +1471,6 @@ fn sheet_body(
             .when_some(unit.prompt.as_deref(), |card, prompt| {
                 card.child(
                     div()
-                        .font_family("Georgia")
                         .text_size(px(19. * scale))
                         .line_height(px(26. * scale))
                         .line_clamp(2)

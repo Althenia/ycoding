@@ -27,9 +27,9 @@ function Item(props: { readonly item: FooterItem }): JSX.Element {
  * The shared tail of the status footer: defer and running work at the left, then the meters,
  * Usage and Commands at the right. `context` is false where the composer owns the ctx trigger.
  */
-export function StatusFooterTail(props: StatusFooterActions & { readonly context: boolean }): JSX.Element {
+export function StatusFooterTail(props: StatusFooterActions & { readonly context: boolean; readonly session?: boolean }): JSX.Element {
   const remote = useRemote()
-  const status = () => footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model)
+  const status = () => props.session === false ? footerStatus(undefined, undefined) : footerStatus(remote.state().view, remote.state().team, remote.state().selectedSessionInfo?.model)
   const running = () => status().tail.filter((item) => item.key === "subagents" || item.key === "shells")
   return <>
     <For each={status().tail.filter((item) => item.key === "defer")}>{(item) => <Item item={item} />}</For>
@@ -67,6 +67,6 @@ export function StatusFooter(props: StatusFooterActions & { readonly session: bo
   }) : []
   return <footer class="status-footer status-footer--standalone" aria-label="Session status">
     <For each={identity()}>{(item) => <Show when={item.key === "model"} fallback={<Item item={item} />}><span class="status-footer__item" data-key="model" data-tone="label"><span class="status-footer__bolt" data-tier={speeds()?.active ?? "standard"} aria-hidden="true">ϟ</span> {item.text}</span></Show>}</For>
-    <StatusFooterTail context onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
+    <StatusFooterTail context session={props.session} onUsage={props.onUsage} onTeam={props.session ? props.onTeam : undefined} teamExpanded={props.teamExpanded} />
   </footer>
 }

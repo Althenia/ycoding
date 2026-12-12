@@ -119,6 +119,8 @@ enum Action {
     AtelierBack,
     AtelierGate(RequestKey),
     AtelierDetails,
+    ToggleLatencyLog,
+    ToggleMonitoring,
     AtelierZoom(u8),
     AtelierCycle(bool),
     AtelierTab(usize),
@@ -316,6 +318,8 @@ struct Desktop {
     presentation_notice: Option<&'static str>,
     settings_appearance_focus: FocusHandle,
     settings_scroll: ScrollHandle,
+    latency_log_open: bool,
+    monitoring_open: bool,
     updates_anchor: gpui::ScrollAnchor,
     updates_focus: FocusHandle,
     focus_updates_on_settings_entry: bool,
@@ -385,6 +389,9 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
+        cx.text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(gpui_input::PIXEL)])
+            .map_err(|error| error.to_string())?;
         let state = application.snapshot();
         let (sender, receiver) = async_channel::unbounded();
         let completion_keys = Rc::new(RefCell::new(CompletionKeys::default()));
@@ -633,6 +640,8 @@ impl Desktop {
             settings_appearance_focus: cx.focus_handle().tab_stop(true),
             updates_anchor: gpui::ScrollAnchor::for_handle(settings_scroll.clone()),
             settings_scroll,
+            latency_log_open: false,
+            monitoring_open: false,
             updates_focus: cx.focus_handle().tab_stop(true),
             focus_updates_on_settings_entry: false,
             companion,
@@ -817,6 +826,10 @@ impl Desktop {
             self.suspended_answer = None;
             self.suspended_answer_field = None;
             self.close_request();
+        }
+        if revision_changed || snapshot.page != Page::Settings {
+            self.latency_log_open = false;
+            self.monitoring_open = false;
         }
         if revision_changed {
             self.find_page = None;
@@ -1162,8 +1175,7 @@ impl Desktop {
             {
                 self.requested_composer = Some((revision, source.clone()));
             }
-            if (self.pane == Pane::Models || self.state.chat.session.is_some())
-                && self.requested_models.as_ref() != Some(&(revision, source.clone()))
+            if self.requested_models.as_ref() != Some(&(revision, source.clone()))
                 && self.write(Intent::ReadModels {
                     revision,
                     source: source.clone(),
@@ -1669,6 +1681,8 @@ impl Desktop {
                     self.atelier_scroll.scroll_to_bottom();
                 }
             }
+            Action::ToggleMonitoring => self.monitoring_open = !self.monitoring_open,
+            Action::ToggleLatencyLog => self.latency_log_open = !self.latency_log_open,
             Action::AtelierDetails => self.atelier_details = !self.atelier_details,
             Action::AtelierCycle(forward) => {
                 let views = crate::atelier::View::ALL;
@@ -1930,6 +1944,27 @@ impl Desktop {
             Action::Input(event) => match event {
                 InputEvent::Changed(_) | InputEvent::SelectionChanged { .. } => {
                     self.read_composer()
+                }
+                InputEvent::FilesDropped(paths) => {
+                    if self.draft_sync
+                        || !composer_on_page(&self.state)
+                        || self.inline_child_answer_open()
+                        || self.composer.is_composing()
+                        || self.state.dot_thread.is_some()
+                    {
+                        return;
+                    }
+                    self.read_composer();
+                    match self.draft.drop_files(&paths, self.caret, self.selection) {
+                        Ok(caret) => {
+                            self.notice = None;
+                            self.draft_sync = true;
+                            self.caret = caret;
+                            self.selection = 0;
+                            window.focus(&self.composer.focus_handle(cx), cx);
+                        }
+                        Err(message) => self.notice = Some(message.into()),
+                    }
                 }
                 InputEvent::TextPasted(text) => {
                     if self.draft_sync || !composer_on_page(&self.state) {
@@ -2663,7 +2698,12 @@ impl Desktop {
             self.caret = 0;
             self.selection = 0;
             self.scroll.scroll_to_bottom();
-            let _ = self.application.submit(intent);
+            let new_chat = matches!(&intent, Intent::Send(draft) if matches!(draft.target, ui::DraftTarget::New { .. }));
+            if self.write(intent) && new_chat {
+                self.atelier_return = None;
+                self.focus_jump = None;
+                self.set_atelier_view(crate::atelier::View::Focus);
+            }
         }
     }
 
@@ -3367,6 +3407,7 @@ impl Desktop {
         let width = f32::from(window.viewport_size().width);
         if self.tools.is_some() {
             return div()
+                .font_family("Geist Pixel")
                 .flex()
                 .flex_col()
                 .size_full()
@@ -3570,6 +3611,7 @@ impl Desktop {
             .relative()
             .bg(rgb(background))
             .child(atelier::dotted_desk(palette))
+            .font_family("Geist Pixel")
             .text_color(rgb(foreground))
             .text_size(px(13.))
             .line_height(px(20.))
@@ -4179,8 +4221,37 @@ impl Desktop {
 
     fn composer(&self, palette: presentation::ShellPalette, focused: bool) -> AnyElement {
         let glowing = self.glow != glow::Glow::Off;
-        let card = self.composer_in(palette, focused && !glowing);
-        glow::around(card, 12., self.glow, self.glow_ease(), palette)
+        let tx = self.sender.clone();
+        let card = self
+            .composer_in(palette, focused && !glowing)
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style
+                    .border_color(rgb(palette.focus))
+                    .bg(rgb(palette.hover))
+            })
+            .on_drop(move |paths: &gpui::ExternalPaths, _, _| {
+                let _ = tx.try_send(Action::Input(InputEvent::FilesDropped(
+                    paths.paths().to_vec(),
+                )));
+            });
+        let mut dock = column().relative().flex_none().w_full().gap_2();
+        if !self.thumbnails.is_empty() {
+            dock = dock.child(self.image_tray(palette));
+        }
+        dock = dock.child(glow::around(
+            card,
+            12.,
+            self.glow,
+            self.glow_ease(),
+            palette,
+        ));
+        let (trigger, suggestions) = self.completion_items();
+        if let Some(trigger) = trigger.filter(|trigger| {
+            self.completion.is_open(Some(trigger)) && !self.composer.is_composing()
+        }) {
+            dock = dock.child(self.completion_menu(&trigger, &suggestions, palette));
+        }
+        dock.into_any_element()
     }
 
     fn glow_ease(&self) -> Option<u64> {
@@ -4269,19 +4340,11 @@ impl Desktop {
                 composer = composer.child(report.status);
             }
         }
-        if !self.thumbnails.is_empty() {
-            composer = composer.child(self.image_tray(palette));
-        }
-        let (trigger, suggestions) = self.completion_items();
-        if let Some(trigger) = trigger.filter(|trigger| {
-            self.completion.is_open(Some(trigger)) && !self.composer.is_composing()
-        }) {
-            composer = composer.child(self.completion_menu(&trigger, &suggestions, palette));
-        }
         let input = if self.mirror_inputs() {
             div()
                 .truncate()
-                .p_2()
+                .px_2()
+                .line_height(px(gpui_input::COMPOSER_HEIGHT))
                 .text_color(rgb(if self.draft.text().is_empty() {
                     palette.tertiary_ink
                 } else {
@@ -4352,7 +4415,7 @@ impl Desktop {
                         .scene_probe("composer-input")
                         .flex_1()
                         .min_w_0()
-                        .h(px(44.))
+                        .h(px(gpui_input::COMPOSER_HEIGHT))
                         .child(input),
                 )
                 .child(self.icon_chip(
@@ -4453,7 +4516,7 @@ impl Desktop {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family(".SystemUIFont")
+                            .font_family("Geist Pixel")
                             .font_weight(gpui::FontWeight::NORMAL)
                             .text_color(rgb(palette.secondary_ink))
                             .child(view::safe_text(description)),
@@ -4478,11 +4541,10 @@ impl Desktop {
             .role(Role::Group)
             .aria_label("Composer suggestions")
             .absolute()
-            .left(px(12.))
+            .left_0()
+            .right_0()
             .bottom(gpui::relative(1.))
             .mb_2()
-            .w(px(560.))
-            .max_w(gpui::relative(0.9))
             .flex()
             .flex_col()
             .gap_1()
@@ -4579,7 +4641,7 @@ fn composer_frame(input: impl IntoElement, edge: u32) -> impl IntoElement {
     div()
         .scene_probe("composer-input")
         .debug_selector(|| "composer input".into())
-        .h(px(44.))
+        .h(px(gpui_input::COMPOSER_HEIGHT))
         .flex_none()
         .border_1()
         .border_color(rgb(edge))

@@ -2862,6 +2862,13 @@ pub(crate) fn session_status(app: &App, tick: usize) -> chrome::Status {
             spinner: None,
         };
     }
+    if let Some(problem) = app.model_switch_problem() {
+        return chrome::Status {
+            label: terminal::safe(problem),
+            color: WARNING,
+            spinner: None,
+        };
+    }
     let (label, color, spinner) = if app.transcript.running {
         let frame = if app.settings.animations() {
             ["..●", ".●.", "●.."][tick % 3]

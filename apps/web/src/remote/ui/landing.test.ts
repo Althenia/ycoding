@@ -53,7 +53,7 @@ test("an idle Session reported as not running shows Idle", () => {
   expect(recentSessionCards([session("a", { running: false })], () => "repo", now)[0]).toMatchObject({ status: "idle", statusLabel: "Idle" })
 })
 
-test("Atelier gap: landing titles use Newsreader and the open shelf keeps keyboard focus visible", async () => {
+test("Atelier gap: landing titles use the app heading role and the open shelf keeps keyboard focus visible", async () => {
   const css = await Bun.file(new URL("landing.css", import.meta.url)).text()
   expect(css).toMatch(/\.landing-starter__title \{[^}]*var\(--yc-font-serif\)/)
   expect(css).toMatch(/\.landing \.landing-card__title \{[^}]*var\(--yc-font-serif\)/)

@@ -312,7 +312,7 @@ fn review_key(app: &mut App, key: &Key) -> Option<Next> {
     let rows: Vec<_> = app.decisions.iter().filter(|row| row.is_review()).collect();
     let index = review_index(app, &rows);
     match key {
-        Key::Delete => Some(if app.can_write() {
+        Key::Delete => Some(if app.can_review() {
             rows.get(index).map_or(Next::None, |request| {
                 Next::DeleteReview(request.identity.clone())
             })

@@ -215,11 +215,19 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   }
   onCleanup(() => releaseKeyboardChrome?.())
 
-  const office = createOfficeSettings()
   const atelier = createAtelierView(phoneLayout, undefined, (from) => {
     const sessionID = state().activeSessionID
     if (sessionID !== undefined && view() === "/remote/session" && !conversationHidden()) rememberReader(sessionID, from)
-  })
+  }, () => state().activeSessionID)
+  const savedOffice = createOfficeSettings()
+  const office: OfficeSettingsStore = {
+    ...savedOffice,
+    presentation: () => atelier.inCreatedSession() ? "conversation" : savedOffice.presentation(),
+    present: (next) => {
+      atelier.clearCreated()
+      savedOffice.present(next)
+    },
+  }
   const state = () => remote.state()
   const activeDeviceName = () => {
     const device = state().devices.find((entry) => entry.id === state().activeDeviceID)
@@ -345,7 +353,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     })
   })
   const openFromTeam = (sessionID: string) => { closeTeam(); openSession(sessionID) }
-  const openCreatedSession = (sessionID: string) => { setNewSessionVisited(false); openSession(sessionID) }
+  const openCreatedSession = (sessionID: string) => {
+    atelier.focusCreated(sessionID)
+    setNewSessionVisited(false)
+    openSession(sessionID)
+  }
   const projects = createProjectsData(() => true, openSession)
   const swarm = createSwarmExecution(() => state().team?.rootID, () => projectOf(projects.groups(), state().team?.rootID ?? state().activeSessionID ?? "")?.detail)
   const sessionProject = (id: string) => {
@@ -615,7 +627,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     const usage = state().sessionUsage
     return sessionStatusShown() && usage !== undefined && usage.sessionID === state().view?.id ? sessionCostText(usage.total, usage.unavailable) : undefined
   }
-  const footerSession = () => state().view !== undefined && state().activeSessionID !== undefined && ownsSessionDevice()
+  const footerSession = () => !newSessionOpen() && state().view !== undefined && state().activeSessionID !== undefined && ownsSessionDevice()
   const openUsagePage = () => { const deviceID = state().activeDeviceID; if (deviceID) openUsage(deviceID); else void navigate({ to: "/remote/usage" }) }
   const composerHostsFooter = () => view() === "/remote/session" && selected() && !managedChild() && !officeShown() && !selectedLoading() && ownsSessionRoute()
   const sessionStatusShown = () => view() === "/remote/session" && selected() && ownsSessionDevice()

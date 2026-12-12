@@ -244,6 +244,12 @@ describe("remote shell layout", () => {
   test("shows a private bounded latency report in Settings and clears it without affecting the connection", async () => {
     const page = await fixture("view=settings&noSelection=1", 390, "System alerts")
     try {
+      const visibility = `['#latency-report', '[aria-label="Copy latency report"]', '#telemetry-consent-label'].map(selector => document.querySelector(selector).getClientRects().length > 0)`
+      const toggle = `document.querySelector('[aria-controls="latency-samples"]')`
+      expect(await page.evaluate(visibility)).toEqual([false, false, true])
+      expect(await page.evaluate(`${toggle}.getAttribute('aria-expanded')`)).toBe("false")
+      await page.evaluate(`${toggle}.click()`)
+      expect(await page.evaluate(visibility)).toEqual([true, true, true])
       const report = await page.evaluate(`(() => {
         const field = document.querySelector('textarea[aria-label="Web latency report"]')
         return field ? JSON.parse(field.value) : null
@@ -270,6 +276,8 @@ describe("remote shell layout", () => {
       await page.evaluate(`document.querySelector('button[aria-label="Clear latency report"]')?.click()`)
       expect(await page.evaluate(`JSON.parse(document.querySelector('textarea[aria-label="Web latency report"]').value).samples`)).toEqual([])
       expect(await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent ?? ''`)).toContain("Connected")
+      await page.evaluate(`${toggle}.click()`)
+      expect(await page.evaluate(visibility)).toEqual([false, false, true])
     } finally { await page.close() }
   }, 20_000)
 

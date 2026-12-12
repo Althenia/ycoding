@@ -108,6 +108,30 @@ impl Fixture {
         if self.stall == Some(name) {
             return None;
         }
+        if self.in_place_switch || self.saved_session {
+            match name {
+                "session.log.read" => {
+                    assert_eq!(
+                        *request,
+                        json!({"params":{"sessionID":id},"query":{"recall":true,"lifecycle":false}})
+                    );
+                    return Some(Ok(json!({"data":{"items":[]}})));
+                }
+                "session.usage" | "session.diagnostics" => {
+                    let mut expected = json!({"params":{"sessionID":id}});
+                    if name == "session.usage" {
+                        let scope = &request["query"]["scope"];
+                        assert!(scope == "session" || scope == "subtree");
+                        expected["query"] = json!({"scope":scope});
+                    }
+                    assert_eq!(*request, expected);
+                    return Some(Err(
+                        json!({"_tag":"InvalidRequestError","message":"Accounting unavailable"}),
+                    ));
+                }
+                _ => {}
+            }
+        }
         if self.in_place_switch {
             let directory = "/synthetic";
             let location = json!({"directory": directory, "project": {"id": "global", "directory": directory}});
@@ -129,6 +153,7 @@ impl Fixture {
                     Some(Ok(json!({"data": target})))
                 }
                 "session.snapshot" => {
+                    assert_eq!(*request, snapshot_request(id));
                     let (target, text) = match id {
                         CHILD => (child, "Child subagent message"),
                         "ses_other" => (other, "Other session message"),
@@ -215,10 +240,7 @@ impl Fixture {
                     Some(Ok(json!({"data":session})))
                 }
                 "session.snapshot" => {
-                    assert_eq!(
-                        *request,
-                        json!({"params":{"sessionID":ROOT},"query":{"knownHead":"","limit":100}})
-                    );
+                    assert_eq!(*request, snapshot_request(ROOT));
                     Some(Ok(json!({"data":{"session":session,"sourceEpoch":SOURCE,
                         "messages":[{"id":"msg_saved","type":"user","text":"Recover this saved transcript","time":{"created":0}}],
                         "watermark":{"type":"log.synced","aggregateID":ROOT,"seq":2}}})))
@@ -365,6 +387,11 @@ impl Fixture {
             _ => panic!("unexpected operation {name}: {request}"),
         }))
     }
+}
+
+fn snapshot_request(id: &str) -> Value {
+    json!({"params":{"sessionID":id},"query":{"knownHead":"","limit":100,
+        "transcript":{"sourceEpoch":SOURCE,"rows":[],"segments":[]}}})
 }
 
 struct Peer {

@@ -72,18 +72,28 @@ const blank: AtelierMemory = { zoom: 1, scroll: {} }
  * The Session view preference and the per-Session view memory: client view state only. Without a stored
  * choice, phones open Focus and wider screens the Canvas. `leave` runs before every change of view.
  */
-export function createAtelierView(phone: () => boolean, storage: StorageLike | null | undefined = browserStorage(), leave?: (from: AtelierView) => void) {
+export function createAtelierView(phone: () => boolean, storage: StorageLike | null | undefined = browserStorage(), leave?: (from: AtelierView) => void, activeSession?: () => string | undefined) {
   const [stored, setStored] = createSignal(readStored(storage, ATELIER_VIEW_KEY, parse))
   const [memories, setMemories] = createStore<Record<string, AtelierMemory>>({})
-  const view = (): AtelierView => stored() ?? (phone() ? "focus" : "board")
+  const [created, setCreated] = createSignal<string>()
+  const [initialFocus, setInitialFocus] = createSignal(false)
+  const inCreatedSession = () => created() !== undefined && activeSession?.() === created()
+  const view = (): AtelierView => initialFocus() && inCreatedSession() ? "focus" : stored() ?? (phone() ? "focus" : "board")
   const memory = (sessionID: string | undefined): AtelierMemory => (sessionID === undefined ? undefined : memories[sessionID]) ?? blank
   const remember = (sessionID: string, patch: Partial<AtelierMemory>) => setMemories(sessionID, { ...memory(sessionID), ...patch })
   return {
     view,
+    inCreatedSession,
+    focusCreated: (sessionID: string) => {
+      setCreated(sessionID)
+      setInitialFocus(true)
+    },
+    clearCreated: () => setCreated(undefined),
     set: (next: AtelierView) => {
       const from = view()
       if (next !== from) leave?.(from)
       setStored(next)
+      setInitialFocus(false)
       writeStored(storage, ATELIER_VIEW_KEY, next)
     },
     memory,

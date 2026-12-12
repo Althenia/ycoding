@@ -52,7 +52,7 @@
 }
 .top-bar__title { flex: 0 1 auto; min-inline-size: min(12ch, 100%); overflow: hidden; text-overflow: ellipsis; color: var(--yc-ink); font-weight: var(--yc-weight-medium); }
 .top-bar__separator { flex: none; color: var(--yc-ink-tertiary); }
-.top-bar__repository { flex: none; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; color: var(--yc-ink-tertiary); }
+.top-bar__repository { flex: none; font-family: var(--yc-font-mono); min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; color: var(--yc-ink-tertiary); }
 .top-bar__caret { flex: none; color: var(--yc-ink-tertiary); font-size: var(--yc-size-2xs); }
 .top-bar__switcher[aria-expanded="true"] .top-bar__title { color: var(--yc-accent-ink); }
 .top-bar__switcher:focus-visible { outline: none; border-radius: var(--yc-radius-detail); box-shadow: var(--yc-focus-glow); }

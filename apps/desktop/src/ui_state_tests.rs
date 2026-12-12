@@ -450,8 +450,37 @@ fn guardrail_recovery_is_distinct_from_a_decision_and_fenced_to_the_live_request
     assert!(view::recover_guardrail(&state, &key, ui::GuardrailRecovery::Cancel).is_none());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
-fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_turn() {
+fn dropped_files_replace_selection_once_and_invalid_drops_leave_it_intact() {
+    let mut draft = DraftEditor::default();
+    draft.edit("🧪replace!".into());
+    let caret = draft
+        .drop_files(
+            &["/synthetic/a b#.png".into(), "/synthetic/notes.md".into()],
+            2,
+            7,
+        )
+        .unwrap();
+    assert_eq!(draft.text(), "🧪@a b#.png @notes.md !");
+    assert_eq!(caret, draft.text().encode_utf16().count() - 1);
+    let (files, _) = slash::prompt_mentions(draft.text(), draft.picks()).unwrap();
+    assert_eq!(files[0]["uri"], "file:///synthetic/a%20b%23.png");
+    assert_eq!(files[0]["name"], "a b#.png");
+    assert_eq!(files[0]["mention"]["start"], 2);
+    assert_eq!(files[1]["name"], "notes.md");
+    for paths in [
+        vec!["/ok".into(), "relative".into()],
+        vec!["/many".into(); 21],
+    ] {
+        assert!(draft.drop_files(&paths, 2, 7).is_err());
+        assert_eq!(draft.text(), "🧪@a b#.png @notes.md !");
+        assert_eq!(draft.picks().len(), 2);
+    }
+}
+
+#[test]
+fn model_switch_keeps_the_exact_listed_profile_and_variant_even_while_running() {
     let mut state = connected(6);
     state.chat.session = Some(ui::SessionRow {
         id: "ses_example".into(),
@@ -538,7 +567,10 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
         revision: 6,
         value: catalog,
     });
-    assert!(view::switch_model(&state, 6, "ses_example", choice).is_none());
+    state.chat.session.as_mut().unwrap().running = true;
+    assert!(
+        matches!(view::switch_model(&state, 6, "ses_example", choice.clone()), Some(Intent::SwitchModel { choice: selected, .. }) if selected == choice)
+    );
 }
 
 #[test]

@@ -166,7 +166,14 @@ pub(super) fn models(source: ui::ModelSource) -> Read<ui::AtRevision<ui::ModelCa
                 profile: None,
                 variant: Some("high".into()),
             }),
-            default: None,
+            default: Some(ui::ModelChoice {
+                identity: ui::ModelIdentity {
+                    id: "fixture-model".into(),
+                    provider_id: "fixture".into(),
+                },
+                profile: None,
+                variant: Some("high".into()),
+            }),
             running: false,
         },
     })

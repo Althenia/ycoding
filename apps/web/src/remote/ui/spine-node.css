@@ -34,7 +34,7 @@
 .transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble-text { font:var(--yc-weight-regular) var(--yc-size-xl)/var(--yc-leading-xl) var(--yc-font-serif); letter-spacing:-0.005em; }
 .transcript-navigation__item[data-spine="prompt"] .transcript-message__bubble-text .transcript-md { font:inherit; color:inherit; }
 .transcript-navigation__item[data-spine="prompt"] .transcript-message__meta { justify-self:start; }
-.transcript-navigation__item:is([data-spine="reply"], [data-spine="subagent"], [data-spine="tool"], [data-spine="error"]) .transcript-message__text { max-inline-size:70ch; line-height:var(--yc-leading-md); }
+.transcript-navigation__item:is([data-spine="reply"], [data-spine="subagent"], [data-spine="tool"], [data-spine="error"]) .transcript-message__text { line-height:var(--yc-leading-md); }
 .transcript-navigation__item[data-spine="error"] .transcript-tool--error { box-shadow:inset 2px 0 0 var(--yc-danger-graphic); }
 
 

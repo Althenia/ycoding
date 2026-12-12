@@ -404,6 +404,10 @@ pub(crate) fn context_report(items: &[Value]) -> Result<Option<ContextReport>> {
             retained_messages: items.len(),
             model: model_id.into(),
             provider: provider.into(),
+            variant: message["model"]["variant"]
+                .as_str()
+                .filter(|value| !value.is_empty() && value.len() <= 1024)
+                .map(str::to_owned),
             stale,
         }));
     }
