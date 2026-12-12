@@ -52,7 +52,7 @@ impl Service {
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
-        self.recover_restart_inner(None, processes).await
+        self.recover_restart_inner(None, |_| processes()).await
     }
 
     async fn recover_restart_inner<P, F>(
@@ -61,7 +61,7 @@ impl Service {
         processes: P,
     ) -> Result<usize, Error>
     where
-        P: FnOnce() -> F,
+        P: FnOnce(std::collections::BTreeSet<u32>) -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
         let client = self.sessions.client.clone();
@@ -89,7 +89,7 @@ impl Service {
         let owned;
         let processes: &[ledger::Process] = match snapshot {
             Some(snapshot) => snapshot.as_slice(),
-            None => match processes().await {
+            None => match processes(ledger::owner_pids(&rows)).await {
                 Ok(processes) => {
                     owned = processes;
                     &owned

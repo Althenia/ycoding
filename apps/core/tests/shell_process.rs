@@ -359,3 +359,42 @@ async fn line_stream_strips_only_the_initial_decoder_bom() {
     assert_eq!(stream.next().await.unwrap(), Some("\u{feff}second".into()));
     assert_eq!(stream.next().await.unwrap(), None);
 }
+
+#[cfg(target_os = "macos")]
+#[compio::test]
+async fn ledger_and_group_observation_share_native_process_identity() {
+    use std::os::unix::process::CommandExt;
+    use ycoding_core::platform::shell::ledger;
+
+    let before = chrono::Utc::now().timestamp();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let owner = ledger::identify(pid).await;
+    let inventory = ledger::processes([pid].into()).await;
+    let identity = process::identity(pid).await;
+    let alive = process::is_alive(pid);
+    let group = process::process_group_memory(pid).await;
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let owner = owner.expect("the live child must have a ledger identity");
+    assert_eq!((owner.pid, owner.pgid), (pid, pid));
+    let started = chrono::NaiveDateTime::parse_from_str(&owner.started, "%a %b %e %T %Y")
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    assert!((before..=chrono::Utc::now().timestamp()).contains(&started));
+    assert_eq!(inventory.unwrap(), std::slice::from_ref(&owner));
+    assert_eq!(identity.unwrap().as_ref(), Some(&owner.started));
+    assert!(alive.unwrap());
+    let (leader, rss_kib) = group.unwrap().unwrap();
+    assert_eq!(leader, owner.started);
+    assert!(rss_kib > 0);
+    assert!(!process::is_alive(pid).unwrap());
+    assert!(process::identity(pid).await.unwrap().is_none());
+    assert!(process::process_group_memory(pid).await.unwrap().is_none());
+}

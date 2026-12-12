@@ -1908,8 +1908,8 @@ parent wake that finds execution closed defers delivery: the admitted input and
 undelivered outbox row stay durable, and the next notifier retries the same input
 identity. It does not emit a dispatch failure or mark the row delivered. Other
 wake and storage failures propagate and retain their retryable outbox state.
-Task projection claims the publishing process's PID and exact UTC `ps` start-time
-text on launch, start/restart and question answer. Progress, backgrounding,
+Task projection claims the publishing process's PID and UTC start time in
+whitespace-normalized `ps lstart` format on launch, start/restart and question answer. Progress, backgrounding,
 waiting, cancellation, attempt changes and settlement preserve that identity;
 it is an internal projection fact, not durable event or wire data. The process
 identity is captured once by the shell ledger, before ordinary orchestration
@@ -3217,8 +3217,12 @@ Shell status is `running`, `exited`, `timeout`, `memory-limit`, or `killed`;
 configured limit. Finite limits set Go/Node memory hints and sample aggregate
 process-group RSS every 250 milliseconds, with process identity checks. Windows
 rejects memory-limited preparation. A zero timeout clears the deadline.
-POSIX child reaping does not reserve compio blocking workers, and process-group
-snapshots collect and reap their `ps` helper on `exec::spawn_blocking`.
+POSIX child reaping does not reserve compio blocking workers. Group snapshots
+run on `exec::spawn_blocking`. On macOS `process/macos.rs` reads the requested
+PID or process group through `libproc`, including resident bytes for memory
+enforcement. Startup queries the recorded owners and groups, not every process
+on the host. A shell-only result cannot establish that a task owner is absent.
+Other POSIX systems collect and reap a `ps` helper on the blocking pool.
 `Shell` and `Pty` accept `with_shell_options(select::Options)` for an explicit
 Git Bash override. Windows selection normalizes MSYS, Cygwin and WSL drive paths,
 resolves bare or `/usr/bin/bash` through Git Bash before PATH, and falls back
@@ -3618,7 +3622,7 @@ five minutes). Input fields are `command`, `workdir`, `timeout`, `memory_limit_m
 process (a required sandbox fails closed with no permission request or spawn), asks
 `external_directory` for an external workdir, records advisory warnings for absolute
 command-argument paths outside the workdir, asks the `shell` permission with the
-command as resource and save pattern, asks `sandbox_escalation` with the same POSIX prefix resources and save patterns when `escalate` is true in Sandboxed mode (an approved call runs that one command unconfined; Full Access ignores `escalate`), requires a directory workdir, and reserves
+command as resource and save pattern, asks `sandbox_escalation` with the same POSIX prefix resources and save patterns when `escalate` is true in Sandboxed mode (approval lifts file and network restrictions for that command; macOS agent automation restrictions remain in effect, and Full Access ignores `escalate`), requires a directory workdir, and reserves
 the `shell` guardrail (ordinary and hard reviews) before creating the process.
 Failures other than invalid input, sandbox/memory-limit unavailability, and guardrail
 rejection settle as `Unable to execute command: <command>`. Settlement reads at most

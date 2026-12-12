@@ -626,6 +626,15 @@ pub async fn owned_shell(
         memory_limit_mb: None,
         metadata: Some(metadata),
     };
-    let mut prepared = platform.shell.prepare(input, &platform.config).unwrap();
+    let mut prepared = if cfg!(target_os = "macos") {
+        platform.shell.prepare_with_execution(
+            input,
+            &platform.config,
+            ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+        )
+    } else {
+        platform.shell.prepare(input, &platform.config)
+    }
+    .unwrap();
     platform.shell.create(&mut prepared).await.unwrap()
 }

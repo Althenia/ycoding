@@ -2126,7 +2126,7 @@ impl Service {
         P: FnOnce() -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
-        self.reconcile_stale_inner(None, processes).await
+        self.reconcile_stale_inner(None, |_| processes()).await
     }
 
     async fn reconcile_stale_inner<P, F>(
@@ -2135,7 +2135,7 @@ impl Service {
         processes: P,
     ) -> Result<usize, Error>
     where
-        P: FnOnce() -> F,
+        P: FnOnce(std::collections::BTreeSet<u32>) -> F,
         F: std::future::Future<Output = std::io::Result<Vec<ledger::Process>>>,
     {
         let mut reconciled = self.reconciled.lock().await;
@@ -2164,7 +2164,7 @@ impl Service {
         let owned;
         let snapshot: &[ledger::Process] = match snapshot {
             Some(snapshot) => snapshot.as_slice(),
-            None => match processes().await {
+            None => match processes(ledger::owner_pids(&rows)).await {
                 Ok(snapshot) => {
                     owned = snapshot;
                     &owned

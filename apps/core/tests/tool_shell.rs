@@ -1373,12 +1373,12 @@ async fn a_linked_managed_worktree_needs_no_external_directory_approval() {
 #[derive(Debug, Default)]
 struct FailedCleanup(AtomicBool);
 impl GroupSystem for FailedCleanup {
-    fn read(&self) -> process::Members<'_> {
+    fn read(&self, target: u32, grouped: bool) -> process::Members<'_> {
         Box::pin(async move {
             if self.0.load(Ordering::Acquire) {
                 return Err(std::io::Error::other("injected process listing failure"));
             }
-            NativeGroupSystem.read().await
+            NativeGroupSystem.read(target, grouped).await
         })
     }
     fn signal(&self, target: i32, signal: KillSignal) -> std::io::Result<()> {

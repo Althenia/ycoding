@@ -16,7 +16,7 @@ It does not own tool definitions or permission checks (`../tools`), guardrail cl
 | Path | Responsibility |
 | --- | --- |
 | `filesystem/` | `Location`, `mutation::Service`, glob, ignore, fuzzy search, MIME table, watcher. |
-| `shell/`, `process/`, `pty/` | Shell ledger and paging; spawn, descendant ownership and cleanup; PTY transport and control fencing (Unix and Windows). |
+| `shell/`, `process/`, `pty/` | Shell ledger and paging; spawn, descendant ownership and cleanup (`process/macos.rs` reads native identities and group RSS on macOS); PTY transport and control fencing (Unix and Windows). |
 | `git/`, `worktree/`, `project_copy/` | VCS access, managed worktrees, copy strategy and collision handling. |
 | `sandbox/` | OS confinement (macOS Seatbelt, Linux bubblewrap) selected by `ExecutionMode`; `Full Access` releases filesystem and network restrictions. macOS agent shells retain the Seatbelt automation restrictions even after escalation. |
 | `browser/`, `computer/`, `interaction/`, `keep_awake/` | Selected-tab browser, native computer, Session Interaction, keep-awake. |

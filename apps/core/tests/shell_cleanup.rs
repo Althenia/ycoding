@@ -71,12 +71,12 @@ impl Faulty {
 }
 
 impl GroupSystem for Faulty {
-    fn read(&self) -> process::Members<'_> {
+    fn read(&self, target: u32, grouped: bool) -> process::Members<'_> {
         Box::pin(async move {
             if self.failure.load(Ordering::SeqCst) == UNREADABLE {
                 return Err(io::Error::other("process listing unavailable"));
             }
-            NativeGroupSystem.read().await
+            NativeGroupSystem.read(target, grouped).await
         })
     }
     fn signal(&self, target: i32, signal: KillSignal) -> io::Result<()> {
@@ -150,11 +150,17 @@ impl Fixture {
             value.insert("memoryLimitMb".into(), JsonValue::Number(memory as f64));
         }
         let input = CreateInput::decode(&JsonValue::Object(value)).unwrap();
-        let info = self
-            .shell
-            .create(&mut self.shell.prepare(input, &self.configuration).unwrap())
-            .await
-            .unwrap();
+        let mut prepared = if cfg!(target_os = "macos") {
+            self.shell.prepare_with_execution(
+                input,
+                &self.configuration,
+                ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+            )
+        } else {
+            self.shell.prepare(input, &self.configuration)
+        }
+        .unwrap();
+        let info = self.shell.create(&mut prepared).await.unwrap();
         self.system
             .owned
             .lock()

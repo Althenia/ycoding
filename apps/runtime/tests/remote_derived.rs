@@ -697,12 +697,18 @@ async fn all_16_missing_backend_failures_are_descriptor_typed_over_the_connector
     store.shutdown().unwrap();
     for (name, scope, payload) in requests(&fixture) {
         let error = harness.payload(name, scope, payload).await;
-        assert!(operation(name).error_types.contains(&error.type_name));
+        let descriptor = operation(name);
+        assert!(descriptor.error_types.contains(&error.type_name));
+        let expected = if descriptor.mutation == v5::MutationClass::Read as i32 {
+            v5::ConnectorErrorCode::InternalError
+        } else {
+            v5::ConnectorErrorCode::AgentUnavailable
+        };
         assert_eq!(
             decode_strict::<v5::ConnectorError>(&error.payload)
                 .unwrap()
                 .code,
-            10,
+            expected as i32,
             "{name}"
         );
         no_private(&error.payload);

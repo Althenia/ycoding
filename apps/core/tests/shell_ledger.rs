@@ -277,7 +277,12 @@ async fn live_owner_and_mismatched_process_identity_are_never_signalled() {
         )
         .await
         .unwrap();
-    ledger.reconcile(Duration::from_millis(50)).await.unwrap();
+    let (report, snapshot) = ledger
+        .reconcile_and_snapshot(Duration::from_millis(50))
+        .await
+        .unwrap();
+    assert!(!report.process_list_unavailable);
+    assert_eq!(snapshot.is_none(), cfg!(target_os = "macos"));
     assert!(child.is_still_running());
     assert!(row(&fixture, &live).is_some());
     assert!(row(&fixture, &stale).is_none());

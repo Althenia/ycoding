@@ -11,7 +11,7 @@ use std::{
 struct Quiet;
 
 impl tree::GroupSystem for Quiet {
-    fn read(&self) -> tree::Members<'_> {
+    fn read(&self, _: u32, _: bool) -> tree::Members<'_> {
         Box::pin(async { Ok(Vec::new()) })
     }
 

@@ -145,12 +145,12 @@ impl Scripted {
 }
 
 impl GroupSystem for Scripted {
-    fn read(&self) -> process::Members<'_> {
+    fn read(&self, target: u32, grouped: bool) -> process::Members<'_> {
         Box::pin(async move {
             let leader = self.leader.load(Ordering::SeqCst);
             let view = *self.view.lock().unwrap();
             if leader == 0 || view == View::Native {
-                return NativeGroupSystem.read().await;
+                return NativeGroupSystem.read(target, grouped).await;
             }
             let read = self.reads.fetch_add(1, Ordering::SeqCst);
             let member = |pid, started: &str| Member {
@@ -179,7 +179,7 @@ impl GroupSystem for Scripted {
                     member(REPLACEMENT_MEMBER, "replacement member"),
                 ],
                 View::Phantom => {
-                    let mut members = NativeGroupSystem.read().await?;
+                    let mut members = NativeGroupSystem.read(target, grouped).await?;
                     members.push(member(PHANTOM, "phantom member"));
                     members
                 }
@@ -255,10 +255,17 @@ impl Fixture {
         value.insert("command".into(), JsonValue::String(command.into()));
         value.insert("timeout".into(), JsonValue::Number(0.0));
         let input = CreateInput::decode(&JsonValue::Object(value)).unwrap();
-        self.shell
-            .create(&mut self.shell.prepare(input, &self.configuration).unwrap())
-            .await
-            .unwrap()
+        let mut prepared = if cfg!(target_os = "macos") {
+            self.shell.prepare_with_execution(
+                input,
+                &self.configuration,
+                ycoding_core::session::autonomy::ExecutionMode::FullAccess,
+            )
+        } else {
+            self.shell.prepare(input, &self.configuration)
+        }
+        .unwrap();
+        self.shell.create(&mut prepared).await.unwrap()
     }
 
     fn gate(&self) -> (PathBuf, String) {

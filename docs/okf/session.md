@@ -23,9 +23,10 @@ sources:
   resource: repo:///AGENTS.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T10:27:04Z'
+  at: '2026-12-12T14:40:44Z'
 verified: []
 ---
+
 
 ## Durable Admission
 
@@ -69,7 +70,7 @@ YCoding compaction writes a Session checkpoint and summary and is neither memory
 
 A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
 
-The YCoding `shell` tool waits in the foreground by default. Explicit background calls return a shell ID and deliver completion to the owning Session.[^runtime-doc]
+The YCoding `shell` tool waits in the foreground by default. Explicit background calls return a shell ID and deliver completion to the owning Session. On macOS, Core reads process identities and group memory with `libproc`. Failure to observe a group does not confirm its exit.[^runtime-doc]
 
 YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 

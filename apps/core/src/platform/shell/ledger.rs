@@ -1,8 +1,12 @@
+#[cfg(not(target_os = "macos"))]
 use super::super::process::{self, Command, RunOptions};
+#[cfg(target_os = "macos")]
+use super::super::process::{Member, macos};
+#[cfg(not(target_os = "macos"))]
+use std::io::Read;
 use std::{
     collections::BTreeSet,
     io,
-    io::Read,
     ops::Bound,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -55,7 +59,73 @@ impl AsRef<[Process]> for ProcessSnapshot {
     }
 }
 
-pub async fn processes() -> io::Result<Vec<Process>> {
+#[cfg(target_os = "macos")]
+impl From<Member> for Process {
+    fn from(member: Member) -> Self {
+        Self {
+            pid: member.pid,
+            pgid: member.pgid,
+            started: member.started,
+        }
+    }
+}
+
+pub(crate) fn owner_pids(rows: &[Task]) -> BTreeSet<u32> {
+    rows.iter()
+        .filter_map(|row| valid_pid(row.owner_pid?))
+        .collect()
+}
+
+fn valid_pid(pid: i64) -> Option<u32> {
+    (1..=i64::from(i32::MAX))
+        .contains(&pid)
+        .then_some(pid as u32)
+}
+
+#[cfg(target_os = "macos")]
+pub async fn processes(owners: BTreeSet<u32>) -> io::Result<Vec<Process>> {
+    observe(owners, BTreeSet::new()).await
+}
+
+#[cfg(target_os = "macos")]
+async fn observe(owners: BTreeSet<u32>, groups: BTreeSet<u32>) -> io::Result<Vec<Process>> {
+    crate::exec::spawn_blocking(move || {
+        let mut processes = Vec::new();
+        for pid in owners {
+            if let Some(member) = macos::member(pid)? {
+                processes.push(Process::from(member));
+            }
+        }
+        for group in groups {
+            processes.extend(macos::group(group)?.into_iter().map(Process::from));
+        }
+        Ok(processes)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+#[cfg(target_os = "macos")]
+async fn shell_processes(rows: &[Shell]) -> io::Result<Vec<Process>> {
+    let owners = rows
+        .iter()
+        .filter_map(|row| valid_pid(row.owner_pid))
+        .collect();
+    let groups = rows.iter().filter_map(|row| valid_pid(row.pid)).collect();
+    observe(owners, groups).await
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn processes(owners: BTreeSet<u32>) -> io::Result<Vec<Process>> {
+    Ok(shell_processes(&[])
+        .await?
+        .into_iter()
+        .filter(|process| owners.contains(&process.pid))
+        .collect())
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn shell_processes(_: &[Shell]) -> io::Result<Vec<Process>> {
     let mut command = Command::new("ps", ["-axo", "pid=,pgid=,lstart="]);
     command.stdin = process::Input::Ignore;
     command.env.insert("LC_ALL".into(), "C".into());
@@ -73,6 +143,7 @@ pub async fn processes() -> io::Result<Vec<Process>> {
     Ok(parse_processes(&result.stdout))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_processes(stdout: &[u8]) -> Vec<Process> {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -102,31 +173,44 @@ pub(crate) fn current_owner() -> Option<&'static Process> {
     OWNER
         .get_or_init(|| {
             let pid = std::process::id();
-            let mut child = std::process::Command::new("ps")
-                .args(["-o", "pid=,pgid=,lstart=", "-p", &pid.to_string()])
-                .env("LC_ALL", "C")
-                .env("TZ", "UTC")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .ok()?;
-            let mut stdout = Vec::new();
-            let read = child.stdout.take()?.take(4097).read_to_end(&mut stdout);
-            let status = child.wait().ok()?;
-            read.ok()?;
-            if !status.success() || stdout.len() > 4096 {
-                return None;
+            #[cfg(target_os = "macos")]
+            {
+                macos::member(pid).ok()?.map(Process::from)
             }
-            parse_processes(&stdout)
-                .into_iter()
-                .find(|item| item.pid == pid)
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut child = std::process::Command::new("ps")
+                    .args(["-o", "pid=,pgid=,lstart=", "-p", &pid.to_string()])
+                    .env("LC_ALL", "C")
+                    .env("TZ", "UTC")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()?;
+                let mut stdout = Vec::new();
+                let read = child.stdout.take()?.take(4097).read_to_end(&mut stdout);
+                let status = child.wait().ok()?;
+                read.ok()?;
+                if !status.success() || stdout.len() > 4096 {
+                    return None;
+                }
+                parse_processes(&stdout)
+                    .into_iter()
+                    .find(|item| item.pid == pid)
+            }
         })
         .as_ref()
 }
 
+#[cfg(target_os = "macos")]
 pub async fn identify(pid: u32) -> Option<Process> {
-    processes()
+    macos::member(pid).ok()?.map(Process::from)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub async fn identify(pid: u32) -> Option<Process> {
+    shell_processes(&[])
         .await
         .ok()?
         .into_iter()
@@ -333,7 +417,7 @@ impl Ledger {
         if pending.is_empty() {
             return Ok((report, None));
         }
-        let snapshot = match processes().await {
+        let snapshot = match shell_processes(&pending).await {
             Ok(snapshot) => snapshot,
             Err(_) => {
                 report.process_list_unavailable = true;
@@ -355,25 +439,23 @@ impl Ledger {
                 if let Err(error) = signal(&row, false) {
                     failures.push((row.id.clone(), error.to_string()));
                 }
-                let deadline = Instant::now() + grace;
-                let mut exited = false;
-                while Instant::now() < deadline {
-                    crate::exec::sleep(Duration::from_millis(100).min(grace)).await;
-                    if processes().await.is_ok_and(|after| survivors(&row, &after)) {
-                        continue;
-                    }
-                    exited = true;
-                    break;
-                }
-                if !exited && let Err(error) = signal(&row, true) {
+                let exited =
+                    group_exited(&row, grace, || shell_processes(std::slice::from_ref(&row))).await;
+                if matches!(exited, Ok(false))
+                    && let Err(error) = signal(&row, true)
+                {
                     failures.push((row.id.clone(), error.to_string()));
                 }
-                (row, failures)
+                (exited.ok().map(|_| row), failures)
             });
         }
         while let Some(result) = work.join_next().await {
             let (row, failures) = result.map_err(io::Error::other)?;
-            orphaned.push(row);
+            if let Some(row) = row {
+                orphaned.push(row);
+            } else {
+                report.process_list_unavailable = true;
+            }
             report.signal_failures.extend(failures);
         }
         let mut orphaned = orphaned.into_iter();
@@ -402,7 +484,28 @@ impl Ledger {
                 .await
                 .map_err(io::Error::other)?;
         }
-        Ok((report, Some(ProcessSnapshot::new(snapshot))))
+        let complete = (!cfg!(target_os = "macos") && !report.process_list_unavailable)
+            .then(|| ProcessSnapshot::new(snapshot));
+        Ok((report, complete))
+    }
+}
+
+async fn group_exited<F>(row: &Shell, grace: Duration, observe: impl Fn() -> F) -> io::Result<bool>
+where
+    F: Future<Output = io::Result<Vec<Process>>>,
+{
+    let deadline = Instant::now() + grace;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() {
+            crate::exec::sleep(Duration::from_millis(100).min(remaining)).await;
+        }
+        if !survivors(row, &observe().await?) {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
     }
 }
 
@@ -516,6 +619,27 @@ fn key(id: &LosslessString) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[compio::test]
+    async fn unavailable_group_observation_does_not_confirm_orphan_exit() {
+        let shell = Shell {
+            id: "shl_owned".into(),
+            session_id: None,
+            pid: 42,
+            process_started: Some("started".into()),
+            owner_pid: 43,
+            owner_started: "owner".into(),
+            notice_pending: 0,
+            time_created: 1,
+            time_lost: None,
+            start_seq: -1,
+        };
+        let exited = group_exited(&shell, Duration::from_millis(10), || async {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .await;
+        assert_eq!(exited.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
 
     #[compio::test]
     async fn clean_ledger_reconcile_submits_zero_writes_and_returns_no_snapshot() {

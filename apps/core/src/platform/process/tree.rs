@@ -33,7 +33,7 @@ pub struct Member {
 pub type Members<'a> = Pin<Box<dyn Future<Output = io::Result<Vec<Member>>> + Send + 'a>>;
 
 pub trait GroupSystem: std::fmt::Debug + Send + Sync {
-    fn read(&self) -> Members<'_>;
+    fn read(&self, pid: u32, grouped: bool) -> Members<'_>;
     fn signal(&self, target: i32, signal: KillSignal) -> io::Result<()>;
 }
 
@@ -41,8 +41,8 @@ pub trait GroupSystem: std::fmt::Debug + Send + Sync {
 pub struct NativeGroupSystem;
 
 impl GroupSystem for NativeGroupSystem {
-    fn read(&self) -> Members<'_> {
-        Box::pin(read_members())
+    fn read(&self, pid: u32, grouped: bool) -> Members<'_> {
+        Box::pin(read_members(pid, grouped))
     }
 
     fn signal(&self, target: i32, signal: KillSignal) -> io::Result<()> {
@@ -69,20 +69,23 @@ impl GroupSystem for NativeGroupSystem {
     }
 }
 
-#[cfg(unix)]
-async fn read_members() -> io::Result<Vec<Member>> {
+#[cfg(target_os = "macos")]
+use super::macos::members as read_members;
+
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn read_members(_: u32, _: bool) -> io::Result<Vec<Member>> {
     Ok(snapshot().await?.lines().filter_map(member).collect())
 }
 
 #[cfg(windows)]
-async fn read_members() -> io::Result<Vec<Member>> {
+async fn read_members(_: u32, _: bool) -> io::Result<Vec<Member>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "POSIX process groups are unavailable on Windows",
     ))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn member(line: &str) -> Option<Member> {
     let fields: Vec<_> = line.split_whitespace().collect();
     if fields.len() < 5 || fields[3].starts_with('Z') {
@@ -107,7 +110,7 @@ pub(crate) struct Group {
 #[cfg(unix)]
 impl Group {
     pub(crate) async fn new(system: Arc<dyn GroupSystem>, leader: u32, grouped: bool) -> Self {
-        let original = match system.read().await {
+        let original = match system.read(leader, false).await {
             Ok(members) => Ok(members
                 .into_iter()
                 .find(|member| member.pid == leader)
@@ -131,7 +134,7 @@ impl Group {
         if self.closed {
             return Ok(Vec::new());
         }
-        let snapshot = self.system.read().await?;
+        let snapshot = self.system.read(self.leader, self.grouped).await?;
         let leader = self.leader;
         let grouped = self.grouped;
         let current: Vec<Member> = snapshot
@@ -487,7 +490,7 @@ fn try_reap(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn snapshot() -> io::Result<String> {
     crate::exec::spawn_blocking(|| {
         use std::{
@@ -527,7 +530,11 @@ async fn snapshot() -> io::Result<String> {
 }
 
 pub async fn identity(pid: u32) -> io::Result<Option<String>> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(super::macos::member(pid)?.map(|member| member.started))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         Ok(snapshot().await?.lines().find_map(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
@@ -546,7 +553,11 @@ pub async fn identity(pid: u32) -> io::Result<Option<String>> {
 }
 
 pub async fn process_group_memory(pid: u32) -> io::Result<Option<(String, u64)>> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::memory(pid).await
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let snapshot = snapshot().await?;
         let processes: Vec<_> = snapshot
@@ -589,7 +600,11 @@ pub async fn process_group_memory(pid: u32) -> io::Result<Option<(String, u64)>>
 }
 
 pub fn is_alive(pid: u32) -> io::Result<bool> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::alive(pid)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         let output = std::process::Command::new("ps")
             .args(["-o", "stat=", "-p", &pid.to_string()])

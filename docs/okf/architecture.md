@@ -32,7 +32,7 @@ sources:
   resource: repo:///specs/operational-monitoring.md
 generated:
   by: agent:ycoding
-  at: '2026-12-12T12:47:06Z'
+  at: '2026-12-12T14:40:44Z'
 verified: []
 ---
 
@@ -104,7 +104,7 @@ A YCoding Session is `bound` to a Location with its agent's full tool set, and a
 ## Current Behavior and Proposals
 
 Unmerged branches, working-tree changes, plans, and proposals are not current behavior.[^arch-doc]
-YCoding runs shell commands in root-family `sandboxed` mode by default via the OS sandbox backend (macOS Seatbelt, Linux `bwrap`) with no silent fallback, or unconfined in `full_access` mode.[^arch-doc]
+YCoding runs shell commands in root-family `sandboxed` mode by default via the OS sandbox backend (macOS Seatbelt, Linux `bwrap`) with no silent fallback, or in `full_access` mode without YCoding’s filesystem and network restrictions. macOS agent shells retain the Seatbelt automation restrictions in both modes. Recovery checks PID and UTC start time; on macOS a shell-only observation does not establish task-owner liveness.[^arch-doc]
 YCoding stores permission `always` and guardrail `always` grants durably on the root Session tagged with the execution mode at grant time, with POSIX shell token-prefix splitting (`<token> *`), enforces only configuration-loaded guardrail rules, and continues active root Goals after a restart from durable events.[^arch-doc]
 
 ## Authority Order

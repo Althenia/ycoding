@@ -17,6 +17,8 @@ use std::{
 };
 #[cfg(unix)]
 mod fds;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tree;
