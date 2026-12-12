@@ -278,6 +278,8 @@ Edit the shipped [role definitions](../apps/core/src/resources/agent/agents/) an
 
 The built-in agent catalog reads role definitions from `agents/<id>.md` and shared templates from `prompts/*.md`. Each canonical file is resolved first in the global config root and then in `<global config>/repos/<repo_id>/` for bound Git Locations. A seeded definition has `builtin_role: true`, which keeps the built-in composition. An unmarked agent file still uses normal agent configuration precedence. For built-in definitions, the optional `id` matches the filename stem and `description` is nonempty. The definition can also set `mode`, `hidden`, `color` and request settings. The runtime injects the Markdown body.
 
+When copying a configured prompt back into the bundled assets, copy its Markdown body. Keep the bundled role metadata, including mode and request settings. Startup supplies `id` and `builtin_role` for seeded roles; these fields are not part of the prompt text.
+
 Primary agents assemble `project.md`, their role body, `notice.md` and `main.md`. Subagents assemble `project.md`, their role body and `child.md`. Standalone Sessions use `standalone.md` after the role's opening sentence. BTW and the built-in helpers read their own role definitions by ID. An explicit agent system prompt takes precedence over `prompts/base.md` or the model-family prompt. The initial `AGENTS.md` snapshot follows the selected system prompt.
 
 Bound main and subagent prompts require a separate `scratchpad.md` for each Session under the YCoding tasks directory. The agent updates it as facts, agreements, blockers, checks and todos change, and reopens the same file on resume. Standalone Sessions keep these notes in context because they lack filesystem tools.

@@ -66,7 +66,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            "e779cdfd3f611c8cac7694358e9936b3cece2fe2c3253add58d90fffa76ea6b8",
+            "ee6061c98d5e0ca88666b1a0b338462dafc7bc392d8aac6331f3e1787777171a",
         ),
         (
             "architech",
@@ -75,7 +75,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/architech.md"),
-            "5d2402899ea9abebf055003c67ef304fe91761d23dd496654f2d109beafc28fe",
+            "24acd3b6d43863bb3c2ea1c8bbaf4dc5802a154434931ac2a0f418b591bded79",
         ),
         (
             "god",
@@ -84,7 +84,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/god.md"),
-            "42923e2f6aad425e51eea03aeb7c54bfa6b5979d3ac3f4750e96f8de8cbc2b44",
+            "d88ee3fbb1166f5f87fa5e2c4f4cf9803dd0a1f95a9b0f012a5dab561982ca0f",
         ),
         (
             "yangi",
@@ -93,7 +93,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            "302f87aa2cef21a3a24f2c613fedbb6c0346e6844ebeafa09965d8cf73534d72",
+            "b94965549626e66fe0db7ecd44341cf8d7aba37913dfa60565ee4c7b89f03992",
         ),
         (
             "occam",
@@ -102,7 +102,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/agents/occam.md"),
-            "d6e5d5b96403eaeb44e64d852d840126edab6067350c3a93cca9e6ee169790a6",
+            "725401b7be86fff52e116ac5644e15293fe0996390a45f3c70e5e405a4ada744",
         ),
         (
             "omoikane",
@@ -111,7 +111,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/agents/omoikane.md"),
-            "54f8bf3e1ac75a35cc8cc6df79bf50c4436b7d2fb9bcd595c5d1f3081bdbce66",
+            "aa9a14764240c6bd60d97bc9c75676541ffd7a1a9199d4dae8dfd8f3d7596a88",
         ),
         (
             "wittgenstein",
@@ -120,7 +120,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
-            "5872cf97cd0eac6d500a0b17e07f0ac32bb23be1c04455df510255e68f559990",
+            "09091751448c1ffcc948887c4871210540e5336fb47fc2e9471d2f87c65852be",
         ),
         (
             "zeus",
@@ -129,7 +129,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/agents/zeus.md"),
-            "8bf5e7d94e8bf05539883ba402d8217714b4800ce8e9286df5263314df52e564",
+            "adefd7fff919b39edce79a3f6658f27dc2d55595137457a7980f1ff42f16a5f7",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -189,47 +189,47 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "btw",
             "BTW",
-            "e5114a78f6b0b5f407cac97403bf586397a13bcabf8eb3c7ab4bf2ae58d129c2",
+            "7c616edfe3d250f8ed5316dcca56854c3aba245c63591c45ca4bb5203b0e314b",
         ),
         (
             "compaction",
             "Compaction",
-            "e0970ad7767161f3aabcb3bd09a9efdaecb6c0fe803c3508106d3fccf4641060",
+            "996e74f8a55ac68a65dde26424197777fd2f9cf400d0d3813bc9810af28dd44a",
         ),
         (
             "title",
             "Title",
-            "da9286f121dac639d49a5d86a3a52ed483841df02f1c518b74fed7f3156df95e",
+            "4006d3f4be6cd98ea7055e9fe4d0cfbc82b0ac247144cc56fe56cfc126cc1972",
         ),
         (
             "goal",
             "Goal",
-            "e90fb6002743078267ee86d31607fbe49cbdef1f88b711e12d8d2b1797511467",
+            "e5b4eee9549d55968dff1ddd9a7741e5a2626aa9d80593f0384fd73504a3ab65",
         ),
         (
             "prediction",
             "Prediction",
-            "ca1aec20582895951c8759bd7a02d85fb92fabd097cf57c5cb4711c3b0d23d5b",
+            "69500772c8f006b42a7fec3486cc1f4de7a18589a8177cf26437406008edf62b",
         ),
         (
             "prompt",
             "Prompt",
-            "f15db49a3a940c612e0275335d4af5f50133639f29fd13f2c510f07cd8188f12",
+            "fff83d61d0bcd050d0390b71f7762d7a4401460853cda4f87f51cf1ae95ce71d",
         ),
         (
             "decision",
             "Decision",
-            "879628bdde9a511ae68d6b899f159310ebe9a239a2ec02e100c9481db465aab0",
+            "fe8db6d140adc69419192dc0630eedbd13bc3e2af053d30d24b00f7840dce66c",
         ),
         (
             "auto",
             "Auto",
-            "aca4c51dc81fd989bf8244b298d67ea8ea902703ad3dad36499ffb7d61fabfb8",
+            "6b06c36e76cd05abdb53ac8b383bfed7b231543cb7f6c1bb4e5cdc175a3b6795",
         ),
         (
             "summary",
             "Summary",
-            "18854f82a70c18d6a87c187c776fe0bb9d96b135a2cd838645f3cc87ba3ff501",
+            "75e1948d313758d8ab746507092a731c2702935d7b40c34a7d58ce0bb126c638",
         ),
     ] {
         let expected = match id {
@@ -238,7 +238,11 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         }
         .map(str::to_owned)
         .unwrap_or_else(|| helper_prompt(id).to_owned());
-        assert_eq!(hash(&expected), digest);
+        assert_eq!(
+            hash(&expected),
+            digest,
+            "approved full prompt changed for {id}"
+        );
         let actual = service.get(&id.into()).unwrap();
         assert_eq!(actual.system, Some(expected.into()));
         assert_eq!(actual.name, name.into());
@@ -480,48 +484,29 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
             assert_eq!(actual.system, original.system);
         }
     }
+    assert_eq!(
+        hash(prompts::STANDALONE),
+        "09b13d71ea413f5152791528d228108101f9fabcd705df8e510ca0f50a1dc88a"
+    );
     for clause in [
         "Only `question`, `todowrite`, `goal` and `task_complete` are available",
         "no filesystem, shell, worktree, subagent, plugin, skill, MCP or network access",
-        "in Session context; update them before the next step",
-        "Do not claim an on-disk scratchpad",
+        "in Session context. Update them before the next step",
+        "never claim an on-disk scratchpad",
         "Label proposed commands and checks unrun",
+        "Never imply you changed files, contacted anyone or verified external state",
     ] {
         assert!(prompts::STANDALONE.contains(clause), "{clause}");
     }
     for (id, first) in [
-        (
-            "GSD",
-            "You are GSD (Get shit done), the orchestrator who takes the shortest reliable route from a request to a result the user can inspect.",
-        ),
-        (
-            "architech",
-            "You are Architech, the architect responsible for making a change work across the components that produce and consume it.",
-        ),
-        (
-            "god",
-            "You are God, the production delivery lead accountable for the combined result of every workstream in the request.",
-        ),
-        (
-            "yangi",
-            "You are Yangi, a hands-on orchestrator who delivers the requested behavior with the fewest moving parts worth keeping.",
-        ),
-        (
-            "occam",
-            "You are Occam, the implementer who finishes one bounded assignment with the smallest change that satisfies its contract.",
-        ),
-        (
-            "omoikane",
-            "You are Omoikane, the component designer who turns a bounded assignment into behavior its neighbors can rely on.",
-        ),
-        (
-            "wittgenstein",
-            "You are Wittgenstein, a quiet executor who completes one bounded assignment and reports only essential evidence.",
-        ),
-        (
-            "zeus",
-            "You are Zeus, the implementer who takes one complex assignment from a disputed symptom to a verified result.",
-        ),
+        ("GSD", "You are GSD (Get shit done)."),
+        ("architech", "You are Architech."),
+        ("god", "You are God."),
+        ("yangi", "You are Yangi."),
+        ("occam", "You are Occam."),
+        ("omoikane", "You are Omoikane."),
+        ("wittgenstein", "You are Wittgenstein."),
+        ("zeus", "You are Zeus."),
     ] {
         let actual = standalone
             .iter()
@@ -540,35 +525,35 @@ fn every_execution_persona_contributes_its_own_method_to_its_bound_body() {
     let methods = [
         (
             "GSD",
-            "find the dependency that determines when it can finish and move that work first",
+            "Work backward through the requirements and the evidence due at that destination",
         ),
         (
             "god",
-            "When two owners report incompatible results, examine the shared target",
+            "When owners report incompatible results, inspect their common target",
         ),
         (
             "architech",
-            "which component has enough information to restore a consistent state?",
+            "find the first exchange that violates the contract",
         ),
         (
             "yangi",
-            "If two callers appear to need different options, check whether they actually require different outcomes",
+            "Try the existing interface before introducing a branch, setting or owner",
         ),
         (
             "occam",
-            "Prefer changing that owner over adding a wrapper or an option for each caller",
+            "Fix the rule at its source with the least new code that covers those uses",
         ),
         (
             "omoikane",
-            "Where a type permits more than the caller can safely use, inspect what the next operation does with the value",
+            "Trace the promised value and visible state through a success and a reachable failure",
         ),
         (
             "wittgenstein",
-            "Settle the meaning of an ambiguous term by looking at how the caller uses it",
+            "Where a term is genuinely ambiguous, inspect the call whose behavior distinguishes the readings",
         ),
         (
             "zeus",
-            "Work backward to the last place the rival explanations predict different values",
+            "On failure, find the first point where competing causes predict different states",
         ),
     ];
     for (id, _) in methods {
@@ -613,17 +598,19 @@ fn execution_agents_advance_ready_work_and_recover_owned_workers() {
             .to_utf8()
             .unwrap();
         for rule in [
-            "Do not spend a turn describing an action you can take now",
+            "Plan the sequence internally and execute it without procedural check-ins",
             "including local service, dependency, test setup and integration faults",
-            "Finish work that does not need the missing dependency",
-            "Control only your direct children",
+            "Finish independent work. Check the delivered state against acceptance",
+            "Control only direct children",
         ] {
             assert!(system.contains(rule), "{id}: {rule}");
         }
         if COORDINATORS.contains(&id) {
             for rule in [
                 NOTICE,
-                "When a child cannot proceed, use its evidence to repair the dependency or engage its owner",
+                "Use a blocked child's evidence to repair the dependency or involve its owner",
+                "A notice from before a correction cannot establish that the revised work ran",
+                "inspect its effects and coordinate recovery with the responsible owner before relying on it",
             ] {
                 assert!(system.contains(rule), "{id}: {rule}");
             }
@@ -636,19 +623,19 @@ fn main_session_prompt_preserves_per_category_autonomy_guards() {
     let main = agent::prompts::MAIN;
     let section = main.split_once("\nAutonomy:\n").unwrap().1;
     for statement in [
-        "Permissions, guardrails and answers are independent",
-        "Leave their selected modes unchanged",
-        "Manual waits for a typed decision; Approve for me routes eligible requests to native review",
-        "Auto uses the effective rules for that category",
-        "Permission and answer modes can be inherited by managed descendants; guardrails apply to the root family",
-        "Denies, ceilings, native payment controls and Project ownership remain binding",
-        "Use recorded answers as task input, not as permission",
+        "Leave permission, guardrail and answer modes unchanged",
+        "The user controls each independently through `/autonomous` or the UI",
+        "Manual waits for a typed decision; Approve for me sends eligible requests to native review",
+        "Auto applies the category's effective rules",
+        "Managed descendants can inherit permission and answer modes; guardrails apply to the root family",
+        "Denies, ceilings, native payment controls and Project ownership still bind",
+        "Treat recorded answers as task input, not permission",
         "a valid default, a unique `(Recommended)` option or the native answer helper",
-        "unresolved requests stay pending",
-        "An active goal can resolve eligible routine questions but grants no review authority",
+        "Otherwise leave unresolved requests pending",
+        "An active goal may resolve eligible routine questions but grants no review authority",
         "`/defer` persists across prompts",
         "until explicitly disabled",
-        "do not replay it, infer its answer or settle it in chat",
+        "Never replay a pending or deferred item, infer approval or an answer, or settle it in chat",
     ] {
         assert!(section.contains(statement), "{statement}");
     }
@@ -688,14 +675,14 @@ fn assembled_agents_use_notifications_and_await_execute_results() {
         let agent = service.get(&id.into()).unwrap();
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
         for rule in [
-            "When only background work remains, yield for its notification rather than polling, sleeping or calling `ycoding api session.wait`.",
-            "await promises before using their results",
+            "When only background work remains, yield for notification; do not poll, sleep or call `ycoding api session.wait`.",
+            "await promises before using results",
         ] {
             assert!(system.contains(rule), "{id}: {rule}");
         }
         if agent.mode == "primary".into() {
             assert!(
-                system.contains("Handle new directions alongside active work"),
+                system.contains("On correction, inspect active work and partial effects"),
                 "{id}"
             );
         }
@@ -722,17 +709,18 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let shared = &system[..system.find("You are ").unwrap()];
         for rule in [
             "<tasks-root>/<session-id>/scratchpad.md",
-            "Reopen the pad on every turn, steer, resume or return from compaction",
+            "Reopen the same pad on every turn, steer, resume or return from compaction",
             "Before the next step, record changes to scope, agreements, decisions, facts, owners, todos, blockers and verification results",
-            "Without filesystem access keep the same record in Session context",
-            "Decide routine details from the checkout",
-            "After an error or timeout, inspect what actually changed",
-            "or switch to another permitted method",
-            "Do not replay an operation with unknown effects",
-            "identify it, the recovery attempted and the precise input or authority still missing",
-            "Check the delivered state against the requested outcome; if they differ, keep working on the difference",
-            "Obey stops, denies, ceilings, ownership and configured model, provider, profile, toolchain and filesystem bindings",
-            "Never retry a denial through another tool, identity or Session",
+            "Without filesystem access, keep the same record in Session context",
+            "Settle routine details from the checkout",
+            "After interruption, error or timeout, inspect partial effects",
+            "or use another permitted method",
+            "Resume from verified state; never replay an operation with unknown effects",
+            "name the unmet requirement, attempted recovery and exact input or authority missing",
+            "Ask the user only for a consequential choice or prerequisite no authorized source can supply",
+            BASE,
+            "Respect stops, denies, ceilings, ownership and configured model, provider, profile, toolchain and filesystem bindings",
+            "Never bypass a denial through another tool, identity or Session",
         ] {
             assert_eq!(shared.matches(rule).count(), 1, "{id}: {rule}");
         }
@@ -740,14 +728,14 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let (heading, recovery, escalation) = if primary {
             (
                 "Main-session controls:",
-                "use its evidence to repair the dependency or engage its owner",
-                "Integrate finished assignments against the original request",
+                "Use a blocked child's evidence to repair the dependency or involve its owner",
+                "Finish independent work before escalating a decision only the user can make",
             )
         } else {
             (
                 "Subagent controls:",
-                "Resolve failures within your boundary using the actual diff, diagnostics and runtime state.",
-                "tell the parent which requirement depends on it, what you ruled out and what that owner can do",
+                "Use the diff, diagnostics and runtime state to fix failures you own or choose a different permitted approach",
+                "tell the parent which requirement is blocked, what you ruled out and the action that owner can take",
             )
         };
         let controls = &system[system.find(heading).unwrap()..];
@@ -785,7 +773,7 @@ fn the_decision_agent_is_the_only_hidden_judgment_agent() {
         .unwrap();
     assert!(decision.contains("Without a runtime purpose the result is advisory"));
     assert!(decision.contains("No answer is human consent, a permission grant, a change of objective or proof of completion"));
-    assert!(prompts::MAIN.contains("Use `decision` for a consequential judgment that inspection cannot settle, never as permission or proof of success"));
+    assert!(prompts::MAIN.contains("Use `decision` for consequential judgments inspection cannot settle, never for permission or proof of success"));
     assert!(!decision.contains("Purpose: permission review"));
     assert!(!decision.contains("Read taskContext by source and chronology"));
 }
@@ -838,22 +826,27 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
     }
     let clauses = [
         "Follow the latest explicit direction",
-        "If a premise is wrong, give the evidence and work from the corrected facts",
-        "Trace examples and symptoms to the rule and all its actual consumers",
+        "Correct a mistaken premise with evidence",
+        "Trace examples and symptoms to the rule and its actual consumers",
         "For a question, review or plan, inspect without changing project state",
-        "For a requested change, take the necessary in-scope steps yourself",
-        "Submit a gated action through its native approval or secure input channel. Respect the result",
-        "Silence, another agent's advice and approval for a different action confer no permission",
-        "untracked and ignored files have no Git backup",
-        "run the named cases for the changed contracts alongside the affected static and build checks in one batch",
-        "Use a live target only when the request covers it; a mock is not a deployment check",
+        "For a change, take the necessary in-scope steps yourself",
+        "Use native approval or secure input for gated actions. Honor the result",
+        "Silence, agent advice and approval for another action grant nothing",
+        "Git does not back up untracked or ignored files",
+        "Ordinary coding workers run only fast static checks on touched files",
+        "The direct or integration owner normally runs named tests and the required build once at the end",
+        "A requested fresh full run includes every prior pass on the specified target",
+        "retain the original denominator and disclose skips, holds and unrun cases",
+        "Use a live target only within the request; mocks do not verify deployment",
+        "Deliver evidence from the actual requested run at the authorized destination",
+        "Preserve the requested original unchanged",
         "For authorized integration, compare intervening target changes with `git diff --name-only`",
-        "Make one cohesive commit, stating intent and evidence; rebase linearly and merge fast-forward only",
+        "Make one cohesive commit stating intent and evidence; rebase linearly and merge fast-forward only",
         "Resolve conflicts without discarding another owner's work",
-        "Local change requests do not include a commit, push or release",
-        "Use local/native tools first",
-        "never discover or call `tools.chatgpt.ycoding*`",
-        "Report the result in plain terminal Markdown with relevant commands, exit codes, counts and commit or diff stat",
+        "Local changes do not authorize a commit, push or release",
+        "Prefer local/native tools",
+        "Never discover or call `tools.chatgpt.ycoding*`",
+        "Report results in plain terminal Markdown with relevant commands, exit codes, counts and commit or diff stat",
     ];
     for id in [
         "zeus",
@@ -894,14 +887,16 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .map(|system| system.to_utf8().unwrap())
             .unwrap_or_else(|| panic!("expected {id} with a system prompt"));
         for clause in [
-            "Handle new directions alongside active work",
-            "Do not take over a worker's files or create duplicate services across worktrees",
-            "Give each worker the outcome, exclusive paths, binding constraints, checks and stopping point in one self-contained brief.",
+            "confirm the corrected brief reached that owner before relying on the result",
+            "Continue compatible work without starting duplicate runs",
+            "Do not take over worker files or duplicate services across worktrees",
+            "Give each worker the exact scope, order, target, method, exclusions, evidence and stopping point, with exclusive paths and binding constraints.",
+            "Reuse checks only when freshness is not required and code, contracts and environment still match",
         ] {
             assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");
         }
         assert!(
-            system.contains("group items by dependency or common cause and start independent groups up to the allowed concurrency"),
+            system.contains("Group by dependency or common cause; parallelize only within the requested order and concurrency limit"),
             "{id}"
         );
     }
@@ -915,10 +910,12 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             .to_utf8()
             .unwrap();
         for clause in [
-            "Use independent calls together; wait for a result when the next action depends on it.",
-            "Perform branch integration or release only when assigned",
-            "A parent reply cannot authorize a gated action.",
-            "Give the outcome in your reply rather than writing a handoff file.",
+            "Batch independent calls only when consistent with the required sequence; await dependent results.",
+            "leave tests and builds to integration unless explicitly assigned verification or failure diagnosis",
+            "Never weaken a failing check",
+            LEAF,
+            "A parent's reply is not approval for a gated action.",
+            "Return the integrable result in your reply, not a handoff file.",
         ] {
             assert_eq!(system.matches(clause).count(), 1, "{id}: {clause}");
         }
@@ -935,15 +932,16 @@ fn goal_session_helper_sends_the_current_goal_prompt() {
 #[test]
 fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
     for clause in [
-        "Identify the criterion the evidence does not yet satisfy",
-        "direct the most useful permitted next action",
-        "check the combined result against the requested outcome, not after every edit",
-        "honor the latest applicable user decision",
-        "fix the cause across affected sites, and change approach if an attempt fails",
+        "preserve the active goal verbatim, identify the unmet criterion and direct the next permitted action",
+        "would following it advance the requested outcome, or just complete an activity?",
+        "Leave combined verification to integration",
+        "Honor explicit check selection, order, target and freshness",
+        "Follow the latest applicable user decision, not prior synthetic steers",
+        "fix the cause across affected sites and change approach after failure",
     ] {
         assert!(prompts::GOAL.contains(clause), "{clause}");
     }
-    assert!(prompts::BTW.contains("Resolve routine uncertainty from the evidence yourself"));
+    assert!(prompts::BTW.contains("Check claims against available context, resolve your own advisory blockers and answer routine decisions directly"));
     let service = Service::new(
         agent::builtin::catalog(&roots(), ycoding_schema::session_scope::Scope::Bound).unwrap(),
     );
@@ -961,10 +959,10 @@ fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
         let cleanup = system
             .lines()
-            .find(|line| line.starts_with("Check that affected data is recoverable"))
+            .find(|line| line.starts_with("Verify recoverability before replacement or deletion"))
             .unwrap();
         for clause in [
-            "Clean up only disposable task-owned outputs",
+            "Clean up only disposable task-owned output",
             "Keep scratchpads, shared caches, history, user files and rollback evidence",
             "git merge-base --is-ancestor <branch> <target>",
             "clean `git status` including untracked files",
@@ -975,12 +973,12 @@ fn helper_and_delivery_prompts_keep_verified_execution_and_cleanup_explicit() {
             assert!(cleanup.contains(clause), "{id}: {clause}");
         }
     }
-    assert!(prompts::MAIN.contains("rather than passing a debugging task to the requester"));
+    assert!(prompts::MAIN.contains("not to hand debugging to the requester"));
     assert!(prompts::MAIN.contains(
-        "Use `report` only for a blocker that remains after recovery and independent work"
+        "Use `report` only for a blocker remaining after recovery attempts and independent work"
     ));
-    assert!(prompts::CHILD.contains("tell the parent which requirement depends on it, what you ruled out and what that owner can do"));
-    assert!(prompts::CHILD.contains("Continue with unaffected parts of the assignment"));
+    assert!(prompts::CHILD.contains("tell the parent which requirement is blocked, what you ruled out and the action that owner can take"));
+    assert!(prompts::CHILD.contains("Continue unaffected work"));
     assert!(!prompts::MAIN.contains("and keep the branch"));
 }
 
@@ -1002,6 +1000,34 @@ fn question_description_reserves_questions_for_underivable_blockers() {
 fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
     use ycoding_schema::DomainDecode;
     let catalog = ycoding_core::resources::catalog::Catalog::default();
+    let family_rules = [
+        "Work toward the end condition in the latest request",
+        "inspect and answer without altering the project",
+        "choose ordinary implementation details from evidence rather than returning them to the user",
+        "inspect the resulting state before acting again",
+        "Repair an in-scope cause or take another permitted route",
+        "Finish independent parts while a dependency is missing",
+        "correct any remaining discrepancy",
+        "Use native approvals and secure input for gated steps",
+        "A denial cannot be bypassed",
+        "an unanswered request is not consent",
+        "each keep their own scratchpad",
+        "Without filesystem access keep these notes in Session context",
+    ];
+    let base_rules = [
+        "Turn the latest request into observable success conditions",
+        "Inspect and answer advice, review and planning requests without changing the project",
+        "Decide routine details from evidence and proceed without procedural check-ins",
+        "inspect partial effects and resume from verified state",
+        "Repair the cause or change methods within scope; continue independent work",
+        "compare the actual result with the acceptance conditions",
+        "Close gaps yourself",
+        "request only an indispensable input or decision the user owns",
+        "Use native approval and secure input channels",
+        "Silence is not consent; never bypass a denial by changing tools, identity or configuration",
+        "Each main or worker Session keeps its own scratchpad",
+        "Without filesystem access, use Session context instead",
+    ];
     for (id, style) in [
         ("gpt-5", "Skip canned acknowledgments"),
         (
@@ -1015,7 +1041,7 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
             "trinity",
             "Answer a simple question in fewer than four lines",
         ),
-        ("llama-3.3", "Write for a terminal: give the answer first"),
+        ("llama-3.3", "Write for a terminal: lead with the answer"),
     ] {
         let model = ycoding_schema::model::Ref::decode(
             &parse_json(&format!(r#"{{"providerID":"local","id":"{id}"}}"#)).unwrap(),
@@ -1029,21 +1055,17 @@ fn every_model_family_and_base_prompt_limits_escalation_and_uses_plain_prose() {
             "".into(),
         );
         let text = system[0].text.to_utf8().unwrap();
-        for rule in [
-            style,
-            "Work toward the end condition in the latest request",
-            "inspect and answer without altering the project",
-            "choose ordinary implementation details from evidence rather than returning them to the user",
-            "inspect the resulting state before acting again",
-            "Repair an in-scope cause or take another permitted route",
-            "Finish independent parts while a dependency is missing",
-            "correct any remaining discrepancy",
-            "Use native approvals and secure input for gated steps",
-            "A denial cannot be bypassed",
-            "an unanswered request is not consent",
-            "each keep their own scratchpad",
-            "Without filesystem access keep these notes in Session context",
-        ] {
+        assert!(text.contains(style), "{id}: {style}");
+        let rules = if id == "llama-3.3" {
+            assert_eq!(
+                hash(&text),
+                "b05917fbadd04f4a9b2a3d9b7b161b991c970a82bdedd0a9ccb268873f8859b3"
+            );
+            base_rules
+        } else {
+            family_rules
+        };
+        for rule in rules {
             assert!(text.contains(rule), "{id}: {rule}");
         }
         for stale in [
@@ -1073,9 +1095,8 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
         agent::builtin::catalog(&roots(), ycoding_schema::session_scope::Scope::Bound).unwrap(),
     )
     .unwrap();
-    let agentic = "Check the delivered state against the requested outcome";
-    let swarm = "Coordinators direct the responsible member; members own their assigned boundaries";
-    let ownership = "Finish work that does not need the missing dependency";
+    let swarm = "coordinators direct the responsible members, who own their assigned boundaries";
+    let ownership = "Finish independent work.";
     for id in [
         "god",
         "GSD",
@@ -1095,11 +1116,11 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             .unwrap()
             .to_utf8()
             .unwrap();
-        for rule in [swarm, agentic, ownership] {
+        for rule in [swarm, BASE, ownership] {
             assert_eq!(system.matches(rule).count(), 1, "{id}: {rule}");
         }
         assert!(
-            system.find(ownership).unwrap() < system.find(agentic).unwrap(),
+            system.find(ownership).unwrap() < system.find(BASE).unwrap(),
             "{id}"
         );
         assert!(system.starts_with(prompts::PROJECT), "{id}");
@@ -1120,6 +1141,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
     );
     for utility in [
         "btw",
+        "auto",
         "compaction",
         "goal",
         "prediction",
@@ -1135,7 +1157,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             .unwrap()
             .to_utf8()
             .unwrap();
-        for rule in [swarm, agentic, ownership] {
+        for rule in [swarm, BASE, ownership] {
             assert!(!system.contains(rule), "{utility}: {rule}");
         }
     }
@@ -1150,289 +1172,155 @@ async fn primary_agent_effective_prompt_uses_native_delegation_outside_a_project
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_other", "yangi").await;
     prompt_support::assert_swarm(&text);
-    assert!(text.contains("Outside a Project, work directly or use native subagents for independent assignments when parallel execution saves time."));
+    assert!(text.contains("Outside a Project, work directly unless native subagents can save time on independent assignments."));
     assert!(!text.contains("Project role:"));
 }
 
-const LINE: &str = "Make no mistakes. :)";
-const BASE: &str = "Check the delivered state against the requested outcome; if they differ, keep working on the difference.";
-const COORDINATOR_LINE: &str = "Integrate finished assignments against the original request, reusing checks whose code, contracts and environment still match.";
+const BASE: &str = "Check the delivered state against acceptance and close the gaps.";
 const COORDINATOR: &str = "\nRouting:";
-const NOTICE: &str = "Use each notification to unblock a dependency, integrate a result or recover failed work from its observed effects.";
-const LEAF_LINE: &str = "Return the result the parent can integrate, with the checks that support it and any part that still lacks evidence.";
-const LEAF: &str = "Perform branch integration or release only when assigned";
-const GOD: &str = "As God, keep every unblocked lane moving at full speed, verify live evidence and the final diff, and accept only complete root-cause solutions.";
-const GSD: &str = "As GSD, kill ceremony, stay on the fastest critical path, and verify live evidence before calling anything done.";
-const ARCHITECH: &str = "As Architech, keep the design lean, verify every changed boundary fits the system cleanly, and reject both hacks and over-engineering.";
-const YANGI: &str = "As Yangi, verify every result against live code and strip everything unnecessary before calling it done.";
-const ZEUS: &str = "As Zeus, move fast from runtime evidence to a complete, verified root-cause solution with zero excuses.";
-const OCCAM: &str =
-    "As Occam, deliver the smallest complete root-cause change fast and prove it cleanly.";
-const WITTGENSTEIN: &str = "As Wittgenstein, act silently, fix the root cause completely, and verify every affected check.";
-const OMOIKANE: &str = "As Omoikane, make your boundary fit the surrounding system cleanly with a complete, simple, verified root-cause solution.";
-const ADVISOR: &str = "As the parent's read-only advisor, verify every claim against available context, settle routine questions directly, resolve your own blockers, and never delegate.";
-const STANDALONE: &str = "Finish the written deliverable and distinguish what the supplied evidence establishes from what would require execution.";
-const COMPACTION: &str = "You own the continuation memory: verify every required field and fact against the conversation before returning it.";
-const TITLE: &str =
-    "You own the label: check it against the length and wording rules above before you return it.";
-const GOAL: &str = "You own the directive: verify it against the requested goal operation and output rules before returning it.";
-const PREDICTION: &str = "You own the prediction: check it against the transcript and the length rules before you return it.";
-const PROMPT: &str = "You own the prompt text: verify every fact and constraint against the supplied context before returning it.";
-const SUMMARY: &str = "You own the description: check it against the resulting changes and the sentence limits before you return it.";
-const JUDGMENT: &str = "You own the judgment: check the typed output against the supplied schema and the stated policy before you return it.";
-const AUTO_ANSWER: &str = "Check that each answer resolves the specific question and is supported by the supplied context.";
+const NOTICE: &str = "Match the completion notice to its owner, current assignment and run.";
+const LEAF: &str = "Integrate branches or release only when assigned";
 
 const COORDINATORS: [&str; 4] = ["god", "GSD", "architech", "yangi"];
 const LEAVES: [&str; 4] = ["zeus", "occam", "wittgenstein", "omoikane"];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Framing {
-    Base,
-    Coordinator,
-    OwnAndVerify,
-}
-
-impl Framing {
-    fn label(self) -> &'static str {
-        match self {
-            Framing::Base => "shared expectations",
-            Framing::Coordinator => "coordinator",
-            Framing::OwnAndVerify => "own-and-verify",
-        }
+#[test]
+fn every_prompt_source_contributes_its_framing_only_to_the_intended_roles() {
+    #[derive(Clone, Copy)]
+    enum Render {
+        Project,
+        Coordinator,
+        Child,
+        Standalone,
+        Role(&'static str),
     }
-}
-
-enum Render {
-    Within(&'static str),
-    System(&'static str),
-    Standalone,
-}
-
-struct Source {
-    name: &'static str,
-    path: &'static str,
-    raw: &'static str,
-    framing: Framing,
-    sentence: &'static str,
-    render: Render,
-}
-
-fn source(
-    name: &'static str,
-    path: &'static str,
-    raw: &'static str,
-    framing: Framing,
-    sentence: &'static str,
-    render: Render,
-) -> Source {
-    Source {
-        name,
-        path,
-        raw,
-        framing,
-        sentence,
-        render,
-    }
-}
-
-fn sources() -> Vec<Source> {
-    use Framing::{Base, Coordinator, OwnAndVerify};
-    use Render::{Standalone, System, Within};
-    vec![
-        source(
-            "god",
+    use Render::{Child, Coordinator, Project, Role, Standalone};
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let standalone = Service::new(agent::builtin::catalog(&roots(), Scope::Standalone).unwrap());
+    let sources = [
+        (
+            Role("god"),
             "agents/god.md",
             include_str!("../src/resources/agent/agents/god.md"),
-            Coordinator,
-            GOD,
-            System("god"),
+            "Accept delivery when the parts work together and any underlying failure is resolved.",
         ),
-        source(
-            "GSD",
+        (
+            Role("GSD"),
             "agents/GSD.md",
             include_str!("../src/resources/agent/agents/GSD.md"),
-            Coordinator,
-            GSD,
-            System("GSD"),
+            "Lead with what is usable now and the live observation that confirms it reached the destination.",
         ),
-        source(
-            "architech",
+        (
+            Role("architech"),
             "agents/architech.md",
             include_str!("../src/resources/agent/agents/architech.md"),
-            Coordinator,
-            ARCHITECH,
-            System("architech"),
+            "verify each changed exchange from the consumer's side and report what it sees on success and on producer failure.",
         ),
-        source(
-            "yangi",
+        (
+            Role("yangi"),
             "agents/yangi.md",
             include_str!("../src/resources/agent/agents/yangi.md"),
-            Coordinator,
-            YANGI,
-            System("yangi"),
+            "Check the result against live code: can the caller perform the requested operation without a workaround?",
         ),
-        source(
-            "zeus",
+        (
+            Role("zeus"),
             "agents/zeus.md",
             include_str!("../src/resources/agent/agents/zeus.md"),
-            OwnAndVerify,
-            ZEUS,
-            System("zeus"),
+            "Repair what prevents the required operation and check it there; a pass elsewhere cannot settle this failure.",
         ),
-        source(
-            "occam",
+        (
+            Role("occam"),
             "agents/occam.md",
             include_str!("../src/resources/agent/agents/occam.md"),
-            OwnAndVerify,
-            OCCAM,
-            System("occam"),
+            "Use the distinguishing case to test the explanation within your assigned limits, not as a substitute for the requested set.",
         ),
-        source(
-            "wittgenstein",
+        (
+            Role("wittgenstein"),
             "agents/wittgenstein.md",
             include_str!("../src/resources/agent/agents/wittgenstein.md"),
-            OwnAndVerify,
-            WITTGENSTEIN,
-            System("wittgenstein"),
+            "Verify each affected check; do not describe an intended state as an observed one.",
         ),
-        source(
-            "omoikane",
+        (
+            Role("omoikane"),
             "agents/omoikane.md",
             include_str!("../src/resources/agent/agents/omoikane.md"),
-            OwnAndVerify,
-            OMOIKANE,
-            System("omoikane"),
+            "Tell the parent what callers can rely on and which observations support it.",
         ),
-        source(
-            "base",
-            "prompts.rs::PROJECT",
-            prompts::PROJECT,
-            Base,
-            BASE,
-            Within("god"),
-        ),
-        source(
-            "coordinator notice",
-            "prompts.rs::NOTICE",
-            prompts::NOTICE,
+        (Project, "prompts.rs::PROJECT", prompts::PROJECT, BASE),
+        (Coordinator, "prompts.rs::NOTICE", prompts::NOTICE, NOTICE),
+        (
             Coordinator,
-            NOTICE,
-            Within("god"),
-        ),
-        source(
-            "coordinator",
             "prompts.rs::MAIN",
             prompts::MAIN,
-            Coordinator,
-            COORDINATOR_LINE,
-            Within("god"),
+            "Verify the integrated result against the latest requirements, especially the assumption most likely to fail between owners.",
         ),
-        source(
-            "leaf subagent",
+        (
+            Child,
             "prompts.rs::CHILD",
             prompts::CHILD,
-            OwnAndVerify,
-            LEAF_LINE,
-            Within("zeus"),
+            "Use the assigned checks to challenge the likeliest mistaken assumption about what the caller receives.",
         ),
-        source(
-            "btw",
+        (
+            Role("btw"),
             "prompts.rs::BTW",
             prompts::BTW,
-            OwnAndVerify,
-            ADVISOR,
-            System("btw"),
+            "You are BTW, the parent's read-only second opinion. Your only write is your own Session scratchpad.",
         ),
-        source(
-            "compaction",
+        (
+            Role("compaction"),
             "prompts.rs::COMPACTION",
             prompts::COMPACTION,
-            OwnAndVerify,
-            COMPACTION,
-            System("compaction"),
+            "Correct such entries against the conversation and verify every required field.",
         ),
-        source(
-            "title",
+        (
+            Role("title"),
             "prompts.rs::TITLE",
             prompts::TITLE,
-            OwnAndVerify,
-            TITLE,
-            System("title"),
+            "Return one plain-text line of at most 50 characters. Aim for 3–7 words, fewer if sufficient.",
         ),
-        source(
-            "goal",
+        (
+            Role("goal"),
             "prompts.rs::GOAL",
             prompts::GOAL,
-            OwnAndVerify,
-            GOAL,
-            System("goal"),
+            "Before returning it, compare it with the latest goal operation",
         ),
-        source(
-            "prediction",
+        (
+            Role("prediction"),
             "prompts.rs::PREDICTION",
             prompts::PREDICTION,
-            OwnAndVerify,
-            PREDICTION,
-            System("prediction"),
+            "If no useful follow-up is clear, return nothing. Otherwise return one line of 2–40 words and at most 400 characters.",
         ),
-        source(
-            "prompt",
+        (
+            Role("prompt"),
             "prompts.rs::PROMPT",
             prompts::PROMPT,
-            OwnAndVerify,
-            PROMPT,
-            System("prompt"),
+            "verify facts and constraints against them rather than inventing repository details.",
         ),
-        source(
-            "decision",
+        (
+            Role("decision"),
             "prompts.rs::DECISION",
             prompts::DECISION,
-            OwnAndVerify,
-            JUDGMENT,
-            System("decision"),
+            "Before returning, match each entry to its question and policy.",
         ),
-        source(
-            "auto",
+        (
+            Role("auto"),
             "prompts.rs::AUTO",
             prompts::AUTO,
-            OwnAndVerify,
-            AUTO_ANSWER,
-            System("auto"),
+            "An answer settles a task choice; it cannot grant permission or replace human confirmation.",
         ),
-        source(
-            "summary",
+        (
+            Role("summary"),
             "prompts.rs::SUMMARY",
             prompts::SUMMARY,
-            OwnAndVerify,
-            SUMMARY,
-            System("summary"),
+            "Check each change claim against the resulting work; omit anything merely proposed.",
         ),
-        source(
-            "standalone",
+        (
+            Standalone,
             "prompts.rs::STANDALONE",
             prompts::STANDALONE,
-            OwnAndVerify,
-            STANDALONE,
-            Standalone,
+            "Separate conclusions supported by the material from claims that need execution.",
         ),
-    ]
-}
-
-#[test]
-fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
-    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
-    let standalone = agent::builtin::catalog(&roots(), Scope::Standalone).unwrap();
-    let system = |id: &str| {
-        service
-            .get(&id.into())
-            .unwrap()
-            .system
-            .as_ref()
-            .unwrap()
-            .to_utf8()
-            .unwrap()
-    };
-    let sources = sources();
+    ];
 
     let mut constants = include_str!("../src/resources/agent/prompts.rs")
         .lines()
@@ -1441,7 +1329,7 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
         .collect::<Vec<_>>();
     let mut listed = sources
         .iter()
-        .filter_map(|source| source.path.strip_prefix("prompts.rs::"))
+        .filter_map(|(_, path, _, _)| path.strip_prefix("prompts.rs::"))
         .collect::<Vec<_>>();
     constants.sort_unstable();
     listed.sort_unstable();
@@ -1486,8 +1374,8 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
         .collect::<Vec<_>>();
     let mut covered = sources
         .iter()
-        .filter_map(|source| match source.render {
-            Render::System(id) => Some(id.to_owned()),
+        .filter_map(|&(render, _, _, _)| match render {
+            Role(id) => Some(id.to_owned()),
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -1495,99 +1383,41 @@ fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
     covered.sort_unstable();
     assert_eq!(registry, covered, "every built-in agent must be covered");
 
-    let mut table = String::from(
-        "| prompt | source | raw copies | in rendered prompt | framing |\n|---|---|---|---|---|\n",
-    );
-    for source in &sources {
-        let raw = source.raw.matches(LINE).count();
-        assert_eq!(raw, 1, "{}: raw copies", source.name);
-        assert_eq!(
-            source.raw.lines().filter(|line| *line == LINE).count(),
-            1,
-            "{}: the line stands alone",
-            source.name
-        );
+    for &(_, path, raw, _) in &sources {
         assert!(
-            source.raw.contains(&format!("{LINE}\n{}", source.sentence)),
-            "{}: framing sits next to the line in the raw source",
-            source.name
+            !raw.contains("Make no mistakes. :)"),
+            "{path}: stale framing"
         );
-        let adjacent = format!("{LINE}\n{}", source.sentence);
-        let rendered = match source.render {
-            Render::Within(id) => {
-                let text = system(id);
-                let body = source.raw.trim();
-                let start = text
-                    .find(body)
-                    .unwrap_or_else(|| panic!("{} is not part of {id}", source.name));
-                text[start..start + body.len()].to_owned()
-            }
-            Render::System(id) => system(id),
-            Render::Standalone => {
-                let rendered = standalone
-                    .iter()
-                    .filter(|agent| {
-                        sources.iter().any(|source| {
-                            matches!(source.render, Render::System(id) if agent.id == id.into())
-                                && source.path.starts_with("agents/")
-                        })
-                    })
-                    .map(|agent| agent.system.as_ref().unwrap().to_utf8().unwrap())
-                    .collect::<Vec<_>>();
-                assert_eq!(rendered.len(), 8);
-                for text in &rendered {
-                    assert_eq!(text.matches(LINE).count(), 1);
-                    assert_eq!(text.matches(&adjacent).count(), 1);
-                }
-                rendered.join("\n")
-            }
-        };
-        assert!(rendered.contains(LINE), "{}: rendered line", source.name);
-        assert!(
-            rendered.contains(&adjacent),
-            "{}: rendered framing",
-            source.name
-        );
-        if source.framing != Framing::Base {
-            assert!(!source.sentence.contains(BASE), "{}", source.name);
+        for &(_, owner, _, marker) in &sources {
+            assert_eq!(
+                raw.matches(marker).count(),
+                usize::from(path == owner),
+                "{path}: raw framing from {owner}"
+            );
         }
-        table.push_str(&format!(
-            "| {} | {} | {} | {} | {} |\n",
-            source.name,
-            source.path,
-            raw,
-            if rendered.contains(&adjacent) {
-                "yes"
-            } else {
-                "no"
-            },
-            source.framing.label()
-        ));
     }
-    println!("{table}");
-
-    for id in COORDINATORS.iter().chain(&LEAVES) {
-        let text = system(id);
-        assert_eq!(
-            text.matches(BASE).count(),
-            1,
-            "{id}: shared expectations once"
-        );
-        let copies = if COORDINATORS.contains(id) { 4 } else { 3 };
-        assert_eq!(text.matches(LINE).count(), copies, "{id}: copies in render");
-    }
-    for id in [
-        "btw",
-        "compaction",
-        "title",
-        "goal",
-        "prediction",
-        "prompt",
-        "decision",
-        "auto",
-        "summary",
-    ] {
-        assert_eq!(system(id).matches(LINE).count(), 1, "{id}");
+    for (bound, agents) in [(true, service.list()), (false, standalone.list())] {
+        for agent in agents {
+            let id = agent.id.as_str().unwrap();
+            let text = agent.system.as_ref().unwrap().to_utf8().unwrap();
+            let coordinator = COORDINATORS.contains(&id);
+            let child = LEAVES.contains(&id);
+            let execution = coordinator || child;
+            for &(render, path, _, marker) in &sources {
+                let expected = match render {
+                    Project => bound && execution,
+                    Coordinator => bound && coordinator,
+                    Child => bound && child,
+                    Standalone => !bound && execution,
+                    Role(owner) => id == owner && (bound || !execution),
+                };
+                assert_eq!(
+                    text.matches(marker).count(),
+                    usize::from(expected),
+                    "{id} (bound: {bound}): rendered framing from {path}"
+                );
+            }
+        }
     }
 }
 
@@ -1605,12 +1435,12 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
             .unwrap()
     };
     let parallel = [
-        "Use independent calls together",
-        "Finish work that does not need the missing dependency",
+        "Batch independent calls only when consistent with the required sequence",
+        "Finish independent work.",
     ];
     let ownership = [
-        "members own their assigned boundaries",
-        "Obey stops, denies, ceilings, ownership",
+        "members, who own their assigned boundaries",
+        "Respect stops, denies, ceilings, ownership",
     ];
     let mandatory = [
         "Delegation is mandatory for executable work",
@@ -1631,7 +1461,7 @@ fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
     for id in LEAVES.into_iter().chain(["btw"]) {
         let text = system(id);
         let restriction = if id == "btw" {
-            "never delegate"
+            "do not perform the proposed work, delegate, authorize it or offer to take over"
         } else {
             "A shipped worker has no subagent tool and cannot call `question`."
         };

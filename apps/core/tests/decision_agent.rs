@@ -1280,7 +1280,7 @@ fn system_text(body: &Value) -> String {
 }
 
 #[compio::test]
-async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system() {
+async fn every_decision_agent_sends_the_decision_prompt_once_in_its_effective_system() {
     let roots = ycoding_core::resources::config::Roots::development(&std::env::temp_dir().join(
         format!("ycoding-decision_agent-prompts-{}", std::process::id()),
     ))
@@ -1298,9 +1298,8 @@ async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system
             let seen = world.seen();
             assert_eq!(seen.len(), 1);
             let system = system_text(&seen[0]);
-            assert!(system.contains(agent::prompts::DECISION.trim()), "{system}");
             assert_eq!(
-                system.matches("Make no mistakes. :)").count(),
+                system.matches(agent::prompts::DECISION.trim()).count(),
                 1,
                 "{system}"
             );

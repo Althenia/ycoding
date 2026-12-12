@@ -1474,6 +1474,18 @@ async fn responses_mid_drain_steer_extends_prefix() {
 #[compio::test]
 async fn responses_instruction_update_appends_without_rewriting_initial_system() {
     use ycoding_core::instructions::{Observation, Source};
+    let fixture = tool_fixture::ToolFixture::new();
+    let roots = ycoding_core::resources::config::Roots::development(&fixture.root).unwrap();
+    roots.seed_user_prompts().unwrap();
+    let mut build = agent::empty("build".into());
+    build.system = agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound)
+        .unwrap()
+        .into_iter()
+        .find(|role| role.id.as_str() == Some("god"))
+        .unwrap()
+        .system;
+    let system = build.system.as_ref().unwrap().to_utf8().unwrap();
+    fixture.cleanup();
     let current = Arc::new(std::sync::Mutex::new(
         "Instructions from: AGENTS.md\nInitial guidance".to_owned(),
     ));
@@ -1510,7 +1522,7 @@ async fn responses_instruction_update_appends_without_rewriting_initial_system()
         &store,
         &endpoint,
         registry(),
-        agent::empty("build".into()),
+        build,
         vec![source],
     )));
     let id = session::Id::new("ses_one").unwrap();
@@ -1521,6 +1533,11 @@ async fn responses_instruction_update_appends_without_rewriting_initial_system()
     coordinator.run(&id).await.unwrap();
     let second = requests.recv().await.unwrap();
     assert_prefix(&first, &second, "instruction update");
+    let request: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let initial = &request["input"][0];
+    assert_eq!(initial["role"], "system");
+    assert_eq!(responses_item_text(initial).matches(&system).count(), 1);
     assert!(ycoding_schema::stringify_json(&first).contains("Initial guidance"));
     assert!(ycoding_schema::stringify_json(&second).contains("Revised guidance"));
     server.await.unwrap();

@@ -35,9 +35,11 @@ fn shared_prompts_and_tools_encode_precision_first_retrieval_without_leaking_int
     assert!(BASE_PROMPT.contains("focused, bounded queries"));
 
     let project = prompts::PROJECT;
-    assert!(project.contains("candidate evidence"));
+    assert!(project.contains("Check retrieved claims against primary sources"));
     assert!(project.contains("ranking or similarity scores"));
-    assert!(project.contains("nothing relevant"));
+    assert!(project.contains(
+        "After a bounded search misses, follow a concrete lead with a changed query or move on."
+    ));
     assert!(project.contains("stale or superseded"));
 
     let memory_guidance = memory::instructions::CONTENT;
