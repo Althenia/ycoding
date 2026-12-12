@@ -62,7 +62,7 @@ test.each(["", "noSelection=1", "session_id=ses_child"])("backend Dots informati
     await open(page, query)
     await wait(page, `${fact("Access")} === 'Off'`)
     expect(await page.evaluate(`['Computer', 'Profile', 'Configuration', 'Access', 'Transport'].map(name => [...document.querySelectorAll('.dots-connection dt')].find(node => node.textContent === name)?.nextElementSibling.textContent.trim())`)).toEqual(["Studio Mac", "native-test", "Ready", "Off", "Off"])
-    expect(await page.evaluate(`document.querySelector('.dots-connection').textContent.includes('every existing and future eligible Session')`)).toBe(true)
+    expect(await page.evaluate(`(() => { const text = document.querySelector('.dots-connection')?.textContent ?? ''; return text.includes('read and write local files') && text.includes('host-user access') && text.includes('without per-operation YCoding approvals') && text.includes('Direct YCoding Session tools keep their own target policy') && text.includes('every existing and future eligible Session') && text.includes('You are responsible for these actions') && text.includes('Turn access Off to revoke it') })()`)).toBe(true)
     await page.evaluate(`document.querySelector('${action}').click()`)
     await wait(page, `${fact("Access")} === 'On' && !document.querySelector('${action}').disabled`)
     expect(await page.evaluate(`${changes}.map(entry => entry.input)`)).toEqual([{ enabled: true, expectedRevision: 1 }])

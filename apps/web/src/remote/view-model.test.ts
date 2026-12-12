@@ -56,6 +56,7 @@ test("family task activity separates running, waiting and supervising ownership"
 test("project chips follow the pin and precede autonomy", () => {
   const base = { id: "ses_a", title: "A", status: "idle" as const, pinned: true, autonomy: "normal" as const, permissions: "manual" as const, guardrails: "manual" as const, answers: "manual" as const }
   expect(sessionStateChips({ ...base, projectRole: "master", projectName: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Approval: Always Ask"])
+  expect(sessionStateChips({ ...base, permissions: "approve_for_me", guardrails: "approve_for_me", answers: "approve_for_me" }).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Approve for me"])
   expect(sessionStateChips({ ...base, projectRole: "member", projectName: "Atlas" })).toContainEqual({ label: "Member · Atlas", tone: "neutral" })
   expect(sessionStateChips(base).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Always Ask"])
 })
@@ -81,6 +82,14 @@ test("provider profile refresh is offered only after failure without an active a
 test("provider profiles show kind and connection state", () => {
   const profile = (kind: "oauth" | "key", status: "connected" | "expired" | "refresh_failed", message?: string) => ({ name: "work", active: true, kind, status, ...(message ? { message } : {}) })
   expect(providerProfileView(profile("oauth", "connected"))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "   "))).toEqual({ kind: "OAuth", state: "Connected", tone: "ok", canRefresh: true })
+  expect(providerProfileView(profile("oauth", "connected", "Claude Agent SDK is unavailable"))).toEqual({
+    kind: "OAuth",
+    state: "Connected: Claude Agent SDK is unavailable",
+    tone: "warning",
+    canRefresh: true,
+    message: "Claude Agent SDK is unavailable",
+  })
   expect(providerProfileView(profile("oauth", "expired"))).toEqual({ kind: "OAuth", state: "Expired", tone: "warning", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed", "invalid_grant"))).toEqual({ kind: "OAuth", state: "Refresh failed: invalid_grant", tone: "danger", canRefresh: true })
   expect(providerProfileView(profile("oauth", "refresh_failed"))).toMatchObject({ state: "Refresh failed" })
@@ -105,6 +114,9 @@ describe("Dots connection display", () => {
       })
     }
     expect(dotsConnectionView({ ...input, status: { ...status, access: { enabled: false, revision: 3 }, connection: { state: "connected" } } })).toMatchObject({ access: "Off", transport: "Connected", action: "Connect" })
+  })
+  test("states the native host access scope without changing direct Session tool policy", () => {
+    expect(dotsConnectionView(input).accessScope).toBe("Dot threads can read and write local files and run commands with host-user access, without per-operation YCoding approvals. Direct YCoding Session tools keep their own target policy. Access covers every existing and future eligible Session on this backend. You are responsible for these actions. Turn access Off to revoke it without interrupting admitted work.")
   })
   test("keeps configuration and connection errors separate and permits disconnect when configuration breaks", () => {
     expect(dotsConnectionView({ ...input, status: { ...status, configuration: { ready: false, message: "Select an OAuth profile" }, connection: { state: "error", message: "Native transport stopped" } } })).toMatchObject({
@@ -231,10 +243,10 @@ test("only attention that is neither failed nor lost counts as a waiting Session
   expect(hasWaitingSession(status(["ses_a", "ses_b"], [], ["ses_b"]))).toBe(true)
 })
 
-test("prompt receipts distinguish sending from failed and unknown delivery", () => {
+test("prompt receipts keep sending state for any unsettled send mutation without red error labels", () => {
   expect(promptReceipt("pending", "steer", { state: "sending" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
-  expect(promptReceipt("pending", "queue", { state: "unknown" }).label).toBe("Outcome unknown")
-  expect(promptReceipt("pending", "queue", { state: "failed" }).label).toBe("Send failed")
+  expect(promptReceipt("pending", "queue", { state: "unknown" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
+  expect(promptReceipt("pending", "queue", { state: "failed" })).toEqual({ state: "sending", label: "Sending", detail: "Sending prompt" })
 })
 
 test("telemetry consent notice appears only for connected undecided machines", () => {
@@ -402,11 +414,11 @@ describe("sessionStateChips", () => {
   })
 
   test("reports one effective approval chip before goal and defer", () => {
-    expect(sessionStateChips(session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", goalActive: true, deferred: true })))
-      .toEqual([{ label: "Approval: YOLO", tone: "attention" }, { label: "goal", tone: "neutral" }, { label: "deferred", tone: "success" }])
+    expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "auto", goalActive: true, deferred: true })))
+      .toEqual([{ label: "Approval: Auto", tone: "neutral" }, { label: "goal", tone: "neutral" }, { label: "deferred", tone: "success" }])
     expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "auto" }))).toEqual([{ label: "Approval: Auto", tone: "neutral" }])
-    expect(sessionStateChips(session({ permissions: "auto", guardrails: "yolo", answers: "manual", deferred: true })))
-      .toEqual([{ label: "Approval: Mixed", tone: "attention" }, { label: "deferred", tone: "success" }])
+    expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "manual", deferred: true })))
+      .toEqual([{ label: "Approval: Mixed", tone: "neutral" }, { label: "deferred", tone: "success" }])
     expect(sessionStateChips(session({ ...manualAll, deferred: true })).map((chip) => chip.label)).toEqual(["Approval: Always Ask", "deferred"])
     expect(sessionStateChips(session({ autonomy: undefined }))).toEqual([])
     expect(sessionStateChips(session({}))).toEqual([])
@@ -414,9 +426,9 @@ describe("sessionStateChips", () => {
 
   test("keeps session state chips separate from agent and model metadata", () => {
     const labels = sessionStateChips(
-      session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", agent: "god", model: "openai/gpt-5", status: "running" }),
+      session({ permissions: "auto", guardrails: "auto", answers: "auto", agent: "god", model: "openai/gpt-5", status: "running" }),
     ).map((chip) => chip.label)
-    expect(labels).toContain("Approval: YOLO")
+    expect(labels).toContain("Approval: Auto")
     expect(labels).not.toContain("god")
     expect(labels).not.toContain("openai/gpt-5")
     expect(labels).toContain("Running")

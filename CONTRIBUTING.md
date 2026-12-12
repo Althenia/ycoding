@@ -1,104 +1,162 @@
 # Contributing to YCoding
 
-YCoding is a terminal coding agent. Contributions must preserve the current runtime, explicit package boundaries, and documented behavior.
+This page covers the workflow: how to get a checkout, build it, find the component you need, and prove a change. [Architecture](./docs/architecture.md) explains how the parts fit; [AGENTS.md](./AGENTS.md) lists the invariants a change must keep.
 
-## Before changing code
+## Checkout and worktrees
 
-Read:
+Clone the repository and work from the latest `main`:
 
-- [`AGENTS.md`](./AGENTS.md)
-- [`docs/README.md`](./docs/README.md)
-- [`docs/architecture.md`](./docs/architecture.md)
-- The nearest package-level `AGENTS.md`
-
-Verify user-supplied paths, symbols, causes, and expected behavior against the live checkout before implementing them.
-
-## Supported scope
-
-The active workspace is defined explicitly in [`package.json`](./package.json) and enforced by [`script/ycoding-workspace.ts`](./script/ycoding-workspace.ts).
-
-A proposal to change the product boundary must update the workspace test, root documentation, build scripts, and release plan in the same change.
-
-## Development setup
-
-Use a current Bun release. YCoding does not pin a Bun version; CI installs the latest release.
-
-Turbo requires `packageManager` to discover the workspace graph. Its value points to Bun's latest release URL, without selecting a version.
-
-```bash
-bun install --frozen-lockfile
-bun run dev
+```sh
+git clone https://github.com/Althenia/ycoding.git
+cd ycoding
+git fetch origin main
 ```
 
-Build and smoke-test the distributable terminal application with:
+Do each change in its own worktree on a named branch, so the main checkout stays clean and several changes can be open at once:
 
-```bash
-bun run build:tui
-bun run smoke:tui
-bun run smoke:runtime
+```sh
+git worktree add -b fix-scroll-state ../ycoding-fix-scroll-state origin/main
+cd ../ycoding-fix-scroll-state
 ```
 
-## Testing
+- Branch names are at most three words joined by hyphens, with no slashes or type prefixes: `session-recovery`, `fix-scroll-state`.
+- Record the base commit (`git rev-parse HEAD`) in your pull request.
+- Before integrating, rebase onto the current `origin/main` and rerun the checks your change invalidates. Remove the worktree with `git worktree remove <path>` after the branch has merged.
+- All worktrees of one repository share its repository memory and Harness² revisions, because both are keyed by the Git common directory. A running managed runtime is also shared; do not start a second one for a worktree.
 
-The root `test` script intentionally refuses an unbounded repository test run. Run the smallest package-level test set that proves the change, then run the relevant repository checks.
+## Setup
 
-Example:
+| Tool | Needed for | Version source |
+| --- | --- | --- |
+| Rust | Every crate under `apps/` | `rust-version` in [`Cargo.toml`](./Cargo.toml); CI pins the toolchain in `.github/actions/setup-rust/action.yml` |
+| `protoc` | Building `ycoding-protocol` (`apps/protocol/build.rs`) | `.github/actions/setup-rust/action.yml` |
+| Bun | `apps/web`, `apps/shared`, `infra/cloudflare`, `extensions/`, `script/*.ts` | `.github/actions/install-bun/action.yml` |
+| Python 3 | `script/rust-workspace-check.py` | Any current Python 3 |
 
-```bash
-cd packages/tui
-bun test test/branding.test.ts test/app-lifecycle.test.tsx
+Build the terminal client and the runtime:
 
-cd ../..
-bun run check:ycoding-workspace
-bun run check:ycoding-brand
-bun run typecheck
+```sh
+cargo build --locked -p ycoding-tui -p ycoding-runtime
+```
+
+Run the build with a private runtime that belongs to that terminal:
+
+```sh
+target/debug/ycoding-tui --standalone .
+```
+
+The private runtime reads the same YCoding data, config, state and cache directories as an installed copy. They follow `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`; point those at scratch directories when a change needs an isolated store.
+
+Install JavaScript dependencies with `bun install` in each new worktree before running a Bun test, and build the web app with `bun run build:web`.
+
+## Where things live
+
+| You want to change | Look in | Then read |
+| --- | --- | --- |
+| A public shape or durable event payload | `apps/schema` | [Architecture: ownership](./docs/architecture.md#ownership) |
+| An operation, its roles, or a wire message | `protocol/ycoding/v5`, `apps/protocol` | [Architecture: transport](./docs/architecture.md#transport) |
+| Session admission, execution, tools, permissions, guardrails | `apps/core/src/session`, `apps/core/src/tools`, `apps/core/src/process` | [Runtime](./docs/runtime.md) |
+| Provider request and response formats | `apps/ai` | [Provider efficiency](./docs/provider-efficiency.md) |
+| Storage tables and upgrades | `apps/store` | [Architecture: storage](./docs/architecture.md#storage) |
+| Operation handlers, listeners, startup, the remote connector | `apps/runtime` | [Architecture: executables](./docs/architecture.md#executables) |
+| Memory, Recall, Harness² | `apps/core/src/resources/memory`, `apps/core/src/resources/recall`, `apps/core/src/session/recall.rs`, `apps/core/src/harness` | [Memory](./docs/memory.md), [Cue & Recall](./docs/cue-retrieval.md), [Harness](./docs/harness.md) |
+| Runtime discovery, the client connection, event streams | `apps/client`, `apps/moq` | [MoQ transport](./specs/moq-transport.md) |
+| The terminal interface | `apps/tui` | [`apps/tui/DESIGN.md`](./apps/tui/DESIGN.md) |
+| The macOS app | `apps/desktop` | [`apps/desktop/DESIGN.md`](./apps/desktop/DESIGN.md) |
+| The browser workspace and public site | `apps/web`, `apps/shared` | [`apps/web/AGENTS.md`](./apps/web/AGENTS.md), [`apps/web/DESIGN.md`](./apps/web/DESIGN.md) |
+| The relay | `infra/cloudflare` | [Remote deployment](./docs/remote-deployment.md) |
+| Browser extensions and Meeting | `extensions/` | [Browser extension](./docs/browser-extension.md) |
+| Release tooling | `script/`, `.github/workflows` | [Release targets](./docs/releases/README.md) |
+
+Every crate, and each folder with its own rules, carries an `AGENTS.md` that says what the folder owns, its layout, the rules specific to it, how to change it and which checks to run. Read the nearest one before you edit: for example [`apps/core/AGENTS.md`](./apps/core/AGENTS.md), [`apps/runtime/AGENTS.md`](./apps/runtime/AGENTS.md), [`apps/tui/AGENTS.md`](./apps/tui/AGENTS.md), [`protocol/AGENTS.md`](./protocol/AGENTS.md), [`infra/cloudflare/AGENTS.md`](./infra/cloudflare/AGENTS.md), [`script/AGENTS.md`](./script/AGENTS.md) and [`docs/AGENTS.md`](./docs/AGENTS.md). A folder guide adds to this file and the root [`AGENTS.md`](./AGENTS.md) and never replaces them.
+
+Dependencies point one way: Schema, then Store, AI and JSONC, then Core, then Runtime. Clients depend on Protocol, MoQ and Schema, never on Core or Runtime. `python3 script/rust-workspace-check.py` fails when Schema, Protocol, Store, AI, Core or Runtime gains or loses a workspace dependency.
+
+## Making a change
+
+1. Verify the premise. Treat a reported path, symbol, cause or expected behavior as a hypothesis and check it against the checkout.
+2. Write the test first. For a behavior change or a bug fix, add a focused test at the lowest external boundary and watch it fail on its assertion before you edit production code.
+3. Fix the root cause in every place it occurs. Keep the change scoped; add no placeholder, mock product behavior, or compatibility path for removed behavior.
+4. Update the documentation in the same change (see [Documentation](#documentation)).
+5. Run the checks below on the final diff.
+
+## Checks
+
+Run named test files or cases for the behavior you changed and the contracts it touches. Do not run whole-workspace suites as a substitute; the root `bun test` script fails on purpose.
+
+Rust:
+
+```sh
+cargo test --locked -p ycoding-tui --bin ycoding-tui message::tests::completed_skill_uses_recorded_output_name -- --exact
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-jsonc -p ycoding-client -p ycoding-tui --all-targets -- -D warnings
+python3 script/rust-workspace-check.py
+```
+
+Replace the test path with the cases you changed. Integration tests live under each crate's `tests/` directory, for example `cargo test --locked -p ycoding-core --test session_runner_integration <case>`.
+
+TypeScript:
+
+```sh
+bun test --cwd apps/web ./src/content/changelog.test.ts
 bun run lint
-bun run lint:effect-patterns
+bun run typecheck
+bun run check:cloudflare
 ```
 
-For a bug fix, add a regression test that fails for the reported behavior before changing production code.
+Replace the test file with the ones you changed. `bun run check:cloudflare` applies when you touch `infra/cloudflare`. Browser-driven suites under `apps/web/verify` need the pinned Chrome for Testing build; [`apps/web/AGENTS.md`](./apps/web/AGENTS.md) has the commands.
 
-## Code requirements
+Repository-wide:
 
-- Keep changes scoped to the requested outcome.
-- Prefer existing code, platform APIs, standard libraries, and installed dependencies over new abstractions.
-- Preserve package dependency direction documented in `docs/architecture.md`.
-- Do not edit generated, vendor, lock, cache, or tool-managed content except through its owning command.
-- Handle cancellation, ordering, shared mutable state, and lifecycle explicitly.
-- Do not add placeholders, mock product behavior, or dead compatibility paths.
-- Use `YCoding` for product prose and `ycoding` for commands, packages, paths, and identifiers.
-- Preserve OpenCode Zen and OpenCode Go names only where they identify the external provider integration.
+```sh
+bun run check:rust-notices
+git diff --check
+```
+
+`bun run check:rust-notices` applies when Rust dependencies or bundled licenses change.
+
+A change that the terminal shows needs a TUI render, component or integration test that proves the displayed result. A change to a visual surface needs the design-drift tests named in the nearest `DESIGN.md`.
+
+Unit tests fake only external boundaries. Real browsers, listening servers and packaged executables belong to the named integration suites and run locally; say which kind of evidence you have.
 
 ## Documentation
 
-Update documentation in the same change when behavior or public contracts change:
+Change the page that owns the behavior, in the same change:
 
-- Product scope: `README.md` and `docs/product-direction.md`
-- Package ownership or dependency direction: `docs/architecture.md`
-- Runtime behavior: `docs/runtime.md`
-- Public schema or API behavior: the relevant `specs` document
-- Migration or legacy-name handling: `docs/ycoding-migration.md`
+| Change | Update |
+| --- | --- |
+| Product scope or a supported surface | `README.md`, `docs/product-direction.md` |
+| Component ownership, dependency direction, transport, storage, recovery | `docs/architecture.md` |
+| Session, autonomy, subagent, Project, skill or transcript behavior | `docs/runtime.md` |
+| Configuration or the command surface | `docs/configuration.md` |
+| Memory, Recall or Harness² | `docs/memory.md`, `docs/cue-retrieval.md`, `docs/harness.md` |
+| A cross-module contract | the relevant file under `specs/` |
+| A contributor rule, folder layout, ownership, command or required check | every affected `AGENTS.md`, `CONTRIBUTING.md`, and `README.md` |
+| A visual rule | the owning `DESIGN.md` |
 
-## Commits
+Write documentation as a specification of current behavior. Do not narrate history, and keep proposals in clearly marked proposal documents. [The documentation index](./docs/README.md) has the full placement and authoring rules.
 
-Use a Conventional Commit subject:
+## Commits and pull requests
+
+Use a Conventional Commit subject: `type(scope): summary`, with type `feat`, `fix`, `docs`, `chore`, `refactor` or `test`.
 
 ```text
 fix(tui): preserve transcript row residency
-feat(core): add durable hook state
-chore(client): regenerate protocol client
+docs: document the event feed
 ```
 
-Keep commits reviewable and do not include unrelated working-tree changes.
+One commit is one complete, verified change: code, tests and documentation together. Leave unrelated working-tree changes out.
 
-## Pull requests
+A pull request states:
 
-A pull request must state:
-
-- the problem and verified root cause,
-- the exact behavior changed,
-- the tests and commands executed,
-- any incomplete or blocked work,
+- the problem and its verified root cause;
+- the behavior that changed;
+- the base commit, and each command you ran with its result;
+- what is incomplete, blocked or unverified;
 - documentation or migration impact.
 
-Do not claim a check passed unless its command completed successfully on the final diff.
+Do not report a check as passing unless its command finished successfully on the final diff.
+
+## Names
+
+Write `YCoding` in prose and `ycoding` in commands, packages, paths and identifiers.

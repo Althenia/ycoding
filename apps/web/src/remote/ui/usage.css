@@ -136,6 +136,7 @@
 .usage-chart__axis { stroke: var(--yc-line-field); stroke-width: 1; }
 .usage-chart__bar { fill: var(--yc-plane-hover); }
 .usage-chart__bar--today { fill: var(--yc-ink); }
+@media (pointer: coarse) { .usage-chart__bar { pointer-events: none; } .usage-chart > svg { min-block-size: var(--yc-hit-min); } }
 .usage-chart__labels { display: flex; justify-content: space-between; color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
 .usage-breakdown-section { min-width: 0; padding-block: var(--yc-space-6); }
 .usage-breakdown__head { display: flex; align-items: center; justify-content: space-between; gap: var(--yc-space-4); margin-bottom: var(--yc-space-4); }

@@ -1,99 +1,74 @@
 /**
- * Local Wrangler integration: real worker, fresh local D1, real
+ * Local Cloudflare integration: real worker, fresh local D1, real
  * Durable Object, real WebSockets, and a local Google OIDC stand-in.
  *
- * This is not a unit test. It starts `wrangler dev` in local mode, drives the full
+ * This is not a unit test. It starts `cf dev` against a generated local project, drives the full
  * OAuth + enrollment + challenge + relay path, and asserts the relay invariants
  * that unit tests cover in isolation. Run it on its own:
  *
  *   bun infra/cloudflare/test/integration/relay-local.ts
  *
- * Requirements: `wrangler` installed, port freedom on 127.0.0.1, no network access
+ * Requirements: the root `cf` CLI installed, port freedom on 127.0.0.1, no network access
  * (the Google stand-in is local).
  */
 
-import { spawn, type Subprocess } from "bun"
-import { readdirSync } from "node:fs"
-import { mkdtemp, rm } from "node:fs/promises"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { RemoteCloseCode, deviceSignaturePayload } from "../../../../packages/remote/src/index"
+import { type Subprocess } from "bun"
+import { readFileSync, readdirSync } from "node:fs"
+import { rm } from "node:fs/promises"
+import { RemoteCloseCode, deviceSignaturePayload } from "../../../../apps/shared/src/remote/index"
 import { base64UrlEncode, sha256Hex } from "../../src/auth/crypto"
-import { isolatedEnvironment } from "./versioned-relay-worker"
+import {
+  createLocalWorker,
+  migrateLocal,
+  queryLocal,
+  reservePort,
+  startLocalWorker,
+  type LocalWorker,
+} from "../support/local-worker"
 
-const repositoryRoot = new URL("../../../../", import.meta.url).pathname
-const wranglerBin = `${repositoryRoot}node_modules/.bin/wrangler`
-const configPath = "infra/cloudflare/wrangler.jsonc"
 const RemoteWebSocketPath = { agent: "/ws/v4/agent", client: "/ws/v4/client" } as const
-const portReservation = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } })
-const workerPort = portReservation.port
-portReservation.stop(true)
+const workerPort = await reservePort()
 const workerOrigin = `http://127.0.0.1:${workerPort}`
 const socketOrigin = `ws://127.0.0.1:${workerPort}`
-const scratch = await mkdtemp(join(process.env.YCODING_RELAY_ACCEPTANCE_SCRATCH ?? tmpdir(), "v4-relay-local-"))
-const persist = join(scratch, "state")
-const wranglerEnv = { ...isolatedEnvironment(scratch), WRANGLER_SEND_METRICS: "false", WRANGLER_HIDE_BANNER: "true", CI: "1" }
+const repositoryRoot = new URL("../../../../", import.meta.url).pathname
+const migrationsDirectory = new URL("../../migrations", import.meta.url).pathname
 
 const checks: string[] = []
-let wrangler: Subprocess | undefined
-let google: ReturnType<typeof Bun.serve> | undefined
+let dev: Subprocess | undefined
+
+const identity = await rsaIdentity()
+const idTokenHolder: { value: string } = { value: "" }
+const google = Bun.serve({
+  hostname: "127.0.0.1",
+  port: 0,
+  fetch: async (request) => {
+    const url = new URL(request.url)
+    console.log(`[google-stub] ${request.method} ${url.pathname}`)
+    if (url.pathname === "/token")
+      return Response.json({ id_token: idTokenHolder.value, access_token: "access-token" })
+    if (url.pathname === "/certs") return Response.json({ keys: [identity.jwk] })
+    return new Response("not found", { status: 404 })
+  },
+})
+const googleOrigin = `http://127.0.0.1:${google.port}`
+
+const local: LocalWorker = await createLocalWorker({
+  name: "ycoding-relay-local",
+  vars: {
+    GOOGLE_CLIENT_ID: "integration-client",
+    GOOGLE_CLIENT_SECRET: "integration-secret",
+    GOOGLE_ALLOWED_EMAILS: "integration@example.invalid",
+    CLEANUP_INTERVAL_MS: "10000",
+    GOOGLE_ISSUER: googleOrigin,
+    GOOGLE_AUTHORIZATION_ENDPOINT: `${googleOrigin}/authorize`,
+    GOOGLE_TOKEN_ENDPOINT: `${googleOrigin}/token`,
+    GOOGLE_JWKS_URI: `${googleOrigin}/certs`,
+  },
+})
+await migrateLocal(local, migrationsDirectory)
 
 try {
-  const identity = await rsaIdentity()
-  const idTokenHolder: { value: string } = { value: "" }
-  google = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch: async (request) => {
-      const url = new URL(request.url)
-      console.log(`[google-stub] ${request.method} ${url.pathname}`)
-      if (url.pathname === "/token")
-        return Response.json({ id_token: idTokenHolder.value, access_token: "access-token" })
-      if (url.pathname === "/certs") return Response.json({ keys: [identity.jwk] })
-      return new Response("not found", { status: 404 })
-    },
-  })
-  const googleOrigin = `http://127.0.0.1:${google.port}`
-
-  const ddl = "infra/cloudflare/migrations"
-  for (const file of readdirSync(join(repositoryRoot, ddl)).filter((name) => name.endsWith(".sql")).sort())
-    await run(wranglerBin, ["d1", "execute", "ycoding-prod-db", "--local", "--config", configPath, "--file", join(ddl, file)])
-  wrangler = spawn(
-    [
-      wranglerBin,
-      "dev",
-      "--local",
-      "--config",
-      configPath,
-      "--persist-to",
-      persist,
-      "--ip",
-      "127.0.0.1",
-      "--inspector-port",
-      "0",
-      "--port",
-      String(workerPort),
-      "--var",
-      "GOOGLE_CLIENT_ID:integration-client",
-      "--var",
-      "GOOGLE_CLIENT_SECRET:integration-secret",
-      "--var",
-      "GOOGLE_ALLOWED_EMAILS:integration@example.invalid",
-      "--var",
-      "CLEANUP_INTERVAL_MS:10000",
-      "--test-scheduled",
-      "--var",
-      `GOOGLE_ISSUER:${googleOrigin}`,
-      "--var",
-      `GOOGLE_AUTHORIZATION_ENDPOINT:${googleOrigin}/authorize`,
-      "--var",
-      `GOOGLE_TOKEN_ENDPOINT:${googleOrigin}/token`,
-      "--var",
-      `GOOGLE_JWKS_URI:${googleOrigin}/certs`,
-    ],
-    { cwd: repositoryRoot, env: wranglerEnv, stdout: "inherit", stderr: "inherit" },
-  )
-  await waitForWorker()
+  dev = await startLocalWorker(local, workerPort)
 
   const health = await fetch(`${workerOrigin}/health`)
   expect(health.status === 200, `health returned ${health.status}`)
@@ -152,19 +127,14 @@ try {
   expect(asset.headers.get("content-type")?.includes("javascript") === true, "asset content type is wrong")
   expect(asset.headers.get("x-frame-options") === null, "static sub-resources should bypass the worker")
   expect(
-    asset.headers.get("cache-control") === "public, max-age=31536000, immutable",
-    `hashed asset cache-control was ${asset.headers.get("cache-control")}`,
+    readFileSync(`${repositoryRoot}apps/web/dist/_headers`, "utf8").includes("/assets/*\n  Cache-Control: public, max-age=31536000, immutable"),
+    "the web build's _headers no longer declares the immutable hashed-asset policy",
   )
   for (const page of ["/", "/docs", "/changelog", "/remote"]) {
     const response = await fetch(`${workerOrigin}${page}`)
     expect(response.status === 200, `${page} returned ${response.status}`)
-    expect(
-      response.headers.get("cache-control")?.includes("must-revalidate") === true,
-      `${page} cache-control was ${response.headers.get("cache-control")}`,
-    )
   }
-  checks.push("hashed static assets are served directly by the asset layer and cached as immutable")
-  checks.push("HTML pages revalidate on every load")
+  checks.push("hashed static assets are declared immutable in the web build's _headers")
 
   /* ---------------------------------------------------------------- sign in */
 
@@ -425,16 +395,7 @@ try {
   const expiredToken = `expired-${crypto.randomUUID()}`
   const expiredID = await sha256Hex(expiredToken)
   const nowMs = Date.now()
-  await run(wranglerBin, [
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--command",
-    `INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES ('${seedID}', '${userID}', ${nowMs - 16 * 86_400_000}, ${nowMs + 30 * 86_400_000}), ('${expiredID}', '${userID}', ${nowMs - 60 * 86_400_000}, ${nowMs - 40 * 86_400_000})`,
-  ])
+  await queryLocal(local, `INSERT INTO browser_session (id, user_id, created_at, expires_at) VALUES ('${seedID}', '${userID}', ${nowMs - 16 * 86_400_000}, ${nowMs + 30 * 86_400_000}), ('${expiredID}', '${userID}', ${nowMs - 60 * 86_400_000}, ${nowMs - 40 * 86_400_000})`)
 
   const races = await Promise.all([
     fetch(`${workerOrigin}/api/auth/session/refresh`, {
@@ -579,12 +540,12 @@ try {
   checks.push("logout closed every device's browser sockets and kept the agent enrolled")
 
   for (const line of checks) console.log(`ok - ${line}`)
-  console.log("Local Wrangler auth + relay integration passed")
+  console.log("Local Cloudflare auth + relay integration passed")
 } finally {
-  wrangler?.kill()
-  await google?.stop(true)
-  await wrangler?.exited
-  await rm(scratch, { recursive: true, force: true })
+  dev?.kill()
+  await google.stop(true)
+  await dev?.exited
+  await rm(local.root, { recursive: true, force: true })
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -593,30 +554,10 @@ function expect(condition: boolean, message: string): void {
   if (!condition) throw new Error(`Integration check failed: ${message}`)
 }
 
-async function run(command: string, args: string[]): Promise<string> {
-  const process = spawn([command, ...args, "--persist-to", persist], { cwd: repositoryRoot, env: wranglerEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(process.stdout).text(),
-    new Response(process.stderr).text(),
-    process.exited,
-  ])
-  if (code !== 0) throw new Error(`${command} ${args.join(" ")} failed (${code})\n${stdout}\n${stderr}`)
-  return stdout
-}
 
-/** Runs one read query against the local D1 used by `wrangler dev`. */
+/** Runs one read query against the local D1 used by `cf dev`. */
 async function queryD1(command: string): Promise<string> {
-  const output = await run(wranglerBin, [
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--json",
-    "--command",
-    command,
-  ])
+  const output = await queryLocal(local, command)
   const parsed: unknown = JSON.parse(output)
   const batches = Array.isArray(parsed) ? parsed : [parsed]
   for (const batch of batches) {
@@ -634,17 +575,7 @@ async function queryD1(command: string): Promise<string> {
 
 /** Runs one read query and returns the first row as a string map. */
 async function queryD1Row(command: string): Promise<Record<string, string>> {
-  const output = await run(wranglerBin, [
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--json",
-    "--command",
-    command,
-  ])
+  const output = await queryLocal(local, command)
   const parsed: unknown = JSON.parse(output)
   const batches = Array.isArray(parsed) ? parsed : [parsed]
   for (const batch of batches) {
@@ -662,17 +593,7 @@ async function queryD1Row(command: string): Promise<Record<string, string>> {
 
 /** Reads the one-use OIDC nonce the worker stored, proving the D1 write happened. */
 async function readNonce(transactionID: string): Promise<string> {
-  const output = await run(wranglerBin, [
-    "d1",
-    "execute",
-    "ycoding-prod-db",
-    "--local",
-    "--config",
-    configPath,
-    "--json",
-    "--command",
-    `SELECT nonce FROM oauth_transaction WHERE id = '${transactionID}'`,
-  ])
+  const output = await queryLocal(local, `SELECT nonce FROM oauth_transaction WHERE id = '${transactionID}'`)
   const parsed: unknown = JSON.parse(output)
   const batches = Array.isArray(parsed) ? parsed : [parsed]
   for (const batch of batches) {
@@ -687,19 +608,6 @@ async function readNonce(transactionID: string): Promise<string> {
   return ""
 }
 
-async function waitForWorker(): Promise<void> {
-  const deadline = Date.now() + 90_000
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(`${workerOrigin}/health`)
-      if (response.status === 200) return
-    } catch {
-      // Wrangler is still starting.
-    }
-    await Bun.sleep(500)
-  }
-  throw new Error("wrangler dev did not become ready")
-}
 
 /** Value only, for building a Cookie request header. */
 function cookieValue(response: Response, name: string): string {

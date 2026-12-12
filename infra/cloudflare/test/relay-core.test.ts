@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { RemoteCloseCode, RemoteLimits, RemoteProtocolVersion, parseNoticePage, type RemoteNotice, type RemoteStatus } from "../../../packages/remote/src/index"
+import { RemoteCloseCode, RemoteLimits, RemoteProtocolVersion, parseNoticePage, type RemoteNotice, type RemoteStatus } from "../../../apps/shared/src/remote/index"
 import { createRelay, type OfflineCheck, type RelayConnection, type RelayDeps } from "../src/relay/core"
 import type { PushEvent, PushOutcome } from "../src/push/send"
 import { attentionRepeatMs, createNoticeStore, type NoticeStore } from "../src/relay/notice-store"

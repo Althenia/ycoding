@@ -31,7 +31,7 @@ export type PaletteHandlers = {
   readonly openSession: (sessionID: string) => void
   readonly openTeam: () => void
   readonly draft: (text: string) => void
-  readonly approvalMode: (mode: AutonomyMode, sessionID: string, returnFocus: HTMLElement) => void
+  readonly approvalMode: (mode: AutonomyMode, sessionID: string) => void
   readonly connectProvider: (target: CatalogTarget, returnFocus: HTMLElement) => void
   readonly dotsConnection: (returnFocus: HTMLElement) => void
 }
@@ -105,6 +105,8 @@ export function CommandPalette(props: {
         running: state.view?.id === sessionID && state.view.status === "running",
         managedChild: props.managedChild,
         canSetApproval: state.view?.id === sessionID && state.view.autonomy !== undefined,
+        ...(state.view?.id === sessionID && state.view.autonomy !== undefined
+          ? { execution: state.view.autonomy.effective?.execution ?? state.view.autonomy.execution ?? "sandboxed" } : {}),
         goalActive: state.view?.id === sessionID && state.view.autonomy?.goal?.status === "active",
         ...(state.view?.id === sessionID && state.view.autonomy !== undefined
           ? { deferred: state.view.autonomy.effective?.deferred ?? state.view.autonomy.defer !== undefined } : {}),
@@ -174,10 +176,10 @@ export function CommandPalette(props: {
       case "stopGoal": void remote.store.stopGoal(); return
       case "approvalMode": {
         const session = context().session
-        const returnFocus = opener ?? trigger
-        if (session?.canSetApproval && returnFocus) props.handlers.approvalMode(intent.mode, session.id, returnFocus)
+        if (session?.canSetApproval) props.handlers.approvalMode(intent.mode, session.id)
         return
       }
+      case "execution": void remote.store.setExecution(intent.execution); return
       case "defer": void remote.store.setDefer(intent.defer); return
       case "dotsConnection": {
         const returnFocus = opener ?? trigger

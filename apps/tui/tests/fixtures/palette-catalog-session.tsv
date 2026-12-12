@@ -1,0 +1,81 @@
+Session	Switch session		⌃x l	/sessions /resume /continue
+Session	Projects			/projects
+Session	New session		⌃x n	/new /clear
+Session	Manage workspaces			/workspaces
+Session	Refresh interaction status			
+Session	First message	Scroll to the start of the transcript	⌃g, home, alt+home	
+Session	Last message	Scroll to the end of the transcript	⌃alt+g, end	
+Session	Find in loaded history		⌃shift+g	
+Session	Share session			/share
+Session	Rename session		⌃r	/rename
+Session	Jump to message		⌃x g	/timeline
+Session	Session skills			
+Session	Fork session			/fork
+Session	Daybreak: off (cycle off→blue→red, /daybreak blue|red|off)			/daybreak
+Session	Goal: off (toggle on)			
+Session	Compact session		⌃x c	/compact /summarize
+Session	Undo previous message		⌃x u	/undo
+Session	Hide sidebar		⌃x b	
+Session	Collapse thinking			/thinking /toggle-thinking
+Session	Toggle session scrollbar			
+Session	Show tool calls individually			
+Session	Jump to last user message		alt+end	
+Session	Copy last assistant message		⌃x o	
+Session	Copy session transcript			/copy
+Session	Export session transcript		⌃x x	/export
+Session	Inspect Session terminal			
+Session	Toggle subagent picker		↓, ⌃x ↓	
+Session	Open editor		⌃x e	/editor
+Session	Open BTW side chat			/btw
+Session	Suggest next message			/suggest
+Session	Generate prompt	Draft a prompt from a rough intent		/prompt
+Session	Set autonomous goal			/goal
+Session	Set approval mode to Always Ask			/always-ask
+Session	Set approval mode to Approve for me			/approve-for-me
+Session	Set approval mode to Auto			/auto
+Session	Toggle deferred reviews			/defer
+Session	Toggle execution sandbox			/sandbox
+Session	Move session	Move to another project dir		/move
+Session	Connect Chrome			
+Session	Isolated browser			
+Session	Open context breakdown			
+Session	Session memory			
+Agent	Switch model		⌃x m	/models /mo
+Agent	Model cycle	Next recently used model	f2	
+Agent	Model cycle reverse	Previous recently used model	shift+f2	
+Agent	Favorite cycle	Next favorite model		
+Agent	Favorite cycle reverse	Previous favorite model		
+Agent	Switch agent		⌃x a	/agents
+Agent	MCP servers			/mcps
+Agent	Agent cycle	Next agent	tab	
+Agent	Variant cycle		⌃t	
+Agent	Agent cycle reverse	Previous agent		
+Integration	Connect integration			/connect
+Integration	Refresh models and providers			
+System	Open settings			/settings
+System	Telemetry: off	Toggle telemetry on this machine		
+System	View status		⌃x s	/status
+System	Pair device			/pair
+System	View debug info			/debug
+System	Switch theme		⌃x t	/themes
+System	Switch to light mode	Toggle between dark and light		
+System	Lock theme mode	Keep the current mode instead of following the terminal theme		
+System	Help			/help
+System	Open documentation	Open the YCoding documentation in your browser		/docs
+System	Exit the app		⌃c, ⌃d, ⌃x q	/exit /quit /q
+System	Toggle debug panel			
+System	Toggle console			
+System	Write TUI heap snapshot			
+System	Suspend terminal	Send YCoding to the background	⌃z	
+System	Disable terminal title	Toggle terminal title updates		
+System	Disable animations	Toggle interface animations		
+System	Disable file context	Toggle editor file context in prompts		
+System	Disable diff wrapping	Toggle diff line wrapping		
+System	Disable paste summary	Toggle compact summaries of pasted text		
+Prompt	Skills			/skills
+VCS	Open diff viewer			/diff
+Debug	Open scrap screen			
+Services	Dots connection			/dots
+Dots	Dot threads		⌃x k	/dot-threads /dots-threads /dot
+Machine	Keep machine awake		● off · lid unreported	/keep-awake
+Remote	Remote connection		● off	

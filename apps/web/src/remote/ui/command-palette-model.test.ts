@@ -105,9 +105,27 @@ describe("palette availability", () => {
     expect(titles("/keep-awake")[0]).toBe("Toggle keep machine awake")
   })
 
+  test("sandbox toggles execution mode in the palette when autonomy is loaded", () => {
+    const sandboxed = { ...base, session: { ...base.session!, execution: "sandboxed" as const } }
+    const full = { ...base, session: { ...base.session!, execution: "full_access" as const } }
+    expect(paletteActions(sandboxed).find((action) => action.id === "session.execution")).toMatchObject({
+      title: "Switch execution to Full Access",
+      group: "Session",
+      intent: { type: "execution", execution: "full_access" },
+    })
+    expect(paletteActions(full).find((action) => action.id === "session.execution")).toMatchObject({
+      title: "Switch execution to Sandboxed",
+      group: "Session",
+      intent: { type: "execution", execution: "sandboxed" },
+    })
+    expect(filterPaletteActions(paletteActions(sandboxed), "/sandbox")[0]?.id).toBe("session.execution")
+    expect(ids(base)).not.toContain("session.execution")
+    expect(ids({ ...sandboxed, session: { ...sandboxed.session, managedChild: true } })).not.toContain("session.execution")
+  })
+
   test("approval replacements are the only palette controls for a loaded Session", () => {
     const reported = { ...base, session: { ...base.session!, canSetApproval: true } }
-    const modes = [["always-ask", "manual", "Always Ask"], ["auto", "auto", "Auto"], ["yolo", "yolo", "YOLO"]] as const
+    const modes = [["always-ask", "manual", "Always Ask"], ["approve-for-me", "approve_for_me", "Approve for me"], ["auto", "auto", "Auto"]] as const
     for (const [name, mode, title] of modes) {
       const action = { id: `session.approval.${name}`, title: `Set approval mode to ${title}`, group: "Session", intent: { type: "approvalMode", mode } }
       const configured = { ...reported, commands: [...reported.commands, { name }] }
@@ -146,7 +164,8 @@ describe("palette availability", () => {
 
   test("a running Session offers interrupt and an active goal offers stop", () => {
     const running = ids({ ...base, session: { ...base.session!, running: true, goalActive: true, canSetApproval: true } })
-    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.approval.always-ask", "session.approval.auto", "session.approval.yolo"]))
+    expect(running).toEqual(expect.arrayContaining(["session.interrupt", "session.goal.stop", "session.approval.always-ask", "session.approval.approve-for-me", "session.approval.auto"]))
+    expect(running).not.toContain("session.approval.yolo")
   })
 
   test("a managed subagent view offers only interrupt among Session actions", () => {

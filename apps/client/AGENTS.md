@@ -1,0 +1,59 @@
+# Client crate guide
+
+`ycoding-client` is the native Rust connection to a local runtime: endpoint discovery and identity checks, the v5 request and event driver, and small helpers that TUI, Desktop and the native executor share. It must never hold canonical state, execute work, rank results or depend on Core or Runtime.
+
+## Owns
+
+- `Endpoint` resolution (`explicit`, `managed`, `registered`, `private`), the authenticated health check and certificate pinning.
+- `Client::connect`, `call`, `subscribe`, `supports_tracks`, `subscribe_index`, `subscribe_session` and `shutdown`, the `Scope` and `Domain` types, `Error`, and cursor and resynchronization signals.
+- Client-side read helpers: the lifecycle and recall folds, the subgroup-independent `live_deltas::LiveOverlay` delta overlay, the terminal (PTY) request helpers, editor drafts and editor selection, and the executor `Backend` with its native and Codex mappings.
+
+It does not own protocol definitions (`apps/protocol`), the carrier (`apps/moq`), screens or key handling (`apps/tui`, `apps/desktop`), or anything a runtime decides.
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `src/lib.rs` | `Client`, `Error`, `Scope`, `Location`, `Subscription`, `subscribe_index`, `subscribe_session` |
+| `src/endpoint.rs` | Endpoint kinds, registration identity checks, health parsing, digest pinning, MoQ dial |
+| `src/driver.rs` | The connection task: sends, settles, per-subscription/per-track event budgets, dynamic MoQ tracks, and resynchronization |
+| `src/wire.rs` | Operation lookup by descriptor name, request encoding, log, index and event stream plans |
+| `src/executor.rs`, `src/executor/native.rs`, `src/executor/codex.rs` | `Backend`, `NativeExecutor`, and the decoder for the Codex app-server subset |
+| `src/terminal.rs` | PTY info, ticket and control requests |
+| `src/lifecycle.rs`, `src/live_deltas.rs`, `src/recall.rs` | Folds of lifecycle and recall events and the subgroup-independent live delta overlay for rendering |
+| `src/draft_editor.rs`, `src/editor.rs`, `src/editor_socket.rs` | Composer draft files and editor selection (`editor` and `editor_socket` build on Unix only) |
+| `src/tests.rs`, `src/terminal/tests.rs` | In-crate unit tests with a fake peer |
+| `tests/executor_contract.rs`, `tests/executor_native.rs`, `examples/executor_reference.rs` | Executor contract and a reference client |
+
+[`README.md`](./README.md) specifies the connection and subscription API. The bridge for thread-and-turn clients is in [Native executor bridge](../../docs/executor-bridge.md).
+
+## Rules
+
+- Workspace dependencies are `ycoding-moq`, `ycoding-protocol` and `ycoding-schema` only. Never add `core`, `runtime`, `store` or `ai`; `apps/runtime` uses this crate only as a dev-dependency.
+- The library never retries or replays a call. `Error::Unsent` means the request never crossed the send boundary; `Error::Unknown` means it did without a known settlement. Callers reconcile through a canonical read.
+- Trust the runtime only through the health identity and the pinned certificate digests. Do not follow redirects, send credentials through a proxy or accept an unpinned certificate.
+- A gap, a changed source epoch or an interrupted stream is an error, never an empty success. The cursor advances only on durable items or the synchronization watermark ([gaps](../../docs/architecture.md#snapshots-watermarks-and-gaps)).
+- A `StreamEnd` or transient `ResyncRequired` ends one stream, not the connection: callers resubscribe on the same connection. Terminal track endings are distinct: `PublishDoneCode::TrackEnded` drains buffered durable events and returns `Ok(None)`, while `PublishDoneCode::Unauthorized` and `TrackEvent::Rejected` return an `Error` where `Error::track_terminal()` is `true`. Only transport loss, a peer close or a changed source retires the connection ([Connections and streams](../../AGENTS.md#connections-and-streams)).
+- Report the observed cause through `Error` (close category, settlement, refusal type and typed `message`, or stream end). `Error::Server`'s `Display` appends a nonempty payload `message` alongside `type_name` while `Debug` omits the payload so callers see the concrete failure without leaking raw payloads to debug logs. Callers display it; never collapse it into a generic failure.
+- Remove dead and unused code in the same change; keep `ycoding-client` clean under Clippy and `-D dead_code -D unused`.
+- The recall and lifecycle folds render what events carry. They never retrieve, rank or persist.
+- Keep the connection generation rules: clones share one connection and `Client::shutdown` retires it for every clone.
+
+## Changing it
+
+1. Write the failing test first. Connection behavior goes in `src/tests.rs` (fake MoQ peer); executor mapping goes in `tests/executor_contract.rs` or `tests/executor_native.rs`; a new top-level `tests/*.rs` file is its own Cargo target.
+2. Change `src/`. Operations are found by name in `OPERATIONS`, so a protocol change usually needs no client edit; a new helper belongs here only if more than one frontend uses it.
+3. Update `README.md` for API changes and [`docs/executor-bridge.md`](../../docs/executor-bridge.md) for executor changes.
+4. Check the consumers that compile against the API: `apps/tui`, `apps/desktop` and `apps/native-executor`.
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-client --lib
+cargo test --locked -p ycoding-client --test executor_contract --test executor_native --example executor_reference
+cargo test --locked -p ycoding-runtime --test native_client --test events --test subscriptions
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-client --all-targets -- -D warnings
+```
+
+Run `python3 script/rust-workspace-check.py` when dependencies or the test layout change.

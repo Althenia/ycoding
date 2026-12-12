@@ -496,7 +496,7 @@ describe("remote notification delivery", () => {
       await test.openSession()
       test.relay.pushEvent("ses_a", { id: "evt_20", type: "permission.asked", data: { id: "per_1", action: "shell", resources: [] } })
       await test.flush()
-      test.relay.pushEvent("ses_a", { id: "evt_21", type: "guardrail.asked", data: { id: "grq_1", rootSessionID: "ses_a", action: "shell", resources: [], ruleIDs: [], reason: "Review", standard: true, hardReview: true } })
+      test.relay.pushEvent("ses_a", { id: "evt_21", type: "guardrail.asked", data: { id: "grq_1", rootSessionID: "ses_a", action: "shell", resources: [], ruleIDs: [], reason: "Review" } })
       await test.flush()
       await raised(test, "approval-requested", "ses_b")
       test.relay.pushEvent("ses_a", { id: "evt_denied", type: "guardrail.decided", data: { rootSessionID: "ses_a", action: "shell", ruleIDs: [], decision: "deny" } })
@@ -575,7 +575,7 @@ describe("remote notification delivery", () => {
       },
       permissions: [{ id: "per_old", sessionID: "ses_a", action: "shell", resources: ["bun test"] }],
       guardrailRequests: [
-        { id: "grq_old", sessionID: "ses_a", rootSessionID: "ses_a", action: "rm -rf build", resources: ["build"], reason: "Deletion", hardReview: true },
+        { id: "grq_old", sessionID: "ses_a", rootSessionID: "ses_a", action: "rm -rf build", resources: ["build"], reason: "Deletion" },
       ],
     })
     try {

@@ -1,0 +1,115 @@
+import { mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises"
+import { join, resolve } from "node:path"
+import { randomUUID } from "node:crypto"
+import { spawn, type Subprocess } from "bun"
+import relay from "../../cloudflare.config"
+
+const cloudflareRoot = resolve(import.meta.dir, "../..")
+const repositoryRoot = resolve(cloudflareRoot, "../..")
+const cfBin = join(repositoryRoot, "node_modules/.bin/cf")
+const scratchRoot = join(cloudflareRoot, ".cloudflare/integration")
+const relayEntrypoint = join(cloudflareRoot, "src/index.ts")
+const webDistribution = join(repositoryRoot, "apps/web/dist")
+
+export type LocalWorker = {
+  root: string
+  persist: string
+  databaseID: string
+  environment: Record<string, string>
+}
+
+type Binding = Record<string, unknown>
+
+export function isolatedCloudflareEnvironment(home: string) {
+  return { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, "config"), XDG_CACHE_HOME: join(home, "cache"), CI: "1", CF_QUIET: "1", CF_NO_OSC_PROGRESS: "1" }
+}
+
+export async function createLocalWorker(input: {
+  name: string
+  entrypoint?: string
+  databaseID?: string
+  vars?: Record<string, string>
+  env?: Record<string, Binding>
+  exports?: Record<string, unknown>
+}): Promise<LocalWorker> {
+  const withAssets = input.env === undefined
+  await mkdir(scratchRoot, { recursive: true })
+  const root = await mkdtemp(join(scratchRoot, `${input.name}-`))
+  const persist = join(root, "state")
+  const databaseID = input.databaseID ?? randomUUID()
+  const defaults = relay.worker.env as Record<string, Binding>
+  const bindings: Record<string, Binding> = Object.fromEntries(
+    Object.entries(input.env ?? defaults)
+      .map(([binding, value]) => [binding, value.type === "durable-object" ? { ...value, worker: input.name } : value]),
+  )
+  if (!input.env) {
+    bindings.DB = { type: "d1", name: input.name, id: databaseID }
+    bindings.PREVIEW_ORIGINS = { type: "text", value: "" }
+  }
+  for (const [name, value] of Object.entries(input.vars ?? {})) bindings[name] = { type: "text", value }
+  const worker = {
+    name: input.name,
+    compatibilityDate: relay.worker.compatibilityDate,
+    entrypoint: input.entrypoint ?? relayEntrypoint,
+    workersDev: false,
+    previewUrls: false,
+    env: bindings,
+    exports: input.exports ?? relay.worker.exports,
+    ...(withAssets ? { assets: relay.worker.assets } : {}),
+  }
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: input.name, private: true, type: "module", devDependencies: { "@cloudflare/vite-plugin": "2.0.0-rc.8" } }))
+  await symlink(join(cloudflareRoot, "node_modules"), join(root, "node_modules"))
+  await writeFile(join(root, "cloudflare.config.ts"), `export default ${JSON.stringify({ worker }, null, 2)}\n`)
+  await writeFile(join(root, "vite.config.ts"), [
+    `import { cloudflare } from "@cloudflare/vite-plugin"`,
+    `import { defineConfig } from "vite"`,
+    `export default defineConfig({ ${withAssets ? `publicDir: ${JSON.stringify(webDistribution)}, ` : ""}plugins: [cloudflare({ persistState: { path: ${JSON.stringify(persist)} }${withAssets ? ", experimental: { headersAndRedirectsDevModeSupport: true }" : ""} })] })`,
+    "",
+  ].join("\n"))
+  return { root, persist, databaseID, environment: isolatedCloudflareEnvironment(root) }
+}
+
+export async function runCloudflare(worker: LocalWorker, args: readonly string[]): Promise<string> {
+  const process = spawn([cfBin, ...args], { cwd: worker.root, env: worker.environment, stdin: "ignore", stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, code] = await Promise.all([new Response(process.stdout).text(), new Response(process.stderr).text(), process.exited])
+  if (code !== 0) throw new Error(`cf ${args.join(" ")} failed (${code})\n${stdout}\n${stderr}`)
+  return stdout
+}
+
+export function migrateLocal(worker: LocalWorker, migrationsDirectory: string) {
+  return runCloudflare(worker, ["d1", "migrations", "apply", worker.databaseID, "--local", "--dir", migrationsDirectory, "--persist-to", worker.persist])
+}
+
+type RawResults = { columns: string[]; rows: unknown[][] } | Record<string, unknown>[]
+type RawBatch = { results?: RawResults } & Record<string, unknown>
+
+function rowObjects(results: RawResults | undefined): Record<string, unknown>[] {
+  if (results === undefined) return []
+  if (Array.isArray(results)) return results
+  return results.rows.map((row) => Object.fromEntries(results.columns.map((column, index) => [column, row[index]])))
+}
+
+export async function queryLocal(worker: LocalWorker, sql: string): Promise<string> {
+  const output = await runCloudflare(worker, ["d1", "raw", worker.databaseID, "--local", "--persist-to", worker.persist, "--sql", sql])
+  const parsed: RawBatch[] | RawBatch = JSON.parse(output)
+  const batches = Array.isArray(parsed) ? parsed : [parsed]
+  return JSON.stringify(batches.map((batch) => ({ ...batch, results: rowObjects(batch.results) })))
+}
+
+export async function startLocalWorker(worker: LocalWorker, port: number): Promise<Subprocess> {
+  const process = spawn([cfBin, "dev", "--host", "127.0.0.1", "--port", String(port)], { cwd: worker.root, env: worker.environment, stdout: "ignore", stderr: "ignore" })
+  const origin = `http://127.0.0.1:${port}`
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    if (await fetch(`${origin}/health`).then((response) => response.status > 0, () => false)) return process
+    await Bun.sleep(100)
+  }
+  process.kill()
+  throw new Error("The local Cloudflare dev server did not become ready")
+}
+
+export async function reservePort(): Promise<number> {
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null, { status: 404 }) })
+  const port = reservation.port
+  reservation.stop(true)
+  return port
+}

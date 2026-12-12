@@ -16,9 +16,11 @@ const created = {
   time: { created: 3, updated: 3 },
 }
 
-async function setup(handler?: RelayRequestHandler, sessionGroups?: () => readonly typeof workspace[]) {
+async function setup(handler?: RelayRequestHandler, sessionGroups?: () => readonly typeof workspace[], silent?: () => boolean) {
   const relay = await startRelayDouble({
     handler: (request) => {
+      if (silent?.() && !request.operation.startsWith("notice.") && !request.operation.startsWith("telemetry."))
+        return new Promise<RelayHandlerOutcome>(() => {})
       if (request.operation === "workspace.list" && request.input?.sessionsOnly === true)
         return sessionGroups ? { ok: true, value: { data: sessionGroups() } } : "default"
       const result = handler?.(request)
@@ -143,16 +145,20 @@ describe("remote workspace session creation", () => {
 
   test("keeps drafts and uncertain creation when the account reports the selected machine offline", async () => {
     const delayed = Promise.withResolvers<RelayHandlerOutcome>()
+    let answering = true
     const h = await setup((request) => request.operation === "workspace.list"
       ? { ok: true, value: { data: [workspace] } }
       : request.operation === "session.create" ? delayed.promise
-      : request.operation === "session.get" ? { ok: true, value: { data: created } } : "default")
+      : request.operation === "session.get" ? { ok: true, value: { data: created } } : "default", undefined, () => !answering)
     try {
       await h.store.selectSession("ses_a")
       h.store.setDraft("ses_a", "Keep while offline")
       await loadWorkspaces(h.store)
       const creating = h.store.createSession({ workspaceID: workspace.id })
       await waitFor(() => h.relay.requests.some((request) => request.operation === "session.create"))
+      answering = false
+      h.relay.dropConnections(1012, "Agent gone")
+      await waitFor(() => h.store.state().transport.kind === "open" && h.relay.connections >= 2)
       h.relay.setMe({
         user: { id: "user_1" }, session: { expiresAt: 4_102_444_800_000 },
         devices: [{ id: "dev_1", name: "Studio Mac", createdAt: 1, status: "active", online: false }],
@@ -162,6 +168,7 @@ describe("remote workspace session creation", () => {
       expect(h.store.state().connection.kind).toBe("offline")
       expect(h.store.state().drafts.ses_a).toBe("Keep while offline")
       expect(h.store.state().sessionCreation).toMatchObject({ id: created.id, status: "unknown" })
+      answering = true
       h.store.connect("dev_1")
       await waitFor(() => h.store.state().connection.kind === "connected")
       expect(await h.store.retrySessionCreation()).toBe(created.id)

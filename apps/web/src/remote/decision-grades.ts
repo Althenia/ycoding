@@ -1,4 +1,4 @@
-import { Guardrail } from "../../../../packages/schema/src/guardrail"
+import { Guardrail } from "./guardrail"
 
 export type GradeView = { readonly choice: string; readonly confidence: number; readonly evidence: string }
 export type EscalationReasonView = Guardrail.EscalationReason

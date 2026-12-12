@@ -98,6 +98,14 @@ describe("open Settings surfaces", () => {
     expect(declared(css, ".device-table .device")["border-radius"]).toBe("var(--yc-radius-card)")
   })
 
+  test("keeps each Settings section open: no frame, plane or inset", async () => {
+    const css = await readStylesheet("../remote/ui/settings.css")
+    const section = declared(css, ".settings > .settings__section")
+    expect(section.display).toBe("grid")
+    for (const property of ["border", "border-radius", "background", "padding"]) expect(section[property], property).toBeUndefined()
+    expect(declarationsWhere(css, (candidate) => candidate.conditions.length > 0 && candidate.header === ".settings > .settings__section")).toEqual({})
+  })
+
   test("shows Appearance and Office choices as tonal segmented pills", async () => {
     const css = await readStylesheet("remote.css")
     for (const selector of [".appearance-segments .filters__option", ".office-settings .filters__option"]) {
@@ -105,9 +113,9 @@ describe("open Settings surfaces", () => {
       expect(option["border-radius"]).toBe("var(--yc-radius-pill)")
       expect(option["border-block-end"]).toBeUndefined()
     }
-    const active = declared(css, ".appearance-segments .filters__option--active")
-    expect(active["border-block-end-color"]).toBeUndefined()
+    const active = declared(await readStylesheet("docs.css"), ".filters__option--active")
     expect(active.background).toBe("var(--yc-green-tonal)")
+    expect(declared(css, ".appearance-segments .filters__option--active")).toEqual({})
   })
 })
 

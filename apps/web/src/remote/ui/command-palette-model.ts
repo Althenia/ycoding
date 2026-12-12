@@ -1,6 +1,6 @@
 import { SCHEMES, SCHEME_IDS, type SchemeID } from "../../theme/schemes"
 import { themePreferenceLabel, type ThemePreference } from "../../theme/theme"
-import type { AutonomyMode } from "../autonomy"
+import { executionModeWord, nextExecutionMode, type AutonomyMode, type ExecutionMode } from "../autonomy"
 import { approvalActions, submission } from "./composer-logic"
 import type { RemoteView } from "./shell-model"
 import type { ModelOption } from "../catalog"
@@ -23,6 +23,7 @@ export type PaletteIntent =
   | { readonly type: "interrupt" }
   | { readonly type: "stopGoal" }
   | { readonly type: "approvalMode"; readonly mode: AutonomyMode }
+  | { readonly type: "execution"; readonly execution: ExecutionMode }
   | { readonly type: "defer"; readonly defer: boolean }
   | { readonly type: "keepAwake" }
   | { readonly type: "refreshInteraction" }
@@ -64,6 +65,7 @@ export type PaletteContext = {
     readonly running: boolean
     readonly managedChild: boolean
     readonly canSetApproval?: boolean
+    readonly execution?: ExecutionMode
     readonly goalActive: boolean
     readonly deferred?: boolean
     readonly canRefreshInteraction?: boolean
@@ -125,6 +127,14 @@ function sessionActions(context: PaletteContext): readonly PaletteAction[] {
       keywords: `/${name}`,
       intent: { type: "approvalMode", mode },
     })) : []),
+    ...(session.execution === undefined ? [] : [{
+      id: "session.execution",
+      title: `Switch execution to ${executionModeWord(nextExecutionMode(session.execution))}`,
+      description: session.execution === "sandboxed" ? "Run shell commands unconfined in Full Access" : "Confine shell commands inside the OS sandbox",
+      group: "Session" as const,
+      keywords: "/sandbox execution mode full access sandboxed",
+      intent: { type: "execution" as const, execution: nextExecutionMode(session.execution) },
+    }]),
     ...(session.deferred === undefined ? [] : [{ id: "session.defer", title: session.deferred ? "Disable defer" : "Enable defer", description: "Unresolved manual decisions wait in Review; keep-awake is held while deferred", group: "Session" as const, keywords: "/defer autonomy", intent: { type: "defer" as const, defer: !session.deferred } }]),
     { id: "machine.keepAwake", title: "Toggle keep machine awake", description: "Flip this machine's manual keep-awake preference", group: "Session" as const, keywords: "/keep-awake machine sleep lid", intent: { type: "keepAwake" as const } },
   ]
@@ -134,7 +144,7 @@ function commandActions(context: PaletteContext): readonly PaletteAction[] {
   const session = context.session
   if (!session || !context.connected || session.managedChild) return []
   return context.commands
-    .filter((command) => !Object.hasOwn(approvalActions, command.name) && !["compact", "goal", "suggest", "prompt", "sleep", "wake", "defer", "keep-awake"].includes(command.name))
+    .filter((command) => !Object.hasOwn(approvalActions, command.name) && !["compact", "goal", "suggest", "prompt", "sleep", "wake", "defer", "sandbox", "keep-awake"].includes(command.name))
     .filter((command) => submission(`/${command.name}`, [], {
       status: "ready",
       agents: [],

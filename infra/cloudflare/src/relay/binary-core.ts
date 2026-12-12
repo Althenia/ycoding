@@ -7,6 +7,7 @@ import {
   FrameSchema,
   ControlSchema,
   ResultSchema,
+  ScopeSchema,
   TypedPayloadSchema,
   Connector_ErrorSchema,
   Connector_Error_code,
@@ -26,6 +27,7 @@ import {
   Streaming,
   WireLimit,
   SubscriptionSnapshotSchema,
+  StreamEndSchema,
   event_subscribe_RequestSchema,
   event_subscribe_ResultSchema,
   event_unsubscribe_RequestSchema,
@@ -36,13 +38,27 @@ import {
   QuotaPaceResultSchema,
   QuotaPaceStatus,
   operations,
-} from "../../../../packages/protocol/src/v5"
-import type { Frame, Notice, Presentation, Scope, OperationDescriptor, BulkStart, QuotaPace } from "../../../../packages/protocol/src/v5"
-import type { ConnectionSnapshot, Decision } from "../../../../packages/protocol/src/v5/connection"
-import { Connection, ReservationBudget } from "../../../../packages/protocol/src/v5/connection"
+} from "../../../../apps/shared/src/protocol/v5"
+import type { Frame, Notice, Presentation, Scope, OperationDescriptor, BulkStart, QuotaPace } from "../../../../apps/shared/src/protocol/v5"
+import type { ConnectionSnapshot, Decision } from "../../../../apps/shared/src/protocol/v5/connection"
+import { Connection, ReservationBudget, defaultBudgets } from "../../../../apps/shared/src/protocol/v5/connection"
+import {
+  MOQ_PUBLISH_DONE_GOING_AWAY,
+  MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+  MOQ_PUBLISH_DONE_TOO_FAR_BEHIND,
+  MOQ_PUBLISH_DONE_TRACK_ENDED,
+  MOQ_PUBLISH_DONE_UNAUTHORIZED,
+  MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+  MOQ_REQUEST_ERROR_NOT_SUPPORTED,
+  MOQ_REQUEST_ERROR_UNAUTHORIZED,
+  type MoqActiveMode,
+  type MoqTrackEvent,
+  type MoqTrackFrame,
+} from "../../../../apps/shared/src/protocol/v5/moq"
 import {
   RelayLimits,
   RemoteLimits,
+  isSessionID,
   noticeSequence,
   quotaKey,
   quotaFromWire,
@@ -51,27 +67,31 @@ import {
   receiveBinary,
   frameReservation,
   remoteEventTypes,
-} from "../../../../packages/remote/src/index"
-import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
+import type { RemoteNotice, RemoteAlertDetail, RemoteQuota } from "../../../../apps/shared/src/remote/index"
 import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"
 import type { QuotaReservation } from "./quota-claims"
+import { admitContentRead, authorizeRelayPeer, pendingBulkStart, relayPeerAlive } from "./read-admission"
+import type { RelayAuthority, RelayConnection } from "./read-admission"
 
-export type RelayConnection = {
-  readonly connectionID: string
-  readonly role: "agent" | "client"
-  readonly ownerID: string
-  readonly deviceID: string
-  readonly browserSessionID: string
-  readonly credentialExpiresAt: number
-}
+export type { RelayAuthority, RelayConnection } from "./read-admission"
 export type PeerSnapshot = {
   readonly connectionID: string
+  readonly mode?: MoqActiveMode
   readonly seenAt: number
   readonly notices: boolean
   readonly subscriptions: [string, Peer["subscriptions"] extends Map<string, infer V> ? V : never][]
   readonly connection: ConnectionSnapshot
+}
+export type LiveTrackSnapshot = {
+  readonly track: string
+  readonly sessionID?: string
+  readonly upstream:
+    | { readonly mode: "tracks"; readonly agentRequestID: number }
+    | { readonly mode: "legacy"; readonly subscriptionID: string; readonly epoch: string }
+  readonly browsers: [string, { readonly requestID: number }][]
 }
 export type DeviceSnapshot = {
   readonly sourceEpoch: string
@@ -79,6 +99,7 @@ export type DeviceSnapshot = {
   readonly statusBytes?: Uint8Array
   readonly backendEpochs: [string, { epoch: string; bytes: number }][]
   readonly acceptedInterests: [string, Scope][]
+  readonly liveTracks?: LiveTrackSnapshot[]
   readonly pushWindow: number
   readonly pushCount: number
   readonly summarized: PushEvent["category"][]
@@ -86,9 +107,6 @@ export type DeviceSnapshot = {
 }
 export type RelaySnapshot = { readonly device: DeviceSnapshot; readonly peers: PeerSnapshot[] }
 export type OfflineCheck = { readonly ownerID: string; readonly deviceID: string; readonly closedAt: number }
-export type RelayAuthority =
-  | { readonly ok: true; readonly ownerID: string }
-  | { readonly ok: false; readonly reason: string }
 export type QuotaDelivery = {
   readonly subscriptions: (ownerID: string) => Promise<readonly PushSubscription[]>
   readonly reserve: (
@@ -118,19 +136,60 @@ export type RelayDeps = {
   readonly scheduleProtocol?: () => void
   readonly notifyPush?: (ownerID: string, event: PushEvent) => Promise<readonly PushOutcome[]>
   readonly quota?: QuotaDelivery
+  readonly sendTrack?: (
+    connectionID: string,
+    requestID: number,
+    bytes: Uint8Array,
+    options?: { readonly subgroup?: number; readonly priority?: number },
+  ) => void
+  readonly subscribeTrack?: (connectionID: string, track: string) => number | undefined
+  readonly unsubscribeTrack?: (connectionID: string, requestID: number) => void
+  readonly acceptTrack?: (connectionID: string, requestID: number, priority?: number) => void
+  readonly rejectTrack?: (connectionID: string, requestID: number, code: number, reason: string) => void
+  readonly publishDone?: (connectionID: string, requestID: number, code: number, reason: string) => void
+  readonly resetSubgroup?: (connectionID: string, requestID: number, subgroup: number, code?: number) => void
+  readonly finishSubgroup?: (connectionID: string, requestID: number, subgroup: number) => void
+  readonly trackPendingBytes?: (connectionID: string, requestID: number) => number
+}
+type LiveTrackUpstream =
+  | { readonly mode: "tracks"; readonly agentRequestID: number }
+  | { readonly mode: "legacy"; readonly agentRequestID?: string; readonly subscriptionID?: string; readonly epoch?: string }
+type LiveTrackBrowser = {
+  readonly requestID: number
+  stalledSince?: number
+}
+type LiveTrack = {
+  readonly track: string
+  readonly sessionID?: string
+  state: "pending" | "active"
+  upstream?: LiveTrackUpstream
+  readonly pendingBrowsers: Map<string, { readonly requestID: number }>
+  readonly browsers: Map<string, LiveTrackBrowser>
+}
+type PeerSubscription = {
+  scope: Scope
+  epoch: string
+  operation: OperationDescriptor
+  requestID: string
+  accepted?: boolean
+  orphaned?: boolean
 }
 type Peer = {
   identity: RelayConnection
   connection: Connection
+  mode?: MoqActiveMode
   seenAt: number
   notices: boolean
   requests: Map<string, Admission>
-  subscriptions: Map<string, { scope: Scope; epoch: string; operation: OperationDescriptor; requestID: string }>
+  subscriptions: Map<string, PeerSubscription>
 }
 type Admission = {
   peer: Peer
   dispatch: Extract<Decision, { type: "dispatch" }>
   cancelled: boolean
+  lane?: string
+  held?: boolean
+  parked?: () => void
   agentID?: string
   agent?: Peer
   transferID?: string
@@ -142,13 +201,17 @@ type Admission = {
 }
 type Forward = {
   from: Peer
+  fromTrackID?: string
   ledger: LedgerClass
   ordinal: bigint
   to: Peer
   key: string
+  since: number
+  consumed?: boolean
   requestID?: string
   handed?: bigint
   handedLedger?: LedgerClass
+  handedTrackID?: string
   ticket?: bigint
   httpIndex?: bigint
 }
@@ -157,6 +220,7 @@ type HttpRead = {
   controller: ReadableStreamDefaultController<Uint8Array>
   signal: AbortSignal
   abort: () => void
+  onFailure?: () => void
   closed: boolean
   bodyEnded: boolean
 }
@@ -166,6 +230,11 @@ export function createRelay(deps: RelayDeps) {
   let sourceEpoch = deps.newID()
   const peers = new Map<string, Peer>()
   const agentRequests = new Map<string, Admission>()
+  const trackAgentRequests = new Map<string, string>()
+  const liveTracks = new Map<string, LiveTrack>()
+  const agentTrackByRequestID = new Map<number, string>()
+  const pendingAuthSubscribes = new Set<string>()
+  const acceptedLogSubscriptions = new Set<string>()
   const forwards = new Set<Forward>()
   const heldInputs = new Set<string>()
   const lanes = new Map<string, Promise<void>>()
@@ -174,24 +243,131 @@ export function createRelay(deps: RelayDeps) {
   const acceptedInterests = new Map<string, Scope>()
   const httpReads = new Map<Admission, HttpRead>()
   const bulkWaiters = new Set<() => void>()
+  const agentWaiters = new Set<() => void>()
+  const holding = new Set<Admission>()
+  const admissionTasks = new Map<Admission, Promise<void>>()
   let agent: Peer | undefined
   let identity: { ownerID: string; deviceID: string } | undefined
   let statusBytes: Uint8Array | undefined
   let offline: OfflineCheck | undefined
   let offlineLoaded = false
+  let offlineUnsaved = false
   let noticeFault = deps.notices.unavailable()
   let pushWindow = deps.monotonic()
   let pushCount = 0
   const summarized = new Set<PushEvent["category"]>()
+  const authority = { peers, deps, drop }
 
   function alive(peer: Peer) {
-    return peers.get(peer.identity.connectionID) === peer && peer.connection.state !== "closed"
+    return relayPeerAlive(peers, peer)
+  }
+  function alivePeer(connectionID: string) {
+    const peer = peers.get(connectionID)
+    return peer !== undefined && alive(peer)
+  }
+  function reserveTrackSlot(count: number) {
+    return budget.reserve(count * RelayLimits.forwardingMetadataBytes)
+  }
+  function releaseTrackSlot(count: number) {
+    if (count > 0) budget.release(count * RelayLimits.forwardingMetadataBytes)
+  }
+  function deleteLiveTrack(trackKey: string) {
+    const entry = liveTracks.get(trackKey)
+    if (!entry) return
+    liveTracks.delete(trackKey)
+    if (entry.upstream?.mode === "tracks") agentTrackByRequestID.delete(entry.upstream.agentRequestID)
+    if (entry.upstream?.mode === "legacy" && entry.upstream.agentRequestID)
+      trackAgentRequests.delete(entry.upstream.agentRequestID)
+    const slots = 1 + entry.pendingBrowsers.size + entry.browsers.size
+    entry.pendingBrowsers.clear()
+    entry.browsers.clear()
+    releaseTrackSlot(slots)
+  }
+  function removeBrowserFromLiveTrack(entry: LiveTrack, connectionID: string, requestID?: number) {
+    const pending = entry.pendingBrowsers.get(connectionID)
+    if (pending && (requestID === undefined || pending.requestID === requestID)) {
+      entry.pendingBrowsers.delete(connectionID)
+      releaseTrackSlot(1)
+      return true
+    }
+    const active = entry.browsers.get(connectionID)
+    if (active && (requestID === undefined || active.requestID === requestID)) {
+      entry.browsers.delete(connectionID)
+      releaseTrackSlot(1)
+      return true
+    }
+    return false
+  }
+  function pruneLiveTrackIfEmpty(entry: LiveTrack) {
+    if (entry.pendingBrowsers.size > 0 || entry.browsers.size > 0) return
+    if (entry.upstream?.mode === "tracks" && agent && alive(agent)) {
+      deps.unsubscribeTrack?.(agent.identity.connectionID, entry.upstream.agentRequestID)
+      decisions(agent, agent.connection.resetTrack(entry.track, deps.monotonic()))
+    }
+    if (entry.upstream?.mode === "legacy" && entry.upstream.agentRequestID && agent && alive(agent))
+      decisions(agent, agent.connection.cancel(entry.upstream.agentRequestID, deps.monotonic()))
+    deleteLiveTrack(entry.track)
+  }
+  function trackStallTimeoutMs() {
+    return (agent?.connection.budgets.deliveryTimeoutMs ?? defaultBudgets.deliveryTimeoutMs) / 2
+  }
+  function evictSlowTrackBrowser(liveTrack: LiveTrack, browserID: string, downstream: LiveTrackBrowser) {
+    const browser = peers.get(browserID)
+    const wasLegacy = liveTrack.upstream?.mode === "legacy"
+    if (browser && alive(browser)) {
+      deps.publishDone?.(browserID, downstream.requestID, MOQ_PUBLISH_DONE_TOO_FAR_BEHIND, "too far behind")
+      decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+    }
+    removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
+    if (wasLegacy && browser && alive(browser)) sendInterestSnapshot(browser)
+  }
+  function browserTrackCount(peer: Peer) {
+    const keys = new Set<string>(interestSessions(peer).map((sessionID) => `session/${sessionID}/live`))
+    for (const entry of liveTracks.values())
+      if (entry.browsers.has(peer.identity.connectionID) || entry.pendingBrowsers.has(peer.identity.connectionID))
+        keys.add(entry.track)
+    return keys.size
+  }
+  function unionTrackCount() {
+    const keys = new Set<string>(liveTracks.keys())
+    for (const peer of peers.values()) {
+      if (peer.identity.role !== "client") continue
+      for (const sessionID of interestSessions(peer)) keys.add(`session/${sessionID}/live`)
+    }
+    return keys.size
+  }
+  function incomingFrameTrackID(peer: Peer, frame: Frame): string | undefined {
+    if (!peer.connection.tracks) return undefined
+    if (frame.body.case === "bulkStart" || frame.body.case === "bulkPiece" || frame.body.case === "bulkEnd")
+      return `bulk/${frame.body.value.transferId}`
+    if (frame.body.case === "eventBatch")
+      return wireTrackID(
+        frame.body.value.scope,
+        frame.body.value.subscriptionId,
+        acceptedLogSubscriptions.has(frame.body.value.subscriptionId),
+      )
+    if (frame.body.case === "streamEnd") {
+      const scope = acceptedInterests.get(frame.body.value.subscriptionId)
+      return scope
+        ? wireTrackID(scope, frame.body.value.subscriptionId, acceptedLogSubscriptions.has(frame.body.value.subscriptionId))
+        : undefined
+    }
+    return undefined
   }
   function decisions(peer: Peer, entries: readonly Decision[]) {
     for (const entry of entries) {
       if (entry.type === "eventBatchReleased") {
         for (const forward of forwards)
           if (forward.to === peer && forward.ticket === entry.ticket) releaseForward(forward)
+      }
+      if (entry.type === "trackStalled") {
+        if (alive(peer)) {
+          const resetDecisions = peer.connection.resetTrack(entry.trackID, deps.monotonic())
+          for (const forward of [...forwards])
+            if (forward.to === peer && forward.handedTrackID === entry.trackID) releaseForward(forward)
+          decisions(peer, resetDecisions)
+        }
+        continue
       }
       if (entry.type === "closed") drop(peer, entry.code, entry.reason ?? FailureCategory[entry.category])
       if (entry.type === "httpBulkReleased") {
@@ -207,19 +383,29 @@ export function createRelay(deps: RelayDeps) {
       }
     }
   }
-  function consume(peer: Peer, ledger: LedgerClass, ordinal: bigint) {
-    if (alive(peer)) decisions(peer, peer.connection.consume(ledger, ordinal, deps.monotonic()))
+  function consume(peer: Peer, ledger: LedgerClass, ordinal: bigint, trackID?: string) {
+    if (!alive(peer)) return
+    const out =
+      trackID !== undefined && ledger !== LedgerClass.TINY
+        ? peer.connection.consumeTrack(trackID, ledger, ordinal, deps.monotonic())
+        : peer.connection.consume(ledger, ordinal, deps.monotonic())
+    decisions(peer, out)
   }
   function releaseForward(forward: Forward) {
     if (!forwards.delete(forward)) return
     budget.release(RelayLimits.forwardingMetadataBytes)
     if (
-      !heldInputs.has(inputKey(forward.from, forward.ledger, forward.ordinal)) &&
+      !forward.consumed &&
+      !heldInputs.has(inputKey(forward.from, forward.ledger, forward.ordinal, forward.fromTrackID)) &&
       ![...forwards].some(
-        (item) => item.from === forward.from && item.ledger === forward.ledger && item.ordinal === forward.ordinal,
+        (item) =>
+          item.from === forward.from &&
+          item.fromTrackID === forward.fromTrackID &&
+          item.ledger === forward.ledger &&
+          item.ordinal === forward.ordinal,
       )
     )
-      consume(forward.from, forward.ledger, forward.ordinal)
+      consume(forward.from, forward.ledger, forward.ordinal, forward.fromTrackID)
     notifyBulk()
   }
   function receipts() {
@@ -229,7 +415,7 @@ export function createRelay(deps: RelayDeps) {
         continue
       }
       if (forward.handed === undefined || forward.handedLedger === undefined) continue
-      if (forward.ticket !== undefined) continue
+      if (forward.ticket !== undefined || forward.handedTrackID !== undefined) continue
       const ledger = forward.to.connection.ledger(forward.handedLedger)
       if (forward.handed <= ledger.sentOrdinal - BigInt(ledger.handedCount)) releaseForward(forward)
     }
@@ -257,11 +443,12 @@ export function createRelay(deps: RelayDeps) {
         if (forward) {
           forward.handed = frame.deliveryOrdinal
           forward.handedLedger = frame.ledger
+          forward.handedTrackID = prepared.trackID
         }
         if (frame.body.case === "result" && frame.body.value.outcome.case === "success") {
           const requestID = frame.body.value.requestId
           const subscription = [...peer.subscriptions].find(([, item]) => item.requestID === requestID)
-          if (subscription)
+          if (subscription) {
             decisions(
               peer,
               peer.connection.acceptSubscription(
@@ -273,6 +460,13 @@ export function createRelay(deps: RelayDeps) {
                 subscription[1].epoch,
               ),
             )
+            subscription[1].accepted = true
+            if (subscription[1].orphaned && alive(peer)) {
+              peer.subscriptions.delete(subscription[0])
+              budget.release(RelayLimits.forwardingMetadataBytes)
+              queued(peer, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: subscription[0] }) })
+            }
+          }
         }
         deps.send(peer.identity.connectionID, bytes)
       } finally {
@@ -287,6 +481,110 @@ export function createRelay(deps: RelayDeps) {
     if (offlineLoaded) return
     offline = stored
     offlineLoaded = true
+  }
+  function recordOffline(check: OfflineCheck | undefined) {
+    offline = check
+    offlineLoaded = true
+    offlineUnsaved = true
+  }
+  async function persistOffline() {
+    if (!offlineUnsaved) return
+    const check = offline
+    await deps.saveOfflineCheck(check)
+    if (offline === check) offlineUnsaved = false
+  }
+  function reconnectWindowOpen() {
+    return offline !== undefined && deps.now() < offline.closedAt + RemoteLimits.agentOfflineConfirmMs
+  }
+  function live(peer: Peer) {
+    return (
+      deps.now() < peer.identity.credentialExpiresAt &&
+      deps.monotonic() - peer.seenAt < peer.connection.budgets.deliveryTimeoutMs
+    )
+  }
+  function retireStaleAgent() {
+    const current = agent
+    if (!current || live(current)) return
+    if (deps.now() >= current.identity.credentialExpiresAt) {
+      drop(current, 4401, "DIRECTION")
+      return
+    }
+    const lastSeen = deps.now() - (deps.monotonic() - current.seenAt)
+    drop(current, 1012, "EPOCH")
+    recordOffline({ ownerID: current.identity.ownerID, deviceID: current.identity.deviceID, closedAt: lastSeen })
+  }
+  function wakeAgentWaiters() {
+    const waiters = [...agentWaiters]
+    agentWaiters.clear()
+    for (const waiter of waiters) waiter()
+  }
+  async function resumeHeld() {
+    const resumed = [...holding].flatMap((admission) => admissionTasks.get(admission) ?? [])
+    wakeAgentWaiters()
+    await Promise.all(resumed)
+  }
+  function park(admission: Admission) {
+    for (const peer of peers.values())
+      for (const item of peer.requests.values())
+        if (item === admission || (admission.lane !== undefined && item.lane === admission.lane)) item.parked?.()
+  }
+  async function availableAgent(admission: Admission): Promise<{ agent: Peer } | { offlineAt: number } | undefined> {
+    let window: OfflineCheck | undefined
+    for (;;) {
+      await loadOffline()
+      retireStaleAgent()
+      const current = agent
+      if (current && current.connection.state === "established") return { agent: current }
+      if (!alive(admission.peer) || admission.cancelled) return undefined
+      if (!current && !reconnectWindowOpen()) return { offlineAt: window?.closedAt ?? deps.now() }
+      window = offline ?? window
+      if (!admission.held) {
+        admission.held = true
+        consume(admission.peer, LedgerClass.NORMAL, admission.dispatch.ordinal)
+      }
+      holding.add(admission)
+      park(admission)
+      await new Promise<void>((resolve) => agentWaiters.add(resolve))
+      holding.delete(admission)
+    }
+  }
+  function holdDeadline(forward: Forward) {
+    return forward.since + forward.from.connection.budgets.deliveryTimeoutMs / 2
+  }
+  function isolateSlowRecipients() {
+    for (const forward of [...forwards]) {
+      if (
+        !forwards.has(forward) ||
+        forward.consumed ||
+        forward.from.identity.role !== "agent" ||
+        !alive(forward.to) ||
+        deps.monotonic() < holdDeadline(forward)
+      )
+        continue
+      const transfer = forward.httpIndex === undefined ? undefined : forward.to.requests.get(forward.requestID ?? "")
+      if (transfer) cancelHttp(transfer)
+      else decisions(forward.to, forward.to.connection.close(FailureCategory.LIMIT))
+    }
+    const now = deps.monotonic()
+    const timeout = trackStallTimeoutMs()
+    for (const liveTrack of [...liveTracks.values()]) {
+      for (const [browserID, downstream] of [...liveTrack.browsers]) {
+        const browser = peers.get(browserID)
+        if (!browser || !alive(browser)) {
+          removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
+          continue
+        }
+        const pending = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+        if (pending === 0) {
+          downstream.stalledSince = undefined
+          continue
+        }
+        downstream.stalledSince ??= now
+        if (now - downstream.stalledSince >= timeout)
+          evictSlowTrackBrowser(liveTrack, browserID, downstream)
+      }
+      pruneLiveTrackIfEmpty(liveTrack)
+    }
   }
 
   function flushAll() {
@@ -313,11 +611,6 @@ export function createRelay(deps: RelayDeps) {
       bulkWaiters.add(check)
     })
   }
-  function pendingBulkStart(admission: Admission) {
-    return [...forwards].find(
-      (forward) => forward.to === admission.peer && forward.key === `bulkStart:${admission.clientTransferID}`,
-    )
-  }
   function stopHttp(admission: Admission, error?: Error) {
     const read = httpReads.get(admission)
     if (!read || read.closed) return
@@ -326,6 +619,7 @@ export function createRelay(deps: RelayDeps) {
     read.signal.removeEventListener("abort", read.abort)
     budget.release(RelayLimits.peerMetadataBytes)
     sealHttp(read, error)
+    if (error) read.onFailure?.()
     notifyBulk()
   }
   function sealHttp(read: HttpRead, error?: Error) {
@@ -352,11 +646,18 @@ export function createRelay(deps: RelayDeps) {
     return [
       ...new Set([
         ...[...peer.subscriptions.values()].flatMap((item) =>
-          item.scope.target.case === "session" ? [item.scope.target.value] : [],
+          !item.orphaned && item.scope.target.case === "session" ? [item.scope.target.value] : [],
         ),
         ...[...peer.requests.values()].flatMap((item) =>
           item.interest && !item.cancelled && item.dispatch.request.scope?.target.case === "session"
             ? [item.dispatch.request.scope.target.value]
+            : [],
+        ),
+        ...[...liveTracks.values()].flatMap((entry) =>
+          entry.sessionID !== undefined &&
+          entry.upstream?.mode === "legacy" &&
+          (entry.browsers.has(peer.identity.connectionID) || entry.pendingBrowsers.has(peer.identity.connectionID))
+            ? [entry.sessionID]
             : [],
         ),
       ]),
@@ -395,12 +696,21 @@ export function createRelay(deps: RelayDeps) {
       if (scope.target.case === "session" && union.has(scope.target.value)) continue
       decisions(current, current.connection.releaseSubscription(id, deps.monotonic()))
       acceptedInterests.delete(id)
+      acceptedLogSubscriptions.delete(id)
       budget.release(RelayLimits.forwardingMetadataBytes)
     }
   }
   function drop(peer: Peer, code: number, reason: string) {
     if (peers.get(peer.identity.connectionID) !== peer) return
-    if (peer.identity.role === "client") sendInterestSnapshot(peer, true)
+    if (peer.identity.role === "client") {
+      for (const key of [...pendingAuthSubscribes])
+        if (key.startsWith(`${peer.identity.connectionID}:`)) pendingAuthSubscribes.delete(key)
+      for (const liveTrack of [...liveTracks.values()]) {
+        if (removeBrowserFromLiveTrack(liveTrack, peer.identity.connectionID))
+          pruneLiveTrackIfEmpty(liveTrack)
+      }
+      sendInterestSnapshot(peer, true)
+    }
     budget.release(peer.subscriptions.size * RelayLimits.forwardingMetadataBytes)
     peer.subscriptions.clear()
     peers.delete(peer.identity.connectionID)
@@ -417,39 +727,45 @@ export function createRelay(deps: RelayDeps) {
     deps.close(peer.identity.connectionID, code, reason)
     if (agent === peer) {
       agent = undefined
+      recordOffline({ ownerID: peer.identity.ownerID, deviceID: peer.identity.deviceID, closedAt: deps.now() })
       for (const admission of agentRequests.values()) drop(admission.peer, 1012, "EPOCH")
       agentRequests.clear()
+      trackAgentRequests.clear()
+      for (const liveTrack of [...liveTracks.values()]) {
+        for (const [browserID, pending] of liveTrack.pendingBrowsers)
+          if (alivePeer(browserID))
+            deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent disconnected")
+        for (const [browserID, active] of liveTrack.browsers) {
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) continue
+          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_GOING_AWAY, "agent disconnected")
+          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        }
+        deleteLiveTrack(liveTrack.track)
+      }
       for (const entry of backendEpochs.values()) budget.release(entry.bytes)
       backendEpochs.clear()
       budget.release(acceptedInterests.size * RelayLimits.forwardingMetadataBytes)
       acceptedInterests.clear()
+      acceptedLogSubscriptions.clear()
+      for (const client of [...peers.values()]) {
+        if (client.identity.role !== "client" || !alive(client)) continue
+        for (const [id, subscription] of [...client.subscriptions]) {
+          if (subscription.accepted) {
+            client.subscriptions.delete(id)
+            budget.release(RelayLimits.forwardingMetadataBytes)
+            queued(client, { case: "streamEnd", value: create(StreamEndSchema, { subscriptionId: id }) })
+          } else {
+            subscription.orphaned = true
+          }
+        }
+      }
     }
     notifyBulk()
+    wakeAgentWaiters()
   }
-  async function authorize(peer: Peer) {
-    if (!alive(peer)) return false
-    if (deps.now() >= peer.identity.credentialExpiresAt) {
-      drop(peer, 4401, "DIRECTION")
-      return false
-    }
-    const authority =
-      peer.identity.role === "agent"
-        ? await deps.authorizeAgentCommand(peer.identity.deviceID)
-        : await deps.authorizeClientCommand(peer.identity.browserSessionID, peer.identity.deviceID)
-    if (!alive(peer)) return false
-    if (deps.now() >= peer.identity.credentialExpiresAt) {
-      drop(peer, 4401, "DIRECTION")
-      return false
-    }
-    if (!authority.ok || authority.ownerID !== peer.identity.ownerID) {
-      drop(
-        peer,
-        !authority.ok && ["revoked_session", "expired_session"].includes(authority.reason) ? 4401 : 4403,
-        "DIRECTION",
-      )
-      return false
-    }
-    return true
+  function authorize(peer: Peer) {
+    return authorizeRelayPeer(peer, authority)
   }
   function queued(peer: Peer, body: Frame["body"]) {
     if (!alive(peer)) return false
@@ -465,24 +781,37 @@ export function createRelay(deps: RelayDeps) {
     }
     return alive(peer)
   }
-  function forward(from: Peer, frame: Frame, to: Peer, body: Frame["body"], requestID?: string) {
+  function forward(
+    from: Peer,
+    frame: Frame,
+    to: Peer,
+    body: Frame["body"],
+    requestID?: string,
+    fromTrackID = incomingFrameTrackID(from, frame),
+  ) {
     if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
       drop(to, 1009, "LIMIT")
       if (
-        !heldInputs.has(inputKey(from, frame.ledger, frame.deliveryOrdinal)) &&
+        !heldInputs.has(inputKey(from, frame.ledger, frame.deliveryOrdinal, fromTrackID)) &&
         ![...forwards].some(
-          (item) => item.from === from && item.ledger === frame.ledger && item.ordinal === frame.deliveryOrdinal,
+          (item) =>
+            item.from === from &&
+            item.fromTrackID === fromTrackID &&
+            item.ledger === frame.ledger &&
+            item.ordinal === frame.deliveryOrdinal,
         )
       )
-        consume(from, frame.ledger, frame.deliveryOrdinal)
+        consume(from, frame.ledger, frame.deliveryOrdinal, fromTrackID)
       return false
     }
     const record: Forward = {
       from,
+      fromTrackID,
       ledger: frame.ledger,
       ordinal: frame.deliveryOrdinal,
       to,
       key: frameKey(create(FrameSchema, { body })),
+      since: deps.monotonic(),
       requestID: requestID ?? (body.case === "result" ? body.value.requestId : undefined),
     }
     forwards.add(record)
@@ -612,14 +941,18 @@ export function createRelay(deps: RelayDeps) {
       await answerNotice(admission)
       return
     }
-    const current = agent
-    if (!current || current.connection.state !== "established") {
+    const available = await availableAgent(admission)
+    if (!available || !alive(peer) || admission.cancelled) {
+      finish(admission)
+      return
+    }
+    if (!("agent" in available)) {
       queued(peer, {
         case: "control",
         value: create(ControlSchema, {
           kind: {
             case: "notice",
-            value: create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(deps.now()) } } }),
+            value: create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(available.offlineAt) } } }),
           },
         }),
       })
@@ -627,6 +960,7 @@ export function createRelay(deps: RelayDeps) {
       drop(peer, 1012, "EPOCH")
       return
     }
+    const current = available.agent
     if (!(await authorize(current)) || agent !== current) {
       if (alive(peer) && !admission.cancelled) drop(peer, 1012, "EPOCH")
       finish(admission)
@@ -640,19 +974,21 @@ export function createRelay(deps: RelayDeps) {
       const id = decodeCompatible(event_unsubscribe_RequestSchema, admission.dispatch.request.payload).subscriptionId
       const subscription = peer.subscriptions.get(id)
       if (
-        !subscription ||
-        subscription.scope.target.case !== "session" ||
         admission.dispatch.request.scope?.target.case !== "session" ||
-        subscription.scope.target.value !== admission.dispatch.request.scope.target.value
+        (subscription && (subscription.scope.target.case !== "session" ||
+          subscription.scope.target.value !== admission.dispatch.request.scope.target.value))
       ) {
         drop(peer, 4403, "DIRECTION")
         return
       }
-      peer.subscriptions.delete(id)
-      budget.release(RelayLimits.forwardingMetadataBytes)
-      decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
-      decisions(peer, peer.connection.takeDecisions())
-      sendInterestSnapshot(peer)
+      // StreamEnd can retire this peer's interest while its unsubscribe is in flight.
+      if (subscription) {
+        peer.subscriptions.delete(id)
+        budget.release(RelayLimits.forwardingMetadataBytes)
+        decisions(peer, peer.connection.releaseSubscription(id, deps.monotonic(), "send"))
+        decisions(peer, peer.connection.takeDecisions())
+        sendInterestSnapshot(peer)
+      }
       reply(
         admission,
         event_unsubscribe_ResultSchema.typeName,
@@ -688,6 +1024,8 @@ export function createRelay(deps: RelayDeps) {
       ordinal: admission.dispatch.ordinal,
       to: current,
       key: "",
+      since: deps.monotonic(),
+      consumed: admission.held,
     }
     forwards.add(record)
     const copyReservation = WireLimit.CLIENT_FRAME_BYTES + 256
@@ -958,13 +1296,14 @@ export function createRelay(deps: RelayDeps) {
       consume(peer, frame.ledger, frame.deliveryOrdinal)
   }
   async function forwardBulk(peer: Peer, frame: Frame, admission: Admission) {
+    const fromTrackID = incomingFrameTrackID(peer, frame)
     if (frame.body.case !== "bulkStart") {
       await waitBulk(
         () =>
           admission.cancelled ||
           !alive(peer) ||
           !alive(admission.peer) ||
-          !pendingBulkStart(admission) ||
+          !pendingBulkStart(forwards, admission) ||
           httpReads.has(admission),
       )
     }
@@ -974,7 +1313,7 @@ export function createRelay(deps: RelayDeps) {
       !(await authorize(peer)) ||
       !(await authorize(admission.peer))
     ) {
-      consume(peer, frame.ledger, frame.deliveryOrdinal)
+      consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
       return
     }
     if (!alive(peer) || !alive(admission.peer)) return
@@ -1006,17 +1345,17 @@ export function createRelay(deps: RelayDeps) {
               admission.peer.connection.httpWindowAvailable >= piece.data.length,
           )
           if (admission.cancelled || !(await authorize(peer)) || !(await authorize(admission.peer))) {
-            consume(peer, frame.ledger, frame.deliveryOrdinal)
+            consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
             return
           }
           const read = httpReads.get(admission)
           if (!read || read.closed || admission.cancelled) {
-            consume(peer, frame.ledger, frame.deliveryOrdinal)
+            consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
             return
           }
           if (!budget.reserve(RelayLimits.forwardingMetadataBytes)) {
             drop(admission.peer, 1009, "LIMIT")
-            consume(peer, frame.ledger, frame.deliveryOrdinal)
+            consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
             return
           }
           const handed = admission.peer.connection.handoffHttpPiece(
@@ -1027,17 +1366,19 @@ export function createRelay(deps: RelayDeps) {
           if (!handed.accepted) {
             budget.release(RelayLimits.forwardingMetadataBytes)
             if (!alive(admission.peer)) {
-              consume(peer, frame.ledger, frame.deliveryOrdinal)
+              consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
               return
             }
             continue
           }
           forwards.add({
             from: peer,
+            fromTrackID,
             to: admission.peer,
             ledger: frame.ledger,
             ordinal: frame.deliveryOrdinal,
             key: `http:${admission.clientTransferID}:${piece.index}`,
+            since: deps.monotonic(),
             httpIndex: BigInt(piece.index + 1),
             requestID: admission.dispatch.requestID,
           })
@@ -1067,7 +1408,7 @@ export function createRelay(deps: RelayDeps) {
             admission.peer.connection.httpBulkConsumed(admission.clientTransferID!),
         )
         if (admission.cancelled || !(await authorize(peer)) || !(await authorize(admission.peer))) {
-          consume(peer, frame.ledger, frame.deliveryOrdinal)
+          consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
           return
         }
         stopHttp(admission, frame.body.value.outcome.case === "error" ? new Error("HTTP transfer failed") : undefined)
@@ -1122,6 +1463,7 @@ export function createRelay(deps: RelayDeps) {
         return
       }
       acceptedInterests.set(id, scope)
+      if (operation.diagnosticName === "session.log") acceptedLogSubscriptions.add(id)
       admission.subscription = { id, scope, epoch }
     }
   }
@@ -1167,6 +1509,20 @@ export function createRelay(deps: RelayDeps) {
     }
     const previous = backendEpochs.get(scope.target.value)
     if (previous && previous.epoch !== epoch) {
+      const trackKey = `session/${sessionID}/live`
+      const liveTrack = liveTracks.get(trackKey)
+      if (liveTrack && liveTrack.upstream?.mode === "legacy") {
+        for (const [browserID, pending] of liveTrack.pendingBrowsers)
+          if (alivePeer(browserID))
+            deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "epoch changed")
+        for (const [browserID, active] of liveTrack.browsers) {
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) continue
+          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "epoch changed")
+          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        }
+        deleteLiveTrack(trackKey)
+      }
       for (const client of peers.values())
         if (client.identity.role === "client" && interestSessions(client).includes(scope.target.value))
           drop(client, 1012, "EPOCH")
@@ -1180,9 +1536,115 @@ export function createRelay(deps: RelayDeps) {
     }
     backendEpochs.set(scope.target.value, { epoch, bytes })
   }
-  async function events(peer: Peer, entry: Extract<Decision, { type: "events" }>) {
+  async function fanOutTrackBytes(liveTrack: LiveTrack, subgroup: number, bytes: Uint8Array) {
+    const priority = subgroup === 0 ? 1 : 2
+    const now = deps.monotonic()
+    const maxQueued = WireLimit.EVENT_WINDOW_BYTES
+    for (const [browserID, downstream] of [...liveTrack.browsers]) {
+      const browser = peers.get(browserID)
+      if (!browser || !alive(browser)) {
+        removeBrowserFromLiveTrack(liveTrack, browserID, downstream.requestID)
+        continue
+      }
+      if (!(await authorize(browser))) continue
+      if (liveTrack.browsers.get(browserID) !== downstream) continue
+      const pendingBefore = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+      if (pendingBefore + bytes.byteLength > maxQueued) {
+        evictSlowTrackBrowser(liveTrack, browserID, downstream)
+        continue
+      }
+      deps.sendTrack?.(browserID, downstream.requestID, bytes, { subgroup, priority })
+      const pendingAfter = deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0
+      if (pendingAfter > maxQueued) {
+        evictSlowTrackBrowser(liveTrack, browserID, downstream)
+        continue
+      }
+      if (pendingAfter > 0) downstream.stalledSince ??= now
+      else downstream.stalledSince = undefined
+    }
+    pruneLiveTrackIfEmpty(liveTrack)
+    flushAll()
+  }
+  function settleLegacyTrackResult(peer: Peer, frame: Frame, requestID: string, trackKey: string) {
+    consume(peer, frame.ledger, frame.deliveryOrdinal)
+    const liveTrack = liveTracks.get(trackKey)
+    if (
+      !liveTrack ||
+      liveTrack.upstream?.mode !== "legacy" ||
+      liveTrack.upstream.agentRequestID !== requestID ||
+      frame.body.case !== "result"
+    )
+      return
+    const sessionID = liveTrack.sessionID
+    if (!sessionID) return
+    const rejectAll = (code: number, reason: string) => {
+      const affected = [...liveTrack.pendingBrowsers.keys()]
+        .map((browserID) => peers.get(browserID))
+        .filter((item): item is Peer => item !== undefined && alive(item))
+      for (const [browserID, pending] of liveTrack.pendingBrowsers)
+        if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, code, reason)
+      deleteLiveTrack(trackKey)
+      for (const browser of affected) if (alive(browser)) sendInterestSnapshot(browser)
+    }
+    if (frame.body.value.outcome.case !== "success") {
+      let code: number = MOQ_REQUEST_ERROR_DOES_NOT_EXIST
+      let reason = "subscription rejected"
+      if (
+        frame.body.value.outcome.case === "error" &&
+        frame.body.value.outcome.value.typeName === Connector_ErrorSchema.typeName
+      ) {
+        try {
+          const decoded = decodeCompatible(Connector_ErrorSchema, frame.body.value.outcome.value.payload)
+          if (
+            decoded.code === Connector_Error_code.CONNECTOR_ERROR_CODE_FORBIDDEN ||
+            decoded.code === Connector_Error_code.CONNECTOR_ERROR_CODE_UNAUTHORIZED
+          )
+            code = MOQ_REQUEST_ERROR_UNAUTHORIZED
+          if (decoded.message) reason = decodeLossless(decoded.message)
+        } catch {
+          code = MOQ_REQUEST_ERROR_DOES_NOT_EXIST
+        }
+      }
+      rejectAll(code, reason)
+      return
+    }
+    const epoch = backendEpochs.get(sessionID)?.epoch
+    if (!epoch) {
+      rejectAll(MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "missing epoch")
+      return
+    }
+    const subscriptionID = decodeLossless(
+      decodeCompatible(event_subscribe_ResultSchema, frame.body.value.outcome.value.payload).subscriptionId!,
+    )
+    const scope = create(ScopeSchema, { target: { case: "session", value: sessionID } })
+    const charge = acceptedInterests.has(subscriptionID) ? 0 : RelayLimits.forwardingMetadataBytes
+    if (!budget.reserve(charge)) {
+      rejectAll(MOQ_REQUEST_ERROR_NOT_SUPPORTED, "limit")
+      return
+    }
+    decisions(peer, peer.connection.acceptSubscription(requestID, subscriptionID, scope, deps.monotonic(), "receive", epoch))
+    if (!alive(peer)) {
+      budget.release(charge)
+      return
+    }
+    acceptedInterests.set(subscriptionID, scope)
+    liveTrack.state = "active"
+    liveTrack.upstream = { mode: "legacy", subscriptionID, epoch }
+    for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
+      liveTrack.pendingBrowsers.delete(browserID)
+      const browser = peers.get(browserID)
+      if (!browser || !alive(browser)) {
+        releaseTrackSlot(1)
+        continue
+      }
+      liveTrack.browsers.set(browserID, { requestID: pending.requestID })
+      deps.acceptTrack?.(browserID, pending.requestID, 1)
+    }
+    pruneLiveTrackIfEmpty(liveTrack)
+  }
+  async function events(peer: Peer, entry: Extract<Decision, { type: "events" }>, fromTrackID?: string) {
     if (!(await authorize(peer)) || entry.ordinal === undefined) return
-    const key = inputKey(peer, LedgerClass.EVENT, entry.ordinal)
+    const key = inputKey(peer, LedgerClass.EVENT, entry.ordinal, fromTrackID)
     heldInputs.add(key)
     for (const client of peers.values()) {
       const accepted = client.subscriptions.get(entry.subscriptionID)
@@ -1193,10 +1655,12 @@ export function createRelay(deps: RelayDeps) {
       }
       const record: Forward = {
         from: peer,
+        fromTrackID,
         ledger: LedgerClass.EVENT,
         ordinal: entry.ordinal,
         to: client,
         key: `events:${entry.subscriptionID}`,
+        since: deps.monotonic(),
       }
       forwards.add(record)
       const forwarded = client.connection.forwardEventBatch(entry.batch, deps.monotonic())
@@ -1204,13 +1668,39 @@ export function createRelay(deps: RelayDeps) {
       decisions(client, forwarded.decisions)
       if (forwarded.ticket === undefined) releaseForward(record)
     }
+    const target = entry.batch.scope?.target
+    if (target?.case === "session") {
+      const liveTrack = liveTracks.get(`session/${target.value}/live`)
+      if (
+        liveTrack &&
+        liveTrack.state === "active" &&
+        liveTrack.upstream?.mode === "legacy" &&
+        liveTrack.upstream.subscriptionID === entry.subscriptionID &&
+        liveTrack.upstream.epoch === entry.batch.sourceEpoch
+      ) {
+        const encoded = encodeStrict(
+          FrameSchema,
+          create(FrameSchema, {
+            revision: 5,
+            ledger: LedgerClass.EVENT,
+            deliveryOrdinal: entry.ordinal,
+            body: { case: "eventBatch", value: entry.batch },
+          }),
+        )
+        await fanOutTrackBytes(liveTrack, 0, encoded)
+      }
+    }
     heldInputs.delete(key)
     if (
       ![...forwards].some(
-        (item) => item.from === peer && item.ledger === LedgerClass.EVENT && item.ordinal === entry.ordinal,
+        (item) =>
+          item.from === peer &&
+          item.fromTrackID === fromTrackID &&
+          item.ledger === LedgerClass.EVENT &&
+          item.ordinal === entry.ordinal,
       )
     )
-      consume(peer, LedgerClass.EVENT, entry.ordinal)
+      consume(peer, LedgerClass.EVENT, entry.ordinal, fromTrackID)
     flushAll()
   }
   async function quotaControl(peer: Peer, frame: Frame, pace: QuotaPace) {
@@ -1354,6 +1844,23 @@ export function createRelay(deps: RelayDeps) {
     const received = receiveBinary(peer.connection, data, deps.monotonic())
     decisions(peer, received.decisions)
     if (
+      alive(peer) &&
+      received.frame?.body.case === "control" &&
+      received.frame.body.value.kind.case === "credit" &&
+      received.frame.body.value.kind.value.trackId
+    ) {
+      const credit = received.frame.body.value.kind.value
+      for (const item of [...forwards])
+        if (
+          item.to === peer &&
+          item.handedTrackID === credit.trackId &&
+          item.handedLedger === credit.ledger &&
+          item.handed !== undefined &&
+          item.handed <= credit.consumedThrough
+        )
+          releaseForward(item)
+    }
+    if (
       !established &&
       peer.identity.role === "client" &&
       peer.connection.state === "established" &&
@@ -1362,6 +1869,7 @@ export function createRelay(deps: RelayDeps) {
     ) {
       queued(peer, { case: "control", value: decodeCompatible(ControlSchema, statusBytes) })
     }
+    if (!established && agent === peer && peer.connection.state === "established") await resumeHeld()
     receipts()
     const tasks: Promise<void>[] = []
     for (const entry of received.decisions) {
@@ -1371,8 +1879,6 @@ export function createRelay(deps: RelayDeps) {
           drop(peer, 1009, "LIMIT")
           break
         }
-        const admission: Admission = { peer, dispatch: entry, cancelled: false }
-        peer.requests.set(entry.requestID, admission)
         const scope = entry.request.scope?.target
         const lane = entry.operation.diagnosticName.startsWith("notice.")
           ? `${connectionID}:notice`
@@ -1381,7 +1887,18 @@ export function createRelay(deps: RelayDeps) {
               ? `session:${scope.value}`
               : `${connectionID}:mutation`
             : undefined
-        tasks.push(lane === undefined ? admit(admission) : inLane(lane, () => admit(admission)))
+        const admission: Admission = { peer, dispatch: entry, cancelled: false, lane }
+        peer.requests.set(entry.requestID, admission)
+        const parked = new Promise<void>((resolve) => {
+          admission.parked = resolve
+        })
+        const task = lane === undefined ? admit(admission) : inLane(lane, () => admit(admission))
+        const forget = () => {
+          admissionTasks.delete(admission)
+        }
+        admissionTasks.set(admission, task)
+        void task.then(forget, forget)
+        tasks.push(Promise.race([task, parked]))
       }
       if (entry.type === "cancelled") {
         for (const item of forwards)
@@ -1396,18 +1913,25 @@ export function createRelay(deps: RelayDeps) {
           (item) =>
             item.from === peer && item.ledger === LedgerClass.NORMAL && item.ordinal === admission.dispatch.ordinal,
         )
-        if (!forwarded.length && admission.agentID === undefined)
+        if (!forwarded.length && admission.agentID === undefined && !admission.held)
           consume(peer, LedgerClass.NORMAL, admission.dispatch.ordinal)
         for (const item of forwarded) if (item.handed === undefined) releaseForward(item)
         finish(admission)
         sendInterestSnapshot(peer)
         notifyBulk()
+        wakeAgentWaiters()
       }
       if (entry.type === "transferCancelled" && peer.identity.role === "client") {
         const admission = [...peer.requests.values()].find((item) => item.clientTransferID === entry.transferID)
         if (admission) cancelHttp(admission)
       }
       if (entry.type === "settled" && peer.identity.role === "agent" && received.frame?.body.case === "result") {
+        const trackKey = trackAgentRequests.get(entry.requestID)
+        if (trackKey !== undefined) {
+          trackAgentRequests.delete(entry.requestID)
+          settleLegacyTrackResult(peer, received.frame, entry.requestID, trackKey)
+          continue
+        }
         const admission = agentRequests.get(entry.requestID)
         if (!admission || admission.agent !== peer) {
           consume(peer, received.frame.ledger, received.frame.deliveryOrdinal)
@@ -1490,43 +2014,72 @@ export function createRelay(deps: RelayDeps) {
         }
       }
       if (entry.type === "events") {
+        const fromTrackID = peer.connection.tracks
+          ? wireTrackID(entry.batch.scope, entry.subscriptionID, acceptedLogSubscriptions.has(entry.subscriptionID))
+          : undefined
         const target = entry.batch.scope?.target
         if (target?.case === "session")
-          tasks.push(inLane(`${connectionID}:events:${target.value}`, () => events(peer, entry)))
+          tasks.push(inLane(`${connectionID}:events:${target.value}`, () => events(peer, entry, fromTrackID)))
       }
       if (entry.type === "resync" && received.frame?.body.case === "eventBatch") drop(peer, 1002, "EPOCH")
       if (entry.type === "streamEnded" && received.frame?.body.case === "streamEnd") {
         const frame = received.frame
         const scope = acceptedInterests.get(entry.subscriptionID)
+        const isLog = acceptedLogSubscriptions.has(entry.subscriptionID)
+        const fromTrackID = peer.connection.tracks && scope ? wireTrackID(scope, entry.subscriptionID, isLog) : undefined
         if (acceptedInterests.delete(entry.subscriptionID)) budget.release(RelayLimits.forwardingMetadataBytes)
+        acceptedLogSubscriptions.delete(entry.subscriptionID)
         const target = scope?.target
         if (target?.case === "session")
           tasks.push(
             inLane(`${connectionID}:events:${target.value}`, async () => {
               if (!(await authorize(peer))) return
-              const key = inputKey(peer, LedgerClass.EVENT, frame.deliveryOrdinal)
+              const key = inputKey(peer, LedgerClass.EVENT, frame.deliveryOrdinal, fromTrackID)
               heldInputs.add(key)
               for (const client of peers.values()) {
                 if (!client.subscriptions.has(entry.subscriptionID) || !(await authorize(client))) continue
-                forward(peer, frame, client, frame.body)
+                forward(peer, frame, client, frame.body, undefined, fromTrackID)
                 client.subscriptions.delete(entry.subscriptionID)
                 budget.release(RelayLimits.forwardingMetadataBytes)
                 sendInterestSnapshot(client)
+              }
+              const trackKey = `session/${target.value}/live`
+              const liveTrack = liveTracks.get(trackKey)
+              if (
+                liveTrack &&
+                liveTrack.upstream?.mode === "legacy" &&
+                liveTrack.upstream.subscriptionID === entry.subscriptionID
+              ) {
+                const affected = [...liveTrack.browsers.keys()]
+                  .map((browserID) => peers.get(browserID))
+                  .filter((item): item is Peer => item !== undefined && alive(item))
+                for (const [browserID, active] of liveTrack.browsers) {
+                  const browser = peers.get(browserID)
+                  if (!browser || !alive(browser)) continue
+                  deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_TRACK_ENDED, "stream ended")
+                  decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+                }
+                deleteLiveTrack(trackKey)
+                for (const browser of affected) if (alive(browser)) sendInterestSnapshot(browser)
               }
               heldInputs.delete(key)
               if (
                 ![...forwards].some(
                   (item) =>
-                    item.from === peer && item.ledger === LedgerClass.EVENT && item.ordinal === frame.deliveryOrdinal,
+                    item.from === peer &&
+                    item.fromTrackID === fromTrackID &&
+                    item.ledger === LedgerClass.EVENT &&
+                    item.ordinal === frame.deliveryOrdinal,
                 )
               )
-                consume(peer, LedgerClass.EVENT, frame.deliveryOrdinal)
+                consume(peer, LedgerClass.EVENT, frame.deliveryOrdinal, fromTrackID)
               flushAll()
             }),
           )
       }
       if (entry.type === "bulkForward") {
         const frame = entry.frame
+        const fromTrackID = incomingFrameTrackID(peer, frame)
         const admission =
           frame.body.case === "bulkStart"
             ? agentRequests.get(frame.body.value.requestId)
@@ -1538,7 +2091,7 @@ export function createRelay(deps: RelayDeps) {
                     : undefined),
               )
         if (!admission || admission.agent !== peer) {
-          consume(peer, frame.ledger, frame.deliveryOrdinal)
+          consume(peer, frame.ledger, frame.deliveryOrdinal, fromTrackID)
           continue
         }
         if (frame.body.case === "bulkStart") {
@@ -1578,19 +2131,354 @@ export function createRelay(deps: RelayDeps) {
     flushAll()
   }
 
+  async function handleBrowserSubscribe(peer: Peer, requestID: number, track: string) {
+    const connectionID = peer.identity.connectionID
+    const parsed = parseTrackName(track)
+    if (!parsed) {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
+      return
+    }
+    const authKey = `${connectionID}:${requestID}`
+    pendingAuthSubscribes.add(authKey)
+    const authorized = await authorize(peer)
+    if (!authorized) {
+      pendingAuthSubscribes.delete(authKey)
+      return
+    }
+    if (!pendingAuthSubscribes.has(authKey) || !alive(peer)) {
+      pendingAuthSubscribes.delete(authKey)
+      return
+    }
+    const current = agent
+    if (!current || !alive(current) || current.connection.state !== "established") {
+      pendingAuthSubscribes.delete(authKey)
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+      return
+    }
+    const agentAuthorized = await authorize(current)
+    if (!pendingAuthSubscribes.delete(authKey) || !alive(peer)) return
+    if (!agentAuthorized || agent !== current || !alive(current) || current.connection.state !== "established") {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+      return
+    }
+    const existing = liveTracks.get(track)
+    const alreadyMember = existing !== undefined && (existing.browsers.has(connectionID) || existing.pendingBrowsers.has(connectionID))
+    const maxSubscriptions: number = WireLimit.SUBSCRIPTIONS
+    if (!alreadyMember && (browserTrackCount(peer) + 1 > maxSubscriptions || (!existing && unionTrackCount() + 1 > maxSubscriptions))) {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "subscription limit")
+      return
+    }
+    if (existing) {
+      const prevPending = existing.pendingBrowsers.get(connectionID)
+      if (prevPending) {
+        deps.rejectTrack?.(connectionID, prevPending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "superseded")
+        existing.pendingBrowsers.set(connectionID, { requestID })
+        return
+      }
+      const prevActive = existing.browsers.get(connectionID)
+      if (prevActive) {
+        deps.publishDone?.(connectionID, prevActive.requestID, MOQ_PUBLISH_DONE_TRACK_ENDED, "superseded")
+        existing.browsers.set(connectionID, { requestID })
+        deps.acceptTrack?.(connectionID, requestID, 1)
+        return
+      }
+      if (!reserveTrackSlot(1)) {
+        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "limit")
+        return
+      }
+      if (existing.state === "active") {
+        existing.browsers.set(connectionID, { requestID })
+        deps.acceptTrack?.(connectionID, requestID, 1)
+        if (existing.upstream?.mode === "legacy") {
+          sendInterestSnapshot(peer)
+          flushAll()
+        }
+        return
+      }
+      existing.pendingBrowsers.set(connectionID, { requestID })
+      if (existing.upstream?.mode === "legacy") {
+        sendInterestSnapshot(peer)
+        flushAll()
+      }
+      return
+    }
+    if (current.mode === "tracks") {
+      if (!reserveTrackSlot(2)) {
+        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "limit")
+        return
+      }
+      const agentRequestID = deps.subscribeTrack?.(current.identity.connectionID, track)
+      if (agentRequestID === undefined) {
+        releaseTrackSlot(2)
+        deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+        return
+      }
+      const liveTrack: LiveTrack = {
+        track,
+        ...(parsed.kind === "session" ? { sessionID: parsed.sessionID } : {}),
+        state: "pending",
+        upstream: { mode: "tracks", agentRequestID },
+        pendingBrowsers: new Map([[connectionID, { requestID }]]),
+        browsers: new Map(),
+      }
+      liveTracks.set(track, liveTrack)
+      agentTrackByRequestID.set(agentRequestID, track)
+      return
+    }
+    if (parsed.kind !== "session") {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
+      return
+    }
+    if (!reserveTrackSlot(2)) {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_NOT_SUPPORTED, "limit")
+      return
+    }
+    const liveTrack: LiveTrack = {
+      track,
+      sessionID: parsed.sessionID,
+      state: "pending",
+      upstream: { mode: "legacy" },
+      pendingBrowsers: new Map([[connectionID, { requestID }]]),
+      browsers: new Map(),
+    }
+    liveTracks.set(track, liveTrack)
+    sendInterestSnapshot(peer)
+    if (!alive(peer)) {
+      removeBrowserFromLiveTrack(liveTrack, connectionID, requestID)
+      pruneLiveTrackIfEmpty(liveTrack)
+      return
+    }
+    const operation = operations.find((item) => item.diagnosticName === "event.subscribe")
+    if (!operation) {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not supported")
+      deleteLiveTrack(track)
+      sendInterestSnapshot(peer)
+      return
+    }
+    const scope = create(ScopeSchema, { target: { case: "session", value: parsed.sessionID } })
+    const payload = encodeStrict(event_subscribe_RequestSchema, create(event_subscribe_RequestSchema, { scope }))
+    const reserved = frameReservation({
+      case: "request",
+      value: {
+        $typeName: "ycoding.v5.Request",
+        requestId: "18446744073709551615",
+        operationId: operation.operationId,
+        scope,
+        payload,
+      },
+    })
+    const outgoing = current.connection.request(operation.operationId, scope, payload, reserved, deps.monotonic())
+    decisions(current, outgoing.decisions)
+    if (!outgoing.requestID || !alive(current)) {
+      deps.rejectTrack?.(connectionID, requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "agent offline")
+      deleteLiveTrack(track)
+      if (alive(peer)) sendInterestSnapshot(peer)
+      return
+    }
+    liveTrack.upstream = { mode: "legacy", agentRequestID: outgoing.requestID }
+    trackAgentRequests.set(outgoing.requestID, track)
+    flushAll()
+  }
+
   return {
     reservation: budget,
+    setPeerMode(connectionID: string, mode: MoqActiveMode) {
+      const peer = peers.get(connectionID)
+      if (!peer || !alive(peer) || peer.mode !== undefined) return
+      peer.mode = mode
+      peer.connection.setTracks(mode === "tracks")
+    },
+    async handleTrackEvent(connectionID: string, event: MoqTrackEvent) {
+      const peer = peers.get(connectionID)
+      if (!peer) return
+      if (event.type === "unsubscribe") pendingAuthSubscribes.delete(`${connectionID}:${event.requestID}`)
+      if (!alive(peer)) return
+      peer.seenAt = deps.monotonic()
+      if (event.type === "subscribe") {
+        if (peer.identity.role !== "client") {
+          deps.rejectTrack?.(connectionID, event.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "not found")
+          return
+        }
+        await handleBrowserSubscribe(peer, event.requestID, event.track)
+        return
+      }
+      if (event.type === "unsubscribe") {
+        if (peer.identity.role !== "client") return
+        const liveTrack =
+          liveTracks.get(event.track) ??
+          [...liveTracks.values()].find(
+            (entry) =>
+              entry.browsers.get(connectionID)?.requestID === event.requestID ||
+              entry.pendingBrowsers.get(connectionID)?.requestID === event.requestID,
+          )
+        if (!liveTrack) return
+        const wasLegacy = liveTrack.upstream?.mode === "legacy"
+        if (removeBrowserFromLiveTrack(liveTrack, connectionID, event.requestID)) {
+          decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+          pruneLiveTrackIfEmpty(liveTrack)
+          if (wasLegacy && alive(peer)) sendInterestSnapshot(peer)
+          flushAll()
+        }
+        return
+      }
+      if (peer !== agent) return
+      const trackKey = agentTrackByRequestID.get(event.requestID)
+      const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
+      if (event.type === "subscribeOk") {
+        if (!liveTrack || liveTrack.upstream?.mode !== "tracks" || liveTrack.upstream.agentRequestID !== event.requestID) {
+          deps.unsubscribeTrack?.(connectionID, event.requestID)
+          return
+        }
+        liveTrack.state = "active"
+        for (const [browserID, pending] of [...liveTrack.pendingBrowsers]) {
+          liveTrack.pendingBrowsers.delete(browserID)
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) {
+            releaseTrackSlot(1)
+            continue
+          }
+          liveTrack.browsers.set(browserID, { requestID: pending.requestID })
+          deps.acceptTrack?.(browserID, pending.requestID, 1)
+        }
+        pruneLiveTrackIfEmpty(liveTrack)
+        flushAll()
+        return
+      }
+      if (event.type === "subscribeError") {
+        if (!liveTrack) return
+        for (const [browserID, pending] of liveTrack.pendingBrowsers)
+          if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, event.code, event.reason)
+        for (const [browserID, active] of liveTrack.browsers) {
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) continue
+          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, event.reason)
+          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        }
+        deleteLiveTrack(liveTrack.track)
+        flushAll()
+        return
+      }
+      if (event.type === "publishDone") {
+        if (!liveTrack) return
+        for (const [browserID, pending] of liveTrack.pendingBrowsers)
+          if (alivePeer(browserID))
+            deps.rejectTrack?.(
+              browserID,
+              pending.requestID,
+              event.code === MOQ_PUBLISH_DONE_UNAUTHORIZED
+                ? MOQ_REQUEST_ERROR_UNAUTHORIZED
+                : MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+              event.reason,
+            )
+        for (const [browserID, active] of liveTrack.browsers) {
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) continue
+          deps.publishDone?.(browserID, active.requestID, event.code, event.reason)
+          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        }
+        decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        deleteLiveTrack(liveTrack.track)
+        flushAll()
+        return
+      }
+      if (event.type === "subgroupReset" || event.type === "subgroupEnded") {
+        if (event.subgroup < 1 || !liveTrack || liveTrack.state !== "active") return
+        for (const [browserID, active] of liveTrack.browsers) {
+          if (!alivePeer(browserID)) continue
+          if (event.type === "subgroupReset")
+            deps.resetSubgroup?.(browserID, active.requestID, event.subgroup, event.code)
+          else deps.finishSubgroup?.(browserID, active.requestID, event.subgroup)
+        }
+        return
+      }
+      if (event.type === "trackFailed") {
+        if (!liveTrack) return
+        deps.unsubscribeTrack?.(connectionID, event.requestID)
+        for (const [browserID, pending] of liveTrack.pendingBrowsers)
+          if (alivePeer(browserID)) deps.rejectTrack?.(browserID, pending.requestID, MOQ_REQUEST_ERROR_DOES_NOT_EXIST, "track failed")
+        for (const [browserID, active] of liveTrack.browsers) {
+          const browser = peers.get(browserID)
+          if (!browser || !alive(browser)) continue
+          deps.publishDone?.(browserID, active.requestID, MOQ_PUBLISH_DONE_INTERNAL_ERROR, "track failed")
+          decisions(browser, browser.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        }
+        decisions(peer, peer.connection.resetTrack(liveTrack.track, deps.monotonic()))
+        deleteLiveTrack(liveTrack.track)
+        flushAll()
+      }
+    },
+    async handleTrackFrame(connectionID: string, trackFrame: MoqTrackFrame) {
+      const peer = peers.get(connectionID)
+      if (!peer || peer !== agent || !alive(peer)) return
+      peer.seenAt = deps.monotonic()
+      if (!(await authorize(peer))) return
+      const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
+      const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
+      if (!liveTrack || liveTrack.state !== "active") return
+      if (trackFrame.subgroup === 0) {
+        const ordinal = trackFrameDeliveryOrdinal(trackFrame.bytes)
+        if (ordinal !== undefined)
+          decisions(
+            peer,
+            peer.connection.consumeTrack(
+              liveTrack.track,
+              LedgerClass.EVENT,
+              ordinal,
+              deps.monotonic(),
+              trackFrame.bytes.byteLength,
+            ),
+          )
+      }
+      await fanOutTrackBytes(liveTrack, trackFrame.subgroup, trackFrame.bytes)
+    },
     snapshot(): RelaySnapshot | undefined {
-      if (agentRequests.size || forwards.size || heldInputs.size || httpReads.size || deliveries.size) return undefined
+      if (
+        agentRequests.size ||
+        trackAgentRequests.size ||
+        pendingAuthSubscribes.size ||
+        forwards.size ||
+        heldInputs.size ||
+        httpReads.size ||
+        deliveries.size
+      )
+        return undefined
+      const savedLiveTracks: LiveTrackSnapshot[] = []
+      for (const liveTrack of liveTracks.values()) {
+        if (liveTrack.state !== "active" || liveTrack.pendingBrowsers.size > 0 || !liveTrack.upstream) return undefined
+        const upstream: LiveTrackSnapshot["upstream"] | undefined =
+          liveTrack.upstream.mode === "tracks"
+            ? { mode: "tracks", agentRequestID: liveTrack.upstream.agentRequestID }
+            : liveTrack.upstream.subscriptionID && liveTrack.upstream.epoch
+              ? { mode: "legacy", subscriptionID: liveTrack.upstream.subscriptionID, epoch: liveTrack.upstream.epoch }
+              : undefined
+        if (!upstream) return undefined
+        const browsers: [string, { readonly requestID: number }][] = []
+        for (const [browserID, browser] of liveTrack.browsers) {
+          const pending = deps.trackPendingBytes?.(browserID, browser.requestID) ?? 0
+          if (pending === 0) browser.stalledSince = undefined
+          if (pending > 0 || browser.stalledSince !== undefined) return undefined
+          browsers.push([browserID, { requestID: browser.requestID }])
+        }
+        savedLiveTracks.push({
+          track: liveTrack.track,
+          ...(liveTrack.sessionID !== undefined ? { sessionID: liveTrack.sessionID } : {}),
+          upstream,
+          browsers,
+        })
+      }
       const saved: PeerSnapshot[] = []
       for (const peer of peers.values()) {
         const connection = peer.requests.size ? undefined : peer.connection.snapshot()
         if (!connection) return undefined
         saved.push({
           connectionID: peer.identity.connectionID,
+          ...(peer.mode !== undefined ? { mode: peer.mode } : {}),
           seenAt: peer.seenAt,
           notices: peer.notices,
-          subscriptions: [...peer.subscriptions],
+          subscriptions: [...peer.subscriptions].map(([id, item]) => [
+            id,
+            { scope: item.scope, epoch: item.epoch, operation: item.operation, requestID: item.requestID },
+          ]),
           connection,
         })
       }
@@ -1601,6 +2489,7 @@ export function createRelay(deps: RelayDeps) {
           statusBytes,
           backendEpochs: [...backendEpochs],
           acceptedInterests: [...acceptedInterests],
+          ...(savedLiveTracks.length > 0 ? { liveTracks: savedLiveTracks } : {}),
           pushWindow,
           pushCount,
           summarized: [...summarized],
@@ -1646,13 +2535,31 @@ export function createRelay(deps: RelayDeps) {
             },
             saved.connection,
           ),
+          ...(saved.mode !== undefined ? { mode: saved.mode } : {}),
           seenAt: saved.seenAt,
           notices: saved.notices,
           requests: new Map(),
-          subscriptions: new Map(saved.subscriptions),
+          subscriptions: new Map(saved.subscriptions.map(([id, item]) => [id, { ...item, accepted: true }])),
         }
+        for (const [id, item] of saved.subscriptions)
+          if (item.operation.diagnosticName === "session.log") acceptedLogSubscriptions.add(id)
         peers.set(connection.connectionID, peer)
         if (connection.role === "agent") agent = peer
+      }
+      for (const savedTrack of device.liveTracks ?? []) {
+        if (!parseTrackName(savedTrack.track)) throw new Error("relay snapshot")
+        reserve((1 + savedTrack.browsers.length) * RelayLimits.forwardingMetadataBytes)
+        const liveTrack: LiveTrack = {
+          track: savedTrack.track,
+          ...(savedTrack.sessionID !== undefined ? { sessionID: savedTrack.sessionID } : {}),
+          state: "active",
+          upstream: savedTrack.upstream,
+          pendingBrowsers: new Map(),
+          browsers: new Map(savedTrack.browsers.map(([browserID, item]) => [browserID, { requestID: item.requestID }])),
+        }
+        liveTracks.set(savedTrack.track, liveTrack)
+        if (savedTrack.upstream.mode === "tracks")
+          agentTrackByRequestID.set(savedTrack.upstream.agentRequestID, savedTrack.track)
       }
       if (agent) {
         offline = undefined
@@ -1660,100 +2567,73 @@ export function createRelay(deps: RelayDeps) {
       }
     },
     connection: (connectionID: string) => peers.get(connectionID)?.connection,
-    async readContent(request: Request, message: boolean) {
-      const epoch = request.headers.get("x-ycoding-connection-epoch")
-      const requestID = request.headers.get("x-ycoding-request-id")
-      const transferID = request.headers.get("x-ycoding-transfer-id")
-      const peer = [...peers.values()].find(
-        (peer) =>
-          peer.identity.role === "client" &&
-          peer.identity.ownerID === request.headers.get("x-ycoding-owner") &&
-          peer.identity.deviceID === request.headers.get("x-ycoding-device") &&
-          peer.identity.browserSessionID === request.headers.get("x-ycoding-browser-session") &&
-          peer.connection.connectionEpoch === epoch,
-      )
-      const admission = requestID ? peer?.requests.get(requestID) : undefined
-      const start = admission?.start
-      if (
-        !peer ||
-        !admission ||
-        !start ||
-        admission.cancelled ||
-        admission.clientTransferID !== transferID ||
-        httpReads.has(admission) ||
-        pendingBulkStart(admission)?.handed === undefined ||
-        !(await authorize(peer))
-      )
-        return new Response("HTTP transfer is not owned by this connection", { status: 409 })
-      const scope = admission.dispatch.request.scope?.target
-      const operation = admission.dispatch.operation.diagnosticName
-      if (
-        scope?.case !== "session" ||
-        scope.value !== request.headers.get("x-ycoding-target-session") ||
-        operation !== (message ? "session.message" : "session.attachment.read")
-      )
-        return new Response("Invalid HTTP transfer target", { status: 400 })
-      const messageParams = message
-        ? decodeCompatible(session_message_RequestSchema, admission.dispatch.request.payload).params
-        : undefined
-      const attachmentParams = message
-        ? undefined
-        : decodeCompatible(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
-      const target = decodeLossless(messageParams ? messageParams.messageID! : attachmentParams!.digest!)
-      if (
-        decodeLossless((messageParams ?? attachmentParams)!.sessionID!) !== scope.value ||
-        target !== request.headers.get(message ? "x-ycoding-target-message" : "x-ycoding-target-digest")
-      )
-        return new Response("Invalid HTTP transfer target", { status: 400 })
-      if (
-        !alive(peer) ||
-        admission.cancelled ||
-        request.signal.aborted ||
-        httpReads.has(admission) ||
-        pendingBulkStart(admission)?.handed === undefined
-      )
-        return new Response("HTTP transfer is unavailable", { status: 409 })
-      if (start.chunkCount !== Number((start.byteCount + 65535n) / 65536n))
-        return new Response("Invalid HTTP piece declaration", { status: 400 })
-      if (!budget.reserve(RelayLimits.peerMetadataBytes))
-        return new Response("HTTP reservation exceeded", { status: 503 })
-      decisions(peer, peer.connection.attachHttpBulk(transferID, deps.monotonic()))
-      if (!alive(peer)) {
-        budget.release(RelayLimits.peerMetadataBytes)
-        return new Response(null, { status: 503 })
-      }
-      let controller!: ReadableStreamDefaultController<Uint8Array>
-      const body = new ReadableStream<Uint8Array>({
-        start(value) {
-          controller = value
+    readContent(request: Request, message: boolean, onFailure?: () => void) {
+      return admitContentRead(
+        request,
+        message,
+        authority,
+        httpReads,
+        forwards,
+        (admission, message) => {
+          const messageParams = message
+            ? decodeCompatible(session_message_RequestSchema, admission.dispatch.request.payload).params
+            : undefined
+          const attachmentParams = message
+            ? undefined
+            : decodeCompatible(session_attachment_read_RequestSchema, admission.dispatch.request.payload).params
+          return {
+            target: decodeLossless(messageParams ? messageParams.messageID! : attachmentParams!.digest!),
+            sessionID: decodeLossless((messageParams ?? attachmentParams)!.sessionID!),
+          }
         },
-        cancel() {
-          cancelHttp(admission)
+        ({ peer, admission, start, epoch, transferID }) => {
+          if (!budget.reserve(RelayLimits.peerMetadataBytes))
+            return new Response("HTTP reservation exceeded", { status: 503 })
+          decisions(peer, peer.connection.attachHttpBulk(transferID, deps.monotonic()))
+          if (!alive(peer)) {
+            budget.release(RelayLimits.peerMetadataBytes)
+            return new Response(null, { status: 503 })
+          }
+          let controller!: ReadableStreamDefaultController<Uint8Array>
+          const body = new ReadableStream<Uint8Array>({
+            start(value) {
+              controller = value
+            },
+            cancel() {
+              cancelHttp(admission)
+            },
+          })
+          const abort = () => cancelHttp(admission)
+          httpReads.set(admission, {
+            admission,
+            controller,
+            signal: request.signal,
+            abort,
+            onFailure,
+            closed: false,
+            bodyEnded: false,
+          })
+          request.signal.addEventListener("abort", abort, { once: true })
+          notifyBulk()
+          return new Response(body, {
+            headers: {
+              "content-type": admission.mime ?? "application/x-protobuf",
+              "content-length": String(start.byteCount),
+              "cache-control": "no-store, no-transform",
+              "content-encoding": "identity",
+              "x-ycoding-connection-epoch": epoch,
+              "x-ycoding-transfer-id": transferID,
+            },
+          })
         },
-      })
-      const abort = () => cancelHttp(admission)
-      httpReads.set(admission, {
-        admission,
-        controller,
-        signal: request.signal,
-        abort,
-        closed: false,
-        bodyEnded: false,
-      })
-      request.signal.addEventListener("abort", abort, { once: true })
-      notifyBulk()
-      return new Response(body, {
-        headers: {
-          "content-type": admission.mime ?? "application/x-protobuf",
-          "content-length": String(start.byteCount),
-          "cache-control": "no-store, no-transform",
-          "content-encoding": "identity",
-          "x-ycoding-connection-epoch": epoch!,
-          "x-ycoding-transfer-id": transferID,
-        },
-      })
+      )
     },
-    agentConnected: () => agent?.connection.state === "established",
+    agentConnected: () => agent !== undefined && agent.connection.state === "established" && live(agent),
+    async online() {
+      await loadOffline()
+      retireStaleAgent()
+      return (agent !== undefined && alive(agent)) || reconnectWindowOpen()
+    },
     async attach(connection: RelayConnection) {
       if (identity && (identity.ownerID !== connection.ownerID || identity.deviceID !== connection.deviceID)) {
         deps.close(connection.connectionID, 4403, "DIRECTION")
@@ -1786,19 +2666,25 @@ export function createRelay(deps: RelayDeps) {
       peers.set(connection.connectionID, peer)
       if (!(await authorize(peer))) return
       if (connection.role === "agent") {
-        if (agent && deps.monotonic() - agent.seenAt < RemoteLimits.agentOfflineConfirmMs) {
+        if (agent && live(agent)) {
           drop(peer, 4409, "DIRECTION")
           return
         }
         if (agent) drop(agent, 1012, "EPOCH")
         agent = peer
-        offline = undefined
-        offlineLoaded = true
-        await deps.saveOfflineCheck(undefined)
+        recordOffline(undefined)
+        await persistOffline()
+        flushAll()
       }
     },
     handleClientMessage: (connectionID: string, data: string | ArrayBuffer) => message("client", connectionID, data),
     handleAgentMessage: (connectionID: string, data: string | ArrayBuffer) => message("agent", connectionID, data),
+    /** Closes a peer whose carrier failed with the v5 application-protocol close for its lifecycle state. */
+    fail(connectionID: string, category: FailureCategory.MALFORMED | FailureCategory.LIMIT) {
+      const peer = peers.get(connectionID)
+      if (peer) decisions(peer, peer.connection.close(category))
+      flushAll()
+    },
     detach(connectionID: string) {
       const peer = peers.get(connectionID)
       if (peer) drop(peer, 1000, "EPOCH")
@@ -1808,9 +2694,14 @@ export function createRelay(deps: RelayDeps) {
       const peer = peers.get(connection.connectionID)
       if (!peer || agent !== peer) return
       drop(peer, 1012, "EPOCH")
-      offline = { ownerID: connection.ownerID, deviceID: connection.deviceID, closedAt: deps.now() }
-      offlineLoaded = true
-      await deps.saveOfflineCheck(offline)
+      await persistOffline()
+      flushAll()
+    },
+    renewAgent(expiresAt: number): RelayConnection | undefined {
+      if (!agent || !alive(agent)) return undefined
+      if (!Number.isSafeInteger(expiresAt) || expiresAt <= agent.identity.credentialExpiresAt) return undefined
+      agent.identity = { ...agent.identity, credentialExpiresAt: expiresAt }
+      return agent.identity
     },
     async revokeSession(sessionID: string) {
       for (const peer of peers.values()) if (peer.identity.browserSessionID === sessionID) drop(peer, 4401, "DIRECTION")
@@ -1826,15 +2717,30 @@ export function createRelay(deps: RelayDeps) {
         if (deps.now() >= peer.identity.credentialExpiresAt) drop(peer, 4401, "DIRECTION")
         else decisions(peer, peer.connection.advance(deps.monotonic()))
       }
+      isolateSlowRecipients()
       flushAll()
     },
     nextProtocolDeadline() {
       let deadline = Infinity
       for (const peer of peers.values()) deadline = Math.min(deadline, peer.connection.nextDeadline() ?? Infinity)
+      for (const forward of forwards)
+        if (!forward.consumed && forward.from.identity.role === "agent") deadline = Math.min(deadline, holdDeadline(forward))
+      const timeout = trackStallTimeoutMs()
+      for (const liveTrack of liveTracks.values()) {
+        for (const [browserID, downstream] of liveTrack.browsers) {
+          if (downstream.stalledSince === undefined) continue
+          if ((deps.trackPendingBytes?.(browserID, downstream.requestID) ?? 0) === 0) {
+            downstream.stalledSince = undefined
+            continue
+          }
+          deadline = Math.min(deadline, downstream.stalledSince + timeout)
+        }
+      }
       return deadline === Infinity ? undefined : deadline
     },
     async nextAlarm() {
       await loadOffline()
+      await persistOffline()
       let deadline = offline ? offline.closedAt + RemoteLimits.agentOfflineConfirmMs : Infinity
       for (const peer of peers.values()) deadline = Math.min(deadline, peer.identity.credentialExpiresAt)
       return deadline === Infinity ? undefined : deadline
@@ -1845,9 +2751,12 @@ export function createRelay(deps: RelayDeps) {
       if (!check || agent || deps.now() < check.closedAt + RemoteLimits.agentOfflineConfirmMs) return
       const authority = await deps.authorizeAgentCommand(check.deviceID)
       if (offline !== check || agent) return
-      offline = undefined
-      await deps.saveOfflineCheck(undefined)
-      if (!authority.ok || authority.ownerID !== check.ownerID) return
+      recordOffline(undefined)
+      await persistOffline()
+      if (!authority.ok || authority.ownerID !== check.ownerID) {
+        await resumeHeld()
+        return
+      }
       await noticeToClients(
         create(NoticeSchema, { kind: { case: "offline", value: { atMs: BigInt(check.closedAt) } } }),
       )
@@ -1860,6 +2769,7 @@ export function createRelay(deps: RelayDeps) {
           },
         },
       ])
+      await resumeHeld()
       flushAll()
     },
     async settleDeliveries() {
@@ -1885,8 +2795,29 @@ function frameKey(frame: Frame) {
   if (body.case === "control") return `control:${body.value.kind.case}`
   return body.case ?? ""
 }
-function inputKey(peer: Peer, ledger: LedgerClass, ordinal: bigint) {
-  return `${peer.identity.connectionID}:${ledger}:${ordinal}`
+function inputKey(peer: Peer, ledger: LedgerClass, ordinal: bigint, trackID?: string) {
+  return `${peer.identity.connectionID}:${trackID ?? ""}:${ledger}:${ordinal}`
+}
+function parseTrackName(track: string): { readonly kind: "session"; readonly sessionID: string } | { readonly kind: "index" } | undefined {
+  if (track === "index") return { kind: "index" }
+  if (!track.startsWith("session/") || !track.endsWith("/live")) return undefined
+  const sessionID = track.slice("session/".length, -"/live".length)
+  if (!isSessionID(sessionID) || sessionID.length > 128) return undefined
+  return { kind: "session", sessionID }
+}
+function wireTrackID(scope: Scope | undefined, subscriptionID: string, isLog: boolean) {
+  if (scope?.target.case === "machine") return "index"
+  if (scope?.target.case === "session")
+    return isLog ? `session/${scope.target.value}/log/${subscriptionID}` : `session/${scope.target.value}/live`
+  return `global/${subscriptionID}`
+}
+function trackFrameDeliveryOrdinal(bytes: Uint8Array): bigint | undefined {
+  try {
+    const decoded = decodeCompatible(FrameSchema, bytes)
+    return decoded.deliveryOrdinal > 0n ? decoded.deliveryOrdinal : undefined
+  } catch {
+    return undefined
+  }
 }
 function noticeRecord(notice: RemoteNotice) {
   return create(NoticeRecordSchema, {

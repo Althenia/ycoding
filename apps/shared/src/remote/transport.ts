@@ -1,0 +1,1545 @@
+import { fromBinary, isFieldSet } from "@bufbuild/protobuf"
+import {
+  Connection,
+  PeerRole,
+  remoteDescriptors,
+  remoteEventTypes,
+  receiveBinary,
+  frameReservation,
+  decodeRemoteResult,
+  decodeRemoteEvent,
+  create,
+  encodeStrict,
+  FrameSchema,
+  ControlSchema,
+  PublicEventSchema,
+  SessionLogItemSchema,
+  remotePayloadCodecs,
+  ConnectorNoticePageSchema,
+  Connector_ErrorSchema,
+  decodeLossless,
+  quotaFromWire,
+  PriorityMode,
+  AttentionNeed,
+  LedgerClass,
+  FailureCategory,
+  ReservationBudget,
+  takeAsset,
+  httpBulkQuery,
+  isSessionID,
+  readHttpBulk,
+  readMoqBulk,
+  WireLimit,
+  RemoteCloseCode,
+  type Decision,
+  type Frame,
+  type RemoteError,
+  type RemoteAlertDetail,
+  type RemoteNotice,
+  type RemoteQuota,
+  type Scope,
+  type Presentation,
+} from "./index"
+import { decodeCompatible, IndexNoticeSchema } from "../protocol/v5/index"
+import {
+  MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
+  MOQ_REQUEST_ERROR_UNAUTHORIZED,
+  MOQ_SUBPROTOCOL,
+  MoqCarrier,
+  type MoqActiveMode,
+  type MoqTrackEvent,
+  type MoqTrackFrame,
+} from "../protocol/v5/moq"
+import { lifecycleEventType } from "../client/lifecycle"
+import { prepareRemoteRequest, readWireMessage } from "./wire"
+
+export type NoticePresentationView =
+  | { readonly kind: "notice"; readonly notice: RemoteNotice; readonly detail?: RemoteAlertDetail }
+  | { readonly kind: "offline"; readonly at: number }
+  | (RemoteQuota & { readonly kind: "quota" })
+export type NoticeFrame =
+  | { readonly type: "notice.added"; readonly notices: readonly RemoteNotice[]; readonly total: number }
+  | { readonly type: "notice.removed"; readonly ids: readonly string[]; readonly total: number }
+  | { readonly type: "notice.cleared" }
+  | { readonly type: "notice.unavailable" }
+  | { readonly type: "notice.offline"; readonly at: number }
+  | (RemoteQuota & { readonly type: "notice.quota"; readonly at: number })
+  | { readonly type: "notice.present"; readonly items: readonly NoticePresentationView[] }
+
+export type RemoteRequestOutcome =
+  | { readonly status: "ok"; readonly value: unknown }
+  | { readonly status: "failed"; readonly error: RemoteError }
+  | { readonly status: "unknown"; readonly error: RemoteError }
+  | {
+      readonly status: "unavailable"
+      readonly reason: "not-connected" | "in-flight-limit" | "request-limit" | "cancelled" | "connection-changed"
+    }
+export type RemoteTransportStatus =
+  | { readonly kind: "idle" }
+  | { readonly kind: "connecting"; readonly attempt: number }
+  | { readonly kind: "open"; readonly rttMs?: number }
+  | { readonly kind: "reconnecting"; readonly attempt: number; readonly delayMs: number }
+  | { readonly kind: "closed"; readonly code: number; readonly reason: string; readonly retryable: boolean }
+export type RemoteRequestTiming = {
+  readonly operation: string
+  readonly outcome: RemoteRequestOutcome["status"]
+  readonly reason?: Extract<RemoteRequestOutcome, { status: "unavailable" }>["reason"]
+  readonly queueMs: number
+  readonly settlementMs?: number
+  readonly totalMs: number
+}
+export type RemoteSubscriptionLostDetail = { readonly code?: number; readonly reason?: string }
+export type RemoteTransportHandlers = {
+  readonly onSubscriptionLost?: (
+    sessionID: string,
+    subscriptionID: string,
+    detail?: RemoteSubscriptionLostDetail,
+  ) => void
+  readonly onResync?: (sessionID: string, messageID?: string) => void
+  readonly onStatus?: (status: RemoteTransportStatus) => void
+  readonly onSessions?: () => void
+  readonly onSessionStatus?: (status: {
+    readonly running: readonly string[]
+    readonly attention: readonly string[]
+    readonly outstanding?: readonly string[]
+    readonly failed?: readonly string[]
+    readonly lost?: readonly string[]
+  }) => void
+  readonly onEvents?: (sessionID: string, events: readonly unknown[]) => void
+  readonly onIndexNotices?: (notices: readonly unknown[]) => void
+  readonly onNotices?: (frame: NoticeFrame) => void
+  readonly onRequestTiming?: (timing: RemoteRequestTiming) => void
+  readonly onReconnect?: () => void
+}
+type BulkFetch = (input: string, init?: RequestInit) => Promise<Response>
+export type RemoteTransportRequest = {
+  readonly sessionID?: string
+  readonly workspaceID?: string
+  readonly input?: Readonly<Record<string, unknown>>
+  readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly httpBulk?: { readonly deviceID: string; readonly fetch?: BulkFetch }
+  readonly moqAttachment?: { readonly deviceID: string }
+}
+export type RemoteTransport = {
+  readonly connect: () => void
+  readonly close: (code?: number, reason?: string) => void
+  readonly request: (operation: string, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
+  readonly status: () => RemoteTransportStatus
+  readonly setPriority: (mode: "interactive" | "background") => void
+}
+export type RemoteResendRequest = {
+  readonly operation: string
+  readonly sessionID?: string
+  readonly workspaceID?: string
+  readonly issuedRevision: unknown
+}
+export type RemoteTransportFence = Pick<RemoteTransportOptions, "revision" | "admit">
+export type RemoteTransportOptions = {
+  readonly url: string
+  /** Revision of the caller's scope, read when a request is first attempted. */
+  readonly revision: () => unknown
+  /** Fence for the one resend of a request that was never written; false means the connection changed. */
+  readonly admit: (request: RemoteResendRequest) => boolean | Promise<boolean>
+  readonly handlers?: RemoteTransportHandlers
+  readonly createSocket?: (url: string, protocol: string) => WebSocket
+  readonly createAttachmentSocket?: Parameters<typeof readMoqBulk>[3]["createSocket"]
+  readonly schedule?: (callback: () => void, ms: number) => () => void
+  readonly resetDelayMs?: number
+  readonly maxDelayMs?: number
+  readonly pingIntervalMs?: number
+  readonly pongTimeoutMs?: number
+  readonly document?: Pick<EventTarget, "addEventListener" | "removeEventListener"> & { readonly hidden: boolean }
+  readonly window?: Pick<EventTarget, "addEventListener" | "removeEventListener">
+  readonly requestTimeoutMs?: number
+  readonly maxInFlight?: number
+  readonly random?: () => number
+  readonly now?: () => number
+}
+
+export type RemoteAsset = NonNullable<ReturnType<typeof takeAsset>> & { readonly mime: string }
+
+export function clientFrameDelay(sentAt: number[], now: number): number {
+  while (sentAt[0] !== undefined && now - sentAt[0] >= WireLimit.RATE_WINDOW_MS) sentAt.shift()
+  return sentAt.length < WireLimit.CLIENT_RATE - 3
+    ? 0
+    : Math.max(1, Math.ceil(WireLimit.RATE_WINDOW_MS - (now - sentAt[0]!)))
+}
+
+type Pending = {
+  readonly operation: string
+  readonly admissionRequestID?: string
+  superseded?: boolean
+  readonly scope: Scope
+  readonly resolve: (outcome: RemoteRequestOutcome) => void
+  readonly timeout: number
+  readonly bulk?: { readonly path: string; readonly controller: AbortController } & (
+    { readonly kind: "http"; readonly fetch: BulkFetch } | { readonly kind: "moq" }
+  )
+  cancel: () => void
+  sent: boolean
+  transmit: () => void
+}
+type EventSubscription = {
+  readonly sessionID: string
+  readonly id: string
+  readonly requestID: string
+  hydration: "active" | "idle" | "invalidated"
+  withdrawals: number
+  ended: boolean
+  retired: boolean
+}
+type TrackSub = {
+  readonly moqRequestID: number
+  readonly track: string
+  readonly id: string
+  readonly sessionID: string
+  readonly subscription: EventSubscription
+  sourceEpoch?: string
+  readonly buffered: { readonly sourceEpoch: string; readonly events: readonly unknown[] }[]
+  bufferedBytes: number
+}
+type PendingTrackSub = {
+  readonly moqRequestID: number
+  readonly track: string
+  readonly sessionID: string
+  readonly id: string
+  readonly resolve: (outcome: RemoteRequestOutcome) => void
+  readonly cleanup: () => void
+  superseded: boolean
+}
+type Owner = {
+  readonly socket: WebSocket
+  readonly connection: Connection
+  readonly pending: Map<string, Pending>
+  readonly logs: Map<string, { readonly requestID: string; readonly entry: Pending; synced: boolean; watermark?: number; execution?: unknown; readonly recall: unknown[]; readonly lifecycle: unknown[] }>
+  readonly snapshots: Map<string, string>
+  readonly sessionEpochs: Map<string, string>
+  // Multiple live IDs can share a Session. Its latest admission owns snapshot hydration.
+  readonly liveByID: Map<string, EventSubscription>
+  readonly subscriptions: Map<string, EventSubscription>
+  readonly pendingTrackSubs: Map<number, PendingTrackSub>
+  readonly trackSubsByRequest: Map<number, TrackSub>
+  readonly trackSubsByID: Map<string, TrackSub>
+  readonly sentAt: number[]
+  readonly assets: ReservationBudget
+  carrier?: MoqCarrier
+  moqMode?: MoqActiveMode
+  started: boolean
+  readonly outbox: Uint8Array<ArrayBuffer>[]
+  writing: boolean
+  active: boolean
+  sourceEpoch?: string
+  establishedAt?: number
+  cancelTick?: () => void
+  cancelProbe?: () => void
+  ping?: { readonly id: bigint; readonly at: number }
+  rtt?: number
+  remove?: () => void
+}
+
+const deliveryOrdinalField = FrameSchema.fields.find((field) => field.localName === "deliveryOrdinal")!
+const neverWritten = new WeakSet<RemoteRequestOutcome>()
+const noCloseCode = 1006
+const resendWaitMs = 10_000
+
+function unsentOutcome(): RemoteRequestOutcome {
+  const outcome: RemoteRequestOutcome = { status: "unavailable", reason: "not-connected" }
+  neverWritten.add(outcome)
+  return outcome
+}
+
+export function createRemoteTransport(options: RemoteTransportOptions): RemoteTransport {
+  const handlers = options.handlers ?? {}
+  const now = options.now ?? (() => performance.now())
+  const schedule =
+    options.schedule ??
+    ((callback, ms) => {
+      const timer = setTimeout(callback, ms)
+      return () => clearTimeout(timer)
+    })
+  const random = options.random ?? Math.random
+  const visibility = options.document
+  const network = options.window
+  let current: RemoteTransportStatus = { kind: "idle" }
+  let owner: Owner | undefined
+  let attempt = 0
+  let closedByUs = false
+  let connectedOnce = false
+  let cancelReconnect: (() => void) | undefined
+  let priority: "interactive" | "background" = visibility?.hidden ? "background" : "interactive"
+  let timingWarningReported = false
+  const reportTiming = (timing: RemoteRequestTiming) => {
+    try {
+      handlers.onRequestTiming?.(timing)
+    } catch {
+      if (!timingWarningReported) console.warn("Web latency diagnostics observer failed.")
+      timingWarningReported = true
+    }
+  }
+  const openWaiters = new Set<(open: boolean) => void>()
+  const publish = (status: RemoteTransportStatus) => {
+    current = status
+    handlers.onStatus?.(status)
+    if (status.kind === "open" || (status.kind === "closed" && !status.retryable))
+      for (const waiter of [...openWaiters]) waiter(status.kind === "open")
+  }
+  const untilOpen = (signal?: AbortSignal) =>
+    current.kind === "open"
+      ? Promise.resolve(true)
+      : new Promise<boolean>((resolve) => {
+          const finish = (open: boolean) => {
+            cancelWait()
+            signal?.removeEventListener("abort", giveUp)
+            openWaiters.delete(finish)
+            resolve(open)
+          }
+          const giveUp = () => finish(false)
+          const cancelWait = schedule(giveUp, resendWaitMs)
+          signal?.addEventListener("abort", giveUp, { once: true })
+          openWaiters.add(finish)
+        })
+  const currentOwner = (value: Owner) => value.active && owner === value && !closedByUs
+  // A synchronous socket can deliver a reply inside send; the outbox keeps carrier output in production order.
+  const write = (value: Owner, messages: readonly Uint8Array<ArrayBuffer>[]) => {
+    value.outbox.push(...messages)
+    if (value.writing) return
+    value.writing = true
+    try {
+      while (value.outbox.length && value.socket.readyState === 1) value.socket.send(value.outbox.shift()!)
+    } finally {
+      value.writing = false
+    }
+  }
+  const hangUp = (value: Owner, code: number, reason: string) => {
+    if (value.carrier && value.socket.readyState === 1) write(value, value.carrier.close(code, reason))
+    value.socket.close(code, reason)
+  }
+  const stopListening = () => {
+    visibility?.removeEventListener("visibilitychange", followVisibility)
+    network?.removeEventListener("online", resume)
+  }
+  const end = (value: Owner, code: number, reason: string) => {
+    if (!value.active) return
+    value.active = false
+    value.cancelTick?.()
+    value.cancelProbe?.()
+    value.remove?.()
+    for (const entry of value.pending.values()) {
+      entry.cancel()
+      entry.resolve(
+        entry.sent
+          ? {
+              status: "unknown",
+              error: { code: "outcome_unknown", message: "The connection changed after this request was sent. Check the current state before repeating it." },
+            }
+          : unsentOutcome(),
+      )
+    }
+    for (const entry of value.pendingTrackSubs.values()) {
+      entry.cleanup()
+      entry.resolve({
+        status: "unknown",
+        error: {
+          code: "outcome_unknown",
+          message: "The connection changed after this request was sent. Check the current state before repeating it.",
+        },
+      })
+    }
+    value.pending.clear()
+    value.pendingTrackSubs.clear()
+    value.trackSubsByRequest.clear()
+    value.trackSubsByID.clear()
+    value.logs.clear()
+    value.snapshots.clear()
+    value.subscriptions.clear()
+    value.liveByID.clear()
+    value.connection.close(FailureCategory.EPOCH)
+    if (owner !== value) return
+    owner = undefined
+    const retryable = !closedByUs && code !== RemoteCloseCode.unauthorized && code !== RemoteCloseCode.forbidden
+    publish({ kind: "closed", code, reason, retryable })
+    if (!retryable) {
+      stopListening()
+      return
+    }
+    if (value.establishedAt !== undefined && now() - value.establishedAt >= 60_000) attempt = 0
+    const delayMs = Math.round(
+      Math.min(options.maxDelayMs ?? 15_000, (options.resetDelayMs ?? 500) * 2 ** attempt) * (0.5 + random() / 2),
+    )
+    attempt += 1
+    publish({ kind: "reconnecting", attempt, delayMs })
+    cancelReconnect = schedule(connect, delayMs)
+  }
+  const process = (value: Owner, decisions: readonly Decision[]) => {
+    if (!currentOwner(value)) return
+    const completed = decisions.filter(
+      (decision): decision is Extract<Decision, { type: "bulkComplete"; metadata: object }> =>
+        decision.type === "bulkComplete" && decision.metadata !== undefined,
+    )
+    for (const decision of decisions) {
+      if (!currentOwner(value)) break
+      if (decision.type === "closed") {
+        const reason = decision.reason ?? FailureCategory[decision.category]
+        end(value, decision.code, reason)
+        hangUp(value, decision.code, reason)
+        continue
+      }
+      if (decision.type === "ready") {
+        value.sourceEpoch = decision.sourceEpoch
+        const reconnected = connectedOnce
+        connectedOnce = true
+        value.establishedAt = now()
+        publish({ kind: "open" })
+        enqueuePriority(value)
+        if (reconnected) handlers.onReconnect?.()
+        continue
+      }
+      if (decision.type === "events") {
+        if (decision.batch.scope?.target.case === "machine") {
+          const notices = decision.batch.events.flatMap((event) => {
+            if (event.event?.typeName !== IndexNoticeSchema.typeName) return []
+            const decoded = decodeCompatible(IndexNoticeSchema, event.event.payload)
+            return [readWireMessage(IndexNoticeSchema, decoded)]
+          })
+          if (notices.length > 0) handlers.onIndexNotices?.(notices)
+          if (decision.ordinal !== undefined) {
+            const consumed =
+              value.moqMode === "tracks"
+                ? value.connection.consumeTrack("index", LedgerClass.EVENT, decision.ordinal, now())
+                : value.connection.consume(LedgerClass.EVENT, decision.ordinal, now())
+            process(value, consumed)
+          }
+          continue
+        }
+        if (decision.batch.scope?.target.case !== "session") throw new Error("Invalid Session event scope")
+        const events = decision.batch.events.map((event) => {
+          const decoded = decodeRemoteEvent(event.event!)
+          return readWireMessage(
+            decoded.$typeName === PublicEventSchema.typeName ? PublicEventSchema : SessionLogItemSchema,
+            decoded,
+          )
+        })
+        const log = value.logs.get(decision.batch.subscriptionId)
+        if (log) {
+          for (const event of events) {
+            if (typeof event !== "object" || event === null) continue
+            const type = Reflect.get(event, "type")
+            if (type === "log.synced") {
+              log.synced = true
+              const seq = Reflect.get(event, "seq")
+              if (typeof seq === "number") log.watermark = seq
+            } else if (typeof type === "string" && type.startsWith("session.execution.")) log.execution = event
+            else if (type === "session.cue.detected" || type === "session.recall.recorded") log.recall.push(event)
+            else if (lifecycleEventType(type)) log.lifecycle.push(event)
+          }
+        } else if (decision.batch.events[0]?.event?.typeName === PublicEventSchema.typeName)
+          handlers.onEvents?.(decision.batch.scope.target.value, events)
+        if (decision.ordinal !== undefined) {
+          const trackID =
+            value.moqMode === "tracks"
+              ? log
+                ? `session/${decision.batch.scope.target.value}/log/${decision.batch.subscriptionId}`
+                : `session/${decision.batch.scope.target.value}/live`
+              : undefined
+          process(
+            value,
+            trackID
+              ? value.connection.consumeTrack(trackID, LedgerClass.EVENT, decision.ordinal, now())
+              : value.connection.consume(LedgerClass.EVENT, decision.ordinal, now()),
+          )
+        }
+        continue
+      }
+      if (decision.type === "streamEnded") {
+        const log = value.logs.get(decision.subscriptionID)
+        if (!log) {
+          const subscription = value.liveByID.get(decision.subscriptionID)
+          if (!subscription) continue
+          const { sessionID, id } = subscription
+          value.liveByID.delete(id)
+          if (value.subscriptions.get(sessionID) === subscription) value.subscriptions.delete(sessionID)
+          subscription.ended = true
+          if (!subscription.withdrawals && !subscription.retired) handlers.onSubscriptionLost?.(sessionID, id)
+          continue
+        }
+        value.logs.delete(decision.subscriptionID)
+        log.entry.cancel()
+        log.entry.resolve(log.synced
+          ? { status: "ok", value: { ...(log.watermark === undefined ? {} : { watermark: log.watermark }), ...(log.execution === undefined ? {} : { execution: log.execution }), ...(log.recall.length === 0 ? {} : { recall: log.recall }), ...(log.lifecycle.length === 0 ? {} : { lifecycle: log.lifecycle }) } }
+          : { status: "unknown", error: { code: "outcome_unknown", message: "The log stream ended before synchronization" } })
+        continue
+      }
+      if (decision.type === "resync") {
+        if (decision.scope.target.case === "session") {
+          const subscription = value.subscriptions.get(decision.scope.target.value)
+          if (decision.subscriptionID && subscription && decision.subscriptionID !== subscription.id &&
+            !value.logs.has(decision.subscriptionID)) continue
+          if (subscription) subscription.hydration = "invalidated"
+          handlers.onResync?.(decision.scope.target.value, decision.messageID)
+        }
+        continue
+      }
+      if (decision.type === "control") {
+        const control = decision.frame.body.case === "control" ? decision.frame.body.value.kind : undefined
+        if (control?.case === "inventoryInvalidated") handlers.onSessions?.()
+        if (control?.case === "status")
+          handlers.onSessionStatus?.({
+            running: control.value.running,
+            attention: control.value.attention,
+            ...(control.value.outstanding ? { outstanding: control.value.outstanding.items } : {}),
+            ...(control.value.failed ? { failed: control.value.failed.items } : {}),
+            ...(control.value.lost ? { lost: control.value.lost.items } : {}),
+          })
+        if (control?.case === "notice") handlers.onNotices?.(noticeView(control.value))
+        continue
+      }
+      if (decision.type === "httpBulkStart") {
+        const bulk = value.pending.get(decision.start.requestId)?.bulk
+        if (!bulk) throw new Error("Bulk transfer has no request owner")
+        void readBulk(value, decision, bulk)
+        continue
+      }
+      if (decision.type === "settled") {
+        const entry = value.pending.get(decision.requestID)
+        if (!entry) continue
+        entry.cancel()
+        if (decision.status === "unsent") {
+          entry.resolve(unsentOutcome())
+          continue
+        }
+        if (decision.status === "unavailable") {
+          entry.resolve({ status: "unavailable", reason: "not-connected" })
+          continue
+        }
+        if (decision.status === "unknown") {
+          entry.resolve({
+            status: "unknown",
+            error: { code: "outcome_unknown", message: "The request did not settle" },
+          })
+          continue
+        }
+        if (!decision.payload) throw new Error("Missing typed result")
+        const codec = remotePayloadCodecs.get(entry.operation)!
+        const schema =
+          decision.status === "success"
+            ? codec.result.schema
+            : decision.payload.typeName === Connector_ErrorSchema.typeName
+              ? Connector_ErrorSchema
+              : codec.errors.get(decision.payload.typeName)?.schema
+        if (!schema) throw new Error("Unknown result schema")
+        if (
+          decision.status === "success" &&
+          (entry.operation === "notice.subscribe" || entry.operation === "notice.list")
+        ) {
+          const page = decodeRemoteResult(entry.operation, decision.payload, ConnectorNoticePageSchema)
+          const notices = noticeView(page.notice!)
+          if (notices.type !== "notice.added") throw new Error("Invalid notice page")
+          entry.resolve({
+            status: "ok",
+            value: {
+              notices: notices.notices,
+              total: notices.total,
+              unavailable: page.unavailable,
+              ...(page.next ? { next: page.next } : {}),
+            },
+          })
+          continue
+        }
+        const decoded = decodeRemoteResult(entry.operation, decision.payload)
+        const result = readWireMessage(schema, decoded)
+        if (decision.status === "rejected") {
+          const record = result as {
+            code?: RemoteError["code"]
+            message?: string
+            _tag?: string
+            reason?: unknown
+            kind?: string
+          }
+          if (decision.payload.typeName === "ycoding.v5.MessageDeleteRefusedError") {
+            if (record.reason !== "read" && record.reason !== "not_owned") throw new Error("Unknown message deletion refusal")
+            const error: RemoteError = record.reason === "read"
+              ? { code: "message_read", message: "YCoding has already read this message." }
+              : { code: "message_not_owned", message: "You can only delete your own messages." }
+            entry.resolve({ status: "failed", error })
+            continue
+          }
+          entry.resolve({
+            status: "failed",
+            error: {
+              code: record.code ?? (
+                entry.operation === "session.deleteMessage" &&
+                  decision.payload.typeName === "ycoding.v5.InvalidRequestError" && record.kind === "subagent_read_only"
+                  ? "subagent_read_only"
+                  : failureCode(decision.payload.typeName, record.kind)
+              ),
+              message: record.message ?? record._tag ?? "The device rejected the request",
+            },
+          })
+          continue
+        }
+        if (entry.operation === "session.attachment.read") {
+          const delivery = completed.find((delivery) => delivery.start.requestId === decision.requestID)
+          const asset = delivery && takeAsset(value.connection, delivery, value.assets)
+          if (!asset) throw new Error("Attachment ownership limit")
+          const content: RemoteAsset = { ...asset, mime: decodeLossless(asset.metadata.mime!) }
+          entry.resolve({
+            status: "ok",
+            value: content,
+          })
+          continue
+        }
+        const fields = result as Record<string, unknown>
+        if (entry.operation === "session.log") {
+          if (typeof fields.subscription_id !== "string") throw new Error("Missing log subscription identity")
+          const subscriptionID = fields.subscription_id
+          value.logs.set(subscriptionID, { requestID: decision.requestID, entry, synced: false, recall: [], lifecycle: [] })
+          if (entry.timeout > 0) entry.cancel = schedule(() => {
+            value.logs.delete(subscriptionID)
+            if (currentOwner(value) && entry.scope.target.case === "session")
+              void send("event.unsubscribe", {
+                sessionID: entry.scope.target.value,
+                input: { subscription_id: subscriptionID },
+              })
+            entry.resolve({
+              status: "unknown",
+              error: { code: "outcome_unknown", message: "The log stream did not synchronize" },
+            })
+            pump(value)
+          }, entry.timeout)
+          process(
+            value,
+            value.connection.acceptSubscription(
+              decision.requestID,
+              subscriptionID,
+              entry.scope,
+              now(),
+              "receive",
+              entry.scope.target.case === "session" ? value.sessionEpochs.get(entry.scope.target.value) : undefined,
+            ),
+          )
+          continue
+        }
+        if (entry.operation === "event.subscribe") {
+          if (typeof fields.subscription_id !== "string") throw new Error("Missing subscription identity")
+          process(
+            value,
+            value.connection.acceptSubscription(decision.requestID, fields.subscription_id, entry.scope, now()),
+          )
+          value.connection.beginHydration(fields.subscription_id)
+          if (entry.scope.target.case === "session") {
+            if (entry.superseded) {
+              value.snapshots.delete(decision.requestID)
+              entry.resolve({ status: "ok", value: result })
+              continue
+            }
+            const subscription: EventSubscription = {
+              sessionID: entry.scope.target.value, id: fields.subscription_id, requestID: decision.requestID,
+              hydration: "active", withdrawals: 0, ended: false, retired: false,
+            }
+            value.liveByID.set(subscription.id, subscription)
+            value.subscriptions.set(entry.scope.target.value, subscription)
+            const epoch = value.snapshots.get(decision.requestID)
+            if (epoch !== undefined) {
+              value.snapshots.delete(decision.requestID)
+              subscription.hydration = "idle"
+              process(value, value.connection.completeHydration(fields.subscription_id, epoch, now()))
+            }
+          }
+        }
+        if (entry.operation === "session.snapshot" && entry.scope.target.case === "session") {
+          const subscription = value.subscriptions.get(entry.scope.target.value)
+          const projection = fields.data as { sourceEpoch?: string }
+          if (projection.sourceEpoch) value.sessionEpochs.set(entry.scope.target.value, projection.sourceEpoch)
+          if (subscription && subscription.requestID === entry.admissionRequestID && projection.sourceEpoch) {
+            const trackSub = value.trackSubsByID.get(subscription.id)
+            if (trackSub) completeTrackHydration(trackSub, projection.sourceEpoch)
+            if (!trackSub) {
+              subscription.hydration = "idle"
+              process(value, value.connection.completeHydration(subscription.id, projection.sourceEpoch, now()))
+            }
+          } else if (
+            projection.sourceEpoch &&
+            entry.admissionRequestID !== undefined &&
+            hasPendingAdmission(value, entry.admissionRequestID)
+          )
+            value.snapshots.set(entry.admissionRequestID, projection.sourceEpoch)
+        }
+        entry.resolve({ status: "ok", value: result })
+        continue
+      }
+      if (decision.type === "bulkComplete" && decision.metadata === undefined)
+        value.connection.releaseBulk(decision.transferID)
+    }
+  }
+  const hasPendingAdmission = (value: Owner, admissionID: string) =>
+    value.pending.has(admissionID) || [...value.pendingTrackSubs.values()].some((pending) => pending.id === admissionID)
+  const completeTrackHydration = (trackSub: TrackSub, canonicalSourceEpoch: string) => {
+    const buffered = trackSub.buffered.splice(0)
+    trackSub.bufferedBytes = 0
+    const invalidated = trackSub.subscription.hydration === "invalidated"
+    trackSub.subscription.hydration = "idle"
+    trackSub.sourceEpoch = canonicalSourceEpoch
+    if (invalidated) {
+      handlers.onResync?.(trackSub.sessionID)
+      return
+    }
+    for (const item of buffered) {
+      if (item.sourceEpoch !== canonicalSourceEpoch) {
+        trackSub.subscription.hydration = "invalidated"
+        handlers.onResync?.(trackSub.sessionID)
+        return
+      }
+      if (item.events.length > 0) handlers.onEvents?.(trackSub.sessionID, item.events)
+    }
+  }
+  const removeTrackSub = (
+    value: Owner,
+    trackSub: TrackSub,
+    options?: { readonly notify?: boolean; readonly detail?: RemoteSubscriptionLostDetail; readonly unsubscribe?: boolean },
+  ) => {
+    value.trackSubsByRequest.delete(trackSub.moqRequestID)
+    value.trackSubsByID.delete(trackSub.id)
+    value.liveByID.delete(trackSub.id)
+    if (value.subscriptions.get(trackSub.sessionID) === trackSub.subscription)
+      value.subscriptions.delete(trackSub.sessionID)
+    trackSub.buffered.length = 0
+    trackSub.bufferedBytes = 0
+    if (options?.unsubscribe && value.carrier && value.socket.readyState === 1)
+      write(value, value.carrier.unsubscribe(trackSub.moqRequestID))
+    const shared = [...value.trackSubsByRequest.values()].some((other) => other.track === trackSub.track)
+    if (!shared && value.connection.state !== "closed")
+      process(value, value.connection.resetTrack(trackSub.track, now()))
+    trackSub.subscription.ended = true
+    if (options?.notify && !trackSub.subscription.withdrawals && !trackSub.subscription.retired)
+      handlers.onSubscriptionLost?.(trackSub.sessionID, trackSub.id, options.detail)
+  }
+  const pump = (value: Owner) => {
+    if (!currentOwner(value) || value.socket.readyState !== 1 || !value.carrier || !value.started) return
+    const carrier = value.carrier
+    for (;;) {
+      const prepared = value.connection.prepareHandoff(now())
+      process(value, value.connection.takeDecisions())
+      if (!prepared || !currentOwner(value)) return
+      if (prepared.frame.ledger === LedgerClass.NORMAL && clientFrameDelay(value.sentAt, now()) > 0) {
+        value.connection.abortPrepared(prepared)
+        return
+      }
+      if (!value.connection.reservation.reserve(prepared.reservedBytes)) {
+        value.connection.abortPrepared(prepared)
+        process(value, value.connection.close(FailureCategory.LIMIT))
+        return
+      }
+      try {
+        const bytes = encodeStrict(FrameSchema, prepared.frame)
+        process(value, value.connection.handoff(prepared, bytes.byteLength, now()))
+        if (!currentOwner(value)) return
+        if (
+          prepared.frame.ledger === LedgerClass.NORMAL &&
+          prepared.frame.body.case !== "hello" &&
+          prepared.frame.body.case !== "ready"
+        )
+          value.sentAt.push(now())
+        if (prepared.frame.body.case === "request") value.pending.get(prepared.frame.body.value.requestId)?.transmit()
+        if (prepared.frame.body.case === "control" && prepared.frame.body.value.kind.case === "ping") {
+          value.ping = { id: prepared.frame.body.value.kind.value.id, at: now() }
+          startProbe(value)
+        }
+        write(value, carrier.send(bytes))
+      } finally {
+        value.connection.reservation.release(prepared.reservedBytes)
+      }
+    }
+  }
+  const readBulk = async (value: Owner, declaration: Extract<Decision, { type: "httpBulkStart" }>, bulk: NonNullable<Pending["bulk"]>) => {
+    const signal = bulk.controller.signal
+    const apply = (decisions: Decision[]) => {
+      process(value, decisions)
+      pump(value)
+    }
+    try {
+      if (bulk.kind === "moq") {
+        await readMoqBulk(value.connection, declaration, new URL(bulk.path, options.url), {
+          now, apply, signal, createSocket: options.createAttachmentSocket,
+        })
+        return
+      }
+      const { fetch: send } = bulk
+      const response = await send(`${bulk.path}?${httpBulkQuery(value.connection, declaration)}`, {
+        credentials: "same-origin", mode: "same-origin", redirect: "error", cache: "no-store", signal,
+      })
+      if (signal.aborted) {
+        await response.body?.cancel(signal.reason)
+        return
+      }
+      await readHttpBulk(value.connection, declaration, response, { now, apply, signal })
+    } catch {
+      if (currentOwner(value) && !signal.aborted) apply(value.connection.cancelTransfer(declaration.start.transferId, now()))
+    }
+  }
+  const tick = (value: Owner) => {
+    if (!currentOwner(value)) return
+    process(value, value.connection.advance(now()))
+    pump(value)
+    if (currentOwner(value)) value.cancelTick = schedule(() => tick(value), 25)
+  }
+  const enqueuePriority = (value: Owner) => {
+    const body: Frame["body"] = {
+      case: "control",
+      value: create(ControlSchema, {
+        kind: {
+          case: "priority",
+          value: { mode: priority === "interactive" ? PriorityMode.INTERACTIVE : PriorityMode.BACKGROUND },
+        },
+      }),
+    }
+    process(value, value.connection.enqueue(body, frameReservation(body), now()))
+    pump(value)
+  }
+  const setPriority = (mode: "interactive" | "background") => {
+    if (priority === mode) return
+    priority = mode
+    if (owner && current.kind === "open") enqueuePriority(owner)
+  }
+  const startProbe = (value: Owner) => {
+    value.cancelProbe?.()
+    value.cancelProbe = undefined
+    if (!value.ping || visibility?.hidden) return
+    value.cancelProbe = schedule(() => {
+      if (!currentOwner(value) || visibility?.hidden) return
+      end(value, 4000, "Relay heartbeat timed out")
+      hangUp(value, 4000, "Relay heartbeat timed out")
+    }, options.pongTimeoutMs ?? 10_000)
+  }
+  const followVisibility = () => {
+    setPriority(visibility?.hidden ? "background" : "interactive")
+    if (owner && visibility?.hidden) {
+      owner.cancelProbe?.()
+      owner.cancelProbe = undefined
+    }
+    if (!visibility?.hidden) resume()
+  }
+  const resume = () => {
+    if (closedByUs) return
+    if (owner === undefined && current.kind === "reconnecting") {
+      connect()
+      return
+    }
+    if (owner && !visibility?.hidden) {
+      process(owner, owner.connection.advance(now()))
+      pump(owner)
+      startProbe(owner)
+    }
+  }
+  const connect = () => {
+    if (owner?.active) return
+    closedByUs = false
+    cancelReconnect?.()
+    visibility?.addEventListener("visibilitychange", followVisibility)
+    network?.addEventListener("online", resume)
+    publish({ kind: "connecting", attempt })
+    const socket = (options.createSocket ?? ((url, protocol) => new WebSocket(url, protocol)))(
+      options.url,
+      MOQ_SUBPROTOCOL,
+    )
+    socket.binaryType = "arraybuffer"
+    const value: Owner = {
+      socket,
+      connection: new Connection({
+        role: PeerRole.REMOTE_CLIENT,
+        peer: PeerRole.RELAY,
+        operations: remoteDescriptors,
+        eventTypes: [...remoteEventTypes, IndexNoticeSchema.typeName],
+        now: now(),
+        budgets: { pendingRequests: options.maxInFlight ?? 32, pingIntervalMs: options.pingIntervalMs ?? 20_000 },
+      }),
+      pending: new Map(),
+      logs: new Map(),
+      snapshots: new Map(),
+      sessionEpochs: new Map(),
+      subscriptions: new Map(),
+      liveByID: new Map(),
+      pendingTrackSubs: new Map(),
+      trackSubsByRequest: new Map(),
+      trackSubsByID: new Map(),
+      sentAt: [],
+      assets: new ReservationBudget(32 * 1024 * 1024),
+      started: false,
+      outbox: [],
+      writing: false,
+      active: true,
+    }
+    owner = value
+    const opened = () => {
+      if (!currentOwner(value) || value.carrier) return
+      if (socket.protocol !== MOQ_SUBPROTOCOL) {
+        end(value, 1002, "The relay did not select the MoQ subprotocol")
+        socket.close()
+        return
+      }
+      value.carrier = MoqCarrier.create({
+        side: "initiator",
+        maxIncomingFrameBytes: WireLimit.SERVER_FRAME_BYTES,
+        mode: "auto",
+      })
+      write(value, value.carrier.start())
+    }
+    const receiveTrackSubscribeEvent = (trackEvent: MoqTrackEvent) => {
+      if (trackEvent.type === "subscribeOk") {
+        const pending = value.pendingTrackSubs.get(trackEvent.requestID)
+        if (!pending) return
+        value.pendingTrackSubs.delete(trackEvent.requestID)
+        pending.cleanup()
+        const subscription: EventSubscription = {
+          sessionID: pending.sessionID,
+          id: pending.id,
+          requestID: pending.id,
+          hydration: "active",
+          withdrawals: 0,
+          ended: false,
+          retired: false,
+        }
+        const trackSub: TrackSub = {
+          moqRequestID: trackEvent.requestID,
+          track: pending.track,
+          id: pending.id,
+          sessionID: pending.sessionID,
+          subscription,
+          buffered: [],
+          bufferedBytes: 0,
+        }
+        value.liveByID.set(subscription.id, subscription)
+        value.trackSubsByRequest.set(trackEvent.requestID, trackSub)
+        value.trackSubsByID.set(trackSub.id, trackSub)
+        if (pending.superseded) {
+          value.snapshots.delete(pending.id)
+          pending.resolve({ status: "ok", value: { subscription_id: pending.id } })
+          return
+        }
+        value.subscriptions.set(pending.sessionID, subscription)
+        const epoch = value.snapshots.get(pending.id)
+        if (epoch !== undefined) {
+          value.snapshots.delete(pending.id)
+          completeTrackHydration(trackSub, epoch)
+        }
+        pending.resolve({ status: "ok", value: { subscription_id: pending.id } })
+        return
+      }
+      if (trackEvent.type === "subscribeError") {
+        const pending = value.pendingTrackSubs.get(trackEvent.requestID)
+        if (!pending) return
+        value.pendingTrackSubs.delete(trackEvent.requestID)
+        pending.cleanup()
+        value.snapshots.delete(pending.id)
+        const code: RemoteError["code"] =
+          trackEvent.code === MOQ_REQUEST_ERROR_UNAUTHORIZED
+            ? "unauthorized"
+            : trackEvent.code === MOQ_REQUEST_ERROR_DOES_NOT_EXIST
+              ? "not_found"
+              : "internal_error"
+        pending.resolve({
+          status: "failed",
+          error: { code, message: trackEvent.reason || "Track subscription rejected" },
+        })
+      }
+    }
+    const receiveTrackLifecycleEvent = (trackEvent: MoqTrackEvent) => {
+      if ((trackEvent.type === "subgroupReset" || trackEvent.type === "subgroupEnded") && trackEvent.subgroup >= 1)
+        return
+      if (trackEvent.type === "publishDone") {
+        const trackSub = value.trackSubsByRequest.get(trackEvent.requestID)
+        if (!trackSub) return
+        removeTrackSub(value, trackSub, {
+          notify: true,
+          detail: { code: trackEvent.code, ...(trackEvent.reason ? { reason: trackEvent.reason } : {}) },
+        })
+        return
+      }
+      if (trackEvent.type === "trackFailed") {
+        const trackSub = value.trackSubsByRequest.get(trackEvent.requestID)
+        if (!trackSub) return
+        removeTrackSub(value, trackSub, {
+          notify: true,
+          detail: trackEvent.code === undefined ? { reason: "track_failed" } : { code: trackEvent.code, reason: "track_failed" },
+        })
+      }
+    }
+    const receiveTrackFrame = (trackFrame: MoqTrackFrame) => {
+      if (!currentOwner(value)) return
+      const trackSub = value.trackSubsByRequest.get(trackFrame.requestID)
+      const isIndex = trackFrame.track === "index"
+      if (!trackSub && !isIndex) return
+      let decoded: Frame
+      try {
+        decoded = fromBinary(FrameSchema, trackFrame.bytes)
+      } catch {
+        if (trackSub)
+          removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "malformed_track_frame" } })
+        return
+      }
+      if (decoded.body.case === "eventBatch") {
+        const batch = decoded.body.value
+        if (isIndex || batch.scope?.target.case === "machine") {
+          try {
+            const notices = batch.events.flatMap((record) => {
+              if (record.event?.typeName !== IndexNoticeSchema.typeName) return []
+              const notice = decodeCompatible(IndexNoticeSchema, record.event.payload)
+              return [readWireMessage(IndexNoticeSchema, notice)]
+            })
+            if (notices.length > 0) handlers.onIndexNotices?.(notices)
+          } catch {
+            return
+          }
+        }
+        if (!isIndex && batch.scope?.target.case !== "machine" && trackSub) {
+          let events: unknown[]
+          try {
+            events = batch.events.map((record) => {
+              const item = decodeRemoteEvent(record.event!)
+              return readWireMessage(
+                item.$typeName === PublicEventSchema.typeName ? PublicEventSchema : SessionLogItemSchema,
+                item,
+              )
+            })
+          } catch {
+            removeTrackSub(value, trackSub, {
+              notify: true,
+              unsubscribe: true,
+              detail: { reason: "malformed_track_event" },
+            })
+            return
+          }
+          if (trackSub.subscription.hydration === "active") {
+            if (trackSub.bufferedBytes + trackFrame.bytes.byteLength > value.connection.budgets.eventQueueBytes) {
+              trackSub.buffered.length = 0
+              trackSub.bufferedBytes = 0
+              trackSub.subscription.hydration = "invalidated"
+              handlers.onResync?.(trackSub.sessionID)
+            }
+            if (trackSub.subscription.hydration === "active") {
+              trackSub.buffered.push({ sourceEpoch: batch.sourceEpoch, events })
+              trackSub.bufferedBytes += trackFrame.bytes.byteLength
+            }
+          }
+          if (trackSub.subscription.hydration === "idle") {
+            if (trackSub.sourceEpoch && batch.sourceEpoch && batch.sourceEpoch !== trackSub.sourceEpoch) {
+              trackSub.subscription.hydration = "invalidated"
+              handlers.onResync?.(trackSub.sessionID)
+            }
+            if (trackSub.subscription.hydration === "idle" && events.length > 0)
+              handlers.onEvents?.(trackSub.sessionID, events)
+          }
+        }
+      }
+      if (
+        trackFrame.subgroup === 0 &&
+        isFieldSet(decoded, deliveryOrdinalField) &&
+        decoded.deliveryOrdinal > 0n
+      ) {
+        process(
+          value,
+          value.connection.consumeTrack(
+            trackFrame.track,
+            LedgerClass.EVENT,
+            Number(decoded.deliveryOrdinal),
+            now(),
+            trackFrame.bytes.byteLength,
+          ),
+        )
+      }
+      if (decoded.body.case === "streamEnd" && trackSub && currentOwner(value)) {
+        removeTrackSub(value, trackSub, { notify: true, detail: { reason: "stream_ended" } })
+      }
+    }
+    const receiveFrame = (bytes: Uint8Array) => {
+      const incoming = receiveBinary(value.connection, bytes, now())
+      if (
+        incoming.frame?.body.case === "control" &&
+        incoming.frame.body.value.kind.case === "pong" &&
+        value.ping?.id === incoming.frame.body.value.kind.value.id
+      ) {
+        const rtt = Math.max(0, now() - value.ping.at)
+        value.rtt = value.rtt === undefined ? rtt : 0.3 * rtt + 0.7 * value.rtt
+        value.ping = undefined
+        if (current.kind === "open") publish({ kind: "open", rttMs: Math.round(value.rtt) })
+      }
+      if (incoming.frame) startProbe(value)
+      process(value, incoming.decisions)
+      if (
+        incoming.frame?.ledger === LedgerClass.NORMAL &&
+        ["request", "result", "control"].includes(incoming.frame.body.case ?? "") &&
+        !incoming.decisions.some(
+          (decision) => decision.type === "assetMetadata" || decision.type === "resync" || decision.type === "dropped",
+        )
+      )
+        process(value, value.connection.consume(LedgerClass.NORMAL, incoming.frame.deliveryOrdinal, now()))
+    }
+    const received = (event: MessageEvent) => {
+      if (!currentOwner(value) || !value.carrier) return
+      if (!(event.data instanceof ArrayBuffer)) {
+        process(value, value.connection.close(FailureCategory.MALFORMED))
+        return
+      }
+      try {
+        const incoming = value.carrier.receive(new Uint8Array(event.data))
+        write(value, incoming.send)
+        if (incoming.ready && !value.started) {
+          value.moqMode = incoming.mode ?? value.carrier.mode ?? "legacy"
+          value.connection.setTracks(value.moqMode === "tracks")
+          value.started = true
+          process(value, value.connection.start(now()))
+        }
+        for (const bytes of incoming.frames) if (currentOwner(value)) receiveFrame(bytes)
+        for (const trackEvent of incoming.events)
+          if (currentOwner(value) && (trackEvent.type === "subscribeOk" || trackEvent.type === "subscribeError"))
+            receiveTrackSubscribeEvent(trackEvent)
+        for (const trackFrame of incoming.trackFrames) if (currentOwner(value)) receiveTrackFrame(trackFrame)
+        for (const trackEvent of incoming.events)
+          if (currentOwner(value) && trackEvent.type !== "subscribeOk" && trackEvent.type !== "subscribeError")
+            receiveTrackLifecycleEvent(trackEvent)
+        if (incoming.failure && currentOwner(value))
+          process(
+            value,
+            value.connection.close(incoming.failure === "limit" ? FailureCategory.LIMIT : FailureCategory.MALFORMED),
+          )
+        if (incoming.close && currentOwner(value)) {
+          end(value, incoming.close.code ?? noCloseCode, incoming.close.reason || "The relay connection dropped.")
+          socket.close()
+        }
+        pump(value)
+      } catch {
+        const code = value.connection.state === "established" ? 1002 : 1008
+        end(value, code, "MALFORMED")
+        hangUp(value, code, "MALFORMED")
+      }
+    }
+    const closed = () => end(value, noCloseCode, "The relay connection dropped.")
+    const errored = () => {
+      end(value, 1006, "The relay connection failed")
+      socket.close()
+    }
+    socket.addEventListener("open", opened)
+    socket.addEventListener("message", received)
+    socket.addEventListener("close", closed)
+    socket.addEventListener("error", errored)
+    value.remove = () => {
+      socket.removeEventListener("open", opened)
+      socket.removeEventListener("message", received)
+      socket.removeEventListener("close", closed)
+      socket.removeEventListener("error", errored)
+    }
+    tick(value)
+  }
+  const send: RemoteTransport["request"] = (requestedOperation, input = {}) => {
+    const operation = requestedOperation === "session.message.delete" ? "session.deleteMessage" : requestedOperation
+    const value = owner
+    const unavailable = (reason: Extract<RemoteRequestOutcome, { status: "unavailable" }>["reason"]) => {
+      reportTiming({ operation: requestedOperation, outcome: "unavailable", reason, queueMs: 0, totalMs: 0 })
+      return Promise.resolve<RemoteRequestOutcome>({ status: "unavailable", reason })
+    }
+    if (input.signal?.aborted) return unavailable("cancelled")
+    if (!value || current.kind !== "open" || !currentOwner(value)) return unavailable("not-connected")
+    if (!remotePayloadCodecs.has(operation)) {
+      reportTiming({ operation: requestedOperation, outcome: "failed", queueMs: 0, totalMs: 0 })
+      return Promise.resolve({
+        status: "failed",
+        error: { code: "unknown_operation", message: "This operation is not available over the remote connection." },
+      })
+    }
+    if (value.pending.size + value.pendingTrackSubs.size >= (options.maxInFlight ?? 32))
+      return unavailable("in-flight-limit")
+    const prepared = prepareRemoteRequest(operation, input)
+    if (
+      value.moqMode === "tracks" &&
+      operation === "event.subscribe" &&
+      prepared.scope.target.case === "session"
+    ) {
+      const carrier = value.carrier
+      if (!carrier || value.socket.readyState !== 1) return unavailable("not-connected")
+      const sessionID = prepared.scope.target.value
+      const track = `session/${sessionID}/live`
+      for (const existing of value.pendingTrackSubs.values())
+        if (existing.sessionID === sessionID) existing.superseded = true
+      for (const existing of value.pending.values())
+        if (
+          existing.operation === "event.subscribe" &&
+          existing.scope.target.case === "session" &&
+          existing.scope.target.value === sessionID
+        )
+          existing.superseded = true
+      const started = now()
+      const subscribed = carrier.subscribe(track)
+      const id = `track:${subscribed.requestID}`
+      return new Promise((resolve) => {
+        let settled = false
+        const timeoutMs = input.timeoutMs ?? options.requestTimeoutMs ?? 30_000
+        let cancelTimer = () => {}
+        const finish = (outcome: RemoteRequestOutcome) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve(outcome)
+          const totalMs = Math.max(0, Math.round(now() - started))
+          reportTiming({
+            operation: requestedOperation,
+            outcome: outcome.status,
+            ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
+            queueMs: 0,
+            settlementMs: totalMs,
+            totalMs,
+          })
+        }
+        const onAbort = () => {
+          value.pendingTrackSubs.delete(subscribed.requestID)
+          value.snapshots.delete(id)
+          if (currentOwner(value) && value.carrier && value.socket.readyState === 1)
+            write(value, value.carrier.unsubscribe(subscribed.requestID))
+          finish({ status: "unavailable", reason: "cancelled" })
+        }
+        const cleanup = () => {
+          cancelTimer()
+          input.signal?.removeEventListener("abort", onAbort)
+        }
+        if (timeoutMs > 0)
+          cancelTimer = schedule(() => {
+            value.pendingTrackSubs.delete(subscribed.requestID)
+            value.snapshots.delete(id)
+            if (currentOwner(value) && value.carrier && value.socket.readyState === 1)
+              write(value, value.carrier.unsubscribe(subscribed.requestID))
+            finish({
+              status: "unknown",
+              error: { code: "outcome_unknown", message: "The track subscription timed out" },
+            })
+          }, timeoutMs)
+        value.pendingTrackSubs.set(subscribed.requestID, {
+          moqRequestID: subscribed.requestID,
+          track,
+          sessionID,
+          id,
+          resolve: finish,
+          cleanup,
+          superseded: false,
+        })
+        input.signal?.addEventListener("abort", onAbort, { once: true })
+        write(value, subscribed.send)
+      })
+    }
+    if (
+      value.moqMode === "tracks" &&
+      operation === "event.unsubscribe" &&
+      typeof input.input?.subscription_id === "string" &&
+      (value.trackSubsByID.has(input.input.subscription_id) || input.input.subscription_id.startsWith("track:"))
+    ) {
+      const targetID = input.input.subscription_id
+      const trackSub = value.trackSubsByID.get(targetID)
+      if (trackSub) {
+        trackSub.subscription.retired = true
+        removeTrackSub(value, trackSub, { notify: false, unsubscribe: true })
+      }
+      reportTiming({ operation: requestedOperation, outcome: "ok", queueMs: 0, settlementMs: 0, totalMs: 0 })
+      return Promise.resolve<RemoteRequestOutcome>({ status: "ok", value: { data: {} } })
+    }
+    if (input.moqAttachment && operation !== "session.attachment.read") throw new Error("MoQ bulk is only available for attachment reads")
+    const bulk: Pending["bulk"] = input.moqAttachment ? {
+      kind: "moq", path: bulkPath(operation, input, input.moqAttachment.deviceID), controller: new AbortController(),
+    } : input.httpBulk ? {
+      kind: "http", path: bulkPath(operation, input, input.httpBulk.deviceID), fetch: input.httpBulk.fetch ?? fetch,
+      controller: new AbortController(),
+    } : undefined
+    const admissionRequestID =
+      operation === "session.snapshot" && prepared.scope.target.case === "session"
+        ? ([...value.pendingTrackSubs.values()].findLast(
+            (pending) => !pending.superseded && pending.sessionID === prepared.scope.target.value,
+          )?.id ??
+          [...value.pending].findLast(
+            ([, pending]) =>
+              !pending.superseded &&
+              pending.operation === "event.subscribe" &&
+              pending.scope.target.case === "session" &&
+              pending.scope.target.value === prepared.scope.target.value,
+          )?.[0] ??
+          value.subscriptions.get(prepared.scope.target.value)?.requestID)
+        : undefined
+    const admitted = value.connection.request(
+      prepared.codec.operation.operationId,
+      prepared.scope,
+      prepared.payload,
+      prepared.payload.byteLength + 512,
+      now(),
+    )
+    if (!admitted.requestID) {
+      process(value, admitted.decisions)
+      return Promise.resolve({ status: "unavailable", reason: "request-limit" })
+    }
+    const id = admitted.requestID
+    if (bulk) value.connection.expectHttpBulk(id)
+    const started = now()
+    return new Promise((resolve) => {
+      const sessionID = prepared.scope.target.case === "session" ? prepared.scope.target.value : undefined
+      // StreamEnd may arrive before the unsubscribe settles, including during cancellation.
+      const targetID = input.input?.subscription_id
+      const candidate = operation === "event.unsubscribe" && typeof targetID === "string" ? value.liveByID.get(targetID) : undefined
+      const withdrawal = candidate && candidate.sessionID === sessionID ? candidate : undefined
+      if (withdrawal) withdrawal.withdrawals++
+      let transmitted: number | undefined
+      let settled = false
+      const abort = () => {
+        const entry = value.pending.get(id)
+        if (!entry) return
+        value.pending.delete(id)
+        for (const [key, log] of value.logs)
+          if (log.requestID === id) {
+            value.logs.delete(key)
+            if (currentOwner(value) && log.entry.scope.target.case === "session")
+              void send("event.unsubscribe", {
+                sessionID: log.entry.scope.target.value,
+                input: { subscription_id: key },
+              })
+          }
+        entry.cancel()
+        process(value, value.connection.cancel(id, now()))
+        entry.resolve(
+          entry.sent
+            ? {
+                status: "unknown",
+                error: { code: "outcome_unknown", message: "The transmitted request was cancelled before settlement" },
+              }
+            : { status: "unavailable", reason: "cancelled" },
+        )
+        pump(value)
+      }
+      const entry: Pending = {
+        operation,
+        admissionRequestID,
+        scope: prepared.scope,
+        bulk,
+        sent: false,
+        timeout: input.timeoutMs ?? options.requestTimeoutMs ?? 30_000,
+        cancel: () => {},
+        resolve: (outcome) => {
+          if (settled) return
+          settled = true
+          value.pending.delete(id)
+          bulk?.controller.abort()
+          // The peer can already have handed off events or StreamEnd before it reads our unsubscribe.
+          // Its successful reply fences those deliveries on this ordered socket.
+          if (operation === "event.unsubscribe" && outcome.status === "ok" && typeof targetID === "string" &&
+            (!withdrawal || value.liveByID.get(targetID) === withdrawal)) {
+            process(value, value.connection.releaseSubscription(targetID, now()))
+            value.liveByID.delete(targetID)
+            if (withdrawal && value.subscriptions.get(withdrawal.sessionID) === withdrawal) value.subscriptions.delete(withdrawal.sessionID)
+          }
+          if (withdrawal) {
+            withdrawal.withdrawals--
+            if (outcome.status === "ok" || outcome.status === "unknown") withdrawal.retired = true
+            if (withdrawal.ended && !withdrawal.withdrawals && !withdrawal.retired && !value.liveByID.has(withdrawal.id) && currentOwner(value))
+              handlers.onSubscriptionLost?.(withdrawal.sessionID, withdrawal.id)
+          }
+          if (operation === "event.subscribe" && outcome.status !== "ok") value.snapshots.delete(id)
+          input.signal?.removeEventListener("abort", abort)
+          if (
+            operation === "session.snapshot" &&
+            prepared.scope.target.case === "session" &&
+            outcome.status !== "ok" &&
+            currentOwner(value) &&
+            value.connection.state === "established"
+          ) {
+            const subscription = value.subscriptions.get(prepared.scope.target.value)
+            if (subscription?.hydration === "active" && subscription.requestID === admissionRequestID && value.sourceEpoch) {
+              const trackSub = value.trackSubsByID.get(subscription.id)
+              if (trackSub) completeTrackHydration(trackSub, value.sourceEpoch)
+              if (!trackSub) {
+                subscription.hydration = "idle"
+                process(value, value.connection.completeHydration(subscription.id, value.sourceEpoch, now()))
+              }
+            } else if (
+              value.sourceEpoch &&
+              admissionRequestID !== undefined &&
+              hasPendingAdmission(value, admissionRequestID)
+            )
+              value.snapshots.set(admissionRequestID, value.sourceEpoch)
+          }
+          resolve(outcome)
+          const totalMs = Math.max(0, Math.round(now() - started))
+          const queueMs = Math.min(totalMs, Math.max(0, Math.round((transmitted ?? now()) - started)))
+          reportTiming({
+            operation: requestedOperation,
+            outcome: outcome.status,
+            ...(outcome.status === "unavailable" ? { reason: outcome.reason } : {}),
+            queueMs,
+            ...(transmitted === undefined ? {} : { settlementMs: totalMs - queueMs }),
+            totalMs,
+          })
+        },
+        transmit: () => {
+          entry.sent = true
+          transmitted = now()
+          if (entry.timeout > 0)
+            entry.cancel = schedule(() => {
+              process(value, value.connection.expireRequest(id, now()))
+              pump(value)
+            }, entry.timeout)
+        },
+      }
+      if (operation === "event.subscribe" && prepared.scope.target.case === "session") {
+        for (const pending of value.pending.values())
+          if (pending.operation === operation && pending.scope.target.case === "session" &&
+            pending.scope.target.value === prepared.scope.target.value) pending.superseded = true
+      }
+      value.pending.set(id, entry)
+      input.signal?.addEventListener("abort", abort, { once: true })
+      process(value, admitted.decisions)
+      if (operation === "session.snapshot" && prepared.scope.target.case === "session") {
+        const subscription = value.subscriptions.get(prepared.scope.target.value)
+        if (subscription?.hydration === "invalidated" && subscription.requestID === admissionRequestID) {
+          const trackSub = value.trackSubsByID.get(subscription.id)
+          if (trackSub) {
+            trackSub.buffered.length = 0
+            trackSub.bufferedBytes = 0
+            subscription.hydration = "active"
+          }
+          if (!trackSub) {
+            value.connection.beginHydration(subscription.id)
+            subscription.hydration = "active"
+          }
+        }
+      }
+      pump(value)
+    })
+  }
+  const request: RemoteTransport["request"] = async (operation, input = {}) => {
+    const issuedRevision = options.revision()
+    const issuedEpoch = owner?.sourceEpoch
+    const outcome = await send(operation, input)
+    if (!neverWritten.has(outcome) || input.signal?.aborted) return outcome
+    if (!(await untilOpen(input.signal))) return outcome
+    const admitted =
+      issuedEpoch !== undefined &&
+      owner?.sourceEpoch === issuedEpoch &&
+      (await options.admit({
+        operation,
+        ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+        ...(input.workspaceID === undefined ? {} : { workspaceID: input.workspaceID }),
+        issuedRevision,
+      }))
+    return admitted ? send(operation, input) : { status: "unavailable", reason: "connection-changed" }
+  }
+  return {
+    connect,
+    request,
+    status: () => current,
+    setPriority,
+    close: (code = 1000, reason = "client closed") => {
+      closedByUs = true
+      cancelReconnect?.()
+      cancelReconnect = undefined
+      stopListening()
+      if (owner) {
+        const value = owner
+        end(value, code, reason)
+        hangUp(value, code, reason)
+      } else publish({ kind: "closed", code, reason, retryable: false })
+    },
+  }
+}
+
+function bulkPath(operation: string, input: RemoteTransportRequest, deviceID: string) {
+  const messages = operation === "session.message"
+  const item = messages ? input.input?.messageID : input.input?.digest
+  if ((!messages && operation !== "session.attachment.read") || !/^[A-Za-z0-9_-]{1,64}$/.test(deviceID) ||
+    !isSessionID(input.sessionID) || input.sessionID.length > 128 || typeof item !== "string" ||
+    !(messages ? /^msg_[A-Za-z0-9_-]{1,124}$/ : /^[a-f0-9]{64}$/).test(item)) throw new Error("Invalid bulk target")
+  return `/api/remote/devices/${deviceID}/sessions/${input.sessionID}/${messages ? "messages" : "attachments"}/${item}`
+}
+
+function noticeView(notice: import("./index").Notice): NoticeFrame {
+  const kind = notice.kind
+  if (kind.case === "cleared" || kind.case === "unavailable") return { type: `notice.${kind.case}` }
+  if (kind.case === "offline") return { type: "notice.offline", at: Number(kind.value.atMs) }
+  if (kind.case === "removed") return { type: "notice.removed", ids: kind.value.ids, total: Number(kind.value.total) }
+  if (kind.case === "added")
+    return {
+      type: "notice.added",
+      total: Number(kind.value.total),
+      notices: kind.value.notices.map((notice) => ({
+        id: notice.id,
+        category: notice.category === 1 ? "approval-requested" : "agent-completed",
+        sessionID: notice.sessionId,
+        createdAt: Number(notice.createdMs),
+      })),
+    }
+  if (kind.case === "present") return { type: "notice.present", items: kind.value.items.map(presentationView) }
+  if (kind.case === "quotaPace") {
+    const quota = kind.value.quota && quotaFromWire(kind.value.quota)
+    if (!quota || kind.value.at <= 0n || kind.value.at > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Invalid quota notice")
+    return { type: "notice.quota", ...quota, at: Number(kind.value.at) }
+  }
+  throw new Error("Invalid notice")
+}
+
+function presentationView(item: Presentation): NoticePresentationView {
+  if (item.kind.case === "offline") return { kind: "offline", at: Number(item.kind.value.atMs) }
+  if (item.kind.case === "quotaPace") {
+    const quota = quotaFromWire(item.kind.value)
+    if (!quota) throw new Error("Invalid quota presentation")
+    return { kind: "quota", ...quota }
+  }
+  if (item.kind.case !== "notice" || !item.kind.value.notice) throw new Error("Invalid notice presentation")
+  const notice = item.kind.value.notice
+  const detail = item.kind.value.detail
+  const need =
+    detail?.need === undefined
+      ? undefined
+      : (
+          {
+            [AttentionNeed.PERMISSION]: "permission",
+            [AttentionNeed.QUESTION]: "question",
+            [AttentionNeed.REVIEW]: "review",
+            [AttentionNeed.FAILED]: "failed",
+            [AttentionNeed.BLOCKED]: "blocked",
+          } as const
+        )[detail.need]
+  return {
+    kind: "notice",
+    notice: {
+      id: notice.id,
+      category: notice.category === 1 ? "approval-requested" : "agent-completed",
+      sessionID: notice.sessionId,
+      createdAt: Number(notice.createdMs),
+    },
+    ...(detail
+      ? {
+          detail: {
+            ...(detail.title ? { title: decodeLossless(detail.title) } : {}),
+            ...(need ? { need } : {}),
+            ...(detail.repeat === true ? { repeat: true } : {}),
+          },
+        }
+      : {}),
+  }
+}
+
+function failureCode(type: string, kind?: string): RemoteError["code"] {
+  // Operations without ServiceUnavailableError encode backend failures as InvalidRequestError.
+  if (type === "ycoding.v5.InvalidRequestError" && kind === "unavailable") return "internal_error"
+  if (
+    [
+      "ycoding.v5.SessionNotFoundError",
+      "ycoding.v5.MessageNotFoundError",
+      "ycoding.v5.AttachmentNotFoundError",
+      "ycoding.v5.ShellNotFoundError",
+    ].includes(type)
+  )
+    return "not_found"
+  if (
+    ["ycoding.v5.InvalidRequestError", "ycoding.v5.InvalidCursorError", "ycoding.v5.FormInvalidAnswerError"].includes(
+      type,
+    )
+  )
+    return "invalid_message"
+  if (type === "ycoding.v5.UnauthorizedError") return "unauthorized"
+  if (type === "ycoding.v5.ForbiddenError") return "forbidden"
+  if (type === "ycoding.v5.TelemetryDisabled") return "telemetry_disabled"
+  if (type === "ycoding.v5.ServiceUnavailableError") return "agent_unavailable"
+  return "internal_error"
+}

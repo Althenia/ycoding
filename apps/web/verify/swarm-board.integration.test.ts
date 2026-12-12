@@ -2,7 +2,6 @@ import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
 import { createServer } from "vite"
-import { SessionID } from "../../../packages/schema/src/session-id"
 import { SwarmBoard, type SwarmBoardView } from "../src/remote/ui/swarm-board"
 import { launchBrowser } from "./cdp"
 
@@ -20,7 +19,7 @@ const view: SwarmBoardView = {
   ],
   handoffs: [{ sessionID: "ses_member", fromID: "ses_supervisor", toID: "ses_child", time: "10:30" }],
   reviews: [
-    { sessionID: "ses_member", request: { kind: "permission", requestID: "per_1", fingerprint: "fp", summary: "Allow read", requestSessionID: SessionID.make("ses_child") } },
+    { sessionID: "ses_member", request: { kind: "permission", requestID: "per_1", fingerprint: "fp", summary: "Allow read", requestSessionID: "ses_child" } },
     { sessionID: "ses_supervisor", request: { kind: "review", requestID: "rvw_1", fingerprint: "fp2", summary: "Check output" } },
   ],
 }

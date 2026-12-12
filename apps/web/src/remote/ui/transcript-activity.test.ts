@@ -19,3 +19,20 @@ test("activity lives after transcript rows, outside the composer, with motion ga
   expect(stylesheet).toContain("@media (prefers-reduced-motion:no-preference)")
   expect(stylesheet).toContain(':root[data-motion="off"] .transcript-activity__typing span { animation:none; }')
 })
+
+test("sending while offline or reconnecting uses non-error status without danger tone", () => {
+  expect(transcriptActivity({ ...active, status: "idle", sending: true, connection: "offline", transport: "idle" })).toEqual({
+    kind: "status",
+    tone: "attention",
+    label: "Disconnected · Sending resumes when the machine is connected.",
+  })
+  expect(transcriptActivity({ ...active, status: "idle", sending: true, connection: "connecting", transport: "reconnecting" })).toEqual({
+    kind: "status",
+    tone: "attention",
+    label: "Reconnecting · Sending resumes when the machine is connected.",
+  })
+  expect(transcriptActivity({ ...active, status: "idle", sending: true })).toEqual({
+    kind: "typing",
+    label: "Sending",
+  })
+})

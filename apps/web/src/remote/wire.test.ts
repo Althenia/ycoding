@@ -10,8 +10,21 @@ import {
   session_list_ResultSchema,
   session_snapshot_ResultSchema,
   PublicEventSchema,
+  parseClientMessage,
+  serializeRequest,
 } from "@ycoding-ai/remote"
 import { readWireMessage, writeWireMessage, prepareRemoteRequest } from "./wire"
+
+test("staged prompt text passes relay validation and v5 request encoding", () => {
+  const textUpload = "ycoding-upload://00000000-0000-4000-8000-000000000000"
+  const frame = { type: "request" as const, id: "req_1", operation: "session.prompt" as const, sessionID: "ses_browser", input: { id: "msg_1", text: "", textUpload } }
+  expect(parseClientMessage(serializeRequest(frame)).ok).toBe(true)
+  const prepared = prepareRemoteRequest(frame.operation, { sessionID: frame.sessionID, input: frame.input })
+  expect(readWireMessage(prepared.codec.request.schema, prepared.codec.request.decode(prepared.payload))).toMatchObject({ payload: frame.input })
+  for (const invalid of ["", "ycoding-upload://not-a-uuid", "ycoding-upload://00000000-0000-1000-8000-000000000000", "data:text/plain;base64,WA==", 1]) {
+    expect(parseClientMessage(serializeRequest({ ...frame, input: { ...frame.input, textUpload: invalid } })).ok).toBe(false)
+  }
+})
 
 test("global Dots and the Usage dashboard use machine-scoped v5 requests", () => {
   for (const [operation, input] of [
@@ -119,35 +132,45 @@ test("a Waiting list query and a page status envelope with lost identifiers cros
   })
 })
 
-test("autonomy state and per-category controls cross the wire without retired controls", () => {
+test("autonomy state, execution mode, goal acceptance and per-category controls cross the wire without retired controls", () => {
   const codec = remotePayloadCodecs.get("session.autonomy.get")!.result.schema
   const effective = {
-    permissions: "yolo",
+    permissions: "auto",
     guardrails: "manual",
     answers: "auto",
     inherited: { permissions: "ses_parent" },
-    asleep: true,
+    deferred: true,
     guardrailsEnabled: true,
+    execution: "sandboxed",
   }
   const state = {
     mode: "normal",
     permissions: "manual",
-    guardrails: "auto",
-    answers: "yolo",
-    sleep: {},
-    effective,
+    guardrails: "approve_for_me",
+    answers: "auto",
+    execution: "full_access",
+    goal: { text: "Ship", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3, accepted: 1_700_000_000_000 },
+    defer: {},
+    effective: { ...effective, guardrails: "approve_for_me" },
   }
   expect(readWireMessage(codec, writeWireMessage(codec, { data: state }))).toEqual({ data: state })
   const setCodec = remotePayloadCodecs.get("session.autonomy.set")!
-  for (const input of [{ answers: "manual" }, { permissions: "yolo" }, { guardrails: "auto" }, { permissions: "auto", guardrails: "manual", answers: "yolo" }]) {
+  for (const input of [{ answers: "manual" }, { permissions: "approve_for_me" }, { permissions: "auto" }, { guardrails: "approve_for_me" }, { guardrails: "auto" }, { permissions: "approve_for_me", guardrails: "manual", answers: "auto" }, { execution: "sandboxed" }, { execution: "full_access" }]) {
     const request = prepareRemoteRequest("session.autonomy.set", { sessionID: "ses_browser", input })
     expect(
       readWireMessage(setCodec.request.schema, decodeStrict(setCodec.request.schema, request.payload)),
     ).toMatchObject({ params: { sessionID: "ses_browser" }, payload: input })
   }
-  expect(() => writeWireMessage(codec, { data: { ...state, permissions: "invalid" } })).toThrow()
+  const defaultsSetCodec = remotePayloadCodecs.get("autonomyDefaults.set")!
+  for (const mode of ["manual", "approve_for_me", "auto"] as const) {
+    const payload = { permissions: mode, guardrails: mode, answers: mode }
+    expect(readWireMessage(defaultsSetCodec.request.schema, writeWireMessage(defaultsSetCodec.request.schema, { payload }))).toEqual({ payload })
+  }
+  expect(() => writeWireMessage(defaultsSetCodec.request.schema, { payload: { permissions: "yolo" } })).toThrow()
+  for (const mode of ["invalid", "yolo"]) expect(() => writeWireMessage(codec, { data: { ...state, permissions: mode } })).toThrow()
   expect(() => writeWireMessage(codec, { data: { ...state, effective: { ...effective, answers: "invalid" } } })).toThrow()
-  for (const input of [{ autoAnswer: true }, { autoPermission: true }, { autoGuardrail: false }, { yolo: true }, { permissions: "auto", sleep: true }])
+  expect(() => writeWireMessage(codec, { data: { ...state, effective: { ...effective, execution: "unconfined" } } })).toThrow()
+  for (const input of [{ autoAnswer: true }, { autoPermission: true }, { autoGuardrail: false }, { yolo: true }, { permissions: "yolo" }, { permissions: "auto", sleep: true }, { execution: "unconfined" }])
     expect(() => prepareRemoteRequest("session.autonomy.set", { sessionID: "ses_browser", input })).toThrow()
 })
 
@@ -164,6 +187,7 @@ test("the canonical snapshot wrapper and lossless strings reach the presentation
         tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
         time: { created: 1, updated: 1 },
         location: { directory: "/work" },
+        scope: "bound",
       },
       messages: [],
       watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },
@@ -335,6 +359,7 @@ test("snapshot generation-speed history carries the estimated flag, its model an
           tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
           time: { created: 1, updated: 1 },
           location: { directory: "/work" },
+          scope: "bound",
         },
         messages: [],
         watermark: { type: "log.synced", aggregateID: "ses_browser", seq: 0 },

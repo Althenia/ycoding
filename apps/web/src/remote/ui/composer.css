@@ -56,7 +56,7 @@
 .composer__dock { position:static; z-index:1; order:1; align-self:end; display:flex; align-items:center; justify-content:flex-end; gap:var(--yc-space-2); }
 .composer--collapsed .composer__dock { order:0; align-self:stretch; position:relative; inset:auto; min-block-size:var(--yc-hit-min); justify-content:flex-end; padding-inline:var(--yc-space-2); border:1px solid var(--yc-line-field); border-radius:var(--yc-radius-composer); background:var(--yc-plane-raised); box-shadow:var(--yc-elevation-float); }
 [data-theme="dark"] .composer--collapsed .composer__dock { border-color:var(--yc-line-subtle); }
-.composer--collapsed .session-status > :is(.session-status__autonomous-trigger, .session-status__goal-trigger) { display:none; }
+.composer--collapsed .session-status > :is(.session-status__autonomous-trigger, .session-status__execution-trigger, .session-status__goal-trigger) { display:none; }
 .composer__row { position: relative; display:flex; flex-direction:column; }
 .mini-composer__input-wrap { position: relative; min-inline-size: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }
 .composer__input, .composer__input:focus-visible { display: block; inline-size: 100%; block-size: 44px; min-block-size: 44px; max-block-size: 44px; field-sizing: fixed; resize: none; white-space: pre; overflow: hidden; padding: var(--yc-space-2) var(--yc-space-2); border: 0; border-radius: var(--yc-radius-card); outline: 0; background: transparent; color: var(--yc-ink); box-shadow: none; font: var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }
@@ -363,3 +363,4 @@
   .app--team-open .composer__controls :is(.session-status__autonomous-trigger,.session-status__goal-trigger) { padding-inline:calc(var(--yc-space-1) / 2); }
 }
 .app--conversation.app--selected .composer { padding-inline:var(--conversation-inset, var(--yc-gutter)); }
+.composer-toolbar[data-overflow="true"] .composer-toolbar__items :is(.mini-picker__trigger,.model-control__trigger) { max-inline-size:100%; }

@@ -10,7 +10,7 @@ describe("remote product-state scenarios", () => {
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("session-list")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("workspace-directory")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-tool-terminal-output")
-    expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("permission-guardrail-hard-review-form-requests")
+    expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("permission-guardrail-form-requests")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("empty-backend")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("usage-quotas")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("selected-machine-offline")
@@ -51,9 +51,10 @@ describe("remote product-state scenarios", () => {
     expect(JSON.stringify(conversation.messages)).toContain("Add defensive timeout handling")
     expect(JSON.stringify(conversation.messages)).toContain("write_file_patch")
 
-    const decisions = remoteScenario(new URLSearchParams("scenario=permission-guardrail-hard-review-form-requests-390"))!
+    const decisions = remoteScenario(new URLSearchParams("scenario=permission-guardrail-form-requests-390"))!
     expect(decisions.permissions).toHaveLength(1)
-    expect(decisions.guardrails.some((request) => request.hardReview)).toBe(true)
+    expect(decisions.guardrails.map((request) => request.ruleIDs)).toEqual([["destructive-git"]])
+    expect(decisions.guardrails.some((request) => "hardReview" in request || "standard" in request)).toBe(false)
     expect(decisions.forms[0]?.fields[0]?.type).toBe("string")
 
     const devices = remoteScenario(new URLSearchParams("scenario=devices-enrollment-1440"))!

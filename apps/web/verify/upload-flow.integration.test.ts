@@ -26,9 +26,16 @@ beforeAll(async () => {
 })
 afterAll(async () => { await browser?.close(); await vite?.close(); if (listener) await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve())); await relay?.stop() })
 
-test("an accepted attachment displays submitted upload before the first chunk acknowledgement and reports failure without taking the new draft", async () => {
+test("an accepted attachment displays submitted upload before the first chunk acknowledgement and auto-retries transient failure without taking the new draft or showing red error text", async () => {
   const first = Promise.withResolvers<RelayHandlerOutcome>()
+  let allowSuccess = false
   uploadResponse = first
+  uploadHandler = (request) => {
+    if (!allowSuccess) return uploadResponse.promise
+    const input = request.input
+    if (typeof input?.uploadID !== "string" || typeof input.offset !== "number" || !(input.data instanceof Uint8Array)) throw new Error("Invalid upload request")
+    return { ok: true, value: input.last ? { uri: `ycoding-upload://${input.uploadID}` } : { received: input.offset + input.data.byteLength } }
+  }
   const page = await browser.openPage()
   const wait = async (expression: string) => {
     for (let count = 0; count < 180; count++) {
@@ -49,22 +56,12 @@ test("an accepted attachment displays submitted upload before the first chunk ac
     await page.evaluate(`(() => {const transfer=new DataTransfer();transfer.items.add(new File(['new draft'],'newer.txt',{type:'text/plain'}));document.querySelector('.composer__row').dispatchEvent(new DragEvent('drop',{bubbles:true,cancelable:true,dataTransfer:transfer}));})()`)
     await wait(`document.querySelector('.composer__attachment-name')?.textContent==='newer.txt'`)
     expect(await page.evaluate(`document.querySelector('.composer__upload')?.textContent??''`)).toContain("submitted.bin · 0%")
+    allowSuccess = true
     first.resolve({ ok: false, code: "internal_error", message: "Controlled upload failure" })
-    await wait(`window.uploadFlowState().mutations[0]?.state==='failed'`)
-    expect(await page.evaluate(`document.querySelector('.transcript-message__send-error')?.textContent??''`)).toContain("Controlled upload failure")
-    expect(await page.evaluate(`document.querySelector('.composer__input').value`)).toBe("A newer unsent draft")
-    expect(await page.evaluate(`window.uploadFlowState().mutations[0].id`)).toBe(id)
-    expect(await page.evaluate(`window.uploadFlowState().mutations[0].input.files[0].name`)).toBe("submitted.bin")
-    expect(await page.evaluate(`document.querySelector('.composer__attachment-name').textContent`)).toBe("newer.txt")
-    expect(await page.evaluate(`document.querySelectorAll('.composer__attachment-error').length`)).toBe(0)
-    expect(relay.requests.filter((request) => request.operation === "session.prompt")).toHaveLength(0)
-    uploadHandler = (request) => {
-      const input = request.input
-      if (typeof input?.uploadID !== "string" || typeof input.offset !== "number" || !(input.data instanceof Uint8Array)) throw new Error("Invalid upload request")
-      return { ok: true, value: input.last ? { uri: `ycoding-upload://${input.uploadID}` } : { received: input.offset + input.data.byteLength } }
-    }
-    await page.evaluate(`document.querySelector('.transcript-message__send-error button').click()`)
     await wait(`window.uploadFlowState().mutations.length===0`)
+    expect(await page.evaluate(`document.querySelectorAll('.transcript-message__send-error').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.mutation-toast').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.composer__attachment-error').length`)).toBe(0)
     expect(relay.requests.filter((request) => request.operation === "session.prompt").map((request) => request.input?.id)).toEqual([id])
     expect(await page.evaluate(`document.querySelector('.composer__input').value`)).toBe("A newer unsent draft")
     expect(await page.evaluate(`document.querySelector('.composer__attachment-name').textContent`)).toBe("newer.txt")
@@ -111,15 +108,15 @@ test("chunk progress remains cancellable after submission and never leaks into a
     expect(await page.evaluate(`document.querySelector('progress[aria-label="Uploading progress.bin"]').value`)).toBeGreaterThan(0)
     await page.evaluate(`document.querySelector('.composer__upload button').click()`)
     second.resolve({ ok: false, code: "internal_error", message: "Cancelled held chunk" })
-    await wait(`window.uploadFlowState().mutations[0]?.state==='failed'`)
-    expect(await page.evaluate(`document.querySelector('.transcript-message__send-error').textContent`)).toContain("cancelled")
-    expect(await page.evaluate(`window.uploadFlowState().mutations[0].input.files[0].name`)).toBe("progress.bin")
+    await wait(`window.uploadFlowState().mutations.length===0`)
+    expect(await page.evaluate(`document.querySelectorAll('.transcript-message__send-error').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.composer__upload').length`)).toBe(0)
     await page.evaluate(`window.uploadFlowSelect('ses_b')`)
     expect(await page.evaluate(`document.querySelectorAll('.composer__upload').length`)).toBe(0)
   } finally { second.resolve("default"); await page.close() }
 }, 60_000)
 
-for (const boundary of ["selection", "connection"] as const) test(`a submitted upload survives ${boundary} loss as a retained failed receipt without admitting a prompt elsewhere`, async () => {
+for (const boundary of ["selection", "connection"] as const) test(`a submitted upload survives ${boundary} loss in sending state without red error strips or admitting a prompt elsewhere`, async () => {
   const held = Promise.withResolvers<RelayHandlerOutcome>()
   uploadHandler = () => held.promise
   const before = relay.requests.filter((request) => request.operation === "session.prompt").length
@@ -144,9 +141,11 @@ for (const boundary of ["selection", "connection"] as const) test(`a submitted u
       held.resolve({ ok: true, value: { uri: "ycoding-upload://late" } })
     }
     if (boundary === "connection") held.resolve("close")
-    await wait(`window.uploadFlowState().mutations.find(row=>row.id===${JSON.stringify(id)})?.state==='failed'`)
+    await wait(`document.querySelectorAll('.composer__upload').length===0`)
+    expect(await page.evaluate(`window.uploadFlowState().mutations.find(row=>row.id===${JSON.stringify(id)})?.state`)).toBe("sending")
     expect(await page.evaluate(`window.uploadFlowState().mutations.find(row=>row.id===${JSON.stringify(id)}).input.files[0].name`)).toBe("retained.txt")
-    expect(await page.evaluate(`document.querySelectorAll('.composer__upload').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.transcript-message__send-error').length`)).toBe(0)
+    expect(await page.evaluate(`document.querySelectorAll('.mutation-toast').length`)).toBe(0)
     expect(relay.requests.filter((request) => request.operation === "session.prompt").length).toBe(before)
     if (boundary === "selection") expect(await page.evaluate(`window.uploadFlowState().activeSessionID`)).toBe("ses_b")
   } finally { held.resolve("default"); await page.close() }

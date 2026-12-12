@@ -49,6 +49,21 @@ test("native constraints accept substring patterns, integer bounds and Unicode e
   ]}, {})).toMatchObject({valid: true, answer: {pattern: "ba", integer: 1, email: "δοκιμή@example.com"}})
 })
 
+test("fields without declared options accept free-form answers whether or not custom answers are enabled", () => {
+  const freeForm: FormView = {...form, fields: [
+    {key: "note", type: "string", options: [], custom: false, required: true},
+    {key: "labels", type: "multiselect", options: [], custom: false},
+  ]}
+  expect(formInputState(freeForm, {note: "Keep scope narrow", labels: ["a", "b"]})).toMatchObject({valid: true, answer: {note: "Keep scope narrow", labels: ["a", "b"]}})
+  const closed: FormView = {...form, fields: [
+    {key: "pick", type: "string", options: [{value: "a", label: "A"}], custom: false, required: true},
+    {key: "picks", type: "multiselect", options: [{value: "a", label: "A"}], custom: false},
+  ]}
+  expect(formInputState(closed, {pick: "b"}).valid).toBe(false)
+  expect(formInputState(closed, {pick: "a", picks: ["b"]}).valid).toBe(false)
+  expect(formInputState(closed, {pick: "a", picks: ["a"]}).valid).toBe(true)
+})
+
 test("external links permit only absolute HTTP(S) navigation", () => {
   expect(safeFormLink("https://example.invalid/confirm")).toBe("https://example.invalid/confirm")
   for (const value of ["javascript:alert(1)", "data:text/html,x", "file:///tmp/a", "/relative", "not a URL"]) expect(safeFormLink(value)).toBeUndefined()

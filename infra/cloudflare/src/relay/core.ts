@@ -42,7 +42,7 @@ import {
   type RemoteQuota,
   type RemoteResponse,
   type RemoteStatus,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 import type { NoticeEvent, NoticeStore } from "./notice-store"
 import type { PushEvent, PushOutcome, QuotaPushEvent } from "../push/send"
 import type { PushSubscription } from "../push/store"

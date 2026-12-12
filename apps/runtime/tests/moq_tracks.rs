@@ -1,0 +1,857 @@
+mod support;
+
+use axum::{
+    Router,
+    extract::{State, WebSocketUpgrade},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use prost::{Message, Name};
+use std::{
+    collections::BTreeSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use support::{
+    Client, insert_session, machine, services, session_scope, start, success, text, units, world,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, mpsc},
+    time::timeout,
+};
+use ycoding_core::{
+    event_feed::{Data, Feed, ephemeral::Fragment},
+    ycoding_schema::{
+        LosslessString, ObjectEncoder, parse_json, schema::NonNegativeInt, session, session_message,
+    },
+    ycoding_store::session::{NewEvent, append},
+};
+use ycoding_moq::{
+    Mapping, Options, PublishDoneCode, PublishDoneStatus, REQUEST_ERROR_DOES_NOT_EXIST, TrackEvent,
+    TrackReceiver,
+};
+use ycoding_protocol::{
+    OPERATIONS,
+    connection::{Budgets, Config, Connection, Decision},
+    decode_strict, limits, v5, validate_binary,
+};
+use ycoding_runtime::{
+    Environment, LocalAuth, Subscriptions,
+    connector::{
+        Connector, Control, Credential, Credentials, Enrolled, Error, Settings,
+        State as ConnectorState,
+    },
+    standard,
+};
+
+const WAIT: Duration = Duration::from_secs(5);
+static SERIAL: Mutex<()> = Mutex::const_new(());
+
+async fn next_track_event(receiver: &mut TrackReceiver) -> TrackEvent {
+    timeout(WAIT, receiver.recv())
+        .await
+        .expect("timed out waiting for track event")
+        .expect("track receiver closed unexpectedly")
+}
+
+async fn next_track_done(receiver: &mut TrackReceiver) -> TrackEvent {
+    timeout(WAIT, async {
+        loop {
+            match receiver
+                .recv()
+                .await
+                .expect("track receiver closed unexpectedly")
+            {
+                TrackEvent::SubgroupReset { subgroup: 0, .. } => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for track Done event")
+}
+
+fn decode_batch(payload: &[u8]) -> (v5::Frame, v5::EventBatch) {
+    let frame = decode_strict::<v5::Frame>(payload).expect("track frame must decode strictly");
+    let Some(v5::frame::Body::EventBatch(batch)) = frame.body.clone() else {
+        panic!("expected EventBatch frame, got {:?}", frame.body);
+    };
+    (frame, batch)
+}
+
+async fn append_rename(session_id: &str, event_id: &str, title: &str) {
+    let sid = session_id.to_owned();
+    let eid = event_id.to_owned();
+    let title = title.to_owned();
+    world()
+        .store
+        .submit(move |tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: eid.into(),
+                    aggregate_id: sid.clone().into(),
+                    created: 1_000,
+                    type_: "session.renamed.1".into(),
+                    data: ObjectEncoder::new()
+                        .field("sessionID", &LosslessString::from(sid.as_str()))
+                        .field("title", &LosslessString::from(title.as_str()))
+                        .finish(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn append_unrepresentable(session_id: &str, event_id: &str) {
+    let sid = session_id.to_owned();
+    let eid = event_id.to_owned();
+    world()
+        .store
+        .submit(move |tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: eid.into(),
+                    aggregate_id: sid.clone().into(),
+                    created: 1_000,
+                    type_: "session.future.99".into(),
+                    data: parse_json(&format!(r#"{{"sessionID":"{sid}"}}"#)).unwrap(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+async fn append_batch_renames(session_id: &str, prefix: &str, count: usize) {
+    let sid = session_id.to_owned();
+    let prefix = prefix.to_owned();
+    world()
+        .store
+        .submit(move |tx| {
+            for index in 0..count {
+                append(
+                    tx,
+                    &NewEvent {
+                        id: format!("{prefix}_{index}").into(),
+                        aggregate_id: sid.clone().into(),
+                        created: 1_000 + index as i64,
+                        type_: "session.renamed.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", &LosslessString::from(sid.as_str()))
+                            .field("title", &LosslessString::from(format!("burst-{index}")))
+                            .finish(),
+                    },
+                    None,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sibling_session_track_continues_across_repeated_internal_error_and_overflow_faults() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_tracks_a", "/project", None).await;
+    insert_session("ses_tracks_b", "/project", None).await;
+
+    let feed = Feed::attach_with(&world().store, 16, 2);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.core.as_mut().unwrap().events = feed;
+    let server = start(configured, standard().unwrap()).await;
+
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    assert_eq!(client.socket.carrier.mapping(), Mapping::Tracks);
+
+    let mut track_a = client
+        .socket
+        .carrier
+        .subscribe_track("session/ses_tracks_a/live")
+        .unwrap();
+    let mut track_b = client
+        .socket
+        .carrier
+        .subscribe_track("session/ses_tracks_b/live")
+        .unwrap();
+
+    // Ensure both dynamic subscriptions are registered before emitting faults.
+    append_rename("ses_tracks_a", "evt_tracks_init_a", "init-a").await;
+    append_rename("ses_tracks_b", "evt_tracks_init_b", "init-b").await;
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track_a).await else {
+        panic!("expected initial frame on track A");
+    };
+    assert_eq!(subgroup, 0);
+    let (frame_a, batch_a) = decode_batch(&payload);
+    assert_eq!(frame_a.delivery_ordinal, Some(1));
+    assert_eq!(batch_a.events[0].event_id, "evt_tracks_init_a");
+
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track_b).await else {
+        panic!("expected initial frame on track B");
+    };
+    assert_eq!(subgroup, 0);
+    let (frame_b, batch_b) = decode_batch(&payload);
+    assert_eq!(frame_b.delivery_ordinal, Some(1));
+    assert_eq!(batch_b.events[0].event_id, "evt_tracks_init_b");
+
+    // Repeated INTERNAL_ERROR faults on track A leave track B delivering on the same connection.
+    for round in 1..=3u64 {
+        append_unrepresentable("ses_tracks_a", &format!("evt_tracks_bad_{round}")).await;
+        let done = next_track_done(&mut track_a).await;
+        assert!(
+            matches!(
+                done,
+                TrackEvent::Done {
+                    code: PublishDoneStatus::Known(PublishDoneCode::InternalError),
+                    ..
+                }
+            ),
+            "round {round}: expected INTERNAL_ERROR, got {done:?}"
+        );
+
+        let b_id = format!("evt_tracks_b_alive_{round}");
+        append_rename("ses_tracks_b", &b_id, "still-alive").await;
+        let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track_b).await else {
+            panic!("round {round}: sibling track B must keep delivering");
+        };
+        assert_eq!(subgroup, 0);
+        let (frame_b, batch_b) = decode_batch(&payload);
+        assert_eq!(frame_b.delivery_ordinal, Some(round + 1));
+        assert_eq!(batch_b.events[0].event_id, b_id);
+
+        // Resubscribe track A on the same connection and verify recovery.
+        track_a = client
+            .socket
+            .carrier
+            .subscribe_track("session/ses_tracks_a/live")
+            .unwrap();
+        let a_ok = format!("evt_tracks_a_recovered_{round}");
+        append_rename("ses_tracks_a", &a_ok, "recovered").await;
+        let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track_a).await else {
+            panic!("round {round}: recovered track A must deliver");
+        };
+        assert_eq!(subgroup, 0);
+        let (frame_a, batch_a) = decode_batch(&payload);
+        assert_eq!(frame_a.delivery_ordinal, Some(1));
+        assert_eq!(batch_a.events[0].event_id, a_ok);
+    }
+
+    // Overflow track A (feed capacity is 2; 3 events in one commit overflow synchronously before wake).
+    append_batch_renames("ses_tracks_a", "evt_tracks_overflow", 3).await;
+    let done = next_track_done(&mut track_a).await;
+    assert!(
+        matches!(
+            done,
+            TrackEvent::Done {
+                code: PublishDoneStatus::Known(PublishDoneCode::TooFarBehind),
+                ..
+            }
+        ),
+        "expected TOO_FAR_BEHIND on overflowed track A, got {done:?}"
+    );
+
+    // Sibling track B and control RPCs keep working on the same connection.
+    append_rename("ses_tracks_b", "evt_tracks_b_post_overflow", "after").await;
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track_b).await else {
+        panic!("sibling track B must keep delivering after A overflow");
+    };
+    assert_eq!(subgroup, 0);
+    let (_, batch_b) = decode_batch(&payload);
+    assert_eq!(batch_b.events[0].event_id, "evt_tracks_b_post_overflow");
+
+    let health: v5::HealthGetResult = success(
+        client
+            .call(
+                "health.get",
+                machine(),
+                v5::HealthGetRequest {}.encode_to_vec(),
+            )
+            .await,
+    );
+    assert!(health.data.healthy);
+    assert!(client.close.is_none());
+
+    drop((track_a, track_b, client));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_delta_subgroup_stays_open_past_delivery_timeout_and_closes_at_durable_boundary() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_tracks_delta", "/project", None).await;
+    insert_session("ses_tracks_sibling", "/project", None).await;
+
+    let budgets = Budgets {
+        delivery_timeout_ms: 150,
+        ping_interval_ms: 60,
+        ..Budgets::default()
+    };
+    let feed = Feed::attach(&world().store);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.budgets = budgets.clone();
+    configured.core.as_mut().unwrap().events = feed.clone();
+    let server = start(configured, standard().unwrap()).await;
+
+    let mut client = Client::open_with(server.address(), &[], budgets)
+        .await
+        .unwrap();
+    let mut track = client
+        .socket
+        .carrier
+        .subscribe_track("session/ses_tracks_delta/live")
+        .unwrap();
+    let mut sibling = client
+        .socket
+        .carrier
+        .subscribe_track("session/ses_tracks_sibling/live")
+        .unwrap();
+
+    // Prime subscriptions.
+    append_rename("ses_tracks_delta", "evt_delta_prime", "prime").await;
+    append_rename("ses_tracks_sibling", "evt_sibling_prime", "prime").await;
+    assert!(matches!(
+        next_track_event(&mut track).await,
+        TrackEvent::Frame { subgroup: 0, .. }
+    ));
+    assert!(matches!(
+        next_track_event(&mut sibling).await,
+        TrackEvent::Frame { subgroup: 0, .. }
+    ));
+
+    // Emit a droppable text delta (opens subgroup >= 1 with delivery_ordinal = None).
+    feed.emit(
+        Data::SessionTextDelta(Box::new(Fragment {
+            session_id: session::Id::new("ses_tracks_delta").unwrap(),
+            assistant_message_id: session_message::Id::new("msg_delta_1").unwrap(),
+            ordinal: NonNegativeInt::new(0).unwrap(),
+            delta: "partial".into(),
+        })),
+        None,
+    )
+    .unwrap();
+
+    let TrackEvent::Frame {
+        subgroup: delta_subgroup,
+        payload,
+    } = next_track_event(&mut track).await
+    else {
+        panic!("expected delta frame on subgroup >= 1");
+    };
+    assert!(delta_subgroup >= 1);
+    let (delta_frame, _) = decode_batch(&payload);
+    assert_eq!(delta_frame.delivery_ordinal, None);
+
+    // Stay quiet past delivery_timeout_ms (150ms): producer idle time must NOT reset the subgroup.
+    let quiet_deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < quiet_deadline {
+        let remaining = quiet_deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            event = track.recv() => panic!("quiet delta subgroup must not reset on idle: {event:?}"),
+            _ = client.step() => {}
+            _ = tokio::time::sleep(remaining) => break,
+        }
+    }
+
+    // Subsequent delta on the same lane reuses the same open subgroup.
+    feed.emit(
+        Data::SessionTextDelta(Box::new(Fragment {
+            session_id: session::Id::new("ses_tracks_delta").unwrap(),
+            assistant_message_id: session_message::Id::new("msg_delta_1").unwrap(),
+            ordinal: NonNegativeInt::new(0).unwrap(),
+            delta: " continued".into(),
+        })),
+        None,
+    )
+    .unwrap();
+    let TrackEvent::Frame {
+        subgroup: second_subgroup,
+        ..
+    } = next_track_event(&mut track).await
+    else {
+        panic!("expected second delta frame on open subgroup");
+    };
+    assert_eq!(second_subgroup, delta_subgroup);
+
+    // Subgroup 0 durable events and sibling Session track remain unaffected.
+    append_rename("ses_tracks_delta", "evt_delta_after_idle", "still-ok").await;
+    append_rename("ses_tracks_sibling", "evt_sibling_after_idle", "still-ok").await;
+
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut track).await else {
+        panic!("expected durable event after idle delta");
+    };
+    assert_eq!(subgroup, 0);
+    let (frame, batch) = decode_batch(&payload);
+    assert_eq!(frame.delivery_ordinal, Some(2));
+    assert_eq!(batch.events[0].event_id, "evt_delta_after_idle");
+
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut sibling).await else {
+        panic!("expected sibling durable event");
+    };
+    assert_eq!(subgroup, 0);
+    let (_, batch) = decode_batch(&payload);
+    assert_eq!(batch.events[0].event_id, "evt_sibling_after_idle");
+    assert!(client.close.is_none());
+
+    drop((track, sibling, client));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_log_track_follow_emits_synced_once_across_wakes() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_log_follow", "/project", None).await;
+    append_rename("ses_log_follow", "evt_log_init", "Initial").await;
+
+    let feed = Feed::attach(&world().store);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.core.as_mut().unwrap().events = feed;
+    let server = start(configured, standard().unwrap()).await;
+
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    assert_eq!(client.socket.carrier.mapping(), Mapping::Tracks);
+
+    let sub_result: v5::SessionLogResult = success(
+        client
+            .call(
+                "session.log",
+                session_scope("ses_log_follow"),
+                v5::SessionLogRequest {
+                    params: v5::SessionLogRequestParams {
+                        session_id: text("ses_log_follow"),
+                    },
+                    query: v5::SessionLogRequestQuery {
+                        after: None,
+                        follow: Some(true),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    let mut log_track = client
+        .socket
+        .carrier
+        .subscribe_track(format!(
+            "session/ses_log_follow/log/{}",
+            units(&sub_result.subscription_id)
+        ))
+        .unwrap();
+
+    // Drain initial hydration until we observe log.synced (Value52).
+    let mut synced_count = 0usize;
+    loop {
+        let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut log_track).await else {
+            panic!("expected log frame during initial hydration");
+        };
+        assert_eq!(subgroup, 0);
+        let (_, batch) = decode_batch(&payload);
+        let item = v5::SessionLogItem::decode(batch.events[0].event.payload.as_slice()).unwrap();
+        if matches!(item.kind, Some(v5::session_log_item::Kind::Value52(_))) {
+            synced_count += 1;
+            break;
+        }
+    }
+    assert_eq!(synced_count, 1);
+
+    // Emit two separate follow wakes; neither should emit another log.synced.
+    append_rename("ses_log_follow", "evt_log_follow_1", "Follow 1").await;
+    let TrackEvent::Frame { payload, .. } = next_track_event(&mut log_track).await else {
+        panic!("expected first follow event");
+    };
+    let (_, batch_1) = decode_batch(&payload);
+    let item_1 = v5::SessionLogItem::decode(batch_1.events[0].event.payload.as_slice()).unwrap();
+    assert!(
+        !matches!(item_1.kind, Some(v5::session_log_item::Kind::Value52(_))),
+        "follow wake 1 must not emit duplicate log.synced"
+    );
+    assert_eq!(batch_1.events[0].event_id, "evt_log_follow_1");
+
+    append_rename("ses_log_follow", "evt_log_follow_2", "Follow 2").await;
+    let TrackEvent::Frame { payload, .. } = next_track_event(&mut log_track).await else {
+        panic!("expected second follow event");
+    };
+    let (_, batch_2) = decode_batch(&payload);
+    let item_2 = v5::SessionLogItem::decode(batch_2.events[0].event.payload.as_slice()).unwrap();
+    assert!(
+        !matches!(item_2.kind, Some(v5::session_log_item::Kind::Value52(_))),
+        "follow wake 2 must not emit duplicate log.synced"
+    );
+    assert_eq!(batch_2.events[0].event_id, "evt_log_follow_2");
+
+    drop((log_track, client));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn index_track_delivers_compact_notices_without_message_text_during_delta_burst() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_tracks_noisy", "/project", None).await;
+    insert_session("ses_tracks_notice", "/project", None).await;
+
+    let feed = Feed::attach(&world().store);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.core.as_mut().unwrap().events = feed.clone();
+    let server = start(configured, standard().unwrap()).await;
+
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
+    let mut index = client.socket.carrier.subscribe_track("index").unwrap();
+
+    // Also verify index.subscribe and index.unsubscribe RPCs work over control.
+    let subscribed: v5::IndexSubscribeResult = success(
+        client
+            .call(
+                "index.subscribe",
+                machine(),
+                v5::IndexSubscribeRequest {}.encode_to_vec(),
+            )
+            .await,
+    );
+    let _: v5::IndexUnsubscribeResult = success(
+        client
+            .call(
+                "index.unsubscribe",
+                machine(),
+                v5::IndexUnsubscribeRequest {
+                    subscription_id: subscribed.subscription_id,
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+
+    // Emit continuous deltas on ses_tracks_noisy; none should appear on the index track.
+    for step in 0..250 {
+        feed.emit(
+            Data::SessionTextDelta(Box::new(Fragment {
+                session_id: session::Id::new("ses_tracks_noisy").unwrap(),
+                assistant_message_id: session_message::Id::new("msg_noisy").unwrap(),
+                ordinal: NonNegativeInt::new(step).unwrap(),
+                delta: format!("SECRET_TRANSCRIPT_DELTA_{step}").into(),
+            })),
+            None,
+        )
+        .unwrap();
+    }
+
+    append_rename("ses_tracks_notice", "evt_index_rename", "Compact Title").await;
+
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut index).await else {
+        panic!("expected IndexNotice frame on index track");
+    };
+    assert_eq!(subgroup, 0);
+    assert!(
+        !String::from_utf8_lossy(&payload).contains("SECRET_TRANSCRIPT_DELTA"),
+        "index track must never carry transcript delta text"
+    );
+    let (frame, batch) = decode_batch(&payload);
+    assert_eq!(frame.delivery_ordinal, Some(1));
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(
+        batch.events[0].event.type_name,
+        v5::IndexNotice::full_name()
+    );
+    assert!(validate_binary("ycoding.v5.IndexNotice", &batch.events[0].event.payload).is_ok());
+    let notice = v5::IndexNotice::decode(batch.events[0].event.payload.as_slice()).unwrap();
+    assert_eq!(
+        notice.kind,
+        v5::IndexNoticeKind::IndexNoticeSessionLifecycle as i32
+    );
+    assert_eq!(notice.session_id.as_deref(), Some("ses_tracks_notice"));
+    assert_eq!(notice.title, Some(text("Compact Title")));
+
+    drop((index, client));
+    server.shutdown().await.unwrap();
+}
+
+struct RelayAccess(String);
+
+impl Credentials for RelayAccess {
+    fn enrolled(&self) -> ycoding_runtime::Boxed<Result<Enrolled, Error>> {
+        let enrolled = Enrolled::new(&self.0, "device-tracks".into());
+        Box::pin(async move { enrolled })
+    }
+
+    fn access(&self) -> ycoding_runtime::Boxed<Result<Credential, Error>> {
+        let origin = self.0.clone();
+        Box::pin(async move {
+            Ok(Credential::new(
+                "tracks-token".into(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64
+                    + 600_000,
+                origin,
+                "device-tracks".into(),
+            ))
+        })
+    }
+}
+
+async fn relay_tracks_upgrade(
+    State(tx): State<mpsc::Sender<ycoding_moq::Carrier>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if headers
+        .get("Authorization")
+        .and_then(|value| value.to_str().ok())
+        != Some("Bearer tracks-token")
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if !ycoding_moq::offers_subprotocol(&headers) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    upgrade
+        .protocols([ycoding_moq::SUBPROTOCOL])
+        .on_upgrade(move |socket| async move {
+            if let Ok(carrier) =
+                ycoding_moq::accept_websocket(socket, limits::CLIENT_FRAME_BYTES).await
+            {
+                let _ = tx.send(carrier).await;
+            }
+        })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() {
+    let _serial = SERIAL.lock().await;
+    let dir = std::env::temp_dir().join(format!("ycoding-remote-tracks-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let valid_dir = dir.join("valid-workspace");
+    std::fs::create_dir_all(&valid_dir).unwrap();
+    let missing_dir = dir.join("deleted-workspace");
+
+    insert_session("ses_remote_valid", valid_dir.to_str().unwrap(), None).await;
+    insert_session("ses_remote_unplaced", missing_dir.to_str().unwrap(), None).await;
+
+    let (carrier_tx, mut carrier_rx) = mpsc::channel::<ycoding_moq::Carrier>(1);
+    let app = Router::new()
+        .route(ycoding_moq::AGENT_PATH, get(relay_tracks_upgrade))
+        .with_state(carrier_tx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let feed = Feed::attach(&world().store);
+    let mut configured = services(LocalAuth::disabled(), true);
+    configured.core.as_mut().unwrap().events = feed;
+    let environment = Arc::new(Environment {
+        services: configured,
+        urls: vec![],
+        subscriptions: Subscriptions::default(),
+        uploads: Default::default(),
+    });
+    let control = Control::open(&dir).await.unwrap();
+    let mut settings = Settings::new(Arc::new(RelayAccess(format!("http://{addr}"))));
+    settings.reconnect_initial = Duration::from_secs(60);
+    settings.reconnect_max = Duration::from_secs(60);
+    let connector = Connector::start(
+        control.clone(),
+        settings,
+        environment,
+        Arc::new(standard().unwrap()),
+    )
+    .unwrap();
+    control.set(true).await.unwrap();
+
+    let mut relay_carrier = timeout(WAIT, carrier_rx.recv())
+        .await
+        .expect("timed out waiting for connector")
+        .expect("relay channel closed");
+    assert_eq!(relay_carrier.mapping(), Mapping::Tracks);
+
+    // Complete v5 Hello/Ready handshake on the relay side so the connector reaches established.
+    let mut relay_machine = Connection::new(
+        Config {
+            local_role: v5::PeerRole::Relay,
+            peer_role: v5::PeerRole::Agent,
+            source_epoch: "relay-source".into(),
+            connection_epoch: "relay-tracks-epoch".into(),
+            budgets: Budgets::default(),
+            authorized_sessions: BTreeSet::new(),
+            authorized_workspaces: BTreeSet::new(),
+            reservation: None,
+            event_types: BTreeSet::from([
+                v5::SessionLogItem::full_name(),
+                v5::PublicEvent::full_name(),
+                v5::IndexNotice::full_name(),
+            ]),
+            tracks: true,
+        },
+        OPERATIONS.clone(),
+        0,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let mut established = false;
+    while !established {
+        let now = started.elapsed().as_millis() as u64;
+        while let Some(prepared) = relay_machine.prepare_handoff(now) {
+            let bytes = prepared.frame().encode_to_vec();
+            relay_machine
+                .handoff(prepared, bytes.len() as u64, now)
+                .unwrap();
+            assert!(relay_carrier.send(bytes));
+        }
+        let incoming = timeout(WAIT, relay_carrier.recv())
+            .await
+            .expect("handshake frame timeout");
+        let ycoding_moq::Incoming::Frame(bytes) = incoming else {
+            panic!("unexpected incoming during handshake: {incoming:?}");
+        };
+        let token = relay_machine.admit_incoming(bytes.len() as u64).unwrap();
+        let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+        let decisions = relay_machine
+            .accept_incoming(&token, frame, started.elapsed().as_millis() as u64)
+            .unwrap();
+        if decisions
+            .iter()
+            .any(|decision| matches!(decision, Decision::Established))
+        {
+            established = true;
+        }
+    }
+    let now = started.elapsed().as_millis() as u64;
+    while let Some(prepared) = relay_machine.prepare_handoff(now) {
+        let bytes = prepared.frame().encode_to_vec();
+        relay_machine
+            .handoff(prepared, bytes.len() as u64, now)
+            .unwrap();
+        assert!(relay_carrier.send(bytes));
+    }
+
+    // Wait until the connector publishes State::On.
+    let deadline = Instant::now() + WAIT;
+    while control.status().state != ConnectorState::On {
+        assert!(
+            Instant::now() < deadline,
+            "connector did not reach State::On"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 1. Missing session is rejected without closing the connection.
+    let mut missing = relay_carrier
+        .subscribe_track("session/ses_does_not_exist/live")
+        .unwrap();
+    assert!(matches!(
+        next_track_event(&mut missing).await,
+        TrackEvent::Rejected {
+            code: REQUEST_ERROR_DOES_NOT_EXIST,
+            ..
+        }
+    ));
+
+    // 2. Unplaced session (fails remote_derived::target::verify) is rejected without closing the connection.
+    let mut unplaced = relay_carrier
+        .subscribe_track("session/ses_remote_unplaced/live")
+        .unwrap();
+    assert!(matches!(
+        next_track_event(&mut unplaced).await,
+        TrackEvent::Rejected {
+            code: REQUEST_ERROR_DOES_NOT_EXIST,
+            ..
+        }
+    ));
+
+    // 3. Valid session is accepted and delivers live durable events on the same connection.
+    let mut valid = relay_carrier
+        .subscribe_track("session/ses_remote_valid/live")
+        .unwrap();
+    let mut index = relay_carrier.subscribe_track("index").unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    append_rename("ses_remote_valid", "evt_remote_valid_1", "Remote OK").await;
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut valid).await else {
+        panic!("expected durable event on valid remote session track");
+    };
+    assert_eq!(subgroup, 0);
+    let (_, batch) = decode_batch(&payload);
+    assert_eq!(batch.events[0].event_id, "evt_remote_valid_1");
+
+    let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut index).await else {
+        panic!("expected index notice on remote index track");
+    };
+    assert_eq!(subgroup, 0);
+    let (_, batch) = decode_batch(&payload);
+    let notice = v5::IndexNotice::decode(batch.events[0].event.payload.as_slice()).unwrap();
+    assert_eq!(notice.session_id.as_deref(), Some("ses_remote_valid"));
+    assert_eq!(notice.directory, None);
+    assert_eq!(control.status().state, ConnectorState::On);
+
+    drop((missing, unplaced, valid, index, relay_carrier));
+    connector.shutdown().await.unwrap();
+    relay_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior() {
+    let _serial = SERIAL.lock().await;
+    insert_session("ses_tracks_legacy", "/project", None).await;
+    let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+
+    let mut client = Client::open_with_options(
+        server.address(),
+        &[],
+        Budgets::default(),
+        Options::legacy(limits::SERVER_FRAME_BYTES),
+    )
+    .await
+    .unwrap();
+    assert_eq!(client.socket.carrier.mapping(), Mapping::Legacy);
+
+    let scope = session_scope("ses_tracks_legacy");
+    let req_id = client
+        .send(
+            "event.subscribe",
+            v5::Scope {
+                target: Some(v5::scope::Target::Global(v5::Empty {})),
+            },
+            v5::EventSubscribeRequest {
+                scope: scope.clone(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    let sub_id = client.subscribe_events(&req_id, scope).await;
+
+    append_rename("ses_tracks_legacy", "evt_legacy_1", "Legacy Title").await;
+    let deadline = Instant::now() + WAIT;
+    let mut seen = false;
+    while !seen && Instant::now() < deadline {
+        client.step().await;
+        assert!(client.close.is_none());
+        while let Some(batch) = client.batches.pop_front() {
+            if batch.subscription_id == sub_id
+                && batch
+                    .events
+                    .iter()
+                    .any(|record| record.event_id == "evt_legacy_1")
+            {
+                seen = true;
+            }
+        }
+    }
+    assert!(seen, "legacy peer did not receive session event");
+
+    drop(client);
+    server.shutdown().await.unwrap();
+}

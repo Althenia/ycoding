@@ -47,7 +47,8 @@ test("hydration, inventory updates, search and reconnect keep helpers out of ord
     const connections = relay.connections
     revision = 2
     relay.dropConnections(1012, "synthetic reconnect")
-    await waitFor(() => relay.connections > connections && store.state().sessions.some(row => row.title === "Compaction planning 2"))
+    await waitFor(() => relay.connections > connections && store.state().carouselStatus === "ready" &&
+      store.state().sessions.some(row => row.title === "Compaction planning 2"))
     check()
     const reads = relay.requests.filter(request => request.operation === "session.list")
     expect(reads.every(request => request.input?.parentID === null && request.input?.background === "exclude")).toBe(true)
@@ -57,7 +58,7 @@ test("hydration, inventory updates, search and reconnect keep helpers out of ord
 }, 15_000)
 
 test("opening a side chat retains its parent while direct-open helpers never enter the picker", async () => {
-  const relay = await startRelayDouble({ snapshot: id => ({ session: all.find(row => row.id === id), messages: [], watermark: { aggregateID: id, seq: 0 } }), handler: request => {
+  const relay = await startRelayDouble({ snapshot: id => ({ sourceEpoch: "epoch_1", session: all.find(row => row.id === id), messages: [], watermark: { aggregateID: id, seq: 0 } }), handler: request => {
     if (request.operation === "workspace.list") return { ok: true, value: { data: [workspace] } }
     if (request.operation === "session.list") return { ok: true, value: { data: [owner, fork], cursor: {} } }
     if (request.operation === "session.get") return { ok: true, value: { data: all.find(row => row.id === request.sessionID) } }

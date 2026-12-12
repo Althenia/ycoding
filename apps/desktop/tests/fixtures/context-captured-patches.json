@@ -1,0 +1,5 @@
+{
+  "replacement": "diff --git a/src/example.ts b/src/example.ts\n--- a/src/example.ts\n+++ b/src/example.ts\n@@ -2,4 +2,3 @@ section\n keep\n-old one\n-old two\n+new one\n keep tail\n\\ No newline at end of file",
+  "multiple": "@@ -0,0 +1,2 @@\r\n+first\r\n+second\r\n@@ -10 +20 @@\r\n-old\r\n+new\r\n",
+  "fallbacks": ["", "--- a/a.ts\n+++ b/a.ts", "@@ -x +1 @@\n+new", "@@ -1 +1 @@\n-old", "Binary files a/a.png and b/a.png differ"]
+}

@@ -1,0 +1,44 @@
+# Connector guide
+
+The connector is the runtime's single outbound connection to the relay Worker. It carries v5 requests and events for an enrolled device and nothing else. It must never give the relay, or a browser behind it, authority the runtime would not give a local client.
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `transport.rs` | Connector thread, backoff, the single QMux WebSocket to `/moq/v5/agent`, the v5 `Connection` as initiator, remote dispatch, and dynamic MoQ track admission in `Mapping::Tracks` mode |
+| `credentials.rs`, `lifecycle.rs`, `lock.rs` | Enrolled device and credential checks, enable preference file and `Control` state, the `remote-connector.lock` guard |
+| `operations.rs` | The `remote.get`, `remote.enroll` and `remote.set` handlers and the `authorize` hook for remote requests |
+| `events.rs` | Session subscriptions derived from the relay's interest snapshots, shared feed observer, remote `session.log` pages |
+| `notifications.rs`, `quota.rs` | Status and completion controls, quota-pace claims |
+| `mcp.rs`, `mcp/` | The `ycoding_app` MCP catalog behind `POST /mcp` and the Dots executor; `mcp_events_authorization.rs` holds event leases |
+
+## Rules
+
+- The connector dials out only, at the path derived from the enrolled origin. Credentials come from `Credentials` on every attempt, so enrollment after startup needs no restart. A relay refusal of the credential stops the connector until the next enable.
+- Admit a request only when the descriptor lists both `RELAY` and `REMOTE_CLIENT`, and only for an authorized `Peer`. The peer's Session must resolve through `remote_derived::target::verify`; a remote request never supplies a Location or path.
+- Each new Session interest first advertises the runtime source epoch with `ResyncRequired`. Events stay ordered and wait for subscription settlement; queue pressure holds one feed item and an observer overflow ends the connection so the browser reconciles from a snapshot.
+- An event with no wire shape ends only its Session subscription (`retire_interest` sends `StreamEnd`) and logs `remote event stream ended because an event has no wire shape`. Never map it to `Error::Incompatible`: that error is terminal and stops the connector until the user turns Remote on again.
+- In `Mapping::Tracks` mode, incoming relay `TrackRequest`s for `session/<id>/live` and `session/<id>/log/<subID>` verify Session placement (and parent placement for children) via `remote_derived::target::verify` before accepting, reject invalid/unauthorized requests without closing the connection, and re-verify on `session.moved.1` (ending only that track with `PUBLISH_DONE UNAUTHORIZED` on owner drift). `index` emits compact `IndexNotice` records with no transcript text or raw local directory paths. `Decision::TrackStalled` resets only the stalled track via `reset_track` and never closes the connection.
+- Supervision logs each attempt at INFO with its `attempt`, fixed `cause` label, `established_ms`, backoff `delay_ms` and `recovered_after_ms`, so a reconnect loop is visible without debug logging.
+- Status and completion publication reads fresh runtime state and replays no mutation on reconnect. Notifications carry Session IDs, need categories and sanitized root titles, never message text or tool output.
+- One local server owns the connection per data directory (`remote-connector.lock`). Never remove or bypass the lock, and never start a second connector in the same process.
+- The connector disables the QMux idle timeout and RTT probing; the v5 heartbeat owns liveness.
+
+## Changing it
+
+1. Add the failing case first in `apps/runtime/tests/connector.rs`, `connector_events.rs`, `connector_status.rs` or `connector_view_push.rs`; they run against the local relay stub in `tests/connector_support`. Use `connector_relay.rs` only for a behavior that needs the real Worker.
+2. Change the module. If an operation becomes remote-callable, change its roles in `protocol/ycoding/v5` and review it as a change of remote authority.
+3. Update `infra/cloudflare` when the relay contract moves, [Remote deployment](../../../../docs/remote-deployment.md) for operator-visible limits, and the connector sections of the runtime [README](../../README.md).
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-runtime --test connector --test connector_events --test connector_status --test connector_view_push --test remote_enroll --test remote_placement --test retired_remote_operations --test moq_tracks
+cargo test --locked -p ycoding-runtime --test connector_relay
+bun test --cwd infra/cloudflare ./test/relay-core.test.ts ./test/relay-moq.test.ts
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-runtime --all-targets -- -D warnings
+```
+
+`connector_relay` starts a disposable local Worker through Bun and needs the dependencies from `bun install --frozen-lockfile`.

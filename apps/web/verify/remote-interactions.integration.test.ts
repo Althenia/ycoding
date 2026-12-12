@@ -155,11 +155,11 @@ describe("remote and public product interactions", () => {
       expect(await conversation.evaluate(`document.querySelector('.transcript-tool__toggle')?.getAttribute('aria-expanded') ?? ''`)).toBe("false")
     } finally { await conversation.close() }
 
-    const reviews = await remote("permission-guardrail-hard-review-form-requests", 1440)
+    const reviews = await remote("permission-guardrail-form-requests", 768)
     try {
-      expect(await reviews.evaluate(`[...document.querySelectorAll('.request--hard .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Approve once", "Reject"])
-      await reviews.evaluate(`document.querySelector('.request--hard button.button--danger')?.click()`)
-      expect(await reviews.evaluate(`document.querySelectorAll('.request--hard').length`)).toBe(0)
+      expect(await reviews.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`)).toEqual(["Deny", "Allow once", "Allow for this Session"])
+      await reviews.evaluate(`[...document.querySelectorAll('.request--guardrail .request__actions button')].find(button => button.textContent.trim() === 'Deny')?.click()`)
+      expect(await reviews.evaluate(`document.querySelectorAll('.request--guardrail').length`)).toBe(0)
     } finally { await reviews.close() }
 
     const signedOut = await remote("signed-out", 390)

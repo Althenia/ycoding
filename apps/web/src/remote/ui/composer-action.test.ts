@@ -31,8 +31,8 @@ test("slash goal and Autonomous use Session actions, server commands run, slash 
   expect(submission("/editor", [], catalog, "steer")).toMatchObject({ kind: "invalid" })
 })
 
-test("defer and keep-awake are Session actions that never become prompts", () => {
-  for (const [command, kind] of [["defer", "defer"], ["keep-awake", "keepAwake"]] as const) {
+test("defer, sandbox, and keep-awake are Session actions that never become prompts", () => {
+  for (const [command, kind] of [["defer", "defer"], ["sandbox", "sandbox"], ["keep-awake", "keepAwake"]] as const) {
     expect(optionsForTrigger("/", command, catalog, []).map((option) => option.label)).toContain(`/${command}`)
     expect(optionsForTrigger("/", command, catalog, [], false).map((option) => option.label)).not.toContain(`/${command}`)
     expect(submission(`/${command}`, [], catalog, "steer")).toEqual({ kind })
@@ -118,7 +118,7 @@ test("dollar activation, at mentions, and hash alias produce the TUI prompt part
 
 
 test("approval shortcuts stay local, even with a colliding backend command", () => {
-  for (const [name, mode] of [["always-ask", "manual"], ["auto", "auto"], ["yolo", "yolo"]] as const) {
+  for (const [name, mode] of [["always-ask", "manual"], ["approve-for-me", "approve_for_me"], ["auto", "auto"]] as const) {
     const configured = { ...catalog, commands: [...catalog.commands, { name: name }] }
     expect(submission(`/${name}`, [], configured, "steer")).toEqual({ kind: "approvalMode", mode })
     expect(submission(`/${name} extra`, [], configured, "queue")).toEqual({ kind: "invalid", message: `Use /${name} without arguments.` })

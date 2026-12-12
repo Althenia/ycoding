@@ -7,7 +7,7 @@ from pathlib import Path
 from rust_test_layout import inspect_layout
 
 root = Path(__file__).resolve().parents[1]
-manifest = root / "rust" / "Cargo.toml"
+manifest = root / "Cargo.toml"
 metadata = json.loads(
     subprocess.run(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
@@ -26,28 +26,37 @@ expected = {
     "ycoding-protocol": set(),
     "ycoding-store": {"ycoding-schema"},
     "ycoding-ai": {"ycoding-schema"},
-    "ycoding-core": {"ycoding-ai", "ycoding-schema", "ycoding-store"},
-    "ycoding-runtime": {"ycoding-core", "ycoding-protocol"},
+    "ycoding-core": {"ycoding-ai", "ycoding-jsonc", "ycoding-schema", "ycoding-store"},
+    "ycoding-runtime": {"ycoding-core", "ycoding-moq", "ycoding-protocol"},
 }
+expected_dev = {"ycoding-runtime": {"ycoding-client"}}
 test_layout, errors = inspect_layout(root)
 for name, allowed in expected.items():
     package = by_name.get(name)
     if package is None or package["id"] not in workspace_ids:
         errors.append(f"missing workspace crate {name}")
         continue
-    actual = {
-        packages[dependency]["name"]
-        for dependency in workspace_nodes[package["id"]]["dependencies"]
-        if dependency in workspace_ids
-    }
-    unexpected = actual - allowed
-    missing = allowed - actual
-    if unexpected:
-        errors.append(f"{name} has forbidden workspace dependencies: {', '.join(sorted(unexpected))}")
-    if missing:
-        errors.append(f"{name} is missing required workspace dependencies: {', '.join(sorted(missing))}")
+    dependencies = workspace_nodes[package["id"]]["deps"]
+    for kind, expected_edges in (
+        (None, allowed),
+        ("dev", expected_dev.get(name, set())),
+        ("build", set()),
+    ):
+        actual = {
+            packages[dependency["pkg"]]["name"]
+            for dependency in dependencies
+            if dependency["pkg"] in workspace_ids
+            and any(edge["kind"] == kind for edge in dependency["dep_kinds"])
+        }
+        unexpected = actual - expected_edges
+        missing = expected_edges - actual
+        label = kind or "normal"
+        if unexpected:
+            errors.append(f"{name} has forbidden {label} workspace dependencies: {', '.join(sorted(unexpected))}")
+        if missing:
+            errors.append(f"{name} is missing required {label} workspace dependencies: {', '.join(sorted(missing))}")
 
-browser_roots = ("apps/web/src", "extensions/chrome", "packages/client/src")
+browser_roots = ("apps/web/src", "extensions/chrome")
 for name in ("ycoding-core", "ycoding-store"):
     package = by_name.get(name)
     if package is None:
@@ -61,7 +70,7 @@ for name in ("ycoding-core", "ycoding-store"):
 
 allowed_licenses = {
     "0BSD", "AGPL-3.0-only", "AGPL-3.0-or-later", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause",
-    "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "MPL-2.0", "OpenSSL",
+    "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MIT-0", "MPL-2.0", "NCSA", "OpenSSL",
     "Unicode-3.0", "Unlicense", "Zlib",
 }
 license_ids = set()

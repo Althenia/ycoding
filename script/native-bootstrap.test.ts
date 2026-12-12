@@ -6,86 +6,44 @@ import path from "node:path"
 const root = path.resolve(import.meta.dir, "..")
 const json = (file: string) => JSON.parse(readFileSync(path.join(root, file), "utf8"))
 
-test("native generator metadata and pinned dependencies", () => {
-  const protocol = json("packages/protocol/package.json")
-  const client = json("packages/client/package.json")
-  const cli = json("packages/cli/package.json")
-  expect(protocol.exports["./v5"]).toBe("./src/v5/index.ts")
-  expect(protocol.exports["./v5/connection"]).toBe("./src/v5/connection/index.ts")
-  expect(protocol.scripts["generate:v5"]).toBe("bun run src/v5/generate.ts")
-  expect(protocol.dependencies["@bufbuild/protobuf"]).toBe("2.16.0")
-  expect(protocol.devDependencies["@bufbuild/protoc-gen-es"]).toBe("2.16.0")
-  expect(client.exports["./v5"]).toBe("./src/v5/index.ts")
-  expect(client.scripts["generate:v5"]).toBe("bun run script/generate-v5.ts")
-  expect(cli.dependencies["@npmcli/arborist"]).toBe("9.4.0")
-  expect(cli.dependencies["@npmcli/config"]).toBe("10.8.1")
-  expect(cli.dependencies["mime-types"]).toBe("3.0.2")
-  expect(cli.dependencies["npm-package-arg"]).toBe("13.0.2")
-})
-
-test("Rust setup pins tools and verifies protoc before extracting cached archives", () => {
+test("Rust setup pins tools, skips rustup caching, configures fast Windows Cargo home, and verifies protoc before extraction", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
-  expect(action).toContain('RUST_VERSION: "1.98.1"')
+  expect(action).toContain('RUST_VERSION: "1.100.0"')
   expect(action).toContain('PROTOC_VERSION: "36.2"')
   expect(action).toContain('test "$actual" = "$sha256"')
   expect(action).toContain('echo "PROTOC=$executable" >> "$GITHUB_ENV"')
   expect(action).not.toMatch(/actions\/cache(?:\/[a-z]+)?@(?![a-f0-9]{40}\b)/)
+  expect(action).not.toContain("-rustup-1.100.0")
+  expect(action).not.toContain("~/.rustup/toolchains")
   const before = action.split("- name: Install Rust toolchain")[0]
-  expect(before).toContain("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0")
-  for (const entry of ["~/.rustup/toolchains", "~/.rustup/update-hashes", "~/.rustup/settings.toml"])
-    expect(before).toContain(entry)
-  expect(before).toContain("key: ${{ runner.os }}-${{ runner.arch }}-rustup-1.98.1")
+  expect(before).toContain("CARGO_HOME=$cargo_home")
+  expect(before).toContain("YCODING_CARGO_CACHE_HOME=$cache_home")
+  expect(before).toContain('cygpath -w "$RUNNER_TEMP/cargo-home"')
+  expect(before).toContain("Add-MpPreference -ExclusionPath")
 })
 
-test("optional sccache installation verifies pinned archives before use", () => {
-  const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
-  const step = (name: string) => action.split(`- name: ${name}\n`)[1]?.split("\n    - name: ")[0] ?? ""
-  expect(action).toContain('  sccache:\n    description: "Install the checksum-verified sccache compiler wrapper"\n    required: false\n    default: "false"')
-  const restore = step("Cache sccache archive")
-  const install = step("Install sccache")
-  const save = step("Save sccache archive")
-  expect(restore).toContain("if: inputs.sccache == 'true'")
-  expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-sccache-archive-0.19.0")
-  expect(install).toContain("if: inputs.sccache == 'true'")
-  expect(install).toContain("version=0.19.0")
-  expect(install).toContain("macOS-ARM64) target=aarch64-apple-darwin; sha256=a35a0b7d622618774bc1bb8102d72562dfb21e619f88b153b370d7f89bc286af")
-  expect(install).toContain("Linux-X64) target=x86_64-unknown-linux-musl; sha256=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd")
-  expect(install).toContain('*) echo "Unsupported runner for sccache $version: $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;')
-  expect(install).toContain(`test "$(shasum -a 256 < "$archive" | cut -d' ' -f1)" = "$sha256" || { echo "sccache checksum mismatch for $target" >&2; exit 1; }`)
-  const verify = install.indexOf('test "$(shasum -a 256')
-  expect(verify).toBeGreaterThan(install.indexOf('curl --fail'))
-  expect(verify).toBeLessThan(install.indexOf('tar -xzf "$archive"'))
-  expect(install.indexOf('tar -xzf "$archive"')).toBeLessThan(install.indexOf('"$executable" --version'))
-  expect(install).toContain('echo "$(dirname "$executable")" >> "$GITHUB_PATH"')
-  expect(install).toContain('echo "SCCACHE_DIR=$RUNNER_TEMP/sccache-store" >> "$GITHUB_ENV"')
-  expect(install.indexOf('>> "$GITHUB_PATH"')).toBeLessThan(install.indexOf('>> "$GITHUB_ENV"'))
-  expect(save).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(save).toContain("if: inputs.sccache == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.sccache-archive.outputs.cache-hit != 'true'")
-  expect(save).toContain("key: ${{ steps.sccache-archive.outputs.cache-primary-key }}")
-  for (const cache of [restore, save]) expect(cache).toContain("path: ${{ runner.temp }}/sccache-archive-0.19.0")
-})
-
-test("generic Rust dependency cache keys on lockfile and vendor and saves only through the purging composite", () => {
+test("generic Rust dependency cache keys on toolchain, vendor and lockfile and saves without poisoning the primary key", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const save = readFileSync(path.join(root, ".github/actions/setup-rust/save/action.yml"), "utf8")
   const restore = action.split("- name: Restore Rust dependencies and build artifacts\n")[1]?.split("\n    - name: ")[0] ?? ""
-  expect(restore).toContain("if: inputs.release-cache == ''")
+  expect(restore).toContain("if: inputs.cache-profile != ''")
   expect(restore).toContain("id: cargo-cache")
   expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-${{ hashFiles('rust/Cargo.lock', 'rust/Cargo.toml', 'rust/vendor/**') }}\n")
-  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-\n")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-v-${{ hashFiles('vendor/**') }}-\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.0-\n")
   expect(restore).not.toContain("**/*.rs")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")
   expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-primary-key }}")
   expect(action).not.toContain("- name: Cache Rust dependencies and build artifacts")
   const purge = save.split("- name: Remove workspace build artifacts\n")[1]?.split("\n    - name: ")[0] ?? ""
   const saveStep = save.split("- name: Save Rust dependencies and build artifacts\n")[1] ?? ""
-  for (const step of [purge, saveStep]) expect(step).toContain("if: always() && inputs.cache-key != '' && inputs.cache-hit != 'true'")
-  expect(purge).toContain("cargo metadata --locked --manifest-path rust/Cargo.toml --no-deps")
+  for (const step of [purge, saveStep]) expect(step).toContain("if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}")
+  expect(purge).toContain("rm -rf target/cargo-timings")
+  expect(purge).toContain('rm -rf "$profile/incremental"')
+  expect(purge).toContain("cargo metadata --locked --manifest-path Cargo.toml --no-deps")
   expect(purge).toContain('rm -rf "$profile/build/$name"')
   expect(saveStep).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-  expect(saveStep).toContain("key: ${{ inputs.cache-key }}")
+  expect(saveStep).toContain("key: ${{ inputs.build-succeeded == 'true' && inputs.cache-key || format('{0}-partial-{1}-{2}', inputs.cache-key, github.run_id, github.run_attempt) }}")
   expect(save.indexOf("- name: Remove workspace build artifacts")).toBeLessThan(save.indexOf("- name: Save Rust dependencies and build artifacts"))
   expect(saveStep.match(/path: \|\n([\s\S]+?)\n\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual(
     restore.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/),
@@ -99,44 +57,80 @@ test("workspace artifact purge keeps third-party artifacts whose names match wor
   const script = save.runs.steps.find((step) => step.name === "Remove workspace build artifacts")?.run ?? ""
   const work = mkdtempSync(path.join(os.tmpdir(), "ycoding-purge-"))
   try {
-    mkdirSync(path.join(work, "rust"))
-    for (const entry of ["Cargo.toml", "Cargo.lock", "crates", "vendor"])
-      if (existsSync(path.join(root, "rust", entry))) symlinkSync(path.join(root, "rust", entry), path.join(work, "rust", entry))
-    const release = path.join(work, "rust/target/release")
+    for (const entry of ["Cargo.toml", "Cargo.lock", "apps", "vendor"])
+      symlinkSync(path.join(root, entry), path.join(work, entry))
+    const release = path.join(work, "target/release")
     const hash = "0123456789abcdef"
     const thirdParty = [
       `deps/liblog-${hash}.rlib`,
       `deps/liblog-${hash}.rmeta`,
       `deps/log-${hash}.d`,
       `.fingerprint/log-${hash}/lib-log`,
+      `build/log/${hash}/out/liblog-${hash}.rlib`,
     ]
     const workspace = [
       `deps/libycoding_core-${hash}.rlib`,
       `.fingerprint/ycoding-core-${hash}/lib-ycoding_core`,
+      `build/ycoding-core/${hash}/out/libycoding_core-${hash}.rlib`,
+      "libycoding_core.rlib",
       "ycoding-runtime",
     ]
     for (const file of [...thirdParty, ...workspace]) {
       mkdirSync(path.dirname(path.join(release, file)), { recursive: true })
       writeFileSync(path.join(release, file), "")
     }
-    mkdirSync(path.join(release, "build"), { recursive: true })
+    const buildDirOnly = path.join(work, "target/debug")
+    const modernThirdParty = `build/serde/${hash}/out/libserde-${hash}.rlib`
+    const modernWorkspace = `build/ycoding-runtime/${hash}/out/ycoding-runtime`
+    for (const file of [modernThirdParty, modernWorkspace]) {
+      mkdirSync(path.dirname(path.join(buildDirOnly, file)), { recursive: true })
+      writeFileSync(path.join(buildDirOnly, file), "")
+    }
     const result = Bun.spawnSync(["bash", "-c", script], { cwd: work, stdout: "pipe", stderr: "pipe" })
     expect(result.stderr.toString()).toBe("")
     expect(result.exitCode).toBe(0)
     expect(thirdParty.filter((file) => !existsSync(path.join(release, file)))).toEqual([])
     expect(workspace.filter((file) => existsSync(path.join(release, file)))).toEqual([])
+    expect(existsSync(path.join(buildDirOnly, modernThirdParty))).toBe(true)
+    expect(existsSync(path.join(buildDirOnly, modernWorkspace))).toBe(false)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
 }, 120_000)
 
-test("vendored timestamps normalize only after an exact dependency cache hit", () => {
+test("vendored timestamps normalize whenever the restored dependency cache matches the current vendor hash", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const step = action.split("- name: Normalize vendored source timestamps\n")[1]?.split("\n    - name: ")[0] ?? ""
-  expect(step).toContain("if: steps.release-cache.outputs.cache-hit == 'true' || steps.cargo-cache.outputs.cache-hit == 'true'")
-  expect(step).toContain("run: find rust/vendor -exec touch -t 200001010000 {} +")
-  expect(action.indexOf("- name: Restore Apple Silicon release dependencies")).toBeLessThan(action.indexOf("- name: Normalize vendored source timestamps"))
+  expect(step).toContain("if: inputs.cache-profile != '' && startsWith(steps.cargo-cache.outputs.cache-matched-key, format('{0}-{1}-cargo-{2}-rust-1.100.0-v-{3}-', runner.os, runner.arch, inputs.cache-profile, hashFiles('vendor/**')))")
+  expect(step).toContain("run: find vendor -exec touch -t 200001010000 {} +")
   expect(action.indexOf("- name: Restore Rust dependencies and build artifacts")).toBeLessThan(action.indexOf("- name: Normalize vendored source timestamps"))
+})
+
+test("warm-rust-cache seeds default-branch caches on schedule or manual dispatch without secrets or branch pushes", () => {
+  const content = readFileSync(path.join(root, ".github/workflows/warm-rust-cache.yml"), "utf8")
+  const parsed = Bun.YAML.parse(content) as {
+    on: Record<string, unknown>
+    permissions: Record<string, string>
+    jobs: { warm: { if: string; strategy: { matrix: { target: Array<{ name: string; os: string; cache_profile: string }> } }; steps: Array<{ name?: string; if?: string; uses?: string }> } }
+  }
+  expect(parsed.on).not.toHaveProperty("push")
+  expect(parsed.on).toHaveProperty("schedule")
+  expect(parsed.on).toHaveProperty("workflow_dispatch")
+  expect(parsed.permissions).toEqual({ contents: "read" })
+  expect(content).not.toContain("secrets.")
+  expect(parsed.jobs.warm.if).toBe("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(parsed.jobs.warm.strategy.matrix.target.map((entry) => `${entry.os}:${entry.cache_profile}`)).toEqual([
+    "ubuntu-24.04:pr-release",
+    "windows-2025:pr-release",
+    "ubuntu-24.04:clients",
+    "ubuntu-24.04:dev",
+    "macos-26:desktop-macos-1.100.0",
+    "macos-26:release",
+  ])
+  const warmStep = parsed.jobs.warm.steps.find((step) => step.name === "Warm Rust dependency cache")
+  expect(warmStep?.if).toBe("steps.rust.outputs.cargo-cache-hit != 'true'")
+  const uses = [...content.matchAll(/^\s+uses: (\S+)/gm)].map((match) => match[1]!)
+  for (const action of uses) expect(action.startsWith("./") || /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/.test(action), action).toBe(true)
 })
 
 test("Rust notices commands remain available", () => {
@@ -159,39 +153,48 @@ test("the Apple Silicon runtime producer installs checksum-verified native Rust 
   expect(build.steps.filter((step) => step.uses === "./.github/actions/setup-rust").map((step) => step.name)).toEqual(["Setup Rust"])
 })
 
-test("only the default-branch Apple Silicon runtime producer writes the release dependency cache", () => {
+test("only the default-branch Apple Silicon producer can seed unsigned executables for an exact build identity", () => {
   const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
   const workflow = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")
-  const restore = action.split("- name: Restore Apple Silicon release dependencies\n")[1]?.split("\n    - name: ")[0] ?? ""
-  const save = workflow.split("- name: Save Apple Silicon release dependencies\n")[1]?.split("\n      - name: ")[0] ?? ""
   const build = workflow.split("\n  build-desktop-runtime:\n")[1]?.split("\n  finalize-release:\n")[0] ?? ""
   const [producer, packagers] = build.split("\n      - name: Import macOS signing identity\n")
   if (producer === undefined || packagers === undefined) throw new Error("Missing Apple Silicon runtime or signing steps")
-  expect(restore).toContain("uses: actions/cache/restore@")
-  expect(restore).toContain("rust/Cargo.lock")
-  expect(restore).not.toContain("**/*.rs")
-  expect(save).toContain("uses: actions/cache/save@")
-  expect(save).toContain("github.event.repository.default_branch")
-  expect(save).toContain("key: ${{ steps.desktop-rust.outputs.release-cache-key }}")
-  expect(restore.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual(
-    save.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/),
-  )
-  expect(producer).toContain("- name: Save Apple Silicon release dependencies")
-  expect(producer).toContain("release-cache: writer")
-  const stage = producer.split("- name: Stage Apple Silicon release runtime\n")[1]?.split("\n      - name: ")[0] ?? ""
-  expect(build).not.toMatch(/YCODING_(?:ANTIGRAVITY|MUSE)_(?:CLIENT_ID|CLIENT_SECRET)/)
-  expect(producer).not.toContain("secrets.")
+  const step = (name: string) => producer.split(`- name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
+  const identity = step("Resolve unsigned Apple Silicon build identity")
+  const restore = step("Restore prepared Apple Silicon executables")
+  const save = step("Save prepared Apple Silicon executables")
+  expect(step("Setup Rust")).toContain('cache-profile: release')
+  expect(build).not.toContain('uses: ./.github/actions/setup-rust/save')
+  expect(action).not.toMatch(/sccache|release-cache:/i)
+  expect(identity).toContain('source="$(git rev-parse HEAD)"')
+  expect(identity).toContain('test "$source" = "$GITHUB_SHA"')
+  expect(identity).toContain('git diff --quiet HEAD --')
+  expect(identity).toContain('test "$YCODING_VERSION" = "$RELEASE_VERSION"')
+  expect(identity).toContain('RECEIPT_PROFILE=release bash script/runtime-receipt.sh identity')
+  expect(identity).not.toContain('bun --revision')
+  expect(identity).toContain('"$source" "$RELEASE_VERSION" "$YCODING_CHANNEL" "$toolchain"')
+  expect(restore).toMatch(/uses: actions\/cache\/restore@[a-f0-9]{40}/)
+  expect(restore).toContain("key: ${{ steps.native-key.outputs.key }}")
+  expect(restore).not.toContain("restore-keys:")
+  expect(save).toMatch(/uses: actions\/cache\/save@[a-f0-9]{40}/)
+  expect(save).toContain("github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+  expect(save).toContain("key: ${{ steps.native-cache.outputs.cache-primary-key }}")
+  for (const cache of [restore, save]) expect(cache.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual([
+    "${{ runner.temp }}/ycoding-runtime", "${{ runner.temp }}/launchers/ycoding-desktop", "${{ runner.temp }}/launchers/ycoding-tui",
+  ])
+  const order = ["Resolve unsigned Apple Silicon build identity", "Restore prepared Apple Silicon executables", "Compile Apple Silicon release runtime",
+    "Compile native release launchers", "Verify unsigned Apple Silicon executables", "Save prepared Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
+  expect(order.every((index) => index >= 0)).toBe(true)
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  const runtime = step("Compile Apple Silicon release runtime")
+  for (const name of ["CLIENT_ID", "CLIENT_SECRET", "USER_AGENT", "X_GOOG_API_CLIENT"])
+    expect(runtime).toContain(`YCODING_ANTIGRAVITY_${name}: \${{ secrets.YCODING_ANTIGRAVITY_${name} }}`)
+  expect(producer.replace(runtime, "")).not.toMatch(/YCODING_ANTIGRAVITY_|secrets\./)
+  expect(build).not.toMatch(/YCODING_MUSE_(?:CLIENT_ID|CLIENT_SECRET)/)
   for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
     expect([...build.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)
     expect(packagers.split("\n      - name: ")[0]).toContain(`secrets.${name}`)
   }
-  expect(stage).not.toContain("Missing $name Actions secret")
-  expect(stage).not.toContain("The release runtime does not embed")
-  expect(stage).not.toContain("A provider client value is present in the release cache path")
-  expect(stage).toContain('bun packages/cli/script/runtime.ts stage-release "$RUNNER_TEMP/release-runtime"')
-  expect(stage).toContain('if [ "$SAVES_RELEASE_CACHES" = true ]; then')
-  expect(stage).toContain('rm -f "$release/ycoding-runtime" "$release/ycoding-runtime.d"')
-  expect(packagers).not.toContain("release-cache:")
   expect(packagers).not.toContain("actions/cache/save@")
 })
 
@@ -203,8 +206,10 @@ test("source verification selects native wire and autonomy contracts", () => {
   const steps = workflow.jobs["verify-source"].steps
   const selected = steps.find((step) => step.name === "Verify native contract boundaries")
   expect(selected?.if).toBe("matrix.suite == 'tui-runtime'")
-  expect(selected?.run).toContain("-p ycoding-schema --test autonomy_review")
-  expect(selected?.run).toContain("-p ycoding-protocol --test wire_session")
+  expect(selected?.run).toContain("-p ycoding-schema")
+  expect(selected?.run).toContain("--test autonomy_review")
+  expect(selected?.run).toContain("-p ycoding-protocol")
+  expect(selected?.run).toContain("--test wire_session")
   expect(selected?.run).not.toContain("--workspace")
 })
 
@@ -217,13 +222,13 @@ test("native contract runtime is built and verified before test feature unificat
   const build = steps.findIndex((step) => step.name === "Build native runtime")
   const receipt = steps.findIndex((step) => step.name === "Verify native runtime receipt")
   const contracts = steps.findIndex((step) => step.name === "Verify native contract boundaries")
-  const subagent = steps.findIndex((step) => step.name === "Verify subagent model selection boundaries")
+  const project = steps.findIndex((step) => step.name === "Verify native Project orchestration")
   expect(build).toBeGreaterThanOrEqual(0)
   expect(build).toBeLessThan(receipt)
   expect(receipt).toBeLessThan(contracts)
-  expect(build).toBeLessThan(subagent)
-  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'")
-  expect(steps[build]?.run).toContain("cargo build --locked --manifest-path rust/Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
+  expect(build).toBeLessThan(project)
+  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime'")
+  expect(steps[build]?.run).toContain("cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh write")
   expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh verify")
 })

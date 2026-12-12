@@ -33,7 +33,7 @@ const gettingStarted: DocPage = {
           rows: [
             ["Session", "Durable intent, history, pending input, and execution state for one line of work."],
             ["Agent", "Configured behavior and model choice. Agents can be primary or run as background subagents."],
-            ["Autonomy", "Whether YCoding asks before acting: standard, tiered YOLO levels, or an active goal."],
+            ["Autonomy", "Whether YCoding asks before acting: Manual, Auto, or an active goal."],
             ["Permission", "Ordered rules that allow, deny, or ask about one tool action on one resource."],
             ["Guardrail", "A session-family review of high-impact actions, independent of tool permissions."],
             ["Skill", "Reusable instructions you load into a session, from the repository or a shared source."],

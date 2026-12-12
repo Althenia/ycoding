@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { describe, expect, test } from "bun:test"
-import { RemoteLimits } from "../../../packages/remote/src/index"
+import { RemoteLimits } from "../../../apps/shared/src/remote/index"
 import { createNoticeStore, type NoticeEvent } from "../src/relay/notice-store"
 import { createNoticeStorage } from "./notice-storage"
 

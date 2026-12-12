@@ -8,8 +8,10 @@ option (ycoding.v5.operation_range) = { first: 3000 last: 3057 };
 
 enum AutonomyDefaults_Mode {
   AUTONOMYDEFAULTS_MODE_MANUAL = 1 [(ycoding.v5.domain_label) = "manual"];
-  AUTONOMYDEFAULTS_MODE_YOLO = 2 [(ycoding.v5.domain_label) = "yolo"];
   AUTONOMYDEFAULTS_MODE_AUTO = 3 [(ycoding.v5.domain_label) = "auto"];
+  AUTONOMYDEFAULTS_MODE_APPROVE_FOR_ME = 4 [(ycoding.v5.domain_label) = "approve_for_me"];
+  reserved 2;
+  reserved "AUTONOMYDEFAULTS_MODE_YOLO";
 }
 
 enum browser_action_Request_payload_actionValue1_type {
@@ -625,20 +627,16 @@ message AutonomyDefaults_Info {
   required AutonomyDefaults_Mode permissions = 1;
   required AutonomyDefaults_Mode guardrails = 2;
   required AutonomyDefaults_Mode answers = 3;
-  optional AutonomyDefaults_YoloAcceptedAt yoloAcceptedAt = 4;
-}
-
-message AutonomyDefaults_YoloAcceptedAt {
-  optional uint64 permissions = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/autonomy-defaults.ts#AutonomyDefaults.YoloAcceptedAt" integer_min: "0" integer_max: "9007199254740991" }];
-  optional uint64 guardrails = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/autonomy-defaults.ts#AutonomyDefaults.YoloAcceptedAt" integer_min: "0" integer_max: "9007199254740991" }];
-  optional uint64 answers = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/autonomy-defaults.ts#AutonomyDefaults.YoloAcceptedAt" integer_min: "0" integer_max: "9007199254740991" }];
+  reserved 4;
+  reserved "yoloAcceptedAt";
 }
 
 message autonomyDefaults_set_Request_payload {
   optional AutonomyDefaults_Mode permissions = 1;
   optional AutonomyDefaults_Mode guardrails = 2;
   optional AutonomyDefaults_Mode answers = 3;
-  optional bool acceptYolo = 4;
+  reserved 4;
+  reserved "acceptYolo";
 }
 
 message autonomyDefaults_set_Request {

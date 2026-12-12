@@ -1,14 +1,14 @@
 ---
 type: Workflow
 title: Session Guardrails
-description: Session guardrails provide a root-Session-family safety boundary independent
-  of agent permissions and autonomy mode, mediating shell and mutation actions through
-  human review.
+description: YCoding Session guardrails review or deny high-impact actions for a whole
+  root Session family, as a layer separate from agent permissions.
 tags:
 - guardrails
-- safety
-- permissions
+- root-session-family
 - review
+- custom-rules
+- capacity-limits
 sources:
 - id: runtime-doc
   resource: repo:///docs/runtime.md
@@ -18,53 +18,43 @@ sources:
   resource: repo:///specs/session-guardrails.md
 - id: arch-doc
   resource: repo:///docs/architecture.md
-- id: guardrail-core
-  resource: repo:///packages/core/src/session/guardrail.ts
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
 ## Independence from Permissions
 
-Session guardrails are a root-Session-family safety boundary independent of agent permissions and autonomy mode; permission approval does not bypass guardrails and guardrail approval does not widen an agent permission denial.[^runtime-doc]
+YCoding guardrails review or deny high-impact actions for the whole root Session family, independent of permissions.[^arch-doc] In YCoding, permissions and guardrails are separate layers, and an approval in one never widens the other.[^arch-doc]
 
-## Evaluation Order
+## Classification
 
-An unoverrideable standard catastrophic deny applies first, then the first matching custom source layer from nearest repository to broader repositories to global config, then standard mandatory review, then standard allow fallback.[^spec-v2]
+YCoding guardrail classification is deterministic and driven solely by `guardrails/*.md` rules loaded from configuration (`allow`, `ask`, or `deny`), with no code-owned built-in classifier or hard/normal review split.[^arch-doc][^spec-v2] On backend startup and global config initialization, YCoding creates missing default rule files in the global `guardrails/` directory (`destructive-git.md`, `force-push.md`, `destructive-sql.md`, `home-root-deletion.md`, `dangerous-removal.md`, `inline-script-execution.md`, `shell-substitution-and-redirection.md`, `privilege-and-system-mutation.md`, `remote-code-and-exfiltration.md`, `dangerous-sed.md`) without modifying existing files.[^guardrail-ops][^spec-v2] An enabled invalid rule file fails closed to an `ask` review (`configuration.invalid`) for mutation-capable tools while read-only tools stay available and matching `deny` rules in that layer still deny.[^spec-v2]
 
-Within one custom source layer, matching rules sort by descending numeric priority and then deterministic lexical file-path and rule-ID order.[^guardrail-ops]
+## Guardrails Auto and Approve for me
 
-## Mediation Scope
+Guardrails Auto approves every guardrail `ask` review (default dangerous rules, custom rules, and invalid configuration) deterministically regardless of whether defer is enabled, while `deny` rules block in every mode and shell and subagent capacity caps remain enforced.[^guardrail-ops][^spec-v2] In Approve for me mode, the hidden `decision` reviewer model evaluates default dangerous and custom `ask` reviews using task context and bounded read-only workspace inspection tools, approving once only when confident (`>= 0.8`) and escalating fail-closed to the user on risk or uncertainty.[^spec-v2]
 
-Guardrails mediate direct Session shell, tool shell, edit, write, patch, subagent launch, and mutation-capable MCP tools at the side-effect boundary.[^runtime-doc]
+## Mediation at the Tool Boundary
 
-Recognized catastrophic shell commands are denied before process creation, while recognized high-impact shell and mutation actions create a distinct human review.[^runtime-doc]
+A YCoding file-editing tool calls `LeafPolicy::reserve` for `file_mutation` before it writes, and the guardrail service classifies the action for the root Session family.[^arch-doc] A YCoding guardrail review emits the live event `guardrail.asked`, a client answers with `session.guardrail.request.reply`, and the service emits `guardrail.replied`.[^arch-doc] YCoding records `session.guardrail.decided.1` when a guardrail request is settled automatically, by closing it, or by reconsideration, and `session.guardrail.approved.1` for a root-family guardrail `always` approval tagged with the execution mode at grant time.[^arch-doc][^spec-v2] Grants created in Sandboxed mode apply only while Sandboxed; grants created in Full Access apply in both modes.[^spec-v2]
 
-## Review Behavior
+## Capacity
 
-The root family's guardrails mode determines review handling: Manual requires a human, Auto approves ordinary standard reviews only while awake, and YOLO enables the guardrail evaluator. Hard and custom-rule review approvals require a human in every mode; a goal grants no review authority, and hard reviews cannot reuse an Always approval.[^runtime-doc]
+YCoding guardrail defaults are 8 running shells, 8 running subagents and 16 pending reviews per root Session family, and reservations release after success, failure, cancellation or interruption.[^guardrail-ops]
 
-Outside-repository ordinary reviews use deterministic matching followed by the root family's effective guardrails mode. Standard-match verification additionally requires YOLO and `guardrails.decide_reviews`; Manual and Auto have no model fallback. Explicit denies, hard and custom rules, concurrency caps, and `skipReview` retain their gates.[^spec-v2][^guardrail-core]
+## Restart
 
-Configuration recovery treats guardrails as one security unit: any invalid value, including an unknown property, becomes { "enabled": true } with default limits of 8 shells, 8 subagents, and 16 pending reviews. Invalid permission rules preserve valid order and append action-wide or all-action denies; diagnostics identify the rejected JSON path and failClosed: true without changing ordinary configuration-scope precedence.[^spec-v2]
-
-Replies are once, always, or reject; always is transient process-memory reuse for the exact root Session family, action, ordered rule IDs, ordered resources, and request metadata only after a fresh evaluation still asks.[^runtime-doc]
-
-Running shell, running subagent, and pending review caps are shared by the root Session family with defaults of 8, 8, and 16, and release on settlement or interruption.[^guardrail-ops]
-
-## Custom Rules and Rehydration
-
-Custom rules load from direct guardrails children of the global YCoding config directory and every discovered repository Config.Directory; malformed enabled custom files fail mutation actions closed with review while keeping read-only actions available.[^runtime-doc]
-
-Pending reviews rehydrate through the canonical Session guardrail API and live events, including reviews initiated by child sessions.[^runtime-doc]
-
-After a 500 ms pending-review checkpoint, the TUI emits a root-owned Guardrail approval needed notification with the permission sound unless the review resolves first.[^runtime-doc]
+A pending YCoding guardrail wait is an in-memory entry that is lost with the runtime process, and nothing asks again.[^arch-doc] A deferred YCoding review item is durable, and startup delivers decisions that were made and not yet delivered.[^arch-doc]
 
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
 - [Durable Background Subagents](./subagents.md)
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
+- [Configuration Surfaces](./configuration.md)
 
-[^runtime-doc]: repo:///docs/runtime.md
+[^arch-doc]: repo:///docs/architecture.md
 [^spec-v2]: repo:///specs/session-guardrails.md
 [^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md
-[^guardrail-core]: repo:///packages/core/src/session/guardrail.ts

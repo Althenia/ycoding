@@ -1,0 +1,15 @@
+{
+ "now": 1800000000000,
+ "keys": [],
+ "exchanges": [
+  {
+   "request": {},
+   "response": {
+    "data": {
+     "status": "error",
+     "message": "Synthetic preparation failed"
+    }
+   }
+  }
+ ]
+}

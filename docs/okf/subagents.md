@@ -1,14 +1,15 @@
 ---
 type: Workflow
 title: Durable Background Subagents
-description: Subagents are durable child sessions that run in the background with
-  parent-child ownership, permission ceilings, explicit agent selection, and bounded
-  nesting.
+description: YCoding subagents are managed child Sessions that run in the background
+  under an inherited deny ceiling, with durable notifications and restart recovery
+  by the managed service.
 tags:
 - subagents
+- managed-child-session
+- permission-ceiling
 - orchestration
-- durable
-- background
+- restart-recovery
 sources:
 - id: runtime-doc
   resource: repo:///docs/runtime.md
@@ -18,37 +19,53 @@ sources:
   resource: repo:///docs/guardrails-and-provider-usage.md
 - id: agents
   resource: repo:///AGENTS.md
+- id: arch-doc
+  resource: repo:///docs/architecture.md
+generated:
+  by: ycoding/0.14.0
+  at: '2026-12-05T09:06:45Z'
+verified: []
 ---
 
-## Durable Child Sessions
+## Managed Child Sessions
 
-Subagents are durable child sessions and always launch in the background; the tool returns the child Session ID immediately and the parent receives lifecycle state and completion or failure notification.[^runtime-doc]
+The YCoding `subagent` tool launches a managed child Session through orchestration, and a child always runs in the background.[^arch-doc] A YCoding managed child is a bound Session with a `parentID`.[^arch-doc] YCoding has no synchronous subagent result path.[^agents]
 
-Once a parent has no local runnable work, it completes its own response and is free even while child sessions continue in the background.[^runtime-doc]
+## Ceilings and Nesting
 
-## Ownership, Ceilings, and Nesting
+A YCoding child's permission ceiling is the union of every deny in its parent's ceiling and the calling agent's rules, and allows never propagate.[^arch-doc] A YCoding `subagent` launch is refused when the caller's depth reaches `experimental.subagent_depth`, whose default is 1, so a child cannot start children unless configured.[^runtime-doc] A YCoding agent whose mode is `subagent` also receives final deny rules for `subagent` and `subagent_control`, and other agents launched as children keep their own `subagent` rules.[^guardrail-ops] A launch that the runtime refuses records one durable `coordination.subagent.request.blocked.1` event on the requesting YCoding Session with the reason `concurrency-ceiling`, `agent-missing`, `permission-denied`, `project-paused` or `route-unavailable`, and it creates no child Session or task.[^runtime-doc]
 
-Orchestration preserves explicit agent selection, bounded nesting, permission ceilings, and parent-child ownership; nested subagents are bounded by experimental.subagent_depth with default depth one.[^product-dir]
+## Built-in Agents
 
-A child inherits deny rules from its parent permission ceiling and cannot widen a parent denial; managed subagents receive final deny rules for subagent and subagent_control so permissive child rules cannot enable nested orchestration.[^guardrail-ops]
+The default selectable YCoding primary agent is `god`, and the selectable primary built-ins are `GSD`, `architech`, `god` and `yangi`.[^runtime-doc] The YCoding built-ins `occam`, `omoikane`, `wittgenstein` and `zeus` use the `general` subagent permission defaults.[^runtime-doc]
 
-Selectable primary built-ins are TLDR, architech, god, and yangi with god as the default, while occam, omoikane, wittgenstein, and zeus are maintained task subagents.[^runtime-doc]
+## Lifecycle and Controls
 
-## Lifecycle Communication
+A YCoding parent receives durable notifications of eight kinds, `question`, `completed`, `failed`, `cancelled`, `lost`, `resumed`, `progress` and `handback`.[^arch-doc] A `progress` notification wakes the parent and a `handback` notification is admitted without a wake.[^runtime-doc] A YCoding parent controls only its direct children: it can send with `steer` or `queue`, answer, cancel, resume and switch model.[^arch-doc] YCoding subagent task states are `starting`, `running`, `waiting`, `supervising`, `cancelling`, `cancelled`, `completed`, `failed` and `lost`.[^arch-doc] A YCoding owner with attached members settles to the non-terminal state `supervising`, which is neither model execution nor user waiting.[^runtime-doc] Running YCoding children receive a status, blocker and ETA request every ten minutes, and a child `timeout` defaults to 3,600,000 ms and accepts at most 86,400,000 ms.[^runtime-doc]
 
-TeamView is a durable chronological team-view observation whenever its selected child-state text changes, available on every provider route as a synthetic user-authority message; an empty update clears a prior view when no children remain.[^runtime-doc]
+## Projects
 
-Running children receive a status, blocker, and ETA request every ten minutes; an optional child timeout accepts at most 86400000 ms and defaults to 3600000 ms, interrupting and failing the child task on expiry.[^runtime-doc]
+In a YCoding Project, a managed subagent of the Master that is recorded as a member's owner acts as Supervisor for that member, and every other Session that owns no member is an Executor.[^arch-doc]
+Every Session in the Master's family is a Project coordinator, and the permission service denies a coordinator's `edit` requests and every `shell` command that is not recognized as read-only ahead of every other rule and mode.[^arch-doc]
 
-TUI subagent indicators rehydrate from durable state after reconnect or restart; requiring the user to open each child session to rebuild counts is a defect.[^agents]
+## Project Tasks
+
+A YCoding Project `send` admits a pending member input and defaults to `queue`, and a plain send is refused at once when the member has a pending request or the Project's concurrency limit is full.[^arch-doc]
+A `send` with `taskTitle` or `dependsOnTaskIDs` records a durable Board task in the state `queued`, and Board task states are `queued`, `blocked`, `running`, `waiting`, `completed`, `failed` and `cancelled`.[^arch-doc]
+The Project dispatches a queued task once its dependencies completed, the Project is active and the member can take work, and each task has `recorded`, `dispatched`, `admitted` and `settled` receipts.[^arch-doc]
+Member notifications go to the member's recorded owner, material items escalate to the Master when no live owner exists, and YCoding Projects have no lease controls.[^arch-doc]
+
+## Restart
+
+Only the YCoding managed service recovers managed child Sessions after a restart.[^arch-doc] Depending on its state, a recovered YCoding child task stays waiting on a durable question, becomes `lost`, is completed from its final text, is held behind a durable `recovery` review item when dispatched tools have unknown effects, or runs one new Step from projected history.[^arch-doc] In other runtime modes YCoding marks dead-owner tasks `lost`, except a waiting task with a complete durable question.[^arch-doc] YCoding subagent indicators come from durable state and are correct after a reconnect or restart without opening each child.[^agents]
 
 ## Related Concepts
 
 - [Session Execution and Autonomy](./session.md)
 - [Session Guardrails](./session-guardrails.md)
-- [Package Architecture](./architecture.md)
+- [Component Architecture and Ownership](./architecture.md)
 
-[^runtime-doc]: repo:///docs/runtime.md
-[^product-dir]: repo:///docs/product-direction.md
-[^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md
+[^arch-doc]: repo:///docs/architecture.md
 [^agents]: repo:///AGENTS.md
+[^runtime-doc]: repo:///docs/runtime.md
+[^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md

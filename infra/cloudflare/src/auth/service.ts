@@ -8,12 +8,12 @@
  * persisted as SHA-256 hashes.
  */
 
-import type { DeviceTokenResponse, RemoteDeviceInfo, RemotePublicKey } from "../../../../packages/remote/src/index"
+import type { DeviceTokenResponse, RemoteDeviceInfo, RemotePublicKey } from "../../../../apps/shared/src/remote/index"
 import {
   deviceSignaturePayload,
   enrollmentCodeChars,
   enrollmentCodePattern,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 import { constantTimeEqual, randomToken, sha256Base64Url, sha256Hex, verifyP256Signature } from "./crypto"
 import type { AuthStore, BrowserSessionRow, CredentialKind, CredentialRow, DeviceRow } from "./store"
 

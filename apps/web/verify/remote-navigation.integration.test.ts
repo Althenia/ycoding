@@ -304,7 +304,7 @@ describe("remote navigation", () => {
               heading: document.querySelector(".usage-page h1")?.textContent.trim() ?? "",
               providers: [...document.querySelectorAll(".usage-provider h3")].map((item) => item.textContent.trim()),
               openRouter: card("OpenRouter"),
-              copilot: card("GitHub Copilot"),
+              claude: card("Claude"),
               activeNav: [...document.querySelectorAll('.activity-bar a[aria-current="page"], .bottom-nav a[aria-current="page"]')].filter(visible).map((link) => link.textContent.trim()),
               placeholders: [...document.querySelectorAll(".usage-page *")].filter((element) => element.children.length === 0 && ["-", "_", "—", "–"].includes(element.textContent.trim())).map((element) => element.outerHTML),
               overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
@@ -312,19 +312,19 @@ describe("remote navigation", () => {
               distribution: [...document.querySelectorAll(".usage-distribution__legend .usage-distribution__name")].map((item) => item.textContent.trim()),
               provenanceText: [...document.querySelectorAll(".usage-provider")].some((card) => /source:|stability:/i.test(card.innerText)),
             }
-          })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, heading: (decodeString)(record["heading"]), providers: (decodeArray(decodeString))(record["providers"]), openRouter: (decodeString)(record["openRouter"]), copilot: (decodeString)(record["copilot"]), activeNav: (decodeArray(decodeString))(record["activeNav"]), placeholders: (decodeArray(decodeString))(record["placeholders"]), overflow: (decodeBoolean)(record["overflow"]), operations: (decodeDictionary(decodeNumber))(record["operations"]), distribution: (decodeArray(decodeString))(record["distribution"]), provenanceText: (decodeBoolean)(record["provenanceText"]) } })
+          })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, heading: (decodeString)(record["heading"]), providers: (decodeArray(decodeString))(record["providers"]), openRouter: (decodeString)(record["openRouter"]), claude: (decodeString)(record["claude"]), activeNav: (decodeArray(decodeString))(record["activeNav"]), placeholders: (decodeArray(decodeString))(record["placeholders"]), overflow: (decodeBoolean)(record["overflow"]), operations: (decodeDictionary(decodeNumber))(record["operations"]), distribution: (decodeArray(decodeString))(record["distribution"]), provenanceText: (decodeBoolean)(record["provenanceText"]) } })
           expect(report.heading).toBe("Usage")
-          expect(report.providers).toEqual(["Codex", "OpenRouter", "GitHub Copilot"])
+          expect(report.providers).toEqual(["Codex", "OpenRouter", "Claude"])
           expect(report.openRouter).toContain("Balance")
           expect(report.openRouter).toContain("$38.42")
-          expect(report.copilot).toContain("AI credits")
-          expect(report.copilot.toLowerCase()).not.toContain("premium")
+          expect(report.claude).toContain("Current session")
+          expect(report.claude).toContain("41%")
           expect(report.activeNav).toEqual(["Usage"])
           expect(report.placeholders).toEqual([])
           expect(report.overflow).toBe(false)
           expect(report.operations["usage.dashboard"]).toBe(1)
           expect(Object.keys(report.operations).filter((operation) => operation.startsWith("usage.") && operation !== "usage.dashboard")).toEqual([])
-          expect(report.distribution).toEqual(["Codex", "OpenRouter", "GitHub Copilot"])
+          expect(report.distribution).toEqual(["Codex", "OpenRouter", "Claude"])
           expect(report.provenanceText).toBe(false)
           if ((width === 390 && theme === "light") || (width === 1440 && theme === "dark")) await capture(page, `usage-${width}-${theme}`)
         }

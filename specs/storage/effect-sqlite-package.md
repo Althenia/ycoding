@@ -1,5 +1,7 @@
 # Effect Drizzle SQLite Package
 
+This is a design record for `packages/effect-drizzle-sqlite`, a TypeScript package of the Bun edition. That package and `packages/core` are not in this workspace. The Rust runtime stores Sessions and events in redb through `apps/store`; see [Architecture: Storage](../../docs/architecture.md#storage).
+
 ## Goal
 
 Create a small workspace package that vendors the Drizzle `effect-sqlite` adapter shape for our repo. This is not a YCoding storage abstraction. It is a local package that ports the Drizzle Effect SQLite implementation so we can use it before/independently of upstream release timing.

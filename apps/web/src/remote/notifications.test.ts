@@ -130,7 +130,7 @@ describe("notificationCategory", () => {
     expect(notificationCategory({ type: "session.step.failed", data: { assistantMessageID: "msg_1" } })).toBeUndefined()
     expect(notificationCategory({ type: "permission.asked", data: { id: "per_1" } })).toBeUndefined()
     expect(notificationCategory({ type: "form.created", data: { form: { id: "frm_1", sessionID: "ses_a" } } })).toBeUndefined()
-    expect(notificationCategory({ type: "guardrail.asked", data: { id: "grq_1", hardReview: true } })).toBeUndefined()
+    expect(notificationCategory({ type: "guardrail.asked", data: { id: "grq_1" } })).toBeUndefined()
   })
 
   test("treats only a blocking guardrail decision as a guardrail alert", () => {

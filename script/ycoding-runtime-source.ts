@@ -12,7 +12,7 @@ export async function sourceRuntimeExecutable(root: string) {
 function sourceExecutable(root: string) {
   const metadata = spawnSync(
     "cargo",
-    ["metadata", "--locked", "--no-deps", "--format-version", "1", "--manifest-path", path.join(root, "rust/Cargo.toml")],
+    ["metadata", "--locked", "--no-deps", "--format-version", "1", "--manifest-path", path.join(root, "Cargo.toml")],
     { cwd: root, encoding: "utf8" },
   )
   if (metadata.error) throw new Error("Failed to read the configured Cargo target directory", { cause: metadata.error })

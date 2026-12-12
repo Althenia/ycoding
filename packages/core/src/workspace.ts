@@ -1,6 +1,0 @@
-export * as Workspace from "./workspace"
-
-import { Workspace } from "@ycoding-ai/schema/workspace"
-
-export const ID = Workspace.ID
-export type ID = typeof ID.Type

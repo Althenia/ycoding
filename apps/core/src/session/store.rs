@@ -1,0 +1,263 @@
+use super::{info, key};
+use ycoding_schema::{LosslessString, ObjectEncoder, session, session_message};
+use ycoding_store::{
+    Client, Error,
+    resources::{ExternalInvocation, ExternalInvocationTable},
+    session::{MessageTable, NewEvent, SessionTable},
+};
+
+#[derive(Clone)]
+pub struct Service {
+    pub(crate) client: Client,
+}
+
+impl Service {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+
+    pub fn external_invocation(
+        &self,
+        id: &LosslessString,
+    ) -> Result<Option<ExternalInvocation>, Error> {
+        self.client
+            .snapshot()?
+            .get::<ExternalInvocationTable>(&key(id))
+    }
+
+    pub async fn admit_external_invocation(
+        &self,
+        row: ExternalInvocation,
+    ) -> Result<ExternalInvocation, Error> {
+        self.client
+            .submit(move |tx| {
+                if let Some(existing) = tx.get::<ExternalInvocationTable>(&key(&row.id))? {
+                    if existing.source != row.source
+                        || existing.target_session_id != row.target_session_id
+                        || existing.name != row.name
+                        || existing.request_digest != row.request_digest
+                    {
+                        return Err(
+                            tx.reject(Error::Rejected("conflicting external invocation retry"))
+                        );
+                    }
+                    return Ok(existing);
+                }
+                ExternalInvocationTable::insert(tx, &row)?;
+                Ok(row)
+            })?
+            .await
+    }
+
+    pub async fn settle_external_invocation(
+        &self,
+        id: LosslessString,
+        state: LosslessString,
+        outcome: Option<ycoding_store::session::Document<ycoding_schema::domain::Json>>,
+        time_updated: i64,
+    ) -> Result<ExternalInvocation, Error> {
+        self.client
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<ExternalInvocationTable>(&key(&id))?
+                    .ok_or_else(|| tx.reject(Error::Rejected("external invocation not found")))?;
+                if matches!(
+                    row.state.as_str(),
+                    Some("completed" | "failed" | "cancelled" | "outcome_unknown")
+                ) {
+                    return Ok(row);
+                }
+                row.state = state;
+                row.outcome = outcome;
+                row.time_updated = time_updated;
+                ExternalInvocationTable::put(tx, &row)?;
+                Ok(row)
+            })?
+            .await
+    }
+
+    pub async fn dispatch_external_invocation(
+        &self,
+        id: LosslessString,
+        time_updated: i64,
+    ) -> Result<bool, Error> {
+        self.client
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<ExternalInvocationTable>(&key(&id))?
+                    .ok_or_else(|| tx.reject(Error::Rejected("external invocation not found")))?;
+                if row.state.as_str() != Some("admitted") {
+                    return Ok(false);
+                }
+                row.state = "dispatched".into();
+                row.time_updated = time_updated;
+                ExternalInvocationTable::put(tx, &row)?;
+                Ok(true)
+            })?
+            .await
+    }
+
+    pub async fn cancel_external_invocation(
+        &self,
+        id: LosslessString,
+        time_updated: i64,
+    ) -> Result<ExternalInvocation, Error> {
+        self.client
+            .submit(move |tx| {
+                let mut row = tx
+                    .get::<ExternalInvocationTable>(&key(&id))?
+                    .ok_or_else(|| tx.reject(Error::Rejected("external invocation not found")))?;
+                if !matches!(
+                    row.state.as_str(),
+                    Some("completed" | "failed" | "cancelled" | "outcome_unknown")
+                ) {
+                    row.cancel_requested = 1;
+                    row.time_updated = time_updated;
+                    ExternalInvocationTable::put(tx, &row)?;
+                }
+                Ok(row)
+            })?
+            .await
+    }
+
+    pub async fn mark_cue(
+        &self,
+        session: LosslessString,
+        event: &'static str,
+        identity: LosslessString,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.client
+            .submit(move |tx| super::skill::mark_cue(tx, &session, event, &identity, now))?
+            .await
+    }
+
+    pub fn get(&self, id: &session::Id) -> Result<Option<session::Info>, Error> {
+        self.client
+            .snapshot()?
+            .get::<SessionTable>(&key(id.as_lossless()))?
+            .as_ref()
+            .map(info::from_row)
+            .transpose()
+    }
+
+    pub fn message(
+        &self,
+        id: &session_message::Id,
+    ) -> Result<Option<(session::Id, session_message::Info)>, Error> {
+        self.client
+            .snapshot()?
+            .get::<MessageTable>(&key(id.as_lossless()))?
+            .map(|row| {
+                let message = row.info()?;
+                Ok((
+                    session::Id::new(row.session_id)
+                        .map_err(|error| Error::Record(Box::new(error)))?,
+                    message,
+                ))
+            })
+            .transpose()
+    }
+
+    pub async fn delete_message(
+        &self,
+        id: &session::Id,
+        message_id: &session_message::Id,
+        now: i64,
+    ) -> Result<(), Error> {
+        let id = id.clone();
+        let message_id = message_id.clone();
+        self.client
+            .submit(move |tx| {
+                if tx.get::<SessionTable>(&key(id.as_lossless()))?.is_none() {
+                    return Err(Error::Domain {
+                        kind: "not_found",
+                        message: "Session not found",
+                    });
+                }
+                let row = tx
+                    .get::<MessageTable>(&key(message_id.as_lossless()))?
+                    .filter(|row| row.session_id == *id.as_lossless())
+                    .ok_or(Error::Domain {
+                        kind: "message_not_found",
+                        message: "This message is no longer available.",
+                    })?;
+                let not_owned = Error::Domain {
+                    kind: "message_not_owned",
+                    message: "You can only delete your own messages.",
+                };
+                let session_message::Info::User(user) = row.info()? else {
+                    return Err(not_owned);
+                };
+                if super::pending::input_origin(user.metadata.as_ref()) != Some("direct") {
+                    return Err(not_owned);
+                }
+                if user.time.consumed.is_some() {
+                    return Err(Error::Domain {
+                        kind: "message_read",
+                        message: "YCoding has already read this message.",
+                    });
+                }
+                super::projector::append(
+                    tx,
+                    &NewEvent {
+                        id: super::projector::random_event_id()?.as_lossless().clone(),
+                        aggregate_id: id.as_lossless().clone(),
+                        created: now,
+                        type_: "session.input.deleted.1".into(),
+                        data: ObjectEncoder::new()
+                            .field("sessionID", &id)
+                            .field("inputID", &message_id)
+                            .finish(),
+                    },
+                )?;
+                Ok(())
+            })?
+            .await
+    }
+
+    pub fn profile_binding(
+        &self,
+        id: &session::Id,
+    ) -> Result<Option<ycoding_schema::session_event::ProfileBinding>, Error> {
+        self.client
+            .snapshot()?
+            .get::<SessionTable>(&key(id.as_lossless()))?
+            .and_then(|row| row.profile_binding)
+            .map(|binding| binding.domain())
+            .transpose()
+    }
+
+    pub async fn consume_suspended(&self, id: &session::Id) -> Result<bool, Error> {
+        let id = id.as_lossless().clone();
+        self.client
+            .submit(move |tx| {
+                let Some(mut row) = tx.get::<SessionTable>(&key(&id))? else {
+                    return Ok(false);
+                };
+                if row.time_suspended.take().is_none() {
+                    return Ok(false);
+                }
+                SessionTable::put(tx, &row)?;
+                Ok(true)
+            })?
+            .await
+    }
+
+    pub async fn suspend(&self, ids: &[session::Id], now: i64) -> Result<(), Error> {
+        let ids = ids.to_vec();
+        self.client
+            .submit(move |tx| {
+                for id in ids {
+                    if let Some(mut row) = tx.get::<SessionTable>(&key(id.as_lossless()))?
+                        && row.time_suspended.is_none()
+                    {
+                        row.time_suspended = Some(now);
+                        SessionTable::put(tx, &row)?;
+                    }
+                }
+                Ok(())
+            })?
+            .await
+    }
+}

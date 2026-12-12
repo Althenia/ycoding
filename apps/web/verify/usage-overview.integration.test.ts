@@ -81,7 +81,7 @@ test("provider marks follow reported identities and retain labels without invent
         sources: marks.every(mark => [...mark.querySelectorAll('img')].every(image => image.complete && image.naturalWidth > 0)) };
     })`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, id: (decodeString)(record["id"]), label: (decodeString)(record["label"]), marks: (decodeNumber)(record["marks"]), transparent: (decodeBoolean)(record["transparent"]), size: (decodeBoolean)(record["size"]), sources: (decodeBoolean)(record["sources"]) } }))
     expect(providers.map(provider => [provider.id, provider.label, provider.marks])).toEqual([
-      ["opencode-go", "OpenCode Go", 1], ["openai", "Codex", 1], ["anthropic", "Claude", 1], ["github-copilot", "Copilot", 1], ["openrouter", "OpenRouter", 1], ["disconnected", "Disconnected provider", 0], ["empty", "Empty provider", 0], ["failed", "Provider with an error", 0],
+      ["anthropic", "Claude Stream", 1], ["openai", "Codex", 1], ["anthropic", "Claude", 1], ["openai", "Codex app-server", 1], ["openrouter", "OpenRouter", 1], ["disconnected", "Disconnected provider", 0], ["empty", "Empty provider", 0], ["failed", "Provider with an error", 0],
     ])
     expect(providers.every(provider => provider.transparent && provider.size && provider.sources)).toBe(true)
     expect(await page.evaluate(`window.usageRequests().length`)).toBe(1)

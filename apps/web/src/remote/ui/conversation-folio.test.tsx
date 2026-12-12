@@ -6,7 +6,8 @@ import { createRemoteHttp } from "../http"
 import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
 import { createRemoteStore } from "../store"
 import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
-import { foldRecallEvents } from "../../../../../packages/client/src/cue-recall"
+import { ReviewItemCard } from "./review-box"
+import { foldRecallEvents } from "../presentation/cue-recall"
 
 function render(view: () => JSX.Element, running = false): string {
   const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
@@ -93,14 +94,56 @@ test("per-message cost never renders in a turn head", () => {
   expect(html).not.toMatch(/\$\d|Cost|cost/)
 })
 
-test("a hard review keeps its danger class while other requests render as floating planes", () => {
-  const request = (hardReview: boolean): PendingRequestView => ({ kind: "guardrail", id: `guard_${hardReview}`, sessionID: "ses_a", action: "shell", resources: ["rm -rf build"], reason: "outside the project", hardReview, askedAt: 1 })
-  const hard = render(() => <RequestCard request={() => request(true)} activeSessionID="ses_a" />)
-  const soft = render(() => <RequestCard request={() => request(false)} activeSessionID="ses_a" />)
-  expect(hard).toContain("request--hard")
-  expect(hard).toContain("Hard review")
-  expect(soft).not.toContain("request--hard")
-  expect(soft).toContain("request request--guardrail")
+const decisionRow = (html: string) => [...(html.match(/<div class="request__actions">([\s\S]*?)<\/div>/)?.[1] ?? "").matchAll(/<button[^>]*class="([^"]*)"[^>]*>([^<]*)<\/button>/g)].map((match) => [match[2], match[1]])
+
+test("permission and guardrail requests share one lean decision surface: headers, aligned fields, plain ghost actions, and no marker glyphs", () => {
+  const guardrail: PendingRequestView = { kind: "guardrail", id: "guard_a", sessionID: "ses_a", action: "shell", resources: ["git push -f"], ruleIDs: ["force-push"], reason: "Force push", askedAt: 1 }
+  const saved: PendingRequestView = { kind: "permission", id: "per_a", action: "shell", resources: ["python run.py"], save: ["python *"], askedAt: 1 }
+  const unsaved: PendingRequestView = { kind: "permission", id: "per_b", action: "edit", resources: ["src/a.ts"], askedAt: 1 }
+  const row = [["Deny", "button button--ghost button--small"], ["Allow once", "button button--ghost button--small"], ["Allow for this Session", "button button--ghost button--small"]]
+  const reviewed = render(() => <RequestCard request={() => guardrail} activeSessionID="ses_a" position={{ index: 1, total: 2 }} />)
+  expect(reviewed).toContain("request request--guardrail")
+  expect(reviewed).toContain("Guardrail · force-push")
+  expect(reviewed).toContain("1 of 2")
+  expect(reviewed).toContain('class="request__fields"')
+  for (const label of [">Reason<", ">Rule<", ">Operation<", ">Command<"]) expect(reviewed).toContain(label)
+  expect(decisionRow(reviewed)).toEqual(row)
+  expect(reviewed).toMatch(/<div class="request__recovery"[^>]*>[\s\S]*?>Cancel<[\s\S]*?>Retry</)
+  expect(reviewed).not.toMatch(/request--hard|Hard review|hard review|Approve once|>Reject<|Review details|>Impact<|>Details<|>Choice<|>Options<|\[ \]|\[x\]|▸/)
+  const permissionHtml = render(() => <RequestCard request={() => saved} activeSessionID="ses_a" />)
+  expect(permissionHtml).toContain("Permission · Shell")
+  for (const label of [">Action<", ">Resources<", ">Always<"]) expect(permissionHtml).toContain(label)
+  expect(permissionHtml).toContain("python *")
+  expect(decisionRow(permissionHtml)).toEqual(row)
+  expect(decisionRow(render(() => <RequestCard request={() => unsaved} activeSessionID="ses_a" />))).toEqual(row.slice(0, 2))
+})
+
+test("question, form, and review-item cards use exact headers, aligned fields, and plain ghost actions", () => {
+  const chooseOne: PendingRequestView = { kind: "form", id: "frm_one", askedAt: 1, form: { id: "frm_one", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Target", options: [{ value: "a", label: "Alpha" }] }] } }
+  const chooseAny: PendingRequestView = { kind: "form", id: "frm_any", askedAt: 1, form: { id: "frm_any", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "multiselect", title: "Scopes", options: [{ value: "a", label: "Alpha" }] }] } }
+  const freeText: PendingRequestView = { kind: "form", id: "frm_free", askedAt: 1, form: { id: "frm_free", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Notes" }] } }
+  const multiField: PendingRequestView = { kind: "form", id: "frm_multi", askedAt: 1, form: { id: "frm_multi", sessionID: "ses_a", title: "Deploy", fields: [{ key: "env", type: "string", title: "Env" }, { key: "confirm", type: "boolean", title: "Confirm" }] } }
+  expect(render(() => <RequestCard request={() => chooseOne} activeSessionID="ses_a" />)).toContain("Question · choose one")
+  expect(render(() => <RequestCard request={() => chooseAny} activeSessionID="ses_a" />)).toContain("Question · choose any")
+  expect(render(() => <RequestCard request={() => freeText} activeSessionID="ses_a" />)).toContain("Question · free text")
+  const formHtml = render(() => <RequestCard request={() => multiField} activeSessionID="ses_a" position={{ index: 1, total: 3 }} />)
+  expect(formHtml).toContain("Form · field 1 of 2 · 1 of 3")
+  expect(decisionRow(formHtml)).toEqual([["Send answer", "button button--ghost button--small"], ["Cancel", "button button--ghost button--small"]])
+  const recoveryHtml = render(() => <ReviewItemCard item={() => ({
+    itemID: "rvw_rec", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Child", created: 1, reason: "restart",
+    child: { agent: "worker", description: "Run tests" }, kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }],
+  })} onOpenSession={() => {}} position={{ index: 1, total: 2 }} />)
+  expect(recoveryHtml).toContain("Restart recovery · 1 of 2")
+  expect(recoveryHtml).toContain('class="request__fields"')
+  expect(decisionRow(recoveryHtml)).toEqual([["Continue", "button button--ghost button--small"], ["Stop", "button button--ghost button--small"]])
+})
+
+test("msg_goal_ restart continuation renders cleanly as Goal · restart", () => {
+  const restart: RemoteMessageView = { kind: "synthetic", id: "msg_goal_1234", description: "Goal · restart", text: "Inspect interrupted tool calls and continue.", metadata: { autonomy: { goal: true, iteration: 2, restart: true } }, created: 3 }
+  const html = render(() => <MessageRow message={() => restart} />)
+  expect(html).toContain("Goal · restart")
+  expect(html).toContain("Inspect interrupted tool calls and continue.")
+  expect(html).not.toContain("Goal · steer")
 })
 
 test("genuine Dot-originated steer prompts render as user-styled bubbles with cleaned steer text and non-human provenance", () => {

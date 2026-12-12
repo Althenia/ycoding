@@ -29,11 +29,12 @@ import {
 import { assistantCopyText, capturedChangesVisible, dotSteerReceipt, familyTaskActivity, latestPromptProcessing, promptReceipt, reasoningSummary, shellOutputPaging, transcriptActivity, userMessageDisplay } from "../view-model"
 import { parentAnswer, questionAnswerState, questionHistory } from "../question-history"
 import { FormAssessment } from "./form-request"
+import { DecisionActions } from "./decision-actions"
 import { FormRequest } from "./form-request"
+import { guardrailCommand, guardrailHeader, permissionHeader, uniqueStrings, withQueuePosition } from "../decision-dock"
 import { humanReviewText, readGradedAnswers } from "../decision-grades"
 import { DecisionGrades, DecisionProvenance } from "./decision-grades"
 import { ProjectEscalationNote } from "./project-escalation"
-import { guardrailHeading } from "./guardrail-label"
 import { guardrailWaiting } from "../guardrail-wait"
 import { Markdown } from "./markdown"
 import { DotTrail } from "./dot-trail"
@@ -42,6 +43,7 @@ import { FileChangeCard } from "./file-change-card"
 import { MessageDelete } from "./message-delete"
 import { LifecycleEntryView, RecallEntryView } from "./recall-entry"
 import { ImagePreview, UserImage } from "./image"
+import { AttachmentDownload } from "./attachment-download"
 import { LoadingPlaceholder } from "./loading"
 import { McpAppResult } from "./mcp-app-result"
 import "./transcript.css"
@@ -57,7 +59,7 @@ function SyntheticNotice(props: { readonly notice: NonNullable<ReturnType<typeof
     event.preventDefault()
     window.dispatchEvent(new CustomEvent("ycoding:open-session", { detail: { sessionID: notice.memberSessionID, deviceID: remote.state().activeDeviceID } }))
   }}>Open<Icon name="chevron-right" size={16} /></a></div>
-  if (notice.kind === "goal") return <div class="transcript-notice transcript-notice--goal"><strong><Icon name="target" size={16} />Goal · steer</strong><Markdown text={notice.text} /></div>
+  if (notice.kind === "goal") return <div class="transcript-notice transcript-notice--goal"><strong><Icon name="target" size={16} />{notice.label}</strong><Markdown text={notice.text} /></div>
   if (notice.kind === "completion") return <div class={`transcript-notice transcript-notice--${notice.status}`}><strong><Icon name={notice.status === "failed" ? "alert" : "check"} size={16} />{notice.label} {notice.status}</strong><Show when={notice.description}>{(description) => <Markdown text={description()} />}</Show></div>
   const heading = <><span class="transcript-notice__mark" aria-hidden="true"><Icon name={notice.status === "failed" ? "alert" : notice.status === "completed" ? "check" : "team"} size={16} /></span><strong>Subagent · {notice.label}</strong><span class="transcript-notice__status">{notice.status}</span></>
   return <Show when={notice.excerpt} fallback={<p class={`transcript-notice transcript-notice--${notice.status}`}>{heading}</p>}>
@@ -231,7 +233,7 @@ function ToolPart(props: { readonly part: () => ToolPartView; readonly messageID
       </header>
       <Collapsible open={expanded()} id={bodyID} class="transcript-tool__body">
         <div class="transcript-tool__content">
-        <Show when={expanded() && props.part().status === "completed" && remote.state().transport.kind === "open" && remote.state().activeSessionID}>
+        <Show when={expanded() && props.part().status === "completed" && remote.state().activeDeviceID !== undefined && remote.state().activeSessionID !== undefined}>
           <McpAppResult scope={appScope()} text={output().content.flatMap((block) => block.kind === "text" ? [block.text] : []).join("\n")}
             load={() => remote.store.loadMcpApp(remote.state().activeSessionID!, props.messageID, props.part().callID)}
             onOpen={(app) => window.dispatchEvent(new CustomEvent("ycoding:companion-app", { detail: app }))} />
@@ -335,7 +337,7 @@ function PartView(props: { readonly parts: () => readonly AssistantPart[]; reado
             <div class="request__body"><Markdown text={question().text} /></div>
             <p class="request__body"><strong>{question().answer === undefined ? questionAnswerState(toolOf(part())!) : "Answer"}</strong></p>
             <Show when={question().answer}>{(answer) => <div class="request__body"><Markdown text={answer()} /></div>}</Show>
-            <FormAssessment value={toolOf(part())?.structured?.assessment} source={toolOf(part())?.structured?.source} fieldKey={`q${index}`} grades multiple={multiple()} settled={answered() ? toolOf(part())?.structured?.automatic === true ? "automatic" : "client" : undefined} />
+            <Show when={!answered()}><FormAssessment value={toolOf(part())?.structured?.assessment} fieldKey={`q${index}`} grades multiple={multiple()} /></Show>
           </section>
         }}</For>
         <ToolPart part={() => toolOf(part())!} messageID={props.messageID} />
@@ -371,7 +373,6 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const showFileChanges = () => remote.state().activeSessionID === selectedView()?.id && fileChanges().length > 0 &&
     capturedChangesVisible(selectedView()?.status, selectedView()?.messages ?? [], props.message().id)
   const catalog = () => remote.state().catalogs[catalogKey({ sessionID: remote.state().activeSessionID ?? "" })]
-  const models = () => catalog()?.models ?? []
   const agent = () => {
     const id = assistantOf(props.message())?.agent
     if (!id) return "YCoding"
@@ -388,7 +389,6 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const guardrail = () => { const message = props.message(); return message.kind === "system" ? message.guardrail : undefined }
   const display = createMemo(() => { const message = props.message(); return message.kind === "user" ? userMessageDisplay(message) : userMessageDisplay({ text: "" }) })
   const sendMutation = () => remote.state().mutations.find((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.id === props.message().id && mutation.sessionID === remote.state().activeSessionID)
-  const promptMutation = () => sendMutation()?.state !== "sending" ? sendMutation() : undefined
   const receipt = () => {
     const message = props.message()
     const processing = latestPromptProcessing(selectedView()?.status, selectedView()?.messages ?? [], message.id)
@@ -408,7 +408,7 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
   const turnDetail = () => {
     const message = assistantOf(props.message())
     if (!message) return ""
-    return [message.model ? modelDisplayLabel(message.model, models()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
+    return [message.model ? modelDisplayLabel(message.model, catalog()) : undefined, message.model?.variant, message.completed === undefined ? undefined : formatPartDuration(message.completed - (message.created ?? message.completed))].filter(Boolean).join(" · ")
   }
   const imageKeys = () => display().images.map(attachmentKey)
   const fileKeys = () => display().files.map(attachmentKey)
@@ -436,11 +436,9 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
             </span></Show>
             <For each={fileKeys()}>{(key) => {
               const file = () => display().files[Number(key.slice(0, key.indexOf(":")))]!
-              const size = () => file().bytes < 1_024 ? `${file().bytes} B` : `${(file().bytes / 1_024).toFixed(1)} KB`
-              return <span class="transcript-file"><Icon name="paperclip" size={16} />{file().name} · {size()}</span>
+              return <AttachmentDownload file={file()} />
             }}</For>
-          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} sendError={<Show when={promptMutation()}>{(mutation) => <div class="transcript-message__send-error" role={mutation().state === "failed" ? "alert" : "status"}>
-            <span>{mutation().state === "unknown" ? "Outcome unknown" : "Send failed"}: {mutation().detail}</span><button type="button" class="button button--secondary button--small" onClick={() => void remote.store.retryMutation(mutation().id)}>Retry send</button></div>}</Show>} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
+          </> : undefined} receiptLabel={receipt()?.label} receiptTitle={receiptTitle()} receipt={receipt() === undefined ? undefined : <SharedDeliveryStatus state={receipt()!.state} label={receipt()!.label} />} head={<Show when={props.head !== false}><TurnHead><span class="transcript-message__speaker">{agent()}</span><span class="transcript-message__footer">{turnDetail()}</span></TurnHead></Show>} agent={assistantOf(props.message())?.parts.some((part) => part.kind === "text" && part.text.trim() !== "") ? agent() : undefined} body={<AssistantParts messageID={props.message().id} parts={() => assistantOf(props.message())?.parts ?? []} />} error={<Show when={!props.continued && assistantOf(props.message())?.error}><p class="transcript-message__error" role="status">{assistantOf(props.message())?.error}</p></Show>} fileChanges={<Show when={!props.continued && showFileChanges()}><FileChangeCard files={fileChanges} /></Show>} shellHeader={<><Icon name="terminal" size={16} /><code>{shellOf(props.message())?.command ?? ""}</code><span class="shell__status">{shellStatus(props.message())}</span></>} shellOutput={<ShellOutputSection shellID={shellOf(props.message())?.shellID ?? ""} output={shellOf(props.message())?.output} fetch={shellOf(props.message())?.outputFetch} status={shellStatus(props.message())} />} content={<>
         <Show when={(kind() === "system" || kind() === "synthetic") && !peer()}>
           <Show when={guardrail()} fallback={
           <Show when={parentAnswer(props.message())} fallback={<Show when={syntheticNotice()} fallback={<Show when={observation()} fallback={<div class="transcript-message__system"><Markdown text={fallbackText()} /></div>}>{(summary) => <details class="transcript-message__observation"><summary>{summary()}</summary><pre tabindex="0">{systemText(props.message())}</pre></details>}</Show>}>
@@ -459,7 +457,11 @@ export function MessageRow(props: { readonly message: () => RemoteMessageView; r
  * One pending request. The reply draft and the selected answers live in this component,
  * so the card survives a projection update that replaces its request object.
  */
-export function RequestCard(props: { readonly request: () => PendingRequestView; readonly activeSessionID?: string }): JSX.Element {
+export function RequestCard(props: {
+  readonly request: () => PendingRequestView
+  readonly activeSessionID?: string
+  readonly position?: { readonly index: number; readonly total: number }
+}): JSX.Element {
   const remote = useRemote()
   const canReply = () => {
     const request = props.request()
@@ -471,118 +473,75 @@ export function RequestCard(props: { readonly request: () => PendingRequestView;
   const review = () => { const request = props.request(); return request.kind === "guardrail" ? request : undefined }
   const permission = () => { const request = props.request(); return request.kind === "permission" ? request : undefined }
   const permissionView = () => { const request = permission(); return request ? permissionDisplay(request) : undefined }
+  const command = () => { const request = review(); return request ? guardrailCommand(request) : undefined }
+  const rules = () => uniqueStrings(review()?.ruleIDs ?? [])
+  const resources = () => uniqueStrings(review()?.resources ?? [])
+  const titled = (base: string) => props.position === undefined ? base : withQueuePosition(base, props.position.index, props.position.total)
   const [clock, setClock] = createSignal(Date.now())
   const ticker = setInterval(() => setClock(Date.now()), 15_000)
   onCleanup(() => clearInterval(ticker))
   const waiting = () => guardrailWaiting(review()?.created, clock())
 
   return (
-    <article class={`request request--${props.request().kind}${isHardReview(props.request()) ? " request--hard" : ""}`} aria-live="polite">
+    <article class={`request request--${props.request().kind}`} aria-live="polite">
       <Show when={props.request().kind === "permission"}>
         <header class="request__header">
           <Icon name="shield" size={16} />
-          <span>Permission request</span>
+          <span>{titled(permissionHeader(permissionView()?.action ?? ""))}</span>
         </header>
-        <p class="request__body">
-          <strong>{permissionView()?.action}</strong>
-          <Show when={permissionView()?.resources.length}>
-            <span> on {permissionView()?.resources.join(", ")}</span>
-          </Show>
-        </p>
-        <For each={permissionView()?.details}>{(line) => <p class="request__note">{line}</p>}</For>
-        <Show when={permissionView()?.always}>{(scope) => <p class="request__note">{scope()}</p>}</Show>
+        <dl class="request__fields">
+          <dt>Action</dt><dd>{permissionView()?.action}</dd>
+          <Show when={permissionView()?.resources.length}><dt>Resources</dt><dd><For each={permissionView()?.resources}>{(resource) => <code>{resource}</code>}</For></dd></Show>
+          <Show when={permissionView()?.always}>{(scope) => <><dt>Always</dt><dd><code>{scope()}</code></dd></>}</Show>
+          <For each={permissionView()?.details}>{(line) => {
+            const colon = line.indexOf(":")
+            return colon > 0
+              ? <><dt>{line.slice(0, colon)}</dt><dd>{line.slice(colon + 1).trim()}</dd></>
+              : <><dt>Info</dt><dd>{line}</dd></>
+          }}</For>
+        </dl>
         <Show when={permission()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
         <Show when={permission()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
         <Show when={reply()}><p class="request__note" role="status">{reply()?.state === "sending" ? "Sending human decision…" : reply()?.detail}</p></Show>
-        <div class="request__actions">
-          <button
-            type="button"
-            class="button button--primary button--small"
-            disabled={disabled()}
-            onClick={() => void remote.store.replyPermission(props.request().id, "once")}
-          >
-            Approve once
-          </button>
-          <Show when={permissionView()?.always}><button
-            type="button"
-            class="button button--secondary button--small"
-            disabled={disabled()}
-            onClick={() => void remote.store.replyPermission(props.request().id, "always")}
-          >
-            Always this session
-          </button></Show>
-          <button
-            type="button"
-            class="button button--danger button--small"
-            disabled={disabled()}
-            onClick={() => void remote.store.replyPermission(props.request().id, "reject")}
-          >
-            Deny
-          </button>
+        <div class="request__footer">
+          <DecisionActions disabled={disabled()} session={permissionView()?.always !== undefined} decide={(reply) => void remote.store.replyPermission(props.request().id, reply)} />
         </div>
       </Show>
 
       <Show when={props.request().kind === "guardrail"}>
         <header class="request__header">
           <Icon name="alert" size={16} />
-          <span>{guardrailHeading(isHardReview(props.request()))}</span>
-          <Show when={isHardReview(props.request())}>
-            <span class="request__badge">Hard review</span>
-          </Show>
+          <span>{titled(guardrailHeader(rules(), guardrailAction(props.request())))}</span>
         </header>
-        <p class="request__body">
-          <strong>{guardrailAction(props.request())}</strong>
-          <span> — {guardrailReason(props.request())}</span>
-        </p>
+        <dl class="request__fields">
+          <dt>Reason</dt><dd>{guardrailReason(props.request())}</dd>
+          <Show when={rules().length > 0}><dt>Rule</dt><dd><For each={rules()}>{(rule) => <code>{rule}</code>}</For></dd></Show>
+          <dt>Operation</dt><dd>{guardrailAction(props.request())}</dd>
+          <Show when={command()} fallback={<Show when={resources().length > 0}><dt>Resources</dt><dd><For each={resources()}>{(resource) => <code>{resource}</code>}</For></dd></Show>}>
+            {(value) => <><dt>Command</dt><dd><code class="request__code">{value()}</code></dd></>}
+          </Show>
+          <dt>Session</dt><dd><code>{review()?.sessionID}</code></dd>
+          <dt>Request</dt><dd><code>{review()?.id}</code></dd>
+          <Show when={waiting()}>{(age) => <><dt>Waiting</dt><dd class="request__waiting"><span data-guardrail-age>{age().label}</span><Show when={age().stale}><span class="request__badge request__badge--stale" data-guardrail-stale>Stale</span></Show></dd></>}</Show>
+        </dl>
         <Show when={review()?.escalation}>{(escalation) => <><p class="request__note" role="status">{humanReviewText(escalation())}</p><Show when={escalation().grades?.length}><DecisionGrades grades={escalation().grades ?? []} selected={escalation().choice} /></Show></>}</Show>
         <Show when={review()?.projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show>
-        <Show when={waiting()}>{(age) => <p class="request__note request__waiting"><span data-guardrail-age>{age().label}</span><Show when={age().stale}><span class="request__badge request__badge--stale" data-guardrail-stale>Stale</span></Show></p>}</Show>
-        <p class="request__note">Owning Session: <code>{review()?.sessionID}</code> · Request: <code>{review()?.id}</code></p>
-        <Show when={review()?.resources.length}><p class="request__body">Targets / command: <For each={review()?.resources}>{(resource) => <code>{resource}</code>}</For></p></Show>
-        <Show when={review()?.metadata}><details class="request__body"><summary>Review details</summary><pre class="output">{JSON.stringify(review()?.metadata, null, 2)}</pre></details></Show>
         <Show when={!canReply()}>
           <p class="request__note">This review is no longer pending in the selected Session's family. Reload before replying.</p>
         </Show>
-        <Show when={!guardrailContextAvailable(props.request())}><p class="request__note">No concrete targets or command are reported. Reject this review or reload before approving.</p></Show>
+        <Show when={!guardrailContextAvailable(props.request())}><p class="request__note">No concrete targets or command are reported. Deny this review or reload before allowing it.</p></Show>
         <Show when={reply()}><p class="request__note" role="status">{reply()?.state === "sending" ? "Sending human decision…" : reply()?.detail}</p></Show>
         <div class="request__footer">
         <div class="request__recovery" role="group" aria-label="Review recovery">
-          <button type="button" class="button button--secondary button--small" disabled={disabled()} onClick={() => void remote.store.cancelGuardrail(props.request().id)}>Cancel</button>
+          <button type="button" class="button button--ghost button--small" disabled={disabled()} onClick={() => void remote.store.cancelGuardrail(props.request().id)}>Cancel</button>
           <button type="button" class="button button--ghost button--small" disabled={disabled()} onClick={() => void remote.store.retryGuardrail(props.request().id)}>Retry</button>
         </div>
-        <div class="request__actions">
-          <button
-            type="button"
-            class="button button--primary button--small"
-            disabled={disabled() || !guardrailContextAvailable(props.request())}
-            onClick={() => void remote.store.replyGuardrail(props.request().id, "once")}
-          >
-            Approve once
-          </button>
-          <Show when={props.request().kind === "guardrail" && !isHardReview(props.request())}>
-            <button
-              type="button"
-              class="button button--secondary button--small"
-              disabled={disabled() || !guardrailContextAvailable(props.request())}
-              onClick={() => void remote.store.replyGuardrail(props.request().id, "always")}
-            >
-              Always this process
-            </button>
-          </Show>
-          <button
-            type="button"
-            class="button button--danger button--small"
-            disabled={disabled()}
-            onClick={() => void remote.store.replyGuardrail(props.request().id, "reject")}
-          >
-            Reject
-          </button>
-        </div>
+        <DecisionActions disabled={disabled()} allowDisabled={!guardrailContextAvailable(props.request())} session decide={(reply) => void remote.store.replyGuardrail(props.request().id, reply)} />
         </div>
       </Show>
 
       <Show when={formOf(props.request())}>
-        {form => <><Show when={props.request().projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show><FormRequest form={form} activeSessionID={props.activeSessionID} /></>}
+        {form => <><Show when={props.request().projectEscalation}>{(escalation) => <ProjectEscalationNote escalation={escalation()} />}</Show><FormRequest form={form} activeSessionID={props.activeSessionID} position={props.position} /></>}
       </Show>
     </article>
   )
@@ -642,7 +601,6 @@ function CompactionDivider(props: { readonly message: () => RemoteMessageView })
 }
 const guardrailAction = (request: PendingRequestView) => (request.kind === "guardrail" ? request.action : "")
 const guardrailReason = (request: PendingRequestView) => (request.kind === "guardrail" ? request.reason : "")
-const isHardReview = (request: PendingRequestView) => request.kind === "guardrail" && request.hardReview
 const formOf = (request: PendingRequestView) => (request.kind === "form" ? request.form : undefined)
 const partText = (part: AssistantPart) => (part.kind === "text" || part.kind === "reasoning" ? part.text : "")
 const toolOf = (part: AssistantPart): ToolPartView | undefined => (part.kind === "tool" ? part : undefined)

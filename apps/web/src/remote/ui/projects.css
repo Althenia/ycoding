@@ -62,10 +62,10 @@
 .project-pick > div { min-inline-size:0; }
 .project-pick strong { display:block; }
 .project-pick[data-selected="true"] { background:var(--yc-green-tonal); }
-.project-create { max-inline-size:640px; gap:var(--yc-space-5); }
-.project-step { padding-block-end:var(--yc-space-5); }
+.project-create { inline-size:min(100%, 64rem); margin-inline:auto; gap:var(--yc-space-8); }
 .project-step h2 { display:flex; gap:var(--yc-space-3); align-items:center; font-size:var(--yc-size-md); }
-.project-step h2 > span { display:grid; place-items:center; inline-size:28px; block-size:28px; border:2px solid var(--yc-line-field); border-radius:50%; color:var(--yc-ink-secondary); }
+.project-step h2 > span { display:grid; place-items:center; line-height:1; inline-size:28px; block-size:28px; border:2px solid var(--yc-line-field); border-radius:50%; color:var(--yc-ink-secondary); }
+.project-empty-note { margin:0; color:var(--yc-ink-secondary); font-size:var(--yc-size-sm); line-height:var(--yc-leading-sm); }
 .project-empty { display:grid; justify-items:start; gap:var(--yc-space-3); padding-block:var(--yc-space-5); }
 .project-skeleton { display:grid; gap:var(--yc-space-2); }
 .project-skeleton > span { block-size:76px; background:var(--yc-plane-hover); border-radius:var(--yc-radius-card); }

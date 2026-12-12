@@ -6,7 +6,7 @@
  * worker. Only hashed credential material is stored.
  */
 
-import { parsePublicKey } from "../../../../packages/remote/src/index"
+import { parsePublicKey } from "../../../../apps/shared/src/remote/index"
 import { randomToken } from "./crypto"
 import type {
   AuthStore,

@@ -2,26 +2,26 @@
 
 Operator reference for the `ycoding-cloud` relay Worker and the `ycoding-preview` app preview Worker in `infra/cloudflare`. It covers the deployment inputs, the logging surfaces and their privacy limits, and the backup, migration, and recovery procedures for the D1 metadata store.
 
-The relay wire contract is specified in [`packages/remote/CONTRACT.md`](../packages/remote/CONTRACT.md); local CLI usage and relay configuration are in [`configuration.md`](./configuration.md#remote-access).
+The relay carrier and its durable state are specified in the [MoQ v5 transport contract](../specs/moq-transport.md). The frame, operation and limit definitions that the Web client and the relay share are in [`apps/shared/src/remote`](../apps/shared/src/remote/index.ts), and the operations are in `protocol/ycoding/v5`. Local usage and relay configuration are in [`configuration.md`](./configuration.md#remote-access).
 
 Device account aliases require `0008_device_alias.sql` before deploying a Worker that reads or writes the field. This additive migration gives each device a nullable alias without changing its stable identity, hostname, ownership, credentials, or enrollment. Unset aliases are null. Browser-local names are not imported. The release workflow does not apply D1 migrations; production application requires separate authorization and the backup and migration procedure below.
 
 ## Deployment inputs
 
-`infra/cloudflare/wrangler.jsonc` is the committed deployment definition:
+`infra/cloudflare/cloudflare.config.ts` is the committed deployment definition (`cf` reads it through `@cloudflare/vite-plugin`):
 
 | Input          | Value                                                                                                                                  |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Worker         | `ycoding-cloud`                                                                                                                        |
+| Worker         | `ycoding-cloud` (`worker.name` in `cloudflare.config.ts`)                                                                              |
 | Custom domain  | `ycoding.althenia.app`                                                                                                                 |
 | Durable Object | `DEVICE_RELAY`, class `DeviceRelay`, SQLite storage, separate v4 `userId:deviceId` and v5 `v5:userId:deviceId` instances                 |
 | Durable Object | `PREVIEW_DIRECTORY`, class `PreviewDirectory`, SQLite storage, one instance named `global` (app preview origin bindings, ticket and cookie digests) |
 | Variable       | `PREVIEW_ORIGINS`, empty in the checked-in file, which keeps app preview off                                                           |
-| `workers.dev`  | `workers_dev: true` (the relay's `workers.dev` alias is live); `preview_urls: false`                                                   |
+| `workers.dev`  | `workersDev: true` (the relay's `workers.dev` alias is live); `previewUrls: false`                                                    |
 | D1 binding     | `DB` → database `ycoding-prod-db` (`database_id` `3384fc56-42d6-40a1-af04-5a75bd391132`)                                               |
-| Static assets  | `ASSETS` from `apps/web/dist`, `not_found_handling: single-page-application`                                                           |
+| Static assets  | `ASSETS` from `apps/web/dist` (`infra/cloudflare/vite.config.ts` `publicDir`), `notFoundHandling: "none"`, with `runWorkerFirst` for `/api`, `/.well-known`, `/ws`, `/moq`, `/health`, `/remote`, `/docs`, `/changelog` and `/`   |
 | Cron trigger   | `17 * * * *`, the bounded cleanup sweep                                                                                                |
-| Secrets        | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_ALLOWED_EMAILS`, `ADMIN_API_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, set with `wrangler secret put` and never stored in the repository |
+| Secrets        | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_ALLOWED_EMAILS`, `ADMIN_API_KEY`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`, set with `cf workers secrets update` and never stored in the repository |
 
 `apps/web/public/_headers` serves every content-hashed file under `/assets/` with `Cache-Control: public, max-age=31536000, immutable`. HTML pages, the service worker, the manifest, and other unhashed files keep Cloudflare's default `public, max-age=0, must-revalidate`, so a deployment takes effect on the next load; API and relay responses are `no-store`. `_headers` rules apply only to responses the asset layer serves directly; `/`, `/docs`, `/changelog`, and `/remote` pass through the Worker's `run_worker_first` routes, which return the asset layer's default caching headers with the Worker's security headers. A browser revalidates HTML with `If-None-Match` only while the response keeps its `ETag`; Cloudflare removes the `ETag` from HTML when a feature that rewrites HTML, such as Email Obfuscation or Automatic HTTPS Rewrites, is enabled on the zone.
 
@@ -30,7 +30,7 @@ Device account aliases require `0008_device_alias.sql` before deploying a Worker
 Generate a separate operator key locally with `openssl rand -base64 48` and store it in `YCODING_ADMIN_API_KEY` outside the repository. Set `ADMIN_API_KEY` as a Worker secret; a missing value or one shorter than 32 characters makes every `/api/admin/*` route return `404`. Never place the key in a URL, source file, shell history, logs, or a public page. The admin API uses `Authorization: Bearer $YCODING_ADMIN_API_KEY` and never a browser cookie.
 
 ```sh
-printf '%s' "$YCODING_ADMIN_API_KEY" | bunx wrangler secret put ADMIN_API_KEY --config infra/cloudflare/wrangler.jsonc
+cf workers secrets update ADMIN_API_KEY --worker ycoding-cloud --type secret_text --text "$YCODING_ADMIN_API_KEY"
 ```
 
 After applying `0003_invite.sql` through the procedure below, create an invite with a label, inspect its non-secret metadata, and delete it by ID when access must end. Creation returns a one-use URL with the secret only in its fragment; hand it directly to the recipient and do not retain the response. Deletion closes the account's device sockets and removes the account.
@@ -41,7 +41,7 @@ curl -fsS 'https://ycoding.althenia.app/api/admin/invites' -H "Authorization: Be
 curl -fsS -X DELETE 'https://ycoding.althenia.app/api/admin/invites/<invite-id>' -H "Authorization: Bearer $YCODING_ADMIN_API_KEY"
 ```
 
-Web Push uses one VAPID key pair. Generate it locally with `bun infra/cloudflare/script/vapid-keys.ts`, keep the private value private, and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (an operator-owned `mailto:` or `https:` URI) as Worker secrets. While any of them is missing or invalid, `GET /api/push/key` answers `503`, browsers report push as unavailable, and the relay sends no pushes. Rotating the pair invalidates existing browser subscriptions until each browser subscribes again. Apply `0002_push.sql`, `0004_push_categories.sql`, and `0007_push_quota_pace.sql` with the migration procedure below before deploying a Worker that stores subscriptions; the release workflow builds and deploys but does not apply D1 migrations. `0004_push_categories.sql` adds each subscription's System categories and last test-alert time; it keeps every existing row and enables all three categories on it until that browser next registers its own choices. `0007_push_quota_pace.sql` adds the quota-pace category and enables it on every existing row; a Worker that stores quota-pace choices cannot store or read subscriptions until it is applied.
+Web Push uses one VAPID key pair. Generate it locally with `bun infra/cloudflare/script/vapid-keys.ts`, keep the private value private, and set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` (an operator-owned `mailto:` or `https:` URI) as Worker secrets. While any of them is missing or invalid, `GET /api/push/key` answers `503`, browsers report push as unavailable, and the relay sends no pushes. Rotating the pair invalidates existing browser subscriptions until each browser subscribes again. Apply `0002_push.sql`, `0004_push_categories.sql`, and `0007_push_quota_pace.sql` with the migration procedure below before deploying a Worker that stores subscriptions; the release workflow builds and deploys but does not apply D1 migrations. `0004_push_categories.sql` adds each subscription's System categories and last test-alert time; it keeps every existing row and enables all three categories on it until that browser next registers its own choices. `0007_push_quota_pace.sql` adds the quota-pace category and enables it on every existing row; a Worker that stores quota-pace choices cannot store or read subscriptions until it is applied. `0009_push_coordination_filter.sql` adds the nullable `coordination_filter` column that the push store selects and writes, so apply it before deploying a Worker that stores subscriptions.
 
 ### Operator push test
 
@@ -61,17 +61,21 @@ printf 'header = "Authorization: Bearer %s"\n' "$YCODING_ADMIN_API_KEY" |
 
 HTTP `200` returns `{ "outcome": "accepted" | "rejected" | "expired" | "unreachable", "status"?: <push-service HTTP status> }`. `accepted` confirms push-service acceptance, not OS display. `expired` removes the expired stored subscription; `unreachable` omits the status. A subscription can be tested once per 60 seconds, including unsuccessful delivery attempts. Route errors are `400` for invalid input, `401` for missing or invalid Bearer authentication, `404` for a missing account/subscription pair or disabled admin configuration, `405` for the wrong method, `429` for a rate limit, and `503` for unavailable Web Push configuration. Responses are not cached.
 
-Commands below run from the repository root and target the committed configuration with `--config infra/cloudflare/wrangler.jsonc`. Wrangler is pinned to 4.133.0; `bunx wrangler` resolves that local version.
+Commands below run from the repository root with the pinned `cf` CLI (root devDependency, `1.0.0-rc.7`, which matches the Build Output `v1` that the Vite plugin writes). Run `cd infra/cloudflare` first for `cf deploy`, `cf workers types`, and D1 commands that default to `./migrations`. Use a `cf` binary of that version; the global `cf` 0.15 cannot read the Build Output.
 
 ### Relay upgrades and rollback
 
-The relay accepts JSON at `/ws/v4/client` and `/ws/v4/agent` and binary protobuf at `/ws/v5/client` and `/ws/v5/agent`. A client and agent must use the same version; the Worker never translates between them. Missing and unsupported WebSocket versions return `404`. Both versions use the same account, browser session and device credentials. No migration is needed to enable v5.
+The relay accepts JSON at `/ws/v4/client` and `/ws/v4/agent` and v5 protobuf Frames carried by MoQ draft-16 over QMux WebSocket at `/moq/v5/client` and `/moq/v5/agent`. A v5 upgrade must offer exactly the subprotocol `qmux-01.moqt-16`, which the `101` response selects; any other offer returns `400` before authentication and opens no socket. Both legs negotiate the carrier mapping via `SUBSCRIBE_NAMESPACE`: peers that advertise `ycoding/v5/tracks` use the multi-track mapping (`control`, `index`, `session/<id>/live`, `session/<id>/log/<subID>`, `bulk/<transferID>`), while legacy peers negotiate down to the single-subgroup `ycoding/v5` mapping on the same revision-5 operations. The relay closes a v5 connection by sending the MoQ application close (code + 64) and closing the WebSocket with the v5 code 250 ms later unless the peer closes first. The Worker terminates MoQ on each leg and forwards v5 Frames and dynamic tracks through its v5 relay core; it never forwards MoQ objects opaquely. A client and agent must use the same version; the Worker never translates between v4 and v5. See the [MoQ transport contract](../specs/moq-transport.md). Missing and unsupported WebSocket versions return `404`. Both versions use the same account, browser session and device credentials. No migration is needed to enable v5.
 
-Deploy the Worker and both Web editions from the same release. Open `/remote` for a Bun device using v4 and `/remote/rust` for a Rust device using v5. If you roll a device back to Bun, reopen that device in the Bun edition. Wait for active Sessions to finish before restarting the local service on either runtime. The relay deployment does not change local stores or require reenrollment.
+Deploy the Worker and the Web assets from the same release. The Web workspace at `/remote` reads device presence with `?relay=5` and connects only at `/moq/v5/client`, so it reaches native devices, which connect at `/moq/v5/agent`. A `GET` or `HEAD` for `/remote/rust` or any path below it answers `308` to the same path under `/remote`, keeping the query string and fragment (`infra/cloudflare/src/router.ts`, the `/remote` handling before the asset fallthrough). The v4 socket paths serve agents of the Bun 0.12 edition, whose source is not in this workspace; the Web client in this workspace does not connect to them. Wait for active Sessions to finish before restarting the local service with `ycoding service restart`. The relay deployment does not change local stores or require reenrollment.
 
 The v5 relay and native client can ship independently when their contract revisions match and changes within the revision are additive. A digest warning identifies the local and peer schemas without interrupting the connection. A close reason naming two versions means the peers cannot exchange requests. Record the active Worker version before deploying, then verify that an installed device reaches `On` in `ycoding api remote.get` and that a client built from the deployed revision connects. Roll back to the recorded Worker version if either check fails. A Worker rollback does not reverse database migrations.
 
-The v5 relay uses in-memory timers for binary protocol deadlines. It schedules a durable alarm only for the next credential expiry or agent offline confirmation and updates that alarm only when the deadline changes. The relay does not ping its peers; agents and browsers ping the relay. When no request, transfer or delivery is in progress, the relay stores its connection state in each WebSocket attachment and leaves no timer pending, so an idle object can hibernate and resume the same connections when the next message arrives. If that state cannot be stored, the relay keeps a one-second timer, retries the snapshot, and closes the sockets with 1012 if the object is rebuilt without it. To investigate Durable Object request usage, group `durableObjectsInvocationsAdaptiveGroups` by object name, invocation type, and hour. Alarm invocations each count as a request; Cloudflare applies a separate billing ratio to inbound WebSocket messages. Monitor duration separately: an outstanding timer can prevent an object from hibernating.
+The v5 relay uses in-memory timers for binary protocol deadlines. It schedules a durable alarm only for the next credential expiry or agent offline confirmation and updates that alarm only when the deadline changes. The relay does not ping its peers; agents and browsers ping the relay. Before an agent credential expires, the local connector refreshes its access credential through `/api/devices/refresh` (or `/api/devices/token`), and the Worker notifies `/_ycoding/v5/renew-agent` on the device's v5 Durable Object to extend the live agent's `credentialExpiresAt`, persist the updated WebSocket attachment, and advance the alarm without closing the connection. An agent that has delivered no frame for the 30-second delivery timeout, or whose agent credential expires without renewal, no longer blocks a replacement connection or counts as online, and the relay starts its offline confirmation from the last frame it received. When an agent connection drops, the relay ends orphaned browser event subscriptions with `StreamEnd` (or `PUBLISH_DONE` on dynamic tracks) so surviving browsers resubscribe cleanly once an agent is available.
+
+In `ycoding/v5/tracks` mode, the first browser subscribing to `session/<id>/live` opens one upstream subscription to the agent (authorized by the runtime through `remote_derived::target::verify`), and additional browsers watching that Session share that upstream track while the relay fans out live objects without storing message text, tool output, or transcripts; when the last browser unsubscribes, the relay unsubscribes upstream. Each browser leg enforces its own per-track pending-byte cap (`WireLimit.EVENT_WINDOW_BYTES`) and stall timeout (half the delivery timeout): a slow browser receives `PUBLISH_DONE` `TOO_FAR_BEHIND` (`0x6`) and has only that track reset, leaving its connection, other tracks, the upstream subscription, and other browsers unaffected. On the legacy `ycoding/v5` mapping, the relay credits an agent Frame once every recipient credits its copy, and a recipient that holds an agent Frame for half the delivery timeout is closed (or its HTTP transfer cancelled) so one slow browser cannot exhaust the agent's delivery budget. Both legs slide MoQ `MAX_REQUEST_ID` (`0x15`, responding to `REQUESTS_BLOCKED` `0x1a`) and QMux `MAX_STREAMS` (bidirectional `0x12` and unidirectional `0x13`) as windows reach half capacity so repeated track resubscriptions and delta subgroup turnover stay connected without hitting stream or request limits.
+
+When no request, transfer or delivery is in progress, the relay stores its connection state, including each socket's MoQ and QMux carrier state and active track metadata, in each WebSocket attachment and leaves no timer pending, so an idle object can hibernate and resume the same connections when the next message arrives. If that state cannot be stored, the relay keeps a one-second timer, retries the snapshot, and closes the sockets with 1012 if the object is rebuilt without it. To investigate Durable Object request usage, group `durableObjectsInvocationsAdaptiveGroups` by object name, invocation type, and hour. Alarm invocations each count as a request; Cloudflare applies a separate billing ratio to inbound WebSocket messages. Monitor duration separately: an outstanding timer can prevent an object from hibernating.
 
 ### Notification protocol cutover
 
@@ -85,7 +89,7 @@ A Worker rollback alone neither restores cleared registrations nor makes an olde
 
 ### App preview Worker
 
-`infra/cloudflare/wrangler.preview.jsonc` defines `ycoding-preview`, the generic lease-bound preview Worker. Its routing and security contract is in [Preview wire boundary](../specs/local-http-apps.md) and [`CONTRACT.md` section 3.4b](../packages/remote/CONTRACT.md#34b-local-app-preview). This boundary authenticates enrolled agent connections and directory credentials independently of incoming MCP. The current CLI neither advertises preview capability nor produces registrations or leases. Deploying these Workers does not expose a local service.
+`infra/cloudflare/preview/cloudflare.config.ts` defines `ycoding-preview`, the generic lease-bound preview Worker. Its routing and security contract is in [Preview wire boundary](../specs/local-http-apps.md). The frame types (`preview.state`, `preview.allocate`, `preview.lease`, `preview.revoke`) and the `preview.http` operation are defined in [`apps/shared/src/remote/preview.ts`](../apps/shared/src/remote/preview.ts). This boundary authenticates enrolled agent connections and directory credentials independently of incoming MCP. The runtime connector neither advertises preview capability nor produces registrations or leases. Deploying these Workers does not expose a local service.
 
 | Input           | Value                                                                                                   |
 | --------------- | ------------------------------------------------------------------------------------------------------- |
@@ -97,12 +101,12 @@ A Worker rollback alone neither restores cleared registrations nor makes an olde
 
 The relay Worker exports `PreviewDirectory` and binds it as `PREVIEW_DIRECTORY`; deploying the relay provisions that namespace without a D1 migration. An empty relay `PREVIEW_ORIGINS` rejects preview capability and new allocations without freeing historical origin bindings. Cloudflare rejects the preview Worker's cross-script bindings until `ycoding-cloud` exports both classes, so deploy the relay first. The release workflow deploys the preview Worker after the relay only when the `YCODING_APP_PREVIEW_DEPLOY` repository variable is `true`.
 
-Production app preview is not enabled, and its hosting is not approved. Each preview origin serves one registration ever and is never freed, so the origin list is the total number of previews the deployment can serve; a single `workers.dev` hostname serves at most one. Preview infrastructure configuration requires all of the following; it supplies no missing CLI producer:
+Production app preview is not enabled, and its hosting is not approved. Each preview origin serves one registration ever and is never freed, so the origin list is the total number of previews the deployment can serve; a single `workers.dev` hostname serves at most one. Preview infrastructure configuration requires all of the following; it supplies no missing agent producer:
 
 1. Obtain the owner's approval of an owned isolated domain that meets the [deployment prerequisites](../specs/local-http-apps.md#deployment-prerequisites), with one provisioned exact HTTPS host per registration. Keep preview origins isolated from the authentication site and one another; sibling subdomains alone do not establish cookie isolation.
-2. Add a custom-domain route for each exact host to `infra/cloudflare/wrangler.preview.jsonc`, and set the same comma-separated host origins as `PREVIEW_ORIGINS` there and in `infra/cloudflare/wrangler.jsonc`. If any host is a `workers.dev` hostname of the relay's account, also set the relay's `"workers_dev": false`. Regenerate types with `bun run generate:cloudflare-types` and run `bun run check:cloudflare`.
+2. Add a custom-domain route for each exact host to `infra/cloudflare/preview/cloudflare.config.ts` (`worker.domains`), and set the same comma-separated host origins as `PREVIEW_ORIGINS` there and in `infra/cloudflare/cloudflare.config.ts`. If any host is a `workers.dev` hostname of the relay's account, also set the relay's `workersDev: false`. Regenerate types with `bun run generate:cloudflare-types` and run `bun run check:cloudflare`.
 3. Deploy the relay through the release workflow, then the preview Worker with `bun run deploy:cloudflare-preview` or by setting `YCODING_APP_PREVIEW_DEPLOY` to `true` before the release tag.
-4. Verify without credentials that `curl -sS -o /dev/null -w '%{http_code}\n' https://<preview host>/` prints `404` (no lease prefix) and that the same request with `-X POST` prints `405`. These checks prove route rejection only. End-to-end preview additionally requires an authenticated agent implementing the wire contract, allocation, lease issuance, bootstrap response, HTTP dispatch, and revocation; no current CLI command provides those functions.
+4. Verify without credentials that `curl -sS -o /dev/null -w '%{http_code}\n' https://<preview host>/` prints `404` (no lease prefix) and that the same request with `-X POST` prints `405`. These checks prove route rejection only. End-to-end preview additionally requires an authenticated agent implementing the wire contract, allocation, lease issuance, bootstrap response, HTTP dispatch, and revocation; the native runtime provides none of those functions.
 
 Extending the origin list adds capacity; removing an origin from it stops serving that origin, and the directory still never binds it to a new registration. To turn app preview off, set the relay's `PREVIEW_ORIGINS` back to empty and deploy the relay. The relay then declines preview capability and answers `503` for requests without an advertising agent. Deleting the preview Worker is a separate operator action.
 
@@ -110,9 +114,25 @@ Real-time logs of `ycoding-preview` contain bootstrap URLs with their one-use ti
 
 ## Stored metadata and retention
 
-D1 stores authentication and device metadata and Web Push subscriptions. Historical MCP authorization tables remain stored but provide no active ingress or authorization route. D1 never stores transcripts, message projections, streaming deltas, tool output, Session contents, or file contents; Session data stays on the user's machine and crosses the relay as live WebSocket frames.
+D1 stores authentication and device metadata and Web Push subscriptions. Historical MCP authorization tables remain stored but provide no active ingress or authorization route. D1 holds no transcripts, message projections, streaming deltas, tool output, Session contents, or file contents; the header of `0001_auth.sql` states that contract and no D1 table has a column for them.
 
-Authenticated `GET /api/devices` and `GET /api/me` return each retained device with `online: boolean`. The Worker reports v4 presence by default and v5 presence for `?relay=5`, which the Rust Web edition sends. The chosen relay must have an authenticated agent for that owner and device; a revoked device and any failed presence read report `false`. `status`, `lastSeenAt`, and enrollment alone never mark a device online. Offline devices remain in these lists, and revoked devices remain until the owner removes them from Settings. The device picker connects only to active devices that are online for its relay version.
+Each `DeviceRelay` Durable Object keeps this state in its own SQLite and key-value storage (`infra/cloudflare/src/relay/notice-store.ts`, `quota-claims.ts`, `durable-object.ts`):
+
+| Storage | Contents |
+| --- | --- |
+| `notice` table | One row per notification: sequence number, category, Session ID and creation time. |
+| `attention_alert` table | Per Session ID, the last alerted need and its time, used to repeat approval alerts at most every ten minutes. |
+| `notice_sync` table | One flag that records whether notification storage is unavailable. |
+| Key-value `completion:<sessionID>`, `completionSync` | The highest completion sequence seen for each Session and whether the first completion sync finished. |
+| Key-value `quota:<key>` | Quota-pace claims: an expiry time and member identifiers, at most 512 keys with 64 members each. |
+| Storage `offlineCheck` | The owner ID, device ID and close time of an agent whose offline confirmation is pending. |
+| Storage `lastStatus` (v4 relay only) | The last status frame from the agent: running and attention Session ID lists and attention details, which can include a Session title. |
+| WebSocket attachment | Per socket, the connection identity, MoQ/QMux carrier state, active track metadata, and subscription state needed to resume after hibernation, within the platform's 16 KiB serialized limit. |
+| Alarm | The next credential expiry or agent offline confirmation. |
+
+None of these holds message text, tool output, file contents or a transcript. The titles in `lastStatus` are the only Session text the relay writes to storage. The relay forwards every other frame without storing it. `PREVIEW_DIRECTORY` stores origin bindings, ticket hashes and cookie hashes ([App preview Worker](#app-preview-worker)).
+
+Authenticated `GET /api/devices` and `GET /api/me` return each retained device with `online: boolean`. The Worker reports v4 presence by default and v5 presence for `?relay=5`, which the Web client sends (`apps/web/src/remote/http.ts:94-95`). The chosen relay must have an authenticated agent for that owner and device; v5 presence also reports `true` while an agent is attaching or a closed agent's offline confirmation is pending. A revoked device and any failed presence read report `false`. `status`, `lastSeenAt`, and enrollment alone never mark a device online. Offline devices remain in these lists, and revoked devices remain until the owner removes them from Settings. The device picker connects only to active devices that are online for its relay version.
 
 | Table                            | Contents                                                                                                       |
 | -------------------------------- | -------------------------------------------------------------------------------------------------------------- |
@@ -123,7 +143,7 @@ Authenticated `GET /api/devices` and `GET /api/me` return each retained device w
 | `enrollment`, `device_challenge` | Short-lived, single-use enrollment and challenge rows.                                                         |
 | `oauth_transaction`              | Google OIDC transaction state, nonce, code verifier, and redirect target.                                      |
 | `mcp_device`, `mcp_client`, `mcp_authorization`, `mcp_grant`, `mcp_code`, `mcp_token` | Historical metadata retained from `0006_relay_mcp.sql`; not used for current relay admission or credential issuance. |
-| `push_subscription`              | Web Push endpoint, owning account and verified browser-session identity, the browser's P-256 and auth keys, creation time, a failure count, the four System category choices (agent completed, approval requested, machine offline, quota pace), and the last test-alert time. |
+| `push_subscription`              | Web Push endpoint, owning account and verified browser-session identity, the browser's P-256 and auth keys, creation time, a failure count, the four System category choices (agent completed, approval requested, machine offline, quota pace), the last test-alert time, and an optional coordination filter (JSON with a scope of `all`, `coordinators` or `selected`, optional Session IDs and optional categories) added by `0009_push_coordination_filter.sql`. |
 | `invite`                         | Invite ID, optional label, dates, user ID after redemption, and SHA-256 hashes of the invite token and access key; neither secret is stored. |
 
 Single-use rows contain plaintext values required by the protocol: `oauth_transaction.nonce` and `code_verifier` (10-minute lifetime), and `device_challenge.nonce` (2-minute lifetime). The OAuth nonce travels in the Google authorization redirect; the verifier stays server-side. The device challenge nonce is returned to the enrolling agent. Historical MCP authorization rows may retain their former nonce and verifier fields. Do not log these values.
@@ -137,13 +157,13 @@ No user-facing privacy policy is published from this repository. The durable dat
 Current application capability:
 
 - Push delivery emits sanitized `web-push` outcome records; other request paths have no custom diagnostic logging.
-- Web latency batches are forwarded through the authenticated device relay to local SQLite. The Worker does not store or log their sample bodies, and D1 has no latency table.
+- Web latency batches cross the relay as the v5 `telemetry.append` operation, and the runtime appends them to its `web_latency` store table (`apps/runtime/src/handlers.rs:47`, `apps/runtime/src/telemetry.rs:206`, `apps/store/src/resources/records.rs:212`). The Worker does not store or log their sample bodies, and D1 has no latency table.
 - `GET /health` is the only observability endpoint. It runs `SELECT 1` against D1 and returns `{"status":"ok"}` with `200`, or `{"status":"error"}` with `503`. It deliberately omits provider and database detail.
 
 Platform log surfaces:
 
-- Real-time logs (`wrangler tail`, dashboard **Logs → Live**) stream invocation events, custom logs, errors, and uncaught exceptions without storing them. An event carries the request method, URL, and request/response headers. High traffic can force sampling, which drops messages.
-- Workers Logs persists invocation and custom logs when the Worker's `observability` setting is enabled. `wrangler.jsonc` does not set `observability`, so persistence follows the account default for this Worker. The provider caps retention at 7 days on Workers Paid and 3 days on Workers Free. Push sends log `web-push` outcomes with event category, push-service host, subscription count, and HTTP status or fixed error class; no endpoint path, keys, account, device, or Session identifier is logged.
+- Real-time logs (`cf observability tail`, dashboard **Logs → Live**) stream invocation events, custom logs, errors, and uncaught exceptions without storing them. An event carries the request method, URL, and request/response headers. High traffic can force sampling, which drops messages.
+- Workers Logs persists invocation and custom logs when the Worker's `observability` setting is enabled. `cloudflare.config.ts` does not set `observability`, so persistence follows the account default for this Worker. The provider caps retention at 7 days on Workers Paid and 3 days on Workers Free. Push sends log `web-push` outcomes with event category, push-service host, subscription count, and HTTP status or fixed error class; no endpoint path, keys, account, device, or Session identifier is logged.
 
 Verify the account's logging settings before relying on persistence or retention.
 
@@ -173,7 +193,7 @@ Read-only; request the liveness probe and retain only its outcome. The tail can 
 
 ```sh
 # Terminal 1: stream only successful GET invocations as JSON.
-bunx wrangler tail ycoding-cloud --config infra/cloudflare/wrangler.jsonc --format json --method GET --status ok
+cf observability tail --worker ycoding-cloud   # narrow with --filters to successful GET invocations; see cf observability tail --help
 
 # Terminal 2: request the liveness probe.
 curl -sS -o /dev/null -w '%{http_code}\n' https://ycoding.althenia.app/health
@@ -186,48 +206,47 @@ Expected: the curl prints `200` and the tail shows a `GET /health` event with `o
 Recovery mechanisms available for the metadata store:
 
 - D1 Time Travel is always on and requires no enablement. It restores a database to any minute in the last 30 days on Workers Paid, or 7 days on Workers Free; bookmarks outside that window are invalid. A restore overwrites the database in place, cancels in-flight queries, and returns the previous bookmark so the restore itself can be undone.
-- `wrangler d1 migrations apply` captures a backup after confirmation, and confirmation is skipped without losing the backup in a non-interactive run. If a migration fails, that migration is rolled back and the previously applied migration remains.
-- `wrangler d1 export` produces a SQL file from a remote database on demand. Exports are operator-managed, are not scheduled, and are not a repository artifact.
+- `cf d1 migrations apply` applies only migrations not yet recorded in the `d1_migrations` bookkeeping table and takes no backup; capture the Time Travel bookmark first (step 2 below). A migration that fails is not recorded as applied, and the previously applied migrations remain. Confirm with `cf d1 migrations list` after any failure.
+- `cf` 1.0.0-rc.7 has no D1 export command. The ordered procedure therefore uses Time Travel bookmarks as the only recovery point; an export is not part of it.
 
 No other retention or backup guarantee exists. The Time Travel window and the Workers Logs window are provider limits, not commitments of this repository.
 
 ### Ordered change procedure
 
-1. Confirm the operator session with `bunx wrangler whoami` and identify the production database binding in `infra/cloudflare/wrangler.jsonc`.
+1. Confirm the operator session with `cf auth whoami` and identify the production database binding (`DB`, `ycoding-prod-db`) in `infra/cloudflare/cloudflare.config.ts`.
 2. Record the pre-change recovery point:
 
    ```sh
-   bunx wrangler d1 info ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --json
-   bunx wrangler d1 time-travel info ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --json
+   cf d1 get 3384fc56-42d6-40a1-af04-5a75bd391132
+   cf d1 time-travel get-bookmark 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
-   Confirm the returned database `uuid` and `name` match the production `DB` binding in `infra/cloudflare/wrangler.jsonc`. Use `--remote` for migration commands and save the returned Time Travel `bookmark`. The bookmark is a recovery coordinate, not a credential.
+   Confirm the returned database `uuid` and `name` match the production `DB` binding in `infra/cloudflare/cloudflare.config.ts`. Save the returned Time Travel bookmark. The bookmark is a recovery coordinate, not a credential.
 
 3. List unapplied migrations (read-only):
 
    ```sh
-   bunx wrangler d1 migrations list ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote
+   cd infra/cloudflare && cf d1 migrations list 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
    Review every listed file under `infra/cloudflare/migrations/` and obtain explicit approval for the complete pending set. Stop if it differs from the reviewed set.
 
-4. Optional durable copy, only with explicit approval and only for a stated reason: `bunx wrangler d1 export ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote --output <path outside the repository>`. Use `--no-data` for a schema-only file. Never write an export inside the checkout: `.gitignore` covers `.wrangler/` and `.dev.vars*`, not export files. Never commit, log, or attach an export.
-5. Apply the migration to production, after approval:
+4. Apply the migration to production, after approval:
 
    ```sh
-   bunx wrangler d1 migrations apply ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --remote
+   cd infra/cloudflare && cf d1 migrations apply 3384fc56-42d6-40a1-af04-5a75bd391132
    ```
 
-6. Validate: `migrations list --remote` reports nothing unapplied, `GET /health` returns `200`, and the affected route's checks in the next section pass.
-7. Record the post-change bookmark (`time-travel info`) and a summary of the apply output: command, migration count, and outcome. Do not retain row contents.
+5. Validate: `cf d1 migrations list 3384fc56-42d6-40a1-af04-5a75bd391132` reports nothing unapplied, `GET /health` returns `200`, and the affected route's checks in the next section pass.
+6. Record the post-change bookmark (`cf d1 time-travel get-bookmark`) and a summary of the apply output: command, migration count, and outcome. Do not retain row contents.
 
 ### Failure recovery
 
-- A failed migration is rolled back by `migrations apply`; the previously applied migration remains. Re-run `migrations list --remote`, correct the migration file, and re-apply after review. Do not hand-edit production rows to force the expected state.
+- A failed migration is not recorded by `cf d1 migrations apply`; the previously applied migrations remain. Re-run `cf d1 migrations list`, correct the migration file, and re-apply after review. Do not hand-edit production rows to force the expected state.
 - For a wrong or destructive change, stop writes, obtain explicit approval, then restore to the pre-change bookmark:
 
   ```sh
-  bunx wrangler d1 time-travel restore ycoding-prod-db --config infra/cloudflare/wrangler.jsonc --bookmark <pre-change bookmark>
+  cf d1 time-travel restore 3384fc56-42d6-40a1-af04-5a75bd391132 --bookmark <pre-change bookmark>
   ```
 
   Restore overwrites the database in place and cancels in-flight queries. Save the previous bookmark the command returns so the restore can itself be undone.
@@ -238,7 +257,6 @@ No other retention or backup guarantee exists. The Time Travel window and the Wo
 
 - Production schema change (`d1 migrations apply --remote`): explicit approval.
 - Time Travel restore or any point-in-time recovery: explicit approval; it is destructive and in place.
-- Production database export: explicit approval; keep the file outside Git and out of logs, issues, and CI.
 - Deployment, secret updates, settings changes, and deleting a database are separate operator actions and are not part of these procedures.
 
 ## Repository checks
@@ -246,21 +264,12 @@ No other retention or backup guarantee exists. The Time Travel window and the Wo
 These are non-destructive and do not touch the deployed relay:
 
 ```sh
-bun run build:cloudflare      # wrangler deploy --dry-run for the relay and preview Workers; builds and validates without uploading
+bun run build:cloudflare      # cf deploy --dry-run for the relay and preview Workers; builds and validates without uploading
 bun run test:cloudflare       # router, authentication, relay, and app preview unit tests
-bun run typecheck:cloudflare  # generated bindings are current plus a Worker typecheck
-bun run test:integration:remote  # local Worker/D1/Durable Object flow
+bun run typecheck:cloudflare  # cf workers types regenerates the bindings, then a Worker typecheck
 bun infra/cloudflare/test/smoke.ts <origin>  # read-only, credential-free auth-boundary checks
 ```
 
-For local compatibility acceptance, set `YCODING_RELAY_ACCEPTANCE_SCRATCH` to an absolute task directory and run `bun infra/cloudflare/test/integration/versioned-relay.ts <phase>`:
+`infra/cloudflare/test/integration/versioned-relay.ts` takes one phase (`boundary`, `editions`, `rollback`, `native`, `usage` or `messages`) and needs `YCODING_RELAY_ACCEPTANCE_SCRATCH` set to an absolute directory. Its peers and fixtures import sources under `packages/` (`packages/cli`, `packages/client`, `packages/remote`, `packages/ai`) that this workspace does not contain, so the harness does not run from this checkout. No package script runs it.
 
-| Phase | What it checks | Additional input |
-| --- | --- | --- |
-| `boundary` | The Worker rejects unauthorized clients and mismatched frame types on the v4 and v5 routes. | None |
-| `editions` | Workerd serves the Bun and Rust shells and their assets at the correct URLs, preserves both OAuth return paths, and refuses to serve the Rust shell if the Bun shell is missing. | `YCODING_RELAY_ACCEPTANCE_ASSETS` points to the composed Web build, including `/_bun/index.html` inside that directory. |
-| `native` | The Web transport reads Sessions, live events, and HTTP message and attachment bytes through the local Worker and Rust runtime. | `YCODING_RELAY_RUST_CLI` for an extracted release candidate, or `YCODING_RUNTIME_EXECUTABLE` for a locally built runtime. |
-| `usage` | The Web transport reads native Usage summaries, reports, dashboards, and provider Usage without starting a provider. | The same Rust executable as `native`, plus `YCODING_RELAY_USAGE_SEED` for the built `usage_performance_seed` example. |
-| `rollback` | A signed Bun 0.12.0 or 0.12.1 build can enroll and read a Session over v4; an authenticated v5 client cannot read that v4 Session. | `YCODING_RELAY_BUN_CLI` for the extracted signed Bun executable. |
-
-The `native` phase uses a loopback provider to create turns. The `usage` phase writes fixture records to a fresh native store and checks the runtime's published totals over the relay. The smoke command checks the supplied origin's unauthenticated boundaries. These checks do not prove authenticated production traffic, a production migration, or a restore.
+The smoke command checks only the supplied origin's unauthenticated boundaries. The repository checks do not prove authenticated production traffic, a production migration, or a restore.

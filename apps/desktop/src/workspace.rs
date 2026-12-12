@@ -1,0 +1,3418 @@
+use crate::client::{
+    AttachmentAsset, Cancellation, Client, DOTS_ALLOW_ERROR, DOTS_ALLOW_ERROR_BYTES,
+};
+use crate::ui::MessagePart;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashSet, VecDeque},
+    future::poll_fn,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard},
+    task::Poll,
+};
+use ycoding_protocol::{
+    OPERATIONS,
+    domain_json::{self, Domain},
+    v5,
+};
+
+#[path = "transcript_paging.rs"]
+pub(crate) mod transcript_paging;
+
+pub type Revision = u64;
+
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum WorkspaceError {
+    #[error("Not sent: {0}")]
+    NotSent(&'static str),
+    #[error("Not confirmed: {0} Refresh before deciding what to do next.")]
+    NotConfirmed(&'static str),
+    #[error("{0}")]
+    Read(&'static str),
+    #[error(
+        "Project creation was not confirmed. Reuse Master Session {0} through Existing Session."
+    )]
+    ProjectMaster(String),
+    #[error(
+        "Session created: {0}. Project membership not confirmed. Add the existing Session instead of creating another."
+    )]
+    ProjectMember(String),
+    #[error(
+        "Side chat {0} was created, but setup was not confirmed. Open it from Sessions instead of creating another."
+    )]
+    SideChatSetup(String),
+}
+
+pub(crate) const INVALID_DATA: WorkspaceError =
+    WorkspaceError::Read("The backend returned invalid workspace data.");
+pub(crate) const CHANGED: &str = "The backend connection changed.";
+const OFFLINE: &str = "Connect to a backend first.";
+const FAILED: &str = "The backend did not confirm the operation.";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtRevision<T> {
+    pub revision: Revision,
+    pub value: T,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PageInput {
+    pub search: String,
+    pub cursor: Option<(Revision, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionPage {
+    pub items: Vec<SessionItem>,
+    pub next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionItem {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub title: String,
+    pub directory: String,
+    pub updated: f64,
+    pub active: Option<f64>,
+    pub archived: Option<f64>,
+    pub pinned: Option<f64>,
+    pub agent: Option<String>,
+    pub origin: Option<String>,
+    pub model: Option<ModelIdentity>,
+    pub tokens: Tokens,
+    pub cost: f64,
+    pub revert: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct ModelIdentity {
+    pub id: String,
+    #[serde(rename = "providerID")]
+    pub provider_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+pub struct ModelChoice {
+    #[serde(flatten)]
+    pub identity: ModelIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Tokens {
+    pub input: f64,
+    pub output: f64,
+    pub reasoning: f64,
+    pub cache: CacheTokens,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct CacheTokens {
+    pub read: f64,
+    pub write: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: String,
+    pub created: u64,
+    pub consumed: Option<u64>,
+    pub streaming: bool,
+    pub author: String,
+    pub text: String,
+    pub from_user: bool,
+    pub parts: Vec<MessagePart>,
+}
+
+pub(crate) struct Transcript {
+    pub page: transcript_paging::Page,
+    pub messages: Vec<Message>,
+    pub context_transcript: crate::companion::ContextTranscript,
+    pub model_usage: Vec<(u64, ModelChoice)>,
+    pub context: Result<Option<crate::companion::ContextReport>, WorkspaceError>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct FileChange {
+    pub path: String,
+    pub patch: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionData<T> {
+    pub session_id: String,
+    pub data: T,
+}
+
+use crate::ui::{PendingDelivery, PendingInput, PendingInputAction};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repository {
+    pub project_id: String,
+    pub name: Option<String>,
+    pub worktree: String,
+    pub directory: String,
+    pub strategy: Option<String>,
+    pub sessions: u64,
+    pub time_active: u64,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub children: Vec<Child>,
+    pub shells: Vec<Shell>,
+    pub total: u64,
+    pub active_total: u64,
+    pub subagent_next: Option<String>,
+    pub unattributed_shell_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Child {
+    pub session_id: String,
+    pub title: String,
+    pub status: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub provider: Option<String>,
+    pub variant: Option<String>,
+    pub profile: Option<String>,
+    pub created: Option<u64>,
+    pub updated: Option<u64>,
+    pub progress: Option<String>,
+    pub question: Option<String>,
+    pub background: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shell {
+    pub id: String,
+    pub owner_session_id: String,
+    pub status: String,
+    pub directory: String,
+    pub pid: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Projects {
+    pub settings: Value,
+    pub groups: Vec<Value>,
+    pub repositories: Vec<Repository>,
+    pub repositories_next: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub name: String,
+    pub active: bool,
+    pub variants: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelItem {
+    pub identity: ModelIdentity,
+    pub name: String,
+    pub status: String,
+    pub enabled: bool,
+    pub context_limit: u64,
+    pub output_limit: u64,
+    pub variants: Vec<String>,
+    pub profiles: Vec<ModelProfile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Models {
+    pub directory: String,
+    pub items: Vec<ModelItem>,
+    pub current: Option<ModelChoice>,
+    pub default: Option<ModelChoice>,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Source {
+    Session(String),
+    Directory(Option<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DraftTarget {
+    New { directory: Option<String> },
+    Existing,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Draft {
+    pub revision: Revision,
+    pub session_id: String,
+    pub message_id: String,
+    pub target: DraftTarget,
+    pub text: String,
+    pub picks: Vec<crate::slash::MentionPick>,
+}
+
+#[derive(Default)]
+pub struct DraftProgress {
+    owner: Option<(Draft, Option<ModelChoice>, Option<crate::ui::Autonomy>)>,
+    created: bool,
+    model_attempted: bool,
+    autonomy_attempted: bool,
+    pub(crate) desktop: Option<DesktopDraft>,
+    pub(crate) editor: Option<crate::editor_context::Admission>,
+    revert_attempted: bool,
+    revert_committed: bool,
+    image_uploads: Vec<(std::time::Instant, Value)>,
+    text_upload: Option<(std::time::Instant, String)>,
+    image_admitted: Option<Value>,
+    slash_action: Option<crate::slash::SlashAction>,
+}
+
+impl DraftProgress {
+    pub(crate) fn rebind_revision(&mut self, revision: Revision) {
+        if let Some((draft, _, _)) = &mut self.owner
+            && draft.revision != revision
+        {
+            draft.revision = revision;
+            self.image_uploads.clear();
+            self.text_upload = None;
+            self.created = false;
+            if let Some(editor) = &self.editor
+                && !editor.confirmed
+            {
+                self.editor = None;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct DesktopDraft {
+    pub(crate) revert: Option<String>,
+    pub(crate) restored: Option<Arc<crate::session_tools::UndoDraft>>,
+    pub(crate) images: Arc<[crate::ui::DraftImage]>,
+    pub(crate) pastes: Arc<[crate::paste::PastedText]>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Lease {
+    pub(crate) revision: Revision,
+    pub(crate) client: Arc<dyn Client>,
+    pub(crate) cancel: Cancellation,
+}
+
+#[derive(Default)]
+struct Connection {
+    revision: Revision,
+    lease: Option<Lease>,
+    session_cursors: VecDeque<String>,
+    project_cursors: VecDeque<String>,
+    request: u64,
+    pending: HashSet<(Revision, &'static str, String, String)>,
+}
+
+pub(crate) struct PendingClaim<'a> {
+    workspace: &'a Workspace,
+    key: (Revision, &'static str, String, String),
+}
+
+impl Drop for PendingClaim<'_> {
+    fn drop(&mut self) {
+        self.workspace.lock().pending.remove(&self.key);
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Workspace {
+    inner: Arc<Mutex<Connection>>,
+    default_directory: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionRecord {
+    pub(crate) item: SessionItem,
+    pub(crate) model_choice: Option<ModelChoice>,
+    pub(crate) standalone: bool,
+    pub(crate) workspace_id: Option<String>,
+}
+
+impl Workspace {
+    pub async fn attachment_at_revision(
+        &self,
+        revision: Revision,
+        session: &str,
+        digest: &str,
+    ) -> Result<AttachmentAsset, WorkspaceError> {
+        validate_session(session)?;
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(WorkspaceError::Read(
+                "The attachment identifier is invalid.",
+            ));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let result = lease
+            .client
+            .read_attachment(session, digest, lease.cancel.clone())
+            .await;
+        if self.revision() != Some(revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        result.map_err(|_| WorkspaceError::Read("The attachment could not be read. Try again."))
+    }
+    pub fn new(default_directory: Option<String>) -> Result<Self, WorkspaceError> {
+        if let Some(directory) = &default_directory {
+            validate_directory(directory)?;
+        }
+        Ok(Self {
+            default_directory,
+            ..Self::default()
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn connect(
+        &self,
+        revision: Revision,
+        client: Arc<dyn Client>,
+    ) -> Result<(), WorkspaceError> {
+        let mut state = self.lock();
+        if revision <= state.revision {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        if let Some(previous) = state.lease.take() {
+            previous.cancel.cancel();
+        }
+        state.session_cursors.clear();
+        state.project_cursors.clear();
+        state.revision = revision;
+        state.lease = Some(Lease {
+            revision,
+            client,
+            cancel: Cancellation::default(),
+        });
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        let mut state = self.lock();
+        if let Some(lease) = state.lease.take() {
+            lease.cancel.cancel();
+        }
+        state.session_cursors.clear();
+        state.project_cursors.clear();
+    }
+
+    pub fn revision(&self) -> Option<Revision> {
+        self.lock().lease.as_ref().map(|lease| lease.revision)
+    }
+
+    pub fn set_live_sessions(&self, revision: Revision, sessions: Vec<String>) {
+        let client = {
+            let state = self.lock();
+            state
+                .lease
+                .as_ref()
+                .filter(|lease| lease.revision == revision)
+                .map(|lease| lease.client.clone())
+        };
+        if let Some(client) = client {
+            client.set_live_sessions(sessions);
+        }
+    }
+
+    pub(crate) fn while_current<T>(
+        &self,
+        lease: &Lease,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, WorkspaceError> {
+        let state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        Ok(action())
+    }
+
+    pub(crate) fn claim_pending(
+        &self,
+        lease: &Lease,
+        kind: &'static str,
+        owner: &str,
+        id: &str,
+    ) -> Result<PendingClaim<'_>, WorkspaceError> {
+        let key = (lease.revision, kind, owner.into(), id.into());
+        let mut state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::NotSent(CHANGED));
+        }
+        if !state.pending.insert(key.clone()) {
+            return Err(WorkspaceError::NotSent(
+                "A decision for this request is already in progress.",
+            ));
+        }
+        Ok(PendingClaim {
+            workspace: self,
+            key,
+        })
+    }
+
+    pub(crate) fn lease(
+        &self,
+        revision: Option<Revision>,
+        mutation: bool,
+    ) -> Result<Lease, WorkspaceError> {
+        let state = self.lock();
+        let fail = if mutation {
+            WorkspaceError::NotSent
+        } else {
+            WorkspaceError::Read
+        };
+        let lease = state
+            .lease
+            .as_ref()
+            .ok_or_else(|| fail(if revision.is_some() { CHANGED } else { OFFLINE }))?;
+        if revision.is_some_and(|revision| revision != lease.revision) {
+            return Err(fail(CHANGED));
+        }
+        Ok(lease.clone())
+    }
+
+    pub(crate) async fn read(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+    ) -> Result<Value, WorkspaceError> {
+        self.call(lease, name, scope, input, false).await
+    }
+
+    pub(crate) async fn mutate(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+    ) -> Result<Value, WorkspaceError> {
+        self.call(lease, name, scope, input, true).await
+    }
+
+    async fn call(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Value,
+        mutation: bool,
+    ) -> Result<Value, WorkspaceError> {
+        self.call_payload(lease, name, scope, to_domain(input), mutation)
+            .await
+    }
+
+    async fn call_payload(
+        &self,
+        lease: &Lease,
+        name: &'static str,
+        scope: v5::scope::Target,
+        input: Domain,
+        mutation: bool,
+    ) -> Result<Value, WorkspaceError> {
+        let before = if mutation {
+            WorkspaceError::NotSent
+        } else {
+            WorkspaceError::Read
+        };
+        let after = if mutation {
+            WorkspaceError::NotConfirmed
+        } else {
+            WorkspaceError::Read
+        };
+        let descriptor = OPERATIONS
+            .iter()
+            .find(|entry| entry.diagnostic_name == name)
+            .filter(|entry| {
+                (mutation && name == "location.get")
+                    || entry.mutation
+                        == (if mutation {
+                            v5::MutationClass::Mutation
+                        } else {
+                            v5::MutationClass::Read
+                        }) as i32
+            })
+            .ok_or_else(|| before("This operation is not available in the native client."))?;
+        let mut request = Some(v5::Request {
+            request_id: String::new(),
+            operation_id: descriptor.operation_id,
+            scope: v5::Scope {
+                target: Some(scope),
+            },
+            payload: domain_json::encode(
+                &descriptor.request_type,
+                &input,
+                ycoding_protocol::limits::BULK_MESSAGE_BYTES as usize,
+            )
+            .map_err(|_| before("The request does not match the native operation."))?,
+        });
+        let mut in_flight = None;
+        let mut request_id = String::new();
+        let result = poll_fn(|cx| {
+            if let Some(request) = request.take() {
+                let mut state = self.lock();
+                if !current(&state, lease) {
+                    return Poll::Ready(Err(before(CHANGED)));
+                }
+                let Some(next) = state.request.checked_add(1) else {
+                    return Poll::Ready(Err(before("Native request identifiers are exhausted.")));
+                };
+                state.request = next;
+                request_id = format!("desktop-{}-{next}", lease.revision);
+                let mut request = request;
+                request.request_id.clone_from(&request_id);
+                let mut future = lease.client.request(request, lease.cancel.clone());
+                let first = future.as_mut().poll(cx);
+                in_flight = Some(future);
+                first.map_err(|_| after(FAILED))
+            } else if let Some(future) = &mut in_flight {
+                future.as_mut().poll(cx).map_err(|_| after(FAILED))
+            } else {
+                Poll::Ready(Err(before("Native request was not started.")))
+            }
+        })
+        .await?;
+        if self.revision() != Some(lease.revision) {
+            return Err(after(CHANGED));
+        }
+        let matching = result.request_id == request_id
+            && result.operation_id == descriptor.operation_id
+            && result.settlement == descriptor.settlement;
+        let success = match result.outcome {
+            Some(v5::result::Outcome::Success(success)) => success,
+            Some(v5::result::Outcome::Error(error)) if matching && name == "dots.allow" => {
+                return Err(after(dots_allow_remediation(&error).unwrap_or(FAILED)));
+            }
+            Some(v5::result::Outcome::Error(error))
+                if matching
+                    && name == "dots.thread.respond"
+                    && error.type_name == "ycoding.v5.ConflictError" =>
+            {
+                return Ok(json!({"data":{"outcome":"stale"}}));
+            }
+            _ => return Err(after(FAILED)),
+        };
+        if !matching || success.type_name != descriptor.result_type {
+            return Err(after("The backend response did not match the request."));
+        }
+        let data = domain_json::decode(&descriptor.result_type, &success.payload)
+            .map_err(|_| after("The backend returned invalid workspace data."))?;
+        let data = from_domain(data);
+        if self.revision() != Some(lease.revision) {
+            return Err(after(CHANGED));
+        }
+        Ok(data)
+    }
+
+    pub async fn sessions(
+        &self,
+        input: PageInput,
+    ) -> Result<AtRevision<SessionPage>, WorkspaceError> {
+        let mut query = page_query(&input, 40)?;
+        query["background"] = json!("exclude");
+        let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
+        self.verify_cursor(&lease, &input, false)?;
+        let response = self
+            .read(&lease, "session.list", machine(), json!({"query":query}))
+            .await?;
+        let data = field(&response, "data")?;
+        let next = next_cursor(data)?;
+        let items = array(field(data, "data")?)?
+            .iter()
+            .filter_map(|item| session_record(item).ok().map(|r| r.item))
+            .collect();
+        self.remember_cursor(&lease, next.as_deref(), false)?;
+        Ok(lease.at(SessionPage { items, next }))
+    }
+
+    pub async fn directory_activity(
+        &self,
+        revision: Revision,
+    ) -> (Option<HashSet<String>>, Option<HashSet<String>>) {
+        let Ok(lease) = self.lease(Some(revision), false) else {
+            return (None, None);
+        };
+        let running = async {
+            let result = self
+                .read(
+                    &lease,
+                    "session.outstanding",
+                    machine(),
+                    json!({"query":{}}),
+                )
+                .await
+                .ok()?;
+            array(field(&result, "running").ok()?)
+                .ok()?
+                .iter()
+                .map(|value| {
+                    let id = value.as_str()?;
+                    validate_session(id).ok()?;
+                    Some(id.to_owned())
+                })
+                .collect()
+        };
+        let waiting = async {
+            let result = self
+                .read(&lease, "decision.list", machine(), json!({}))
+                .await
+                .ok()?;
+            let mut roots = HashSet::new();
+            let mut resolved = std::collections::HashMap::new();
+            for item in array(field(&result, "data").ok()?).ok()? {
+                let mut id = text(item, "sessionID").ok()?.to_owned();
+                let mut path = HashSet::new();
+                loop {
+                    validate_session(&id).ok()?;
+                    if let Some(root) = resolved.get(&id) {
+                        id = String::clone(root);
+                        break;
+                    }
+                    if path.len() >= 256 || !path.insert(id.clone()) {
+                        return None;
+                    }
+                    let record = self.session_at(&lease, &id).await.ok()?;
+                    let Some(parent) = record.item.parent_id else {
+                        break;
+                    };
+                    id = parent;
+                }
+                for visited in path {
+                    resolved.insert(visited, id.clone());
+                }
+                roots.insert(id);
+            }
+            Some(roots)
+        };
+        tokio::join!(running, waiting)
+    }
+
+    fn verify_cursor(
+        &self,
+        lease: &Lease,
+        input: &PageInput,
+        projects: bool,
+    ) -> Result<(), WorkspaceError> {
+        let Some((_, cursor)) = &input.cursor else {
+            return Ok(());
+        };
+        let state = self.lock();
+        let cursors = if projects {
+            &state.project_cursors
+        } else {
+            &state.session_cursors
+        };
+        if !current(&state, lease) || !cursors.contains(cursor) {
+            return Err(WorkspaceError::Read(
+                "This cursor was not returned by the current connection.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn remember_cursor(
+        &self,
+        lease: &Lease,
+        cursor: Option<&str>,
+        projects: bool,
+    ) -> Result<(), WorkspaceError> {
+        let mut state = self.lock();
+        if !current(&state, lease) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        if let Some(cursor) = cursor {
+            let cursors = if projects {
+                &mut state.project_cursors
+            } else {
+                &mut state.session_cursors
+            };
+            cursors.retain(|old| old != cursor);
+            cursors.push_back(cursor.into());
+            if cursors.len() > 64 {
+                cursors.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn session_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<SessionRecord, WorkspaceError> {
+        let response = self
+            .read(lease, "session.get", session_scope(id), session_params(id))
+            .await?;
+        let record = session_record(field(&response, "data")?)?;
+        if record.item.id != id {
+            return Err(INVALID_DATA);
+        }
+        Ok(record)
+    }
+
+    pub async fn session(&self, id: &str) -> Result<AtRevision<SessionItem>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(self.session_at(&lease, id).await?.item))
+    }
+
+    pub(crate) async fn transcript(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
+        self.transcript_page(id, None).await
+    }
+
+    pub(crate) async fn transcript_page(
+        &self,
+        id: &str,
+        before: Option<&str>,
+    ) -> Result<AtRevision<SessionData<Transcript>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let mut query = json!({"limit":100});
+        if let Some(before) = before {
+            query["before"] = json!(before);
+        }
+        let value = self
+            .read(
+                &lease,
+                "session.snapshot",
+                session_scope(id),
+                json!({"params":{"sessionID":id},"query":query}),
+            )
+            .await?;
+        let page = transcript_paging::Page::parse(field(&value, "data")?, id)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: Self::project_transcript(page)?,
+        }))
+    }
+
+    pub(crate) fn project_transcript(
+        page: transcript_paging::Page,
+    ) -> Result<Transcript, WorkspaceError> {
+        let mut messages = Vec::new();
+        let mut model_usage = Vec::new();
+        let items = &page.messages;
+        let context = crate::companion::context_report(items);
+        for message in items {
+            let id = text(message, "id")?.to_owned();
+            let role = text(message, "type")?;
+            let (author, text, from_user, parts) = match role {
+                "user" => {
+                    let body = text(message, "text")?.to_owned();
+                    let mut parts = vec![MessagePart::Text(body.clone())];
+                    if let Some(files) = message.get("files") {
+                        for file in array(files)? {
+                            parts.push(MessagePart::Attachment {
+                                name: file
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Attachment")
+                                    .into(),
+                                mime: text(file, "mime")?.into(),
+                                digest: text(field(file, "content")?, "digest")?.into(),
+                                bytes: optional_integer(field(file, "content")?, "bytes")?
+                                    .ok_or(INVALID_DATA)?,
+                            });
+                        }
+                    }
+                    ("You".to_owned(), body, true, parts)
+                }
+                "assistant" => {
+                    let mut parts = Vec::new();
+                    let mut text_parts = Vec::new();
+                    for item in array(field(message, "content")?)? {
+                        match text(item, "type")? {
+                            "text" => {
+                                let value = text(item, "text")?.to_owned();
+                                text_parts.push(value.clone());
+                                parts.push(MessagePart::Text(value));
+                            }
+                            "reasoning" => {
+                                parts.push(MessagePart::Reasoning(crate::ui::ReasoningPart {
+                                    text: text(item, "text")?.to_owned(),
+                                    created: item["time"]["created"].as_u64(),
+                                    completed: item["time"]["completed"].as_u64(),
+                                }));
+                            }
+                            "tool" => {
+                                let state = field(item, "state")?;
+                                let mut content = Vec::new();
+                                if let Some(items) = state.get("content") {
+                                    for value in array(items)? {
+                                        match value.get("type").and_then(Value::as_str) {
+                                            Some("text") => {
+                                                content.push(text(value, "text")?.into())
+                                            }
+                                            Some("file") => content.push(format!(
+                                                "Attachment: {} ({})",
+                                                value
+                                                    .get("name")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("Attachment"),
+                                                text(value, "mime")?
+                                            )),
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if let Some(message) = state
+                                    .get("error")
+                                    .and_then(|error| error.get("message"))
+                                    .and_then(Value::as_str)
+                                {
+                                    content.push(message.into());
+                                }
+                                parts.push(MessagePart::Tool {
+                                    id: text(item, "id")?.into(),
+                                    name: text(item, "name")?.into(),
+                                    status: text(state, "status")?.into(),
+                                    input: crate::view::safe_text(
+                                        &sanitize(field(state, "input")?).to_string(),
+                                    ),
+                                    content,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(choice) = message
+                        .get("model")
+                        .and_then(|model| model_choice(model).ok())
+                        && let Ok(created) =
+                            field(message, "time").and_then(|time| integer(time, "created"))
+                    {
+                        model_usage.push((created, choice));
+                    }
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    (
+                        text(message, "agent")?.to_owned(),
+                        text_parts.join("\n"),
+                        false,
+                        parts,
+                    )
+                }
+                "synthetic"
+                    if id.starts_with("msg_goal_")
+                        || message["metadata"]["autonomy"]["goal"] == true =>
+                {
+                    let body = text(message, "text")?.to_owned();
+                    let restart = message["metadata"]["autonomy"]["restart"] == true
+                        || message["description"].as_str() == Some("Goal · restart");
+                    let author = if restart {
+                        "Goal · restart".to_owned()
+                    } else {
+                        message["description"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|label| !label.is_empty())
+                            .unwrap_or("Goal · restart")
+                            .to_owned()
+                    };
+                    (author, body.clone(), false, vec![MessagePart::Text(body)])
+                }
+                _ => continue,
+            };
+            let time = field(message, "time")?;
+            let consumed = if from_user {
+                time.get("consumed")
+                    .filter(|v| !v.is_null())
+                    .map(|_| optional_integer(time, "consumed"))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            messages.push(Message {
+                id,
+                created: integer(time, "created")?,
+                consumed,
+                streaming: role == "assistant" && time.get("completed").is_none_or(Value::is_null),
+                author,
+                text,
+                from_user,
+                parts,
+            });
+        }
+        Ok(Transcript {
+            messages,
+            context_transcript: crate::companion::ContextTranscript {
+                retained: crate::companion::retained_messages(items),
+                cache: crate::companion::step_cache(items),
+            },
+            model_usage,
+            context,
+            page,
+        })
+    }
+
+    pub(crate) async fn transcript_history(
+        &self,
+        revision: u64,
+        id: &str,
+    ) -> Result<Vec<crate::ui::TranscriptNotice>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), false)?;
+        let events = lease
+            .client
+            .transcript_events(id, lease.cancel.clone())
+            .await
+            .map_err(|_| {
+                WorkspaceError::Read("Transcript notices could not be read. Refresh to retry.")
+            })?;
+        self.lease(Some(revision), false)?;
+        Ok(transcript_notices(&events))
+    }
+
+    pub async fn stop(&self, id: &str) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, true)?;
+        self.stop_at(&lease, id).await
+    }
+
+    pub async fn pending_inputs(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Vec<PendingInput>>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: self.pending_inputs_at(&lease, id).await?,
+        }))
+    }
+
+    async fn pending_inputs_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+    ) -> Result<Vec<PendingInput>, WorkspaceError> {
+        let response = self
+            .read(
+                lease,
+                "session.pending.list",
+                session_scope(id),
+                session_params(id),
+            )
+            .await?;
+        let mut items = Vec::new();
+        for item in array(field(&response, "data")?)? {
+            if text(item, "sessionID")? != id {
+                return Err(INVALID_DATA);
+            }
+            if text(item, "type")? != "user" {
+                continue;
+            }
+            let message_id = text(item, "id")?;
+            if message_id.len() > 256
+                || ycoding_schema::session_message_id::Id::new(message_id).is_err()
+            {
+                return Err(INVALID_DATA);
+            }
+            integer(item, "admittedSeq")?;
+            integer(item, "timeCreated")?;
+            let payload = field(item, "data")?;
+            let content = text(payload, "text")?;
+            if payload
+                .get("metadata")
+                .and_then(|value| value.get("source"))
+                .and_then(Value::as_str)
+                .is_some()
+                || content.starts_with("Subagent notification:")
+                || content.starts_with("Project notification:")
+            {
+                continue;
+            }
+            let delivery = match text(item, "delivery")? {
+                "queue" => PendingDelivery::Queue,
+                "steer" => PendingDelivery::Steer,
+                _ => return Err(INVALID_DATA),
+            };
+            items.push(PendingInput {
+                id: message_id.into(),
+                text: content.into(),
+                delivery,
+            });
+        }
+        Ok(items)
+    }
+
+    pub async fn change_pending_input(
+        &self,
+        revision: Revision,
+        session_id: &str,
+        message_id: &str,
+        action: PendingInputAction,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(session_id)?;
+        let lease = self.lease(Some(revision), true)?;
+        if !self
+            .pending_inputs_at(&lease, session_id)
+            .await?
+            .iter()
+            .any(|item| item.id == message_id)
+        {
+            return Err(WorkspaceError::NotSent(
+                "That message is no longer pending.",
+            ));
+        }
+        self.mutate(
+            &lease,
+            match action {
+                PendingInputAction::Remove => "session.pending.remove",
+                PendingInputAction::Steer => "session.pending.steer",
+            },
+            session_scope(session_id),
+            json!({"params":{"sessionID":session_id,"messageID":message_id}}),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn stop_at_revision(
+        &self,
+        revision: Revision,
+        id: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.stop_at(&lease, id).await
+    }
+
+    async fn stop_at(&self, lease: &Lease, id: &str) -> Result<(), WorkspaceError> {
+        self.mutate(
+            lease,
+            "session.interrupt",
+            session_scope(id),
+            session_params(id),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn pin(
+        &self,
+        revision: Revision,
+        id: &str,
+        pinned: bool,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        self.mutate(
+            &lease,
+            if pinned {
+                "session.pin"
+            } else {
+                "session.unpin"
+            },
+            session_scope(id),
+            session_params(id),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub(crate) async fn upload_bytes(
+        &self,
+        lease: &Lease,
+        session: &str,
+        data: &[u8],
+    ) -> Result<String, WorkspaceError> {
+        const CHUNK_BYTES: usize = 21_000;
+        let id = crate::application::new_id("")?;
+        let expected_uri = format!("ycoding-upload://{id}");
+        let object = |fields: Vec<(&str, Domain)>| {
+            Domain::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (key.encode_utf16().collect(), value))
+                    .collect(),
+            )
+        };
+        for (index, bytes) in data.chunks(CHUNK_BYTES).enumerate() {
+            let offset = index * CHUNK_BYTES;
+            let end = offset + bytes.len();
+            let last = end == data.len();
+            let payload = object(vec![
+                ("uploadID", Domain::Text(id.encode_utf16().collect())),
+                ("index", Domain::Number(index as f64)),
+                ("offset", Domain::Number(offset as f64)),
+                ("last", Domain::Bool(last)),
+                ("data", Domain::Bytes(bytes.to_vec())),
+            ]);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                self.call_payload(
+                    lease,
+                    "session.attachment.upload",
+                    session_scope(session),
+                    object(vec![("payload", payload)]),
+                    true,
+                ),
+            )
+            .await
+            .map_err(|_| WorkspaceError::NotSent("Upload timed out."))?
+            .map_err(|_| {
+                WorkspaceError::NotSent("Upload failed. Retry send to upload it again.")
+            })?;
+            if if last {
+                result["uri"].as_str() != Some(expected_uri.as_str())
+            } else {
+                result["received"].as_u64() != Some(end as u64)
+            } {
+                return Err(WorkspaceError::NotSent(
+                    "Upload acknowledgement did not match.",
+                ));
+            }
+        }
+        Ok(expected_uri)
+    }
+
+    async fn wake_image_draft(
+        &self,
+        lease: &Lease,
+        draft: &Draft,
+        admitted: &Value,
+        expanded: &str,
+        images: &[crate::ui::DraftImage],
+        mentions: &[Value],
+    ) -> Result<AtRevision<String>, WorkspaceError> {
+        let response = self
+            .read(
+                lease,
+                "session.pending.list",
+                session_scope(&draft.session_id),
+                session_params(&draft.session_id),
+            )
+            .await
+            .map_err(not_confirmed)?;
+        let pending = array(field(&response, "data").map_err(not_confirmed)?)?
+            .iter()
+            .find(|item| item["id"] == admitted["id"]);
+        let Some(pending) = pending else {
+            return Ok(lease.at(draft.session_id.clone()));
+        };
+        if pending["sessionID"] != admitted["sessionID"]
+            || pending["type"] != admitted["type"]
+            || pending["delivery"] != admitted["delivery"]
+            || pending["admittedSeq"] != admitted["admittedSeq"]
+            || pending["timeCreated"] != admitted["timeCreated"]
+            || !image_receipt_matches(pending, expanded, images, mentions)
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend did not confirm the draft text and managed image attachments.",
+            ));
+        }
+        let mut payload = pending["data"].clone();
+        if payload["text"]
+            .as_str()
+            .is_some_and(|text| text.len() > 32_000)
+        {
+            payload["text"] = json!("");
+        }
+        let files = pending["data"]["files"]
+            .as_array()
+            .ok_or(not_confirmed(INVALID_DATA))?;
+        let mut managed = Vec::with_capacity(files.len());
+        for file in files {
+            let digest = text(&file["content"], "digest").map_err(not_confirmed)?;
+            let mut input = json!({"uri":format!("ycoding-attachment://sha256/{digest}")});
+            for key in ["name", "description", "mention"] {
+                if let Some(value) = file.get(key) {
+                    input[key] = value.clone();
+                }
+            }
+            managed.push(input);
+        }
+        payload["id"] = json!(draft.message_id);
+        payload["resume"] = json!(true);
+        payload["delivery"] = admitted["delivery"].clone();
+        payload["files"] = json!(managed);
+        let result = self
+            .mutate(
+                lease,
+                "session.prompt",
+                session_scope(&draft.session_id),
+                json!({"params":{"sessionID":draft.session_id},"payload":payload}),
+            )
+            .await?;
+        let receipt = field(&result, "data").map_err(not_confirmed)?;
+        if receipt != admitted {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend did not confirm resuming the admitted image draft.",
+            ));
+        }
+        Ok(lease.at(draft.session_id.clone()))
+    }
+
+    pub async fn send(&self, draft: &Draft) -> Result<AtRevision<String>, WorkspaceError> {
+        self.send_staged(draft, None, None, &mut DraftProgress::default())
+            .await
+    }
+
+    pub async fn send_staged(
+        &self,
+        draft: &Draft,
+        model: Option<&ModelChoice>,
+        autonomy: Option<crate::ui::Autonomy>,
+        progress: &mut DraftProgress,
+    ) -> Result<AtRevision<String>, WorkspaceError> {
+        validate_session(&draft.session_id)?;
+        if matches!(draft.target, DraftTarget::Existing) && (model.is_some() || autonomy.is_some())
+        {
+            return Err(WorkspaceError::NotSent(
+                "Staged controls require a new chat.",
+            ));
+        }
+        if !client_id(&draft.message_id, "msg_") || draft.text.trim().is_empty() {
+            return Err(WorkspaceError::NotSent(
+                "Enter a message with a valid draft ID.",
+            ));
+        }
+        let (mut files, mut agents) = crate::slash::prompt_mentions(&draft.text, &draft.picks)
+            .map_err(WorkspaceError::NotSent)?;
+        if let Some(restored) = progress
+            .desktop
+            .as_ref()
+            .and_then(|draft| draft.restored.as_ref())
+        {
+            restored.append_context(&draft.text, &mut files, &mut agents);
+        }
+        let expanded = crate::paste::Expanded::new(
+            &draft.text,
+            progress
+                .desktop
+                .as_ref()
+                .map_or(&[][..], |desktop| &desktop.pastes[..]),
+        );
+        if expanded.text.len() > 20 * 1024 * 1024 {
+            return Err(WorkspaceError::NotSent(
+                "Prompt text must be 20 MiB or smaller.",
+            ));
+        }
+        for entry in files.iter_mut().chain(&mut agents) {
+            expanded.shift_mention(&mut entry["mention"]);
+        }
+        let images = progress
+            .desktop
+            .as_ref()
+            .map_or(&[][..], |desktop| &desktop.images[..]);
+        let image_mentions = images
+            .iter()
+            .map(|image| {
+                let mut mention = image_mention(&draft.text, &image.marker).ok_or(
+                    WorkspaceError::NotSent("The draft image is missing its text marker."),
+                )?;
+                expanded.shift_mention(&mut mention);
+                Ok(mention)
+            })
+            .collect::<Result<Vec<_>, WorkspaceError>>()?;
+        if images
+            .iter()
+            .any(|image| image.png.is_empty() || image.png.len() > crate::ui::DraftImage::MAX_BYTES)
+            || images.iter().map(|image| image.png.len()).sum::<usize>()
+                > crate::ui::DraftImage::MAX_TOTAL_BYTES
+        {
+            return Err(WorkspaceError::NotSent(
+                "The draft images or their text markers are invalid.",
+            ));
+        }
+        if draft.text.starts_with('/') && !images.is_empty() {
+            return Err(WorkspaceError::NotSent(
+                "Send clipboard images in a message so their text markers are preserved.",
+            ));
+        }
+        if files.len() + images.len() > 20 || agents.len() > 20 {
+            return Err(WorkspaceError::NotSent(
+                "A draft can include at most 20 files and 20 agents.",
+            ));
+        }
+        if let Some((original, selected, mode)) = &progress.owner {
+            if original != draft || selected.as_ref() != model || *mode != autonomy {
+                return Err(WorkspaceError::NotSent(
+                    "Retry the original draft and controls.",
+                ));
+            }
+        } else {
+            progress.owner = Some((draft.clone(), model.cloned(), autonomy));
+        }
+        let lease = self.lease(Some(draft.revision), true)?;
+        if let Some(admitted) = &progress.image_admitted {
+            return self
+                .wake_image_draft(
+                    &lease,
+                    draft,
+                    admitted,
+                    &expanded.text,
+                    images,
+                    &image_mentions,
+                )
+                .await;
+        }
+        if let DraftTarget::New { directory } = &draft.target {
+            if !client_id(&draft.session_id, "ses_") {
+                return Err(WorkspaceError::NotSent("Invalid new Session ID."));
+            }
+            let explicit = directory.as_deref().filter(|path| !path.is_empty());
+            if let Some(directory) = explicit {
+                self.admit_directory(&lease, directory)
+                    .await
+                    .map_err(not_sent)?;
+            }
+            if !progress.created {
+                self.create_bound(&lease, &draft.session_id, explicit, None)
+                    .await?;
+                progress.created = true;
+            }
+            if let Some(model) = model {
+                if progress.model_attempted {
+                    let result = self
+                        .read(
+                            &lease,
+                            "session.get",
+                            session_scope(&draft.session_id),
+                            session_params(&draft.session_id),
+                        )
+                        .await?;
+                    let data = field(&result, "data")?;
+                    let current = data.get("model");
+                    if text(data, "id")? != draft.session_id || current != Some(&json!(model)) {
+                        return Err(WorkspaceError::NotConfirmed(
+                            "Open the Session and review its model before sending.",
+                        ));
+                    }
+                } else {
+                    let result = self
+                        .switch_model(draft.revision, &draft.session_id, model.clone())
+                        .await;
+                    progress.model_attempted = !matches!(result, Err(WorkspaceError::NotSent(_)));
+                    result?;
+                }
+            }
+            if let Some(mode) = autonomy {
+                let mode = mode.value();
+                let result = if progress.autonomy_attempted {
+                    self.read(
+                        &lease,
+                        "session.autonomy.get",
+                        session_scope(&draft.session_id),
+                        session_params(&draft.session_id),
+                    )
+                    .await?
+                } else {
+                    let result = self.mutate(&lease,"session.autonomy.set",session_scope(&draft.session_id),json!({"params":{"sessionID":draft.session_id},"payload":{"permissions":mode,"guardrails":mode,"answers":mode}})).await;
+                    progress.autonomy_attempted =
+                        !matches!(result, Err(WorkspaceError::NotSent(_)));
+                    result?
+                };
+                let data = field(&result, "data").map_err(not_confirmed)?;
+                if !["permissions", "guardrails", "answers"]
+                    .iter()
+                    .all(|key| data.get(key).and_then(Value::as_str) == Some(mode))
+                {
+                    return Err(WorkspaceError::NotConfirmed(
+                        "Open the Session and review its autonomy before sending.",
+                    ));
+                }
+            }
+        }
+        if progress.slash_action.is_none() && crate::slash::command_candidate(&draft.text) {
+            let catalog = self
+                .composer_catalog(draft.revision, Source::Session(draft.session_id.clone()))
+                .await?;
+            if catalog.value.command_error.is_some() {
+                return Err(WorkspaceError::NotSent(
+                    "The command catalog could not be read. Refresh before sending.",
+                ));
+            }
+            let names: Vec<&str> = catalog
+                .value
+                .commands
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect();
+            progress.slash_action = Some(crate::slash::composer_slash(&draft.text, &names));
+        }
+        let (operation, mut payload) = match &progress.slash_action {
+            Some(crate::slash::SlashAction::Backend { name, args }) => {
+                let expanded_command =
+                    crate::slash::composer_slash(&expanded.text, &[name.as_str()]);
+                let args = match &expanded_command {
+                    crate::slash::SlashAction::Backend { args, .. } => args,
+                    _ => args,
+                };
+                let mut payload = json!({"id":draft.message_id,"command":name});
+                if !args.is_empty() {
+                    payload["arguments"] = json!(args);
+                }
+                ("session.command", payload)
+            }
+            _ => (
+                "session.prompt",
+                json!({"id":draft.message_id,"text":expanded.text}),
+            ),
+        };
+        // Keep acknowledged staging alive across an explicit retry. Re-uploading all
+        // bytes immediately could exhaust the same connection's staging budget.
+        if !images.is_empty() {
+            payload["resume"] = json!(false);
+            payload["delivery"] = json!("steer");
+        }
+        let mut reused_upload = false;
+        if operation == "session.prompt" && expanded.text.len() > 32_000 {
+            let uri = match &progress.text_upload {
+                Some((started, uri)) if started.elapsed() < std::time::Duration::from_secs(600) => {
+                    reused_upload = true;
+                    uri.clone()
+                }
+                _ => {
+                    let uri = self
+                        .upload_bytes(&lease, &draft.session_id, expanded.text.as_bytes())
+                        .await?;
+                    progress.text_upload = Some((std::time::Instant::now(), uri.clone()));
+                    uri
+                }
+            };
+            payload["text"] = json!("");
+            payload["textUpload"] = json!(uri);
+        }
+        for (index, image) in images.iter().enumerate() {
+            let mut file = match progress.image_uploads.get(index) {
+                Some((started, value))
+                    if started.elapsed() < std::time::Duration::from_secs(600) =>
+                {
+                    reused_upload = true;
+                    value.clone()
+                }
+                _ => {
+                    let uri = self
+                        .upload_bytes(&lease, &draft.session_id, &image.png)
+                        .await?;
+                    let value = json!({"uri":uri,"name":image_marker_name(&image.marker)});
+                    let entry = (std::time::Instant::now(), value.clone());
+                    if index == progress.image_uploads.len() {
+                        progress.image_uploads.push(entry);
+                    } else {
+                        progress.image_uploads[index] = entry;
+                    }
+                    value
+                }
+            };
+            file["mention"] = image_mentions[index].clone();
+            files.push(file);
+        }
+        if !files.is_empty() {
+            payload["files"] = Value::Array(files);
+        }
+        if !agents.is_empty() {
+            payload["agents"] = Value::Array(agents);
+        }
+        if matches!(draft.target, DraftTarget::Existing)
+            && let Some(desktop) = &progress.desktop
+        {
+            let record = self
+                .session_at(&lease, &draft.session_id)
+                .await
+                .map_err(not_sent)?;
+            let pending_revert = if progress.revert_committed {
+                None
+            } else {
+                desktop.revert.as_ref()
+            };
+            if progress.revert_attempted && !progress.revert_committed {
+                return Err(WorkspaceError::NotConfirmed(
+                    "Check whether the revert was committed before sending this draft.",
+                ));
+            }
+            if record.item.revert.as_ref() != pending_revert
+                || pending_revert.is_some() && operation != "session.prompt"
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The staged revert changed or must be resolved before sending a command.",
+                ));
+            }
+            if pending_revert.is_some() {
+                let outcome = self
+                    .mutate(
+                        &lease,
+                        "session.revert.commit",
+                        session_scope(&draft.session_id),
+                        session_params(&draft.session_id),
+                    )
+                    .await;
+                progress.revert_attempted = !matches!(outcome, Err(WorkspaceError::NotSent(_)));
+                outcome?;
+                progress.revert_committed = true;
+            }
+        }
+        if operation == "session.prompt"
+            && let Some(editor) = &mut progress.editor
+            && !editor.confirmed
+        {
+            if editor.attempted {
+                return Err(WorkspaceError::NotConfirmed(
+                    "IDE context was not confirmed. Review the Session before resending this draft.",
+                ));
+            }
+            if editor.owner.revision != lease.revision
+                || editor
+                    .owner
+                    .session
+                    .as_ref()
+                    .is_some_and(|id| id != &draft.session_id)
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The IDE context belongs to another Session.",
+                ));
+            }
+            let record = self
+                .session_at(&lease, &draft.session_id)
+                .await
+                .map_err(not_sent)?;
+            if record.standalone
+                || record.item.directory != editor.owner.directory
+                || record.workspace_id != editor.owner.workspace
+            {
+                return Err(WorkspaceError::NotSent(
+                    "The Session moved before IDE context was sent.",
+                ));
+            }
+            let response = self
+                .mutate(
+                    &lease,
+                    "session.synthetic",
+                    session_scope(&draft.session_id),
+                    json!({"params":{"sessionID":draft.session_id},"payload":{"id":editor.id,"text":editor.text,"resume":false}}),
+                )
+                .await;
+            editor.attempted = !matches!(response, Err(WorkspaceError::NotSent(_)));
+            let response = response?;
+            crate::session_tools::admission(&response, &draft.session_id, &editor.id, "synthetic")?;
+            editor.confirmed = true;
+        }
+        let result = self
+            .mutate(
+                &lease,
+                operation,
+                session_scope(&draft.session_id),
+                json!({"params":{"sessionID":draft.session_id},"payload":payload}),
+            )
+            .await;
+        if reused_upload && result.is_err() {
+            // A lost connection can invalidate staging before its time limit.
+            progress.image_uploads.clear();
+            progress.text_upload = None;
+        }
+        let result = result?;
+        let data = field(&result, "data").map_err(not_confirmed)?;
+        if text(data, "id").ok() != Some(draft.message_id.as_str())
+            || text(data, "sessionID").ok() != Some(draft.session_id.as_str())
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend returned a different message or Session ID.",
+            ));
+        }
+        if images.is_empty() {
+            return Ok(lease.at(draft.session_id.clone()));
+        }
+        if data["type"] != "user"
+            || data["delivery"] != "steer"
+            || !data["admittedSeq"].is_number()
+            || !data["timeCreated"].is_number()
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend did not confirm the admitted image draft.",
+            ));
+        }
+        progress.image_admitted = Some(data.clone());
+        progress.image_uploads.clear();
+        self.wake_image_draft(&lease, draft, data, &expanded.text, images, &image_mentions)
+            .await
+    }
+
+    pub(crate) async fn create_bound(
+        &self,
+        lease: &Lease,
+        id: &str,
+        explicit: Option<&str>,
+        title: Option<&str>,
+    ) -> Result<SessionItem, WorkspaceError> {
+        let directory =
+            explicit
+                .or(self.default_directory.as_deref())
+                .ok_or(WorkspaceError::NotSent(
+                    "Choose an opened directory for New chat.",
+                ))?;
+        let mut payload = json!({"id":id,"scope":"bound"});
+        if let Some(directory) = explicit {
+            payload["location"] = json!({"directory":directory});
+        }
+        if let Some(title) = title {
+            payload["title"] = json!(title);
+        }
+        let response = self
+            .mutate(
+                lease,
+                "session.create",
+                location_scope(directory),
+                json!({"payload":payload}),
+            )
+            .await?;
+        let record = session_record(field(&response, "data").map_err(not_confirmed)?)
+            .map_err(not_confirmed)?;
+        if record.standalone
+            || record.item.id != id
+            || record.item.parent_id.is_some()
+            || explicit.is_some_and(|path| path != record.item.directory)
+        {
+            return Err(WorkspaceError::NotConfirmed(
+                "The backend returned a different Session or placement.",
+            ));
+        }
+        Ok(record.item)
+    }
+
+    pub async fn file_changes(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Vec<FileChange>>>, WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(None, false)?;
+        let response = self
+            .read(
+                &lease,
+                "session.fileChange.list",
+                session_scope(id),
+                session_params(id),
+            )
+            .await?;
+        let items: Vec<FileChange> =
+            serde_json::from_value(field(&response, "data")?.clone()).map_err(|_| INVALID_DATA)?;
+        if items.iter().any(|item| item.path.is_empty()) {
+            return Err(INVALID_DATA);
+        }
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: items,
+        }))
+    }
+
+    async fn inventory(
+        &self,
+        lease: &Lease,
+        query: Value,
+    ) -> Result<(Vec<Repository>, Option<String>), WorkspaceError> {
+        let response = self
+            .read(
+                lease,
+                "project.inventory",
+                machine(),
+                json!({"query":query}),
+            )
+            .await?;
+        let data = field(&response, "data")?;
+        Ok((
+            array(field(data, "data")?)?
+                .iter()
+                .map(repository)
+                .collect::<Result<_, _>>()?,
+            next_cursor(data)?,
+        ))
+    }
+
+    pub async fn repositories(&self) -> Result<AtRevision<Vec<Repository>>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(self.inventory(&lease, json!({"limit":50})).await?.0))
+    }
+
+    pub(crate) async fn all_repositories(
+        &self,
+    ) -> Result<AtRevision<Vec<Repository>>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        let mut items = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        loop {
+            let mut query = json!({"limit":50});
+            if let Some(cursor) = cursor.take() {
+                query["cursor"] = json!(cursor);
+            }
+            let (page, next) = self.inventory(&lease, query).await?;
+            items.extend(page);
+            match next {
+                None => break,
+                Some(next) if seen.insert(next.clone()) => cursor = Some(next),
+                Some(_) => return Err(INVALID_DATA),
+            }
+        }
+        self.lease(Some(lease.revision), false)?;
+        Ok(lease.at(items))
+    }
+
+    pub(crate) async fn admit_directory(
+        &self,
+        lease: &Lease,
+        directory: &str,
+    ) -> Result<(), WorkspaceError> {
+        validate_directory(directory)?;
+        let (items, _) = self
+            .inventory(lease, json!({"limit":50,"search":directory}))
+            .await?;
+        if items
+            .iter()
+            .any(|item| item.available && item.directory == directory)
+        {
+            Ok(())
+        } else {
+            Err(WorkspaceError::NotSent(
+                "Choose an available opened directory.",
+            ))
+        }
+    }
+
+    pub(crate) async fn project_board(
+        &self,
+        target: &crate::ui::ProjectBoardTarget,
+    ) -> Result<crate::ui::ProjectBoard, WorkspaceError> {
+        let lease = self.lease(Some(target.revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "coordination.board",
+                machine(),
+                json!({"params":{"groupID":target.group_id}}),
+            )
+            .await?;
+        let board = field(&response, "data")?;
+        if text(board, "groupID")? != target.group_id {
+            return Err(INVALID_DATA);
+        }
+        parse_project_board(board)
+    }
+
+    pub async fn projects(&self, input: PageInput) -> Result<AtRevision<Projects>, WorkspaceError> {
+        let query = page_query(&input, 50)?;
+        let lease = self.lease(input.cursor.as_ref().map(|(rev, _)| *rev), false)?;
+        self.verify_cursor(&lease, &input, true)?;
+        self.projects_at(&lease, query).await
+    }
+
+    pub(crate) async fn projects_at(
+        &self,
+        lease: &Lease,
+        query: Value,
+    ) -> Result<AtRevision<Projects>, WorkspaceError> {
+        let (settings, listed, inventory) = tokio::try_join!(
+            self.read(lease, "coordination.settings", machine(), json!({})),
+            self.read(lease, "coordination.list", machine(), json!({})),
+            self.inventory(lease, query),
+        )?;
+        let mut groups = Vec::new();
+        for group in array(field(&listed, "data")?)? {
+            let id = text(group, "id")?;
+            let detail = self
+                .read(
+                    lease,
+                    "coordination.get",
+                    machine(),
+                    json!({"params":{"groupID":id}}),
+                )
+                .await?;
+            let detail = field(&detail, "data")?;
+            if text(detail, "id")? != id {
+                return Err(INVALID_DATA);
+            }
+            groups.push(project_group(detail)?);
+        }
+        let (repositories, repositories_next) = inventory;
+        self.remember_cursor(lease, repositories_next.as_deref(), true)?;
+        Ok(lease.at(Projects {
+            settings: sanitize(field(&settings, "data")?),
+            groups,
+            repositories,
+            repositories_next,
+        }))
+    }
+
+    pub async fn activity(
+        &self,
+        id: &str,
+    ) -> Result<AtRevision<SessionData<Activity>>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        Ok(lease.at(SessionData {
+            session_id: id.into(),
+            data: self.activity_at(&lease, id, None).await?,
+        }))
+    }
+
+    pub(crate) async fn activity_at(
+        &self,
+        lease: &Lease,
+        id: &str,
+        cursor: Option<&str>,
+    ) -> Result<Activity, WorkspaceError> {
+        validate_session(id)?;
+        let mut query = json!({"limit":10});
+        if let Some(cursor) = cursor {
+            query["cursor"] = json!(cursor);
+        }
+        let (record, response) = tokio::try_join!(
+            self.session_at(lease, id),
+            self.read(
+                lease,
+                "session.subagent.list",
+                session_scope(id),
+                json!({"params":{"parentID":id},"query":query})
+            )
+        )?;
+        let page = field(&response, "data")?;
+        let summary = field(page, "summary")?;
+        let children = array(field(page, "data")?)?
+            .iter()
+            .map(|child| {
+                if text(child, "parentID")? != id {
+                    return Err(INVALID_DATA);
+                }
+                let session_id = text(child, "sessionID")?.to_owned();
+                validate_session(&session_id).map_err(|_| INVALID_DATA)?;
+                let word = |value: Option<&Value>, key: &str| {
+                    value
+                        .and_then(|value| value.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                };
+                let model = child.get("model");
+                let time = child.get("time");
+                Ok(Child {
+                    session_id,
+                    title: text(child, "description")?.into(),
+                    status: text(child, "state")?.into(),
+                    agent: word(Some(child), "agent"),
+                    model: word(model, "id"),
+                    provider: word(model, "providerID"),
+                    variant: word(model, "variant"),
+                    profile: word(model, "profile"),
+                    created: time
+                        .and_then(|time| time.get("created"))
+                        .and_then(Value::as_u64),
+                    updated: time
+                        .and_then(|time| time.get("updated"))
+                        .and_then(Value::as_u64),
+                    progress: word(child.get("progress"), "text"),
+                    question: word(child.get("question"), "text"),
+                    background: child
+                        .get("background")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if children.len() > 10 {
+            return Err(INVALID_DATA);
+        }
+        let mut activity = Activity {
+            children,
+            shells: vec![],
+            total: integer(summary, "total")?,
+            active_total: integer(summary, "active")?,
+            subagent_next: next_cursor(page)?,
+            unattributed_shell_count: 0,
+        };
+        if !record.standalone && !record.item.directory.is_empty() {
+            let (scope, query) =
+                location_request(&record.item.directory, record.workspace_id.as_deref());
+            let response = self
+                .read(lease, "shell.list", scope, json!({"query":query}))
+                .await?;
+            check_location(
+                &response,
+                &record.item.directory,
+                record.workspace_id.as_deref(),
+            )?;
+            for shell in array(field(&response, "data")?)? {
+                let Some(owner) = shell_owner(shell) else {
+                    activity.unattributed_shell_count += 1;
+                    continue;
+                };
+                if owner != id
+                    && !activity
+                        .children
+                        .iter()
+                        .any(|child| child.session_id == owner)
+                {
+                    continue;
+                }
+                activity.shells.push(Shell {
+                    id: text(shell, "id")?.into(),
+                    owner_session_id: owner.into(),
+                    status: text(shell, "status")?.into(),
+                    directory: text(shell, "cwd")?.into(),
+                    pid: optional_integer(shell, "pid")?,
+                });
+            }
+        }
+        Ok(activity)
+    }
+
+    pub async fn models(&self, source: Source) -> Result<AtRevision<Models>, WorkspaceError> {
+        let lease = self.lease(None, false)?;
+        let model_list = self.models_at(&lease, &source).await?;
+        Ok(lease.at(model_list))
+    }
+
+    pub(crate) async fn models_at_revision(
+        &self,
+        revision: Revision,
+        source: Source,
+    ) -> Result<AtRevision<Models>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        Ok(lease.at(self.models_at(&lease, &source).await?))
+    }
+
+    pub(crate) async fn models_at(
+        &self,
+        lease: &Lease,
+        source: &Source,
+    ) -> Result<Models, WorkspaceError> {
+        let (directory, workspace_id, current, running) = match source {
+            Source::Session(id) => {
+                validate_session(id)?;
+                let (session, running) =
+                    tokio::try_join!(self.session_at(lease, id), self.running_at(lease, id))?;
+                (
+                    session.item.directory,
+                    session.workspace_id,
+                    session.model_choice,
+                    running,
+                )
+            }
+            Source::Directory(directory) => {
+                if let Some(directory) = directory {
+                    self.admit_directory(lease, directory).await?;
+                }
+                (
+                    directory
+                        .clone()
+                        .or_else(|| self.default_directory.clone())
+                        .ok_or(WorkspaceError::Read(
+                            "Choose an opened directory to list models.",
+                        ))?,
+                    None,
+                    None,
+                    false,
+                )
+            }
+        };
+        validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+        let (scope, query) = location_request(&directory, workspace_id.as_deref());
+        let (list, default) = tokio::try_join!(
+            self.read(lease, "model.list", scope.clone(), json!({"query":query})),
+            self.read(lease, "model.default", scope, json!({"query":query})),
+        )?;
+        check_location(&list, &directory, workspace_id.as_deref())?;
+        check_location(&default, &directory, workspace_id.as_deref())?;
+        let items = array(field(&list, "data")?)?
+            .iter()
+            .filter_map(|item| model_item(item).ok())
+            .collect();
+        let default = field(&default, "data")?;
+        Ok(Models {
+            directory,
+            items,
+            current,
+            default: default
+                .get("selection")
+                .and_then(|selection| model_choice(selection).ok()),
+            running,
+        })
+    }
+
+    pub(crate) async fn running_at(&self, lease: &Lease, id: &str) -> Result<bool, WorkspaceError> {
+        let result = self
+            .read(lease, "session.active", machine(), json!({}))
+            .await?;
+        Ok(field(&result, "data")?
+            .as_object()
+            .ok_or(INVALID_DATA)?
+            .contains_key(id))
+    }
+
+    pub async fn switch_model(
+        &self,
+        revision: Revision,
+        id: &str,
+        choice: ModelChoice,
+    ) -> Result<(), WorkspaceError> {
+        validate_session(id)?;
+        let lease = self.lease(Some(revision), true)?;
+        let list = self
+            .models_at(&lease, &Source::Session(id.into()))
+            .await
+            .map_err(not_sent)?;
+        if list.running {
+            return Err(WorkspaceError::NotSent(
+                "Stop the chat before switching models.",
+            ));
+        }
+        if !list.items.iter().any(|item| item.accepts(&choice)) {
+            return Err(WorkspaceError::NotSent(
+                "Choose a listed model, variant and profile.",
+            ));
+        }
+        if self.running_at(&lease, id).await.map_err(not_sent)? {
+            return Err(WorkspaceError::NotSent(
+                "Stop the chat before switching models.",
+            ));
+        }
+        self.mutate(
+            &lease,
+            "session.switchModel",
+            session_scope(id),
+            json!({"params":{"sessionID":id},"payload":{"model":choice}}),
+        )
+        .await
+        .map(drop)
+    }
+
+    pub async fn composer_catalog(
+        &self,
+        revision: Revision,
+        source: Source,
+    ) -> Result<AtRevision<crate::slash::ComposerCatalog>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (scope, query) = location_request(&directory, workspace.as_deref());
+        let (commands, skills, agents) = tokio::join!(
+            self.read(
+                &lease,
+                "command.list",
+                scope.clone(),
+                json!({"query":query.clone()})
+            ),
+            self.read(
+                &lease,
+                "skill.list",
+                scope.clone(),
+                json!({"query":query.clone()})
+            ),
+            self.read(&lease, "agent.list", scope, json!({"query":query}))
+        );
+        if self.revision() != Some(lease.revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        Ok(lease.at(crate::slash::project_catalog(
+            commands.map_err(|_| ()),
+            skills.map_err(|_| ()),
+            &directory,
+            workspace.as_deref(),
+        )
+        .with_agents(agents.map_err(|_| ()), &directory, workspace.as_deref())))
+    }
+
+    pub async fn find_files(
+        &self,
+        revision: Revision,
+        source: Source,
+        query: &str,
+    ) -> Result<AtRevision<Vec<crate::slash::FileEntry>>, WorkspaceError> {
+        if let Some(problem) = crate::slash::file_query_problem(query) {
+            return Err(WorkspaceError::Read(problem));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let (directory, workspace) = self.source_at(&lease, &source).await?;
+        let (scope, mut input) = location_request(&directory, workspace.as_deref());
+        let found = if query.is_empty() {
+            self.read(&lease, "fs.list", scope, json!({"query":input}))
+                .await
+        } else {
+            input["query"] = json!(query);
+            input["limit"] = json!(20);
+            self.read(&lease, "fs.find", scope, json!({"query":input}))
+                .await
+        };
+        if self.revision() != Some(lease.revision) {
+            return Err(WorkspaceError::Read(CHANGED));
+        }
+        let entries =
+            crate::slash::file_entries(found.map_err(|_| ()), &directory, workspace.as_deref())
+                .map_err(WorkspaceError::Read)?;
+        Ok(lease.at(entries))
+    }
+
+    pub(crate) async fn source_at(
+        &self,
+        lease: &Lease,
+        source: &Source,
+    ) -> Result<(String, Option<String>), WorkspaceError> {
+        match source {
+            Source::Session(id) => {
+                validate_session(id)?;
+                let session = self.session_at(lease, id).await?;
+                validate_directory(&session.item.directory).map_err(|_| INVALID_DATA)?;
+                Ok((session.item.directory, session.workspace_id))
+            }
+            Source::Directory(Some(directory)) => {
+                validate_directory(directory)?;
+                Ok((directory.clone(), None))
+            }
+            Source::Directory(None) => self
+                .default_directory
+                .clone()
+                .map(|directory| (directory, None))
+                .ok_or(WorkspaceError::Read("Choose a directory first.")),
+        }
+    }
+
+    fn dot_location_scope(&self, directory: Option<&str>) -> v5::scope::Target {
+        if let Some(path) = directory.filter(|path| validate_directory(path).is_ok()) {
+            return location_scope(path);
+        }
+        if let Some(path) = self
+            .default_directory
+            .as_deref()
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(path);
+        }
+        if let Some(path) = std::env::current_dir()
+            .ok()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(&path);
+        }
+        if let Some(path) = std::env::home_dir()
+            .and_then(|path| path.to_str().map(str::to_owned))
+            .filter(|path| validate_directory(path).is_ok())
+        {
+            return location_scope(&path);
+        }
+        location_scope("/")
+    }
+
+    pub async fn dot_threads(
+        &self,
+        revision: u64,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<Vec<crate::dot_thread::DotThreadSummary>>, WorkspaceError> {
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.threads",
+                self.dot_location_scope(directory),
+                json!({}),
+            )
+            .await?;
+        let threads = crate::dot_thread::parse_threads(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(threads))
+    }
+
+    pub async fn dot_thread_read(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotThreadReadResult>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::Read("Invalid Dot thread ID."));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.thread.read",
+                self.dot_location_scope(directory),
+                json!({"params":{"threadID":thread_id},"query":{}}),
+            )
+            .await?;
+        let read = crate::dot_thread::parse_thread_read(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(read))
+    }
+
+    pub async fn dot_thread_requests(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<Vec<crate::dot_thread::DotPendingRequest>>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::Read("Invalid Dot thread ID."));
+        }
+        let lease = self.lease(Some(revision), false)?;
+        let response = self
+            .read(
+                &lease,
+                "dots.thread.requests",
+                self.dot_location_scope(directory),
+                json!({"params":{"threadID":thread_id}}),
+            )
+            .await?;
+        let requests =
+            crate::dot_thread::parse_requests(&response).map_err(WorkspaceError::Read)?;
+        Ok(lease.at(requests))
+    }
+
+    pub async fn dot_thread_send(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        text: &str,
+        client_message_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotSendResult>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id) {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread ID."));
+        }
+        if text.trim().is_empty() || text.len() > 32_768 {
+            return Err(WorkspaceError::NotSent(
+                "Enter a message of at most 32768 bytes.",
+            ));
+        }
+        if !crate::dot_thread::valid_thread_id(client_message_id) {
+            return Err(WorkspaceError::NotSent("Invalid client message ID."));
+        }
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.send",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id},
+                    "payload":{"text":text,"clientMessageID":client_message_id,"mode":"send"}
+                }),
+            )
+            .await?;
+        let result =
+            crate::dot_thread::parse_send(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(result))
+    }
+
+    pub async fn dot_thread_interrupt(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        turn_id: &str,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<String>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id)
+            || !crate::dot_thread::valid_thread_id(turn_id)
+        {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread or turn ID."));
+        }
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.interrupt",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id},
+                    "payload":{"turnID":turn_id}
+                }),
+            )
+            .await?;
+        let outcome =
+            crate::dot_thread::parse_interrupt(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(outcome))
+    }
+
+    pub async fn dot_thread_respond(
+        &self,
+        revision: u64,
+        thread_id: &str,
+        request_id: &str,
+        decision: Option<&str>,
+        answers: Option<&std::collections::BTreeMap<String, Vec<String>>>,
+        directory: Option<&str>,
+    ) -> Result<AtRevision<crate::dot_thread::DotRespondOutcome>, WorkspaceError> {
+        if !crate::dot_thread::valid_thread_id(thread_id)
+            || !crate::dot_thread::valid_thread_id(request_id)
+        {
+            return Err(WorkspaceError::NotSent("Invalid Dot thread or request ID."));
+        }
+        let payload = match (decision, answers) {
+            (Some(decision), None) if crate::dot_thread::valid_decision(decision) => {
+                json!({"decision":decision})
+            }
+            (None, Some(answers)) if crate::dot_thread::valid_answers(answers) => {
+                json!({"answers":answers})
+            }
+            _ => {
+                return Err(WorkspaceError::NotSent(
+                    "Provide a valid decision or non-empty answers.",
+                ));
+            }
+        };
+        let lease = self.lease(Some(revision), true)?;
+        let response = self
+            .mutate(
+                &lease,
+                "dots.thread.respond",
+                self.dot_location_scope(directory),
+                json!({
+                    "params":{"threadID":thread_id,"requestID":request_id},
+                    "payload":payload
+                }),
+            )
+            .await?;
+        if response
+            .get("data")
+            .and_then(|data| data.get("outcome"))
+            .and_then(Value::as_str)
+            == Some("stale")
+        {
+            return Ok(lease.at(crate::dot_thread::DotRespondOutcome::Stale));
+        }
+        let outcome =
+            crate::dot_thread::parse_respond(&response).map_err(WorkspaceError::NotConfirmed)?;
+        Ok(lease.at(outcome))
+    }
+}
+
+fn parse_project_board(board: &Value) -> Result<crate::ui::ProjectBoard, WorkspaceError> {
+    let rows = |key,
+                render: fn(&Value) -> Result<String, WorkspaceError>|
+     -> Result<Vec<String>, WorkspaceError> {
+        array(field(board, key)?)?.iter().map(render).collect()
+    };
+    Ok(crate::ui::ProjectBoard {
+        nodes: rows("nodes", |node| {
+            let mut row = format!(
+                "{} · {} · {}",
+                text(node, "title")?,
+                text(node, "role")?,
+                text(node, "state")?
+            );
+            if let Some(parent) = node["parentSessionID"].as_str() {
+                row.push_str(&format!(" · Parent {parent}"));
+            }
+            Ok(row)
+        })?,
+        tasks: rows("tasks", |task| {
+            let mut row = format!(
+                "{} · {} · Owner {}",
+                text(task, "title")?,
+                text(task, "state")?,
+                text(task, "ownerSessionID")?
+            );
+            let dependencies = array(field(task, "dependsOnTaskIDs")?)?;
+            if !dependencies.is_empty() {
+                let dependencies = dependencies
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                row.push_str(&format!(" · Depends on {dependencies}"));
+            }
+            if let Some(summary) = task["result"]["summary"].as_str() {
+                row.push_str(&format!(" · {summary}"));
+            }
+            Ok(row)
+        })?,
+        handoffs: rows("handoffs", |handoff| {
+            let from = handoff["fromSessionID"].as_str().unwrap_or("Unassigned");
+            let to = handoff["toSessionID"].as_str().unwrap_or("Unassigned");
+            Ok(format!("{} · {from} → {to}", text(handoff, "sessionID")?))
+        })?,
+        reviews: rows("reviews", |review| {
+            let request = field(review, "request")?;
+            Ok(format!(
+                "{} · {} · {}",
+                text(review, "sessionID")?,
+                text(request, "kind")?,
+                text(request, "summary")?
+            ))
+        })?,
+    })
+}
+
+fn project_group(detail: &Value) -> Result<Value, WorkspaceError> {
+    let participant = |record: &Value| -> Result<Value, WorkspaceError> {
+        let id = text(record, "sessionID")?;
+        validate_session(id).map_err(|_| INVALID_DATA)?;
+        let directory = text(field(record, "location")?, "directory")?;
+        validate_directory(directory).map_err(|_| INVALID_DATA)?;
+        Ok(
+            json!({"sessionID":id,"title":text(record,"title")?,"directory":directory,"state":text(record,"state")?,"lastActivity":integer(record,"lastActivity")?}),
+        )
+    };
+    let members = array(field(detail, "members")?)?
+        .iter()
+        .map(participant)
+        .collect::<Result<Vec<_>, _>>()?;
+    let settings = field(detail, "settings")?;
+    Ok(
+        json!({"id":text(detail,"id")?,"name":text(detail,"name")?,"revision":integer(detail,"revision")?,"active":boolean(detail,"active")?,"master":participant(field(detail,"master")?)?,"members":members,"settings":pick(settings,&["concurrency","delegatedDecisions"])}),
+    )
+}
+
+pub(crate) fn pick(value: &Value, keys: &[&str]) -> Value {
+    Value::Object(
+        keys.iter()
+            .filter_map(|key| value.get(*key).map(|value| ((*key).into(), value.clone())))
+            .collect(),
+    )
+}
+
+impl Lease {
+    pub(crate) fn at<T>(&self, value: T) -> AtRevision<T> {
+        AtRevision {
+            revision: self.revision,
+            value,
+        }
+    }
+}
+
+impl ModelItem {
+    pub(crate) fn accepts(&self, choice: &ModelChoice) -> bool {
+        if self.identity != choice.identity {
+            return false;
+        }
+        let variants = match &choice.profile {
+            Some(profile) => match self.profiles.iter().find(|item| item.name == *profile) {
+                Some(item) => &item.variants,
+                None => return false,
+            },
+            None if self.enabled => &self.variants,
+            None => return false,
+        };
+        choice
+            .variant
+            .as_ref()
+            .is_none_or(|variant| variants.contains(variant) || self.variants.contains(variant))
+    }
+}
+
+fn current(state: &Connection, lease: &Lease) -> bool {
+    state
+        .lease
+        .as_ref()
+        .is_some_and(|active| active.revision == lease.revision)
+}
+
+pub(crate) fn machine() -> v5::scope::Target {
+    v5::scope::Target::Machine(v5::Empty {})
+}
+pub(crate) fn session_scope(id: &str) -> v5::scope::Target {
+    v5::scope::Target::Session(id.into())
+}
+pub(crate) fn location_scope(path: &str) -> v5::scope::Target {
+    v5::scope::Target::Location(v5::LosslessString {
+        encoding: Some(v5::lossless_string::Encoding::Utf8(path.into())),
+    })
+}
+pub(crate) fn session_params(id: &str) -> Value {
+    json!({"params":{"sessionID":id}})
+}
+
+pub(crate) fn location_request(path: &str, workspace: Option<&str>) -> (v5::scope::Target, Value) {
+    let mut query = json!({"location":{"directory":path}});
+    if let Some(workspace) = workspace {
+        query["location"]["workspace"] = json!(workspace);
+    }
+    (location_scope(path), query)
+}
+
+pub(crate) fn check_location(
+    response: &Value,
+    directory: &str,
+    workspace: Option<&str>,
+) -> Result<(), WorkspaceError> {
+    let location = field(response, "location")?;
+    if text(location, "directory")? != directory
+        || optional_text(location, "workspaceID")?.as_deref() != workspace
+    {
+        return Err(INVALID_DATA);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_session(id: &str) -> Result<(), WorkspaceError> {
+    if id.len() > 256
+        || !id.strip_prefix("ses_").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        })
+        || ycoding_schema::session::Id::new(id).is_err()
+    {
+        return Err(WorkspaceError::NotSent("Invalid Session ID."));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_directory(path: &str) -> Result<(), WorkspaceError> {
+    if path.len() > 4096 || !Path::new(path).is_absolute() || path.contains('\0') {
+        return Err(WorkspaceError::NotSent(
+            "Choose an absolute directory of at most 4096 UTF-8 bytes.",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn client_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|id| {
+        id.len() == 36
+            && id.bytes().enumerate().all(|(index, byte)| match index {
+                8 | 13 | 18 | 23 => byte == b'-',
+                _ => byte.is_ascii_hexdigit(),
+            })
+    })
+}
+
+fn page_query(input: &PageInput, limit: u64) -> Result<Value, WorkspaceError> {
+    let search = input.search.trim();
+    if search.len() > 256 {
+        return Err(WorkspaceError::Read(
+            "Search must be at most 256 UTF-8 bytes.",
+        ));
+    }
+    let mut query = json!({"limit":limit});
+    if let Some((_, cursor)) = &input.cursor {
+        if cursor.is_empty() || cursor.len() > 4096 {
+            return Err(WorkspaceError::Read("Invalid page cursor."));
+        }
+        query["cursor"] = json!(cursor);
+    } else if !search.is_empty() {
+        query["search"] = json!(search);
+    }
+    Ok(query)
+}
+
+pub(crate) fn next_cursor(data: &Value) -> Result<Option<String>, WorkspaceError> {
+    let cursor = field(data, "cursor")?;
+    if !cursor.is_object() {
+        return Err(INVALID_DATA);
+    }
+    for key in ["next", "previous"] {
+        if optional_text(cursor, key)?.is_some_and(|value| value.is_empty() || value.len() > 4096) {
+            return Err(INVALID_DATA);
+        }
+    }
+    optional_text(cursor, "next")
+}
+
+pub(crate) fn session_record(value: &Value) -> Result<SessionRecord, WorkspaceError> {
+    let id = text(value, "id")?.to_owned();
+    validate_session(&id).map_err(|_| INVALID_DATA)?;
+    let parent_id = optional_text(value, "parentID")?;
+    if let Some(parent) = &parent_id {
+        validate_session(parent).map_err(|_| INVALID_DATA)?;
+    }
+    let location = field(value, "location")?;
+    let directory = text(location, "directory")?.to_owned();
+    if !directory.is_empty() {
+        validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+    }
+    let time = field(value, "time")?;
+    let model_choice = value.get("model").map(model_choice).transpose()?;
+    let model = model_choice.as_ref().map(|choice| choice.identity.clone());
+    let standalone = match text(value, "scope")? {
+        "bound" => false,
+        "standalone" => true,
+        _ => return Err(INVALID_DATA),
+    };
+    let tokens: Tokens =
+        serde_json::from_value(field(value, "tokens")?.clone()).map_err(|_| INVALID_DATA)?;
+    if [
+        tokens.input,
+        tokens.output,
+        tokens.reasoning,
+        tokens.cache.read,
+        tokens.cache.write,
+    ]
+    .into_iter()
+    .any(|n| !n.is_finite() || n < 0.0)
+    {
+        return Err(INVALID_DATA);
+    }
+    Ok(SessionRecord {
+        model_choice,
+        standalone,
+        workspace_id: optional_text(location, "workspaceID")?,
+        item: SessionItem {
+            id,
+            parent_id,
+            directory,
+            title: text(value, "title")?.into(),
+            updated: number(time, "updated")?,
+            active: optional_number(time, "active")?,
+            archived: optional_number(time, "archived")?,
+            pinned: optional_number(time, "pinned")?,
+            agent: optional_text(value, "agent")?,
+            origin: optional_text(value, "origin")?,
+            model,
+            tokens,
+            cost: number(value, "cost")?,
+            revert: value
+                .get("revert")
+                .map(|revert| {
+                    let id = text(revert, "messageID")?;
+                    if id.is_empty() || id.len() > 256 {
+                        return Err(INVALID_DATA);
+                    }
+                    Ok(id.to_owned())
+                })
+                .transpose()?,
+        },
+    })
+}
+
+fn repository(value: &Value) -> Result<Repository, WorkspaceError> {
+    let directory = text(value, "directory")?.to_owned();
+    let worktree = text(value, "projectWorktree")?.to_owned();
+    validate_directory(&directory).map_err(|_| INVALID_DATA)?;
+    validate_directory(&worktree).map_err(|_| INVALID_DATA)?;
+    Ok(Repository {
+        project_id: bounded(text(value, "projectID")?, 1024)?,
+        name: optional_text(value, "projectName")?,
+        worktree,
+        directory,
+        strategy: optional_text(value, "strategy")?,
+        sessions: integer(value, "sessions")?,
+        time_active: integer(value, "timeActive")?,
+        available: boolean(value, "available")?,
+    })
+}
+
+fn model_identity(value: &Value) -> Result<ModelIdentity, WorkspaceError> {
+    Ok(ModelIdentity {
+        id: bounded(text(value, "id")?, 1024)?,
+        provider_id: bounded(text(value, "providerID")?, 1024)?,
+    })
+}
+
+fn model_choice(value: &Value) -> Result<ModelChoice, WorkspaceError> {
+    Ok(ModelChoice {
+        identity: model_identity(value)?,
+        profile: optional_text(value, "profile")?
+            .map(|profile| bounded(&profile, 256))
+            .transpose()?,
+        variant: optional_text(value, "variant")?
+            .map(|variant| bounded(&variant, 1024))
+            .transpose()?,
+    })
+}
+
+fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
+    fn profile_variants(value: &Value) -> Result<Vec<String>, WorkspaceError> {
+        array(value)?
+            .iter()
+            .map(|variant| bounded(variant.as_str().ok_or(INVALID_DATA)?, 1024))
+            .collect()
+    }
+    let limits = field(value, "limit")?;
+    let profiles = value
+        .get("profiles")
+        .map(|values| {
+            array(values)?
+                .iter()
+                .map(|profile| {
+                    Ok(ModelProfile {
+                        name: bounded(text(profile, "name")?, 256)?,
+                        active: boolean(profile, "active")?,
+                        variants: profile
+                            .get("variants")
+                            .map(profile_variants)
+                            .transpose()?
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect::<Result<Vec<_>, WorkspaceError>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let variants = array(field(value, "variants")?)?
+        .iter()
+        .map(|variant| bounded(text(variant, "id")?, 1024))
+        .collect::<Result<_, _>>()?;
+    Ok(ModelItem {
+        identity: model_identity(value)?,
+        name: bounded(text(value, "name")?, 1024)?,
+        status: bounded(text(value, "status")?, 1024)?,
+        enabled: boolean(value, "enabled")?,
+        context_limit: integer(limits, "context")?,
+        output_limit: integer(limits, "output")?,
+        variants,
+        profiles,
+    })
+}
+
+pub(crate) fn shell_owner(shell: &Value) -> Option<&str> {
+    shell
+        .get("metadata")?
+        .get("sessionID")?
+        .as_str()
+        .filter(|owner| !owner.is_empty())
+}
+
+pub(crate) fn field<'a>(value: &'a Value, key: &str) -> Result<&'a Value, WorkspaceError> {
+    value.get(key).ok_or(INVALID_DATA)
+}
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, WorkspaceError> {
+    field(value, key)?.as_str().ok_or(INVALID_DATA)
+}
+pub(crate) fn array(value: &Value) -> Result<&[Value], WorkspaceError> {
+    value.as_array().map(Vec::as_slice).ok_or(INVALID_DATA)
+}
+pub(crate) fn optional_text(value: &Value, key: &str) -> Result<Option<String>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| v.as_str().map(str::to_owned).ok_or(INVALID_DATA))
+        .transpose()
+}
+pub(crate) fn boolean(value: &Value, key: &str) -> Result<bool, WorkspaceError> {
+    field(value, key)?.as_bool().ok_or(INVALID_DATA)
+}
+pub(crate) fn transcript_notices(events: &[Value]) -> Vec<crate::ui::TranscriptNotice> {
+    use crate::ui::TranscriptNotice;
+
+    let mut recall = ycoding_client::recall::Recall::default();
+    for event in events {
+        recall.event(event);
+    }
+    recall
+        .entries
+        .into_iter()
+        .map(TranscriptNotice::Recall)
+        .chain(
+            ycoding_client::lifecycle::visible_steps(events)
+                .into_iter()
+                .map(TranscriptNotice::Lifecycle),
+        )
+        .collect()
+}
+
+pub(crate) fn integer(value: &Value, key: &str) -> Result<u64, WorkspaceError> {
+    optional_integer(value, key)?.ok_or(INVALID_DATA)
+}
+fn optional_integer(value: &Value, key: &str) -> Result<Option<u64>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| {
+            v.as_u64()
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|n| *n >= 0.0 && *n <= 9_007_199_254_740_991.0 && n.fract() == 0.0)
+                        .map(|n| n as u64)
+                })
+                .ok_or(INVALID_DATA)
+        })
+        .transpose()
+}
+fn number(value: &Value, key: &str) -> Result<f64, WorkspaceError> {
+    optional_number(value, key)?.ok_or(INVALID_DATA)
+}
+fn optional_number(value: &Value, key: &str) -> Result<Option<f64>, WorkspaceError> {
+    value
+        .get(key)
+        .map(|v| {
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or(INVALID_DATA)
+        })
+        .transpose()
+}
+pub(crate) fn bounded(value: &str, limit: usize) -> Result<String, WorkspaceError> {
+    if value.is_empty() || value.len() > limit {
+        Err(INVALID_DATA)
+    } else {
+        Ok(value.into())
+    }
+}
+
+pub(crate) fn not_sent(error: WorkspaceError) -> WorkspaceError {
+    match error {
+        WorkspaceError::Read(message) => WorkspaceError::NotSent(message),
+        other => other,
+    }
+}
+fn dots_allow_remediation(error: &v5::TypedPayload) -> Option<&'static str> {
+    if error.type_name != DOTS_ALLOW_ERROR || error.payload.len() > DOTS_ALLOW_ERROR_BYTES {
+        return None;
+    }
+    let data = from_domain(domain_json::decode(DOTS_ALLOW_ERROR, &error.payload).ok()?);
+    if data["_tag"].as_str() != Some("InvalidRequestError")
+        || data["kind"].as_str() != Some("unavailable")
+        || data.get("field").is_some()
+        || data.get("rejection").is_some()
+    {
+        return None;
+    }
+    const RESTART: &str = "Dots was not configured when this service started. Configure the ChatGPT profile and restart the local YCoding service before allowing access.";
+    const DIAGNOSTICS: &str = "The local YCoding service could not prepare a restricted Dots executor. Check its startup diagnostics before allowing access.";
+    match data["message"].as_str()? {
+        RESTART => Some(RESTART),
+        DIAGNOSTICS => Some(DIAGNOSTICS),
+        "The local Dots executor cannot start: packaging_openssl_defaults. Resolve this prerequisite and restart the local YCoding service before allowing access." => {
+            Some(
+                "The local Dots executor is missing its OpenSSL defaults. Check the service startup diagnostics, then restart the local YCoding service before allowing access.",
+            )
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn not_confirmed(_: WorkspaceError) -> WorkspaceError {
+    WorkspaceError::NotConfirmed("The backend returned invalid workspace data.")
+}
+
+pub(crate) fn sanitize(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(sanitize).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .filter(|(key, _)| {
+                    let key = key.to_ascii_lowercase();
+                    ![
+                        "auth",
+                        "password",
+                        "authorization",
+                        "metadata",
+                        "headers",
+                        "body",
+                        "settings",
+                        "environment",
+                        "env",
+                        "args",
+                        "command",
+                        "backendpaths",
+                        "providerstate",
+                        "apikey",
+                        "token",
+                        "secret",
+                        "profile",
+                        "profiles",
+                        "connectionkey",
+                        "pairingcode",
+                    ]
+                    .contains(&key.as_str())
+                        && !key.contains("credential")
+                        && !key.contains("config")
+                        && !key.contains("secret")
+                })
+                .map(|(key, value)| (key.clone(), sanitize(value)))
+                .collect(),
+        ),
+        value => value.clone(),
+    }
+}
+
+fn image_marker_name(marker: &str) -> String {
+    format!("{}.png", marker.trim_matches(['[', ']']))
+}
+
+fn image_mention(text: &str, marker: &str) -> Option<Value> {
+    let mut matches = text.match_indices(marker);
+    let (position, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let start = crate::slash::utf16_offset(text, position);
+    Some(json!({"start":start,"end":start + marker.len(),"text":marker}))
+}
+
+fn image_receipt_matches(
+    data: &Value,
+    text: &str,
+    images: &[crate::ui::DraftImage],
+    mentions: &[Value],
+) -> bool {
+    let receipt = &data["data"];
+    data["type"] == "user"
+        && data["delivery"] == "steer"
+        && receipt["text"].as_str() == Some(text)
+        && receipt["files"].as_array().is_some_and(|files| {
+            images.iter().zip(mentions).all(|(image, mention)| {
+                let name = image_marker_name(&image.marker);
+                files.iter().any(|file| {
+                    let content = &file["content"];
+                    file["name"].as_str() == Some(name.as_str())
+                        && file["mime"]
+                            .as_str()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                        && Some(mention) == file.get("mention")
+                        && content["type"] == "managed"
+                        && content["digest"]
+                            .as_str()
+                            .is_some_and(|digest| !digest.is_empty())
+                        && content["bytes"].as_u64().is_some_and(|bytes| bytes > 0)
+                })
+            })
+        })
+}
+
+fn to_domain(value: Value) -> Domain {
+    match value {
+        Value::Null => Domain::Null,
+        Value::Bool(value) => Domain::Bool(value),
+        Value::Number(number) => Domain::Number(number.as_f64().unwrap_or(f64::NAN)),
+        Value::String(text) => Domain::Text(text.encode_utf16().collect()),
+        Value::Array(items) => Domain::List(items.into_iter().map(to_domain).collect()),
+        Value::Object(entries) => Domain::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.encode_utf16().collect(), to_domain(value)))
+                .collect(),
+        ),
+    }
+}
+
+fn from_domain(value: Domain) -> Value {
+    match value {
+        Domain::Null | Domain::Bytes(_) => Value::Null,
+        Domain::Number(number)
+            if (0.0..=9_007_199_254_740_991.0).contains(&number) && number.fract() == 0.0 =>
+        {
+            json!(number as u64)
+        }
+        Domain::Number(number) => json!(number),
+        Domain::Text(text) => String::from_utf16(&text).map_or(Value::Null, Value::String),
+        Domain::Bool(value) => Value::Bool(value),
+        Domain::List(items) => Value::Array(items.into_iter().map(from_domain).collect()),
+        Domain::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .filter_map(|(key, value)| {
+                    Some((String::from_utf16(&key).ok()?, from_domain(value)))
+                })
+                .collect(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use crate::client::{ClientError, ClientEvent, ClientFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
+    const MESSAGE: &str = "msg_12345678-1234-4abc-8def-123456789abc";
+    const TEXT: &str = "🌱 [Image 1] ";
+
+    #[derive(Default)]
+    struct ImageClient {
+        uploaded: Mutex<Vec<Vec<u8>>>,
+        prompts: AtomicUsize,
+        consumed: std::sync::atomic::AtomicBool,
+        missing_managed: bool,
+        lose_wake_reply: bool,
+        consume_on_wake: bool,
+        large: bool,
+    }
+
+    impl Client for ImageClient {
+        fn read_attachment<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            _: Cancellation,
+        ) -> ClientFuture<'a, Result<AttachmentAsset, ClientError>> {
+            panic!("unexpected attachment read")
+        }
+
+        fn next_event(
+            &self,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn close(&self) -> ClientFuture<'_, Result<(), ClientError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn request(
+            &self,
+            request: v5::Request,
+            _: Cancellation,
+        ) -> ClientFuture<'_, Result<v5::Result, ClientError>> {
+            Box::pin(async move {
+                assert_eq!(request.scope.target, Some(session_scope(SESSION)));
+                let operation = OPERATIONS
+                    .iter()
+                    .find(|operation| operation.operation_id == request.operation_id)
+                    .unwrap();
+                let input = domain_json::decode(&operation.request_type, &request.payload).unwrap();
+                let value = from_domain(input.clone());
+                let result = match operation.diagnostic_name.as_str() {
+                    "session.attachment.upload" => {
+                        let Domain::Object(root) = input else {
+                            panic!("expected upload request")
+                        };
+                        let Domain::Object(payload) = &root[0].1 else {
+                            panic!("expected upload payload")
+                        };
+                        let bytes = payload
+                            .iter()
+                            .find_map(|(key, value)| match value {
+                                Domain::Bytes(bytes)
+                                    if key.iter().copied().eq("data".encode_utf16()) =>
+                                {
+                                    Some(bytes)
+                                }
+                                _ => None,
+                            })
+                            .unwrap();
+                        let payload = &value["payload"];
+                        if self.large {
+                            self.uploaded.lock().unwrap().push(bytes.clone());
+                            return Ok(v5::Result {
+                                request_id: request.request_id,
+                                operation_id: operation.operation_id,
+                                settlement: operation.settlement,
+                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                                    type_name: operation.result_type.clone(),
+                                    payload: domain_json::encode(&operation.result_type, &to_domain(if payload["last"] == true {
+                                        json!({"uri":format!("ycoding-upload://{}", payload["uploadID"].as_str().unwrap())})
+                                    } else {
+                                        json!({"received":payload["offset"].as_u64().unwrap() + bytes.len() as u64})
+                                    }), 1024 * 1024).unwrap(),
+                                })),
+                            });
+                        }
+                        assert_eq!(payload["index"], 0);
+                        assert_eq!(payload["offset"], 0);
+                        assert_eq!(payload["last"], true);
+                        self.uploaded.lock().unwrap().push(bytes.clone());
+                        json!({"uri":format!("ycoding-upload://{}", payload["uploadID"].as_str().unwrap())})
+                    }
+                    "session.get" => json!({"data":{
+                        "id":SESSION,"projectID":"prj_example","scope":"bound","cost":0,
+                        "tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},
+                        "time":{"created":1,"updated":1},"title":"Test","location":{"directory":"/synthetic"}
+                    }}),
+                    "session.pending.list" if self.consumed.load(Ordering::Relaxed) => {
+                        json!({"data":[]})
+                    }
+                    "session.pending.list" => json!({"data":[{"id":MESSAGE,"sessionID":SESSION,
+                        "admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer",
+                        "data":{"text":TEXT,"files": if self.missing_managed { json!([]) } else { json!([{"name":"Image 1.png","mime":"image/png",
+                            "mention":{"start":3,"end":12,"text":"[Image 1]"},
+                            "content":{"type":"managed","digest":"a".repeat(64),"bytes":8,"path":"/synthetic/image"}}]) }}}]}),
+                    "session.prompt" => {
+                        let payload = &value["payload"];
+                        if self.large {
+                            assert_eq!(payload["text"], "");
+                            assert!(
+                                payload["textUpload"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("ycoding-upload://")
+                            );
+                            assert_eq!(self.uploaded.lock().unwrap().concat(), vec![b'x'; 70_000]);
+                            self.prompts.fetch_add(1, Ordering::Relaxed);
+                            return Ok(v5::Result { request_id: request.request_id, operation_id: operation.operation_id, settlement: operation.settlement,
+                                outcome: Some(v5::result::Outcome::Success(v5::TypedPayload { type_name: operation.result_type.clone(), payload: domain_json::encode(&operation.result_type,
+                                    &to_domain(json!({"data":{"id":payload["id"],"sessionID":SESSION,"admittedSeq":1,"timeCreated":1,"type":"user","delivery":"steer"}})), 1024 * 1024).unwrap() })) });
+                        }
+                        let file = &payload["files"][0];
+                        assert_eq!(payload["id"], MESSAGE);
+                        assert_eq!(payload["text"], TEXT);
+                        let attempt = self.prompts.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 {
+                            assert_eq!(payload["resume"], false);
+                            assert!(
+                                file["uri"]
+                                    .as_str()
+                                    .unwrap()
+                                    .starts_with("ycoding-upload://")
+                            );
+                        } else {
+                            assert_eq!(payload["resume"], true);
+                            assert_eq!(
+                                file["uri"],
+                                format!("ycoding-attachment://sha256/{}", "a".repeat(64))
+                            );
+                        }
+                        assert_eq!(file["name"], "Image 1.png");
+                        assert_eq!(
+                            file["mention"],
+                            json!({"start":3,"end":12,"text":"[Image 1]"})
+                        );
+                        if self.lose_wake_reply && attempt == 1 {
+                            self.consumed.store(self.consume_on_wake, Ordering::Relaxed);
+                            return Err(ClientError::Unavailable);
+                        }
+                        json!({"data":{"id":MESSAGE,"sessionID":SESSION,"admittedSeq":1,
+                            "timeCreated":1,"type":"user","delivery":"steer"}})
+                    }
+                    name => panic!("unexpected operation {name}"),
+                };
+                Ok(v5::Result {
+                    request_id: request.request_id,
+                    operation_id: operation.operation_id,
+                    settlement: operation.settlement,
+                    outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                        type_name: operation.result_type.clone(),
+                        payload: domain_json::encode(
+                            &operation.result_type,
+                            &to_domain(result),
+                            1024 * 1024,
+                        )
+                        .unwrap_or_else(|error| panic!("{}: {error:?}", operation.diagnostic_name)),
+                    })),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn large_prompt_text_is_staged_before_admission() {
+        let client = Arc::new(ImageClient {
+            large: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: "x".repeat(70_000),
+            picks: vec![],
+        };
+        workspace.send(&draft).await.unwrap();
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn large_side_chat_text_is_staged_before_admission() {
+        let client = Arc::new(ImageClient {
+            large: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let lease = workspace.lease(Some(1), true).unwrap();
+        workspace
+            .tool_prompt(&lease, SESSION, &"x".repeat(70_000), None)
+            .await
+            .unwrap();
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_side_chat_text_is_rejected_without_upload() {
+        let client = Arc::new(ImageClient::default());
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let lease = workspace.lease(Some(1), true).unwrap();
+        assert!(
+            workspace
+                .tool_prompt(&lease, SESSION, &"x".repeat(20 * 1024 * 1024 + 1), None)
+                .await
+                .is_err()
+        );
+        assert!(client.uploaded.lock().unwrap().is_empty());
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn image_receipt_resumes_from_prepared_pending_input() {
+        let client = Arc::new(ImageClient::default());
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: TEXT.into(),
+            picks: vec![],
+        };
+        let png = b"\x89PNG\r\n\x1a\n";
+        let image = crate::ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: Arc::from(png.as_slice()),
+        };
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images: Arc::from([image]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let without_marker = Draft {
+            text: "image".into(),
+            ..draft.clone()
+        };
+        assert!(matches!(
+            workspace
+                .send_staged(&without_marker, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotSent(_))
+        ));
+        assert!(client.uploaded.lock().unwrap().is_empty());
+
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            SESSION
+        );
+        assert_eq!(*client.uploaded.lock().unwrap(), vec![png.to_vec()]);
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn image_pending_without_managed_files_rejects_wake() {
+        let client = Arc::new(ImageClient {
+            missing_managed: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let image = crate::ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: Arc::from(&b"\x89PNG\r\n\x1a\n"[..]),
+        };
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images: Arc::from([image]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: TEXT.into(),
+            picks: vec![],
+        };
+        assert!(matches!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn image_lost_wake_reply_retries_without_reupload() {
+        let client = Arc::new(ImageClient {
+            lose_wake_reply: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let image = crate::ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: Arc::from(&b"\x89PNG\r\n\x1a\n"[..]),
+        };
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images: Arc::from([image]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: TEXT.into(),
+            picks: vec![],
+        };
+        assert!(matches!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            SESSION
+        );
+        assert_eq!(client.uploaded.lock().unwrap().len(), 1);
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn image_consumed_after_lost_wake_reply_reconciles_pruned_input() {
+        let client = Arc::new(ImageClient {
+            lose_wake_reply: true,
+            consume_on_wake: true,
+            ..Default::default()
+        });
+        let workspace = Workspace::default();
+        workspace.connect(1, client.clone()).unwrap();
+        let image = crate::ui::DraftImage {
+            marker: "[Image 1]".into(),
+            png: Arc::from(&b"\x89PNG\r\n\x1a\n"[..]),
+        };
+        let mut progress = DraftProgress {
+            desktop: Some(DesktopDraft {
+                images: Arc::from([image]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let draft = Draft {
+            revision: 1,
+            session_id: SESSION.into(),
+            message_id: MESSAGE.into(),
+            target: DraftTarget::Existing,
+            text: TEXT.into(),
+            picks: vec![],
+        };
+        assert!(matches!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await,
+            Err(WorkspaceError::NotConfirmed(_))
+        ));
+        assert_eq!(
+            workspace
+                .send_staged(&draft, None, None, &mut progress)
+                .await
+                .unwrap()
+                .value,
+            SESSION
+        );
+        assert_eq!(client.uploaded.lock().unwrap().len(), 1);
+        assert_eq!(client.prompts.load(Ordering::Relaxed), 2);
+    }
+}

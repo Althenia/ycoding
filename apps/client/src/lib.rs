@@ -1,0 +1,659 @@
+pub mod draft_editor;
+mod driver;
+#[cfg(unix)]
+pub mod editor;
+#[cfg(unix)]
+pub mod editor_socket;
+mod endpoint;
+pub mod executor;
+pub mod lifecycle;
+pub mod live_deltas;
+pub mod recall;
+pub mod terminal;
+mod wire;
+
+use std::{collections::VecDeque, fmt, io, sync::Arc};
+use tokio::sync::{Notify, mpsc, oneshot};
+use wire::Request;
+use ycoding_protocol::connection::ProtocolError;
+use ycoding_schema::{JsonObject, LosslessString};
+
+pub use endpoint::Endpoint;
+pub use ycoding_protocol::domain_json::Domain;
+pub use ycoding_schema::JsonValue;
+pub use ycoding_schema::JsonValue as Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub directory: String,
+    pub workspace_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Location(Location),
+    Session(String),
+    Form(String),
+    GlobalForm(Location),
+    Workspace(String),
+    Machine,
+}
+
+#[derive(thiserror::Error)]
+pub enum Error {
+    #[error("Expected an HTTP(S) origin with no credentials, path, query, or fragment")]
+    InvalidEndpoint,
+    #[error("Could not read the managed registration: {0}")]
+    RegistrationIo(io::ErrorKind),
+    #[error("Invalid managed registration")]
+    InvalidRegistration,
+    #[error("The authenticated runtime does not match the selected instance")]
+    IdentityMismatch,
+    #[error("The runtime refused authentication")]
+    Authentication,
+    #[error("The runtime returned a redirect; no request was sent to the new target")]
+    Redirect,
+    #[error("The runtime returned HTTP {0}")]
+    EndpointStatus(u16),
+    #[error("Invalid runtime health response")]
+    InvalidHealth,
+    #[error("Native transport failed: {0}")]
+    Transport(&'static str),
+    #[error("No local v5 operation named {0}")]
+    UnknownOperation(String),
+    #[error("Use {method} for {operation}")]
+    WrongMethod {
+        method: &'static str,
+        operation: String,
+    },
+    #[error("Invalid domain value: {0}")]
+    Domain(&'static str),
+    #[error("Native wire rejected the request before send: {0:?}")]
+    RequestRejected(ProtocolError),
+    #[error("Native wire failed: {0:?}")]
+    Protocol(ProtocolError),
+    #[error("The request was not sent")]
+    Unsent,
+    #[error("The request was sent but no settlement was received")]
+    Unknown,
+    #[error("{}", format_server_error(type_name, payload))]
+    Server { type_name: String, payload: Domain },
+    #[error("The event stream requires reconciliation: {0}")]
+    ResyncRequired(&'static str),
+    #[error("The connection ended before the event stream completed")]
+    StreamInterrupted,
+}
+
+const SOURCE_CHANGED: &str = "event source changed";
+pub(crate) const TRACK_UNAUTHORIZED: &str = "track unauthorized";
+pub(crate) const TRACK_DOES_NOT_EXIST: &str = "track does not exist";
+pub(crate) const TRACK_NOT_SUPPORTED: &str = "track not supported";
+pub(crate) const TRACK_REJECTED: &str = "track rejected";
+
+impl Error {
+    pub fn source_changed(&self) -> bool {
+        matches!(self, Self::ResyncRequired(reason) if *reason == SOURCE_CHANGED)
+    }
+
+    pub fn track_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::ResyncRequired(reason)
+                if matches!(
+                    *reason,
+                    TRACK_UNAUTHORIZED
+                        | TRACK_DOES_NOT_EXIST
+                        | TRACK_NOT_SUPPORTED
+                        | TRACK_REJECTED
+                )
+        )
+    }
+}
+
+fn format_server_error(type_name: &str, payload: &Domain) -> String {
+    let message = wire::field(payload, "message")
+        .and_then(|value| match value {
+            Domain::Text(units) => String::from_utf16(units).ok(),
+            _ => None,
+        })
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    match message {
+        Some(message) => format!("The runtime rejected the operation with {type_name}: {message}"),
+        None => format!("The runtime rejected the operation with {type_name}"),
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server { type_name, .. } => f
+                .debug_struct("Server")
+                .field("type_name", type_name)
+                .finish_non_exhaustive(),
+            _ => fmt::Display::fmt(self, f),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Client {
+    owner: driver::Owner,
+    origin: url::Url,
+    password: Option<Arc<str>>,
+    source_epoch: Arc<str>,
+    version: Arc<str>,
+    pid: u32,
+}
+
+impl Client {
+    pub async fn connect(endpoint: Endpoint) -> Result<Self, Error> {
+        let (health, carrier) = endpoint.open().await?;
+        let mut client = Self::from_carrier(
+            carrier,
+            endpoint.origin.clone(),
+            health.source_epoch,
+            health.version,
+            health.pid,
+        )
+        .await?;
+        if let Err(error) = endpoint.verify_registration().await {
+            let _ = client.shutdown().await;
+            return Err(error);
+        }
+        client.password = endpoint.password.as_deref().map(Arc::from);
+        Ok(client)
+    }
+
+    async fn from_carrier(
+        carrier: ycoding_moq::Carrier,
+        origin: url::Url,
+        source_epoch: String,
+        version: String,
+        pid: u32,
+    ) -> Result<Self, Error> {
+        let source_epoch = Arc::<str>::from(source_epoch);
+        let owner = driver::open(carrier, source_epoch.clone()).await?;
+        Ok(Self {
+            owner,
+            origin,
+            password: None,
+            source_epoch,
+            version: version.into(),
+            pid,
+        })
+    }
+
+    /// Validated HTTP origin of the connected runtime, without authentication data.
+    pub fn origin(&self) -> &url::Url {
+        &self.origin
+    }
+
+    pub fn password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    pub fn source_epoch(&self) -> &str {
+        &self.source_epoch
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn has_matching_contract(&self) -> bool {
+        self.owner.has_matching_contract()
+    }
+
+    pub fn supports_tracks(&self) -> bool {
+        self.owner.supports_tracks()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub async fn shutdown(&self) -> Result<(), Error> {
+        self.owner.shutdown().await
+    }
+
+    pub async fn close(&self, reason: &str) -> Result<(), Error> {
+        self.owner.close(reason).await
+    }
+
+    pub async fn call(
+        &self,
+        operation: &str,
+        scope: Scope,
+        request: Domain,
+    ) -> Result<Domain, Error> {
+        let request = Request::new(operation, scope, request, false)?;
+        let (reply, answer) = oneshot::channel();
+        self.owner
+            .submit(request, driver::Reply::Call(reply), answer)
+            .await
+    }
+
+    pub async fn subscribe(
+        &self,
+        operation: &str,
+        scope: Scope,
+        request: Domain,
+    ) -> Result<Subscription, Error> {
+        let request = Request::new(operation, scope, request, true)?;
+        let cursor = request.stream.as_ref().and_then(wire::StreamPlan::cursor);
+        let (ready, accepted) = oneshot::channel();
+        let (end, terminal) = oneshot::channel();
+        let (batches, receive) =
+            mpsc::channel(ycoding_protocol::limits::EVENT_BATCH_COUNT as usize);
+        let connected = self
+            .owner
+            .submit(
+                request,
+                driver::Reply::Stream {
+                    ready,
+                    end,
+                    batches,
+                },
+                accepted,
+            )
+            .await?;
+        Ok(Subscription {
+            owner: Some(self.owner.clone()),
+            receive,
+            deltas: None,
+            terminal: Some(terminal),
+            connected,
+            batch: None,
+            cursor,
+            wake: self.owner.wake.clone(),
+            finished: false,
+        })
+    }
+
+    pub async fn subscribe_index(&self) -> Result<Subscription, Error> {
+        if self.supports_tracks() {
+            let track = self
+                .owner
+                .subscribe_track("index".into(), driver::TrackKind::Index)
+                .await?;
+            return Ok(Subscription {
+                owner: Some(self.owner.clone()),
+                receive: track.receive,
+                deltas: track.deltas,
+                terminal: Some(track.terminal),
+                connected: None,
+                batch: None,
+                cursor: None,
+                wake: self.owner.wake.clone(),
+                finished: false,
+            });
+        }
+        self.subscribe(
+            "event.subscribe",
+            Scope::Global,
+            wire::object([("scope", wire::object([("global", wire::object([]))]))]),
+        )
+        .await
+    }
+
+    pub async fn subscribe_session(
+        &self,
+        session_id: impl Into<String>,
+    ) -> Result<Subscription, Error> {
+        let session_id = session_id.into();
+        if session_id.is_empty() {
+            return Err(Error::Domain("invalid event subscription Session"));
+        }
+        if self.supports_tracks() {
+            let track = self
+                .owner
+                .subscribe_track(
+                    format!("session/{session_id}/live"),
+                    driver::TrackKind::Session,
+                )
+                .await?;
+            return Ok(Subscription {
+                owner: Some(self.owner.clone()),
+                receive: track.receive,
+                deltas: track.deltas,
+                terminal: Some(track.terminal),
+                connected: None,
+                batch: None,
+                cursor: None,
+                wake: self.owner.wake.clone(),
+                finished: false,
+            });
+        }
+        self.subscribe(
+            "event.subscribe",
+            Scope::Global,
+            wire::object([(
+                "scope",
+                wire::object([("session", wire::text(&session_id))]),
+            )]),
+        )
+        .await
+    }
+}
+
+pub struct Subscription {
+    owner: Option<driver::Owner>,
+    receive: mpsc::Receiver<driver::Batch>,
+    deltas: Option<mpsc::Receiver<driver::Batch>>,
+    terminal: Option<oneshot::Receiver<Result<(), Error>>>,
+    connected: Option<Domain>,
+    batch: Option<driver::Batch>,
+    cursor: Option<u64>,
+    wake: Arc<Notify>,
+    finished: bool,
+}
+
+impl Subscription {
+    pub fn cursor(&self) -> Option<u64> {
+        self.cursor
+    }
+
+    pub async fn next(&mut self) -> Result<Option<Domain>, Error> {
+        enum Next {
+            Terminal(Result<Result<(), Error>, oneshot::error::RecvError>),
+            Durable(Option<driver::Batch>),
+            Delta(Option<driver::Batch>),
+        }
+        if self.finished {
+            return Ok(None);
+        }
+        if let Some(connected) = self.connected.take()
+            && self.owner.as_ref().is_some_and(|owner| !owner.stopping())
+        {
+            return Ok(Some(connected));
+        }
+        loop {
+            if let Some(terminal) = &mut self.terminal {
+                match terminal.try_recv() {
+                    Ok(result) => self.end(result)?,
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        self.end(Err(Error::StreamInterrupted))?
+                    }
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some(batch) = &mut self.batch
+                && let Some((event, cursor)) = batch.events.pop_front()
+            {
+                if let Some(cursor) = cursor {
+                    self.cursor = Some(cursor);
+                }
+                if batch.events.is_empty() {
+                    self.batch = None;
+                }
+                return Ok(Some(event));
+            }
+            self.batch = None;
+            let next = tokio::select! {
+                biased;
+                result = async {
+                    match self.terminal.as_mut() {
+                        Some(terminal) => terminal.await,
+                        None => std::future::pending().await,
+                    }
+                } => Next::Terminal(result),
+                batch = self.receive.recv() => Next::Durable(batch),
+                batch = async {
+                    match self.deltas.as_mut() {
+                        Some(deltas) => deltas.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => Next::Delta(batch),
+            };
+            match next {
+                Next::Terminal(result) => {
+                    self.end(result.unwrap_or(Err(Error::StreamInterrupted)))?;
+                }
+                Next::Durable(Some(batch)) | Next::Delta(Some(batch)) => {
+                    self.batch = Some(batch);
+                }
+                Next::Delta(None) => {
+                    self.deltas = None;
+                }
+                Next::Durable(None) => {
+                    if let Some(terminal) = &mut self.terminal {
+                        let result = terminal.await.unwrap_or(Err(Error::StreamInterrupted));
+                        self.end(result)?;
+                    }
+                    self.deltas = None;
+                    self.finished = true;
+                    self.owner = None;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    fn end(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        self.terminal = None;
+        if result.is_err() {
+            self.receive.close();
+            while self.receive.try_recv().is_ok() {}
+            if let Some(deltas) = &mut self.deltas {
+                deltas.close();
+                while deltas.try_recv().is_ok() {}
+            }
+            self.deltas = None;
+            self.batch = None;
+            self.finished = true;
+            self.owner = None;
+        }
+        result
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.receive.close();
+        if let Some(deltas) = &mut self.deltas {
+            deltas.close();
+        }
+        self.wake.notify_one();
+    }
+}
+
+pub fn from_json(value: Value) -> Domain {
+    fn convert(value: &Value) -> Domain {
+        match value {
+            Value::Null => Domain::Null,
+            Value::Bool(value) => Domain::Bool(*value),
+            Value::Number(value) => Domain::Number(*value),
+            Value::String(value) => Domain::Text(value.code_units().collect()),
+            Value::Array(values) => Domain::List(values.iter().map(convert).collect()),
+            Value::Object(object) => Domain::Object(
+                object
+                    .iter()
+                    .map(|(key, value)| (key.code_units().collect(), convert(value)))
+                    .collect(),
+            ),
+        }
+    }
+    convert(&value)
+}
+
+pub fn to_json(value: Domain) -> Result<Value, Error> {
+    Ok(match value {
+        Domain::Null => Value::Null,
+        Domain::Bool(value) => Value::Bool(value),
+        Domain::Number(value) if value.is_finite() => Value::Number(value),
+        Domain::Number(_) => {
+            return Err(Error::Domain(
+                "non-finite number has no JSON representation",
+            ));
+        }
+        Domain::Text(units) => Value::String(LosslessString::from_utf16(units)),
+        Domain::Bytes(_) => return Err(Error::Domain("bytes have no JSON representation")),
+        Domain::List(values) => {
+            Value::Array(values.into_iter().map(to_json).collect::<Result<_, _>>()?)
+        }
+        Domain::Object(values) => {
+            let mut object = JsonObject::new();
+            for (key, value) in values {
+                if object
+                    .insert(LosslessString::from_utf16(key), to_json(value)?)
+                    .is_some()
+                {
+                    return Err(Error::Domain("duplicate JSON object key"));
+                }
+            }
+            Value::Object(object)
+        }
+    })
+}
+
+type Events = VecDeque<(Domain, Option<u64>)>;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod connect_tests {
+    use super::*;
+    use prost::Message as _;
+    use std::collections::BTreeSet;
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use ycoding_moq::{Incoming, Listener};
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Config, Connection},
+        decode_strict, limits, v5,
+    };
+
+    #[tokio::test]
+    async fn connect_shuts_down_driver_when_final_registration_verification_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let registration = dir.path().join("service.json");
+        let http = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let mut moq = Listener::bind(Ipv4Addr::LOCALHOST.into()).unwrap();
+        let moq_port = moq.port();
+        let cert = moq.certificate_sha256()[0].clone();
+        let version = "1.0.0";
+        let pid = 4242u32;
+        let source = "source-initial";
+
+        let write_reg = |id: &str| {
+            std::fs::write(
+                &registration,
+                serde_json::json!({
+                    "id": id,
+                    "version": version,
+                    "pid": pid,
+                    "url": format!("http://{http_addr}"),
+                    "password": "synthetic-password"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        write_reg(source);
+
+        let health_body = serde_json::json!({
+            "healthy": true,
+            "version": version,
+            "pid": pid,
+            "sourceEpoch": source,
+            "moq": {
+                "port": moq_port,
+                "certificateSha256": [cert]
+            }
+        })
+        .to_string();
+        let http_task = tokio::spawn(async move {
+            let (mut stream, _) = http.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req).await.unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                health_body.len(),
+                health_body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let reg_for_peer = registration.clone();
+        let moq_task = async move {
+            let request = moq.accept().await.unwrap();
+            let mut socket = request.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
+            let Incoming::Frame(bytes) =
+                tokio::time::timeout(Duration::from_secs(5), socket.recv())
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected Hello frame");
+            };
+            let mut connection = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: source.into(),
+                    connection_epoch: "conn-epoch".into(),
+                    budgets: Budgets::default(),
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types: BTreeSet::new(),
+                    tracks: socket.mapping() == ycoding_moq::Mapping::Tracks,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            let token = connection.admit_incoming(bytes.len() as u64).unwrap();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            let _ = connection.accept_incoming(&token, frame, 0).unwrap();
+
+            std::fs::write(
+                &reg_for_peer,
+                serde_json::json!({
+                    "id": "source-replaced",
+                    "version": version,
+                    "pid": pid,
+                    "url": format!("http://{http_addr}"),
+                    "password": "synthetic-password"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            while let Some(prepared) = connection.prepare_handoff(0) {
+                let encoded = prepared.frame().encode_to_vec();
+                let _ = connection
+                    .handoff(prepared, encoded.len() as u64, 0)
+                    .unwrap();
+                assert!(socket.send(encoded));
+            }
+            drop(connection);
+
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), socket.recv())
+                    .await
+                    .expect("expected normal close from client shutdown")
+                {
+                    Incoming::Frame(_) => {}
+                    closed => return closed,
+                }
+            }
+        };
+
+        let endpoint = Endpoint::managed(&registration, version).unwrap();
+        let (result, closed) = tokio::join!(Client::connect(endpoint), moq_task);
+        assert!(matches!(result, Err(Error::IdentityMismatch)));
+        http_task.await.unwrap();
+        assert!(
+            matches!(closed, Incoming::Closed { ref reason, .. } if reason.is_empty()),
+            "expected graceful shutdown close, got {closed:?}"
+        );
+    }
+}

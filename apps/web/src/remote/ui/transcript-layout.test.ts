@@ -48,7 +48,7 @@ test("turn heads use a mono type step with a fixed sunken mark badge and a mediu
   }
 })
 
-test("tool and reasoning rows sit flat on the canvas until opened, notices stay borderless tonal planes, and only request cards rule their head and actions with the in-component divider", async () => {
+test("tool and reasoning rows sit flat on the canvas until opened, notices stay borderless tonal planes, and request cards separate sections with whitespace rather than divider rules", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
   expect(rulesFor(sheet, ".transcript-reasoning, .transcript-tool")).toMatchObject({ border: "0", background: "transparent", "padding-inline": "0" })
   expect(rulesFor(sheet, '.transcript-reasoning[data-open], .transcript-tool:has(> .transcript-tool__header [aria-expanded="true"])')).toMatchObject({ background: "var(--yc-plane-raised)", "padding-inline": "var(--yc-space-3)" })
@@ -61,8 +61,7 @@ test("tool and reasoning rows sit flat on the canvas until opened, notices stay 
   for (const name of ["transcript.css", "transcript-nav.css", "file-change-card.css", "todo-panel.css", "subagent-bar.css"]) {
     const parsed = parseStylesheet(name, await Bun.file(new URL(`./${name}`, import.meta.url)).text())
     const ruled = parsed.rules.filter((rule) => Object.entries(rule.declarations).some(([property, value]) => /^border-block-(start|end)$/.test(property) && value !== "0" && value !== "none"))
-    expect(ruled.map((rule) => rule.header)).toEqual(name === "transcript.css" ? [".conversation-pane .request:not(.request--hard) .request__header", ".conversation-pane .request:not(.request--hard) .request__actions", ".conversation-pane .request:not(.request--hard) .request__footer"] : [])
-    expect(ruled.flatMap((rule) => Object.entries(rule.declarations).filter(([property]) => /^border-block-(start|end)$/.test(property)).map(([, value]) => value))).toEqual(ruled.map(() => "var(--yc-border-width) solid var(--yc-line-divider)"))
+    expect(ruled.map((rule) => rule.header)).toEqual([])
   }
   const card = parseStylesheet("file-change-card.css", await Bun.file(new URL("./file-change-card.css", import.meta.url)).text())
   expect(rulesFor(card, ".file-change-card")).toMatchObject({ border: "0", background: "var(--yc-plane-raised)", "border-radius": "var(--yc-radius-card)" })
@@ -84,21 +83,19 @@ test("the todo panel and subagent bar are borderless tonal planes", async () => 
   expect(rulesFor(bar, ".subagent-bar")).toMatchObject({ border: "0", background: "var(--yc-plane-raised)", "border-radius": "var(--yc-radius-card)" })
 })
 
-test("pending requests are framed raised cards with a tonal head by kind while hard review keeps its danger outline and halo", async () => {
+test("pending requests are framed raised cards with a tonal head by kind and no hard-review tier", async () => {
   const sheet = parseStylesheet("transcript.css", await Bun.file(new URL("./transcript.css", import.meta.url)).text())
-  const plane = rulesFor(sheet, ".conversation-pane .request:not(.request--hard)")
+  const plane = rulesFor(sheet, ".conversation-pane .request")
   expect(plane).toMatchObject({ background: "var(--yc-plane-raised)", border: "var(--yc-border-width) solid var(--request-line)", "--request-line": "var(--yc-line-subtle)", "border-radius": "var(--yc-radius-card)", "box-shadow": "none", padding: "0" })
-  expect(rulesFor(sheet, ".conversation-pane :is(.request--permission, .request--guardrail):not(.request--hard)")).toMatchObject({ "--request-line": "var(--yc-amber-graphic)", "--request-tonal": "var(--yc-amber-tonal)", "--request-ink": "var(--yc-amber-ink)" })
-  expect(rulesFor(sheet, ".conversation-pane :is(.request--form, .request--question, .request--subagent_question):not(.request--hard)")).toMatchObject({ "--request-line": "var(--yc-sky-graphic)", "--request-tonal": "var(--yc-sky-tonal)", "--request-ink": "var(--yc-sky-ink)" })
-  expect(rulesFor(sheet, ".conversation-pane .request:not(.request--hard) .request__header")).toMatchObject({ background: "var(--request-tonal)", color: "var(--request-ink)", "border-block-end": "var(--yc-border-width) solid var(--yc-line-divider)" })
-  const recorded = rulesFor(sheet, ".conversation-pane .transcript .request:not(.request--hard)")
+  expect(rulesFor(sheet, ".conversation-pane :is(.request--permission, .request--guardrail)")).toMatchObject({ "--request-line": "var(--yc-amber-graphic)", "--request-tonal": "var(--yc-amber-tonal)", "--request-ink": "var(--yc-amber-ink)" })
+  expect(rulesFor(sheet, ".conversation-pane :is(.request--form, .request--question, .request--subagent_question)")).toMatchObject({ "--request-line": "var(--yc-sky-graphic)", "--request-tonal": "var(--yc-sky-tonal)", "--request-ink": "var(--yc-sky-ink)" })
+  expect(rulesFor(sheet, ".conversation-pane .request .request__header")).toMatchObject({ background: "var(--request-tonal)", color: "var(--request-ink)" })
+  const recorded = rulesFor(sheet, ".conversation-pane .transcript .request")
   expect(recorded).toMatchObject({ border: "0", "box-shadow": "none", background: "var(--yc-plane-raised)", "border-radius": "var(--yc-radius-card)" })
   expect(plane["box-shadow"]).toBe("none")
-  expect(sheet.rules.filter((rule) => rule.header.includes(".request--hard") && !rule.header.includes(":not(.request--hard)"))).toEqual([])
+  expect(sheet.rules.filter((rule) => rule.header.includes("request--hard"))).toEqual([])
   const remote = parseStylesheet("remote.css", await Bun.file(new URL("../../styles/remote.css", import.meta.url)).text())
-  const hard = rulesFor(remote, ".request--hard")
-  expect(hard.border).toBe("2px solid var(--yc-coral-ink)")
-  expect(hard["box-shadow"]).toContain("var(--yc-coral-ink)")
+  expect(remote.rules.filter((rule) => rule.header.includes("request--hard"))).toEqual([])
 })
 
 test("the transcript adds no cursor, container query or screen-reader utility and its head, mark and bubble add no motion", async () => {

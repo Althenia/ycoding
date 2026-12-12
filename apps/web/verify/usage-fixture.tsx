@@ -39,8 +39,8 @@ const providers: UsageProvider[] = [
     { id: "weekly", label: "Weekly allowance", unit: "percent", used: 64, resetAt: Date.now() + 4 * 86_400_000, periodSeconds: 7 * 86_400 },
     { id: "extra", label: "Extra usage", unit: "usd", used: 14.8, limit: 50, remaining: 35.2 },
   ] },
-  { providerID: "github-copilot", label: "Copilot", status: "stale", source: "local_client_rpc", stability: "client_contract", updatedAt: Date.now() - 3600_000, windows: [
-    { id: "credits", label: "AI credits", unit: "percent", used: 38, resetAt: Date.now() + 13 * 86_400_000, periodSeconds: 30 * 86_400 },
+  { providerID: "openai", label: "Codex app-server", status: "stale", source: "local_client_rpc", stability: "client_contract", updatedAt: Date.now() - 3600_000, windows: [
+    { id: "credits", label: "App credits", unit: "percent", used: 38, resetAt: Date.now() + 13 * 86_400_000, periodSeconds: 30 * 86_400 },
     { id: "extra-usage", label: "Extra usage", unit: "count", used: 12 },
     { id: "org-credits", label: "Org credits", unit: "count", used: 384, limit: 1000, remaining: 616 },
     { id: "org-spend", label: "Org spend", unit: "usd", used: 4.4 },
@@ -60,7 +60,7 @@ const providers: UsageProvider[] = [
   { providerID: "empty", label: "Empty provider", status: "available", source: "provider_api", stability: "stable", updatedAt: Date.now(), windows: [] },
   { providerID: "failed", label: "Provider with an error", status: "error", source: "provider_api", stability: "best_effort", updatedAt: Date.now(), windows: [], message: "Quota refresh failed." },
 ]
-const observedProvider: UsageProvider = { providerID: "opencode-go", label: "OpenCode Go", profile: "Work", status: "available", source: "response_stream", stability: "observed", updatedAt: Date.now(), windows: [
+const observedProvider: UsageProvider = { providerID: "anthropic", label: "Claude Stream", profile: "Work", status: "available", source: "response_stream", stability: "observed", updatedAt: Date.now(), windows: [
   { id: "window", label: "5-hour window", unit: "percent", used: 35, resetAt: Date.now() + 2 * 3600_000, periodSeconds: 18_000 },
   { id: "weekly", label: "Weekly", unit: "percent", used: 64, resetAt: Date.now() + 4 * 86_400_000, periodSeconds: 604_800 },
 ] }
@@ -102,7 +102,7 @@ const monthlyRows: UsageReportRow[] = ([
   { ...rows[1]!, key: "openai/gpt-6-sol", label: "openai/gpt-6-sol", cost: longDistribution ? 12_000_000 : 6, costProvenance: "recorded" },
   { ...rows[2]!, key: "openai/gpt-5", label: "openai/gpt-5", cost: longDistribution ? 3_000_000 : 4, costProvenance: "current_catalog" },
   { ...rows[3]!, key: "openrouter/deepseek-v4", label: "openrouter/deepseek-v4", cost: longDistribution ? 5_000_000 : 5, costProvenance: "recorded" },
-  { ...rows[0]!, key: "github-copilot/gpt-4o", label: "github-copilot/gpt-4o", cost: undefined, costProvenance: undefined },
+  { ...rows[0]!, key: "anthropic/claude-sonnet-4", label: "anthropic/claude-sonnet-4", cost: undefined, costProvenance: undefined },
 ] as UsageReportRow[]).map(({ speed: _speed, ...row }, index) => ({ ...row, ...speedFor(index === 3 ? 4 : index) }))
 const sample = ["GPT-6 Sol", "Claude Opus", "Gemini Pro", "DeepSeek V3", "Llama 4", "Qwen 3"]
 const entries = (input: UsageReportInput): UsageReportRow[] => input.group === "day" ? input.timeZone === undefined ? rows : rows.map((row, index) => {
@@ -111,7 +111,7 @@ const entries = (input: UsageReportInput): UsageReportRow[] => input.group === "
   const key = new Date(Date.UTC(value("year"), value("month") - 1, value("day")) - (29 - index) * 86_400_000).toISOString().slice(0, 10)
   return { ...row, key, label: key }
 }) : Array.from({ length: 41 }, (_, index) => ({
-  ...rows[index % 30]!, key: input.group === "model" ? `${["openai", "anthropic", "openrouter", "github-copilot"][index % 4]}/${encodeURIComponent(sample[index % sample.length]!.toLowerCase().replaceAll(" ", "-"))}-${index + 1}` : `${input.group}-${index}`,
+  ...rows[index % 30]!, key: input.group === "model" ? `${["openai", "anthropic", "openrouter", "google"][index % 4]}/${encodeURIComponent(sample[index % sample.length]!.toLowerCase().replaceAll(" ", "-"))}-${index + 1}` : `${input.group}-${index}`,
   label: input.group === "model" ? `${sample[index % sample.length]} ${index + 1}` : `${input.group === "session" ? "Session" : input.group === "project" ? "Project" : "Agent"} ${index + 1}`,
   ...speedFor(index), ...outcomesFor(index, 41 - index),
   logical: 41 - index, physical: 41 - index, cost: (41 - index) * 0.45, costProvenance: index % 3 === 0 ? "current_catalog" : "recorded", costCoverage: { pricedRequests: 41 - index, unpricedRequests: 0 },
@@ -130,7 +130,7 @@ const localRates = [
   { providerID: "provider-with-an-extremely-long-identifier-that-must-wrap-inside-its-row", modelID: "model-with-an-extremely-long-identifier-v2-20260101-preview-extra-long-suffix", observedFrom: 1_700_000_000_000, observedTo: 1_700_003_600_000, tokensPerMinute: 0.4, coverage: { pricedRequests: 0, unpricedRequests: 7 } },
   { providerID: "anthropic", profile: "Max · Personal", modelID: "claude-opus", observedFrom: 1_700_000_000_000, observedTo: 1_700_003_600_000, tokensPerMinute: 0, tokensPerMinute5: 0, estimatedUSDPerHour: 0.0042, coverage: { pricedRequests: 3, unpricedRequests: 2 } },
 ]
-const observedRate = { providerID: "opencode-go", profile: "Work", modelID: "minimax-m3", observedFrom: 1_700_000_000_000, observedTo: 1_700_003_600_000, tokensPerMinute: 120, tokensPerMinute5: 180, tokensPerMinute60: 120, coverage: { pricedRequests: 0, unpricedRequests: 3 } }
+const observedRate = { providerID: "anthropic", profile: "Work", modelID: "claude-sonnet-4", observedFrom: 1_700_000_000_000, observedTo: 1_700_003_600_000, tokensPerMinute: 120, tokensPerMinute5: 180, tokensPerMinute60: 120, coverage: { pricedRequests: 0, unpricedRequests: 3 } }
 const requests: { operation: string; input?: unknown }[] = []
 let releasePage: (() => void) | undefined
 let releaseReload: (() => void) | undefined
@@ -152,7 +152,7 @@ const ok = (data: unknown): RemoteRequestOutcome => ({ status: "ok", value: { da
 const unknown: RemoteRequestOutcome = { status: "unknown", error: { code: "outcome_unknown", message: "Agent disconnected before settling this request" } }
 
 const dimensionsFor = (group: UsageReportInput["group"], index: number) => {
-  const providerID = ["openai", "anthropic", "openrouter", "github-copilot"][index % 4]!
+  const providerID = ["openai", "anthropic", "openrouter", "google"][index % 4]!
   const modelID = `model-${index + 1}`
   const profile = index % 2 === 0 ? "Personal" : undefined
   const state = profile === undefined ? { profileState: "provider-default" as const } : { profile, profileState: "recorded" as const }
@@ -208,7 +208,7 @@ const forecastSnapshot = () => {
   const quotas = quotaSnapshots.flatMap((provider) => provider.windows.map((window) => ({
     providerID: provider.providerID, ...(provider.profile === undefined ? {} : { profile: provider.profile }), windowID: window.id, unit: window.unit,
     source: provider.source, stability: provider.stability, updatedAt: provider.updatedAt,
-    ...(observedQuota && provider.providerID === observedProvider.providerID ? { state: "insufficient" as const, evidence: "insufficient" as const, reason: "Quota observations are warming up" }
+    ...(observedQuota && provider.providerID === observedProvider.providerID && provider.profile === observedProvider.profile ? { state: "insufficient" as const, evidence: "insufficient" as const, reason: "Quota observations are warming up" }
       : forecastMode === "past" ? { state: "estimated" as const, evidence: "medium" as const, method: "quota-delta-ema" as const, ratePerHour: 10, exhaustionAt: asOf - 60_000 }
       : states ? stateFor(provider.providerID, window.id, asOf)
       : { state: "insufficient" as const, evidence: "insufficient" as const, reason: "Warming up after restart" }),
@@ -254,7 +254,7 @@ const answer = async (deviceID: string, operation: string, request?: RemoteTrans
     const quota = plan.quota ?? (plan.prepareQuota ? "preparing" : quotaPublications.get(deviceID))
     revision = entry.n
     const snapshots = providerSnapshot(refresh).filter((provider) => provider.providerID !== "failed").map((provider) => {
-      if (provider.providerID !== "openai") return provider
+      if (provider.providerID !== "openai" || provider.profile !== "Personal") return provider
       if (deviceID === "dev_other" || plan.label !== undefined) return { ...provider, label: plan.label ?? "Second machine provider" }
       return quota === "provider-error" ? { ...provider, status: "error" as const, windows: [], message: "Synthetic provider failed." } : provider
     })

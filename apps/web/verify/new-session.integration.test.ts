@@ -106,6 +106,24 @@ test("a draft and attachments remain editable without an available repository", 
   } finally { await page.close() }
 }, 30_000)
 
+test("repository refresh retains the selected target and draft while blocking launch", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?repositoryOptional=1`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="Repository"]:not([disabled])') !== null`)
+    await pickLandingRepository(page, "YCoding")
+    await type(page, ".new-session-composer textarea", "Keep my target")
+    await page.evaluate(`window.composerSetWorkspaceLoading(true)`)
+    await wait(page, `document.querySelector('.new-session-composer__helper').textContent.includes('Checking the selected repository')`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').textContent.trim()`)).toBe("YCoding")
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').disabled`)).toBe(true)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer textarea').value`)).toBe("Keep my target")
+    await page.evaluate(`window.composerSetWorkspaceLoading(false)`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="New chat"]:not([disabled])') !== null`)
+    expect(await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]').textContent.trim()`)).toBe("YCoding")
+  } finally { await page.close() }
+}, 30_000)
+
 test("a file still being read survives repository selection", async () => {
   const page = await browser!.openPage()
   try {
@@ -136,7 +154,7 @@ test("New session stays reachable separately from the selected Session and the U
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
     await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
     expect(await page.evaluate(`document.querySelector('.conversation-breadcrumb [aria-label="New conversation"]') === null`)).toBe(true)
-    await page.evaluate(`document.querySelector('.workspace-new-session .new-session__trigger').click()`)
+    await page.evaluate(`document.querySelector('.workspace__new-chat').click()`)
     await wait(page, `document.querySelector('.route-panel:not([inert]) .new-session-composer textarea') !== null`)
     expect(await page.evaluate(`new URL(location.href).pathname`)).toBe("/remote")
     expect(await page.evaluate(`new URL(location.href).searchParams.get('workspace_id')`)).toBeNull()
@@ -154,7 +172,7 @@ test("Session without a selected ID settles to its empty state rather than loadi
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=session&noSelection=1`)
-    await wait(page, `window.remoteInventoryReport().listStatus === 'ready'`)
+    await wait(page, `window.remoteInventoryReport?.().listStatus === 'ready'`)
     expect(await page.evaluate(`document.querySelector('.remote-conversation-view:not([inert]) .empty-conversation') !== null`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.remote-conversation-view:not([inert]) .loading-placeholder--screen') === null`)).toBe(true)
     expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.create').length`)).toBe(0)
@@ -207,8 +225,8 @@ for (const notice of [false, true]) test(`notification selects its owning machin
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
     await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
     await page.evaluate(`window.remoteDeviceRequests.length = 0; window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: 'dev_laptop'${notice ? ", noticeID: 'ntc_3'" : ""} } }))`)
-    await wait(page, `window.remoteDeviceRequests.some(item => item.operation === 'session.subscribe' && item.deviceID === 'dev_laptop')`)
-    expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.subscribe').map(item => ({ deviceID: item.deviceID, sessionID: item.sessionID }))`)).toEqual([{ deviceID: "dev_laptop", sessionID: "ses_fixture" }])
+    await wait(page, `window.remoteDeviceRequests.some(item => item.operation === 'session.snapshot' && item.deviceID === 'dev_laptop')`)
+    expect(await page.evaluate(`[...new Set(window.remoteDeviceRequests.filter(item => item.operation === 'session.snapshot').map(item => item.deviceID + '/' + item.sessionID))]`)).toEqual(["dev_laptop/ses_fixture"])
     expect(await page.evaluate(`new URL(location.href).searchParams.get('device_id')`)).toBe("dev_laptop")
     expect(await page.evaluate(`new URL(location.href).searchParams.get('session_id')`)).toBe("ses_fixture")
     if (notice) {
@@ -225,7 +243,7 @@ test("an unavailable notification machine never opens its Session on the selecte
     await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
     await page.evaluate(`window.remoteDeviceRequests.length = 0; window.dispatchEvent(new CustomEvent('ycoding:open-session', { detail: { sessionID: 'ses_fixture', deviceID: 'dev_unknown' } }))`)
     await wait(page, `document.body.innerText.includes('unavailable to this account')`)
-    expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.subscribe')`)).toEqual([])
+    expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.snapshot')`)).toEqual([])
     expect(await page.evaluate(`document.querySelector('.remote-conversation-view:not([inert])') === null`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
@@ -235,7 +253,7 @@ test("a malformed device in a Session URL cannot fall back to the selected machi
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&session_id=ses_fixture&device_id=${encodeURIComponent(JSON.stringify(["dev_laptop"]))}`)
     await wait(page, `document.body.innerText.includes('Session link is invalid')`)
-    expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.subscribe')`)).toEqual([])
+    expect(await page.evaluate(`window.remoteDeviceRequests.filter(item => item.operation === 'session.snapshot')`)).toEqual([])
   } finally { await page.close() }
 }, 30_000)
 
@@ -281,8 +299,8 @@ test("new session opens in the main area with repository names, selected model a
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions`)
-    await wait(page, `document.querySelector('.sessions-page__content .sessions-page__toolbar .new-session__trigger:not([disabled])') !== null`)
-    await page.evaluate(`document.querySelector('.workspace-new-session .new-session__trigger')?.click()`)
+    await wait(page, `document.querySelector('.sessions-page > .page-head .new-session__trigger:not([disabled])') !== null`)
+    await page.evaluate(`document.querySelector('.sessions-page > .page-head .new-session__trigger').click()`)
     await wait(page, `document.querySelector('.workspace__main .new-session-composer textarea') !== null`)
     expect(await page.evaluate(`document.querySelector('dialog[aria-label="New session"]') === null`)).toBe(true)
     await wait(page, `document.querySelector('.new-session-composer button[aria-label="Repository"]:not([disabled])') !== null`)
@@ -303,9 +321,9 @@ test("new session opens in the main area with repository names, selected model a
 test("unknown creation retries the same admission without a second create", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&creation=unknown`)
-    await wait(page, `document.querySelector('.sessions-page__content .sessions-page__toolbar .new-session__trigger:not([disabled])') !== null`)
-    await page.evaluate(`document.querySelector('.sessions-page__content .sessions-page__toolbar .new-session__trigger')?.click()`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&noSelection=1&creation=unknown`)
+    await wait(page, `document.querySelector('.new-session-composer button[aria-label="Repository"]:not([disabled])') !== null`)
+    await pickLandingRepository(page, "YCoding")
     await wait(page, `document.querySelector('.new-session-composer button[aria-label="New chat"]:not([disabled])') !== null`)
     await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]')?.click()`)
     await wait(page, `document.querySelector('.new-session__outcome--unknown') !== null`)
@@ -328,7 +346,7 @@ for (const command of [false, true]) test(`first ${command ? "command" : "prompt
     await wait(page, `document.querySelector('.new-session-composer .composer__attachment') !== null`)
     await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]').click()`)
     await wait(page, `document.querySelector('.workspace__topbar:not([inert]) .conversation-breadcrumb strong')?.textContent?.trim() === 'New session'`)
-    expect(await page.evaluate(`window.requestLog.filter(item => item.operation === 'session.subscribe').length`)).toBe(1)
+    expect(await page.evaluate(`window.remoteDeviceRequests.some(item => item.operation === 'session.snapshot' && item.sessionID === new URL(location.href).searchParams.get('session_id'))`)).toBe(true)
     expect(await page.evaluate(`document.querySelector('.composer-resident:not([inert]) .composer__upload')?.textContent ?? ''`)).toContain("capture.png · 0%")
     await page.evaluate(`window.remoteReleaseAttachments()`)
     const operation = command ? "session.command" : "session.prompt"
@@ -481,10 +499,15 @@ test("phone Sessions sheet returns focus to its opener and opens Conversation fr
       if (method === "close") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .overlay__close').click()`)
       if (method === "select") await page.evaluate(`[...document.querySelectorAll('.overlay--sessions-sheet .session-row')].find((row) => row.textContent.includes('Archived: release notes'))?.click()`)
       if (method === "new-session") await page.evaluate(`document.querySelector('.overlay--sessions-sheet .new-session__trigger').click()`)
-      expect(await page.evaluate(`document.activeElement === window.sessionsOpener && window.sessionsOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+      if (method === "new-session") {
+        await wait(page, `document.activeElement === document.querySelector('.app-header__menu[aria-expanded="false"]')`)
+        await page.evaluate(`window.sessionsOpener = document.activeElement`)
+      } else {
+        expect(await page.evaluate(`document.activeElement === window.sessionsOpener && window.sessionsOpener.getAttribute('aria-expanded') === 'false'`)).toBe(true)
+      }
       if (reduced) expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       else {
-        expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return sheet?.inert === true && sheet?.getAttribute('aria-hidden') === 'true' && !sheet.open })()`)).toBe(true)
+        expect(await page.evaluate(`(() => { const sheet=document.querySelector('dialog.overlay--sessions-sheet'); return !sheet || (sheet.inert && sheet.getAttribute('aria-hidden') === 'true' && !sheet.open) })()`)).toBe(true)
         for (let attempt = 0; attempt < 30 && await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') !== null`, decodeBoolean); attempt += 1) await Bun.sleep(25)
         expect(await page.evaluate(`document.querySelector('dialog.overlay--sessions-sheet') === null`)).toBe(true)
       }

@@ -1,5 +1,7 @@
 # Task MCP interface
 
+Status: **Proposed; not implemented.** No `ycoding mcp serve` command and no `start_task` tool exist in `apps`. The runtime's current MCP surface is `POST /mcp` with the `ycoding mcp` stdio bridge, specified in [Task MCP](../docs/task-mcp.md).
+
 The opt-in `ycoding mcp serve` command exposes `list_tasks`, `start_task`, `get_status`, `get_result`, `cancel_task`, `list_interactions`, and `respond_interaction`. This is an SDK-managed Streamable HTTP surface separate from the main YCoding HttpApi; the task tools reuse runtime Client operations, with one additive request-scoped permission rejection operation.
 
 The CLI discovers the existing local service and adapts its generated Client to Core's task gateway. Core owns OAuth verification, MCP transport, and the durable ownership/admission index. The index records identity, prompt digest, deterministic Session ID, creation time, admission phase, cancellation intent, and consumed interaction-revision digests. Session execution and transcript remain authoritative in the existing runtime. No prompt bodies, answer bodies, credentials, or duplicate transcript are stored in the index.

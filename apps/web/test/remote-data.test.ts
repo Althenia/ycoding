@@ -457,7 +457,7 @@ describe("remote data", () => {
   })
 
   test("failed skill activation and goal setup report failure without admitting a prompt", async () => {
-    const test = await setup((request) => request.operation === "session.skill" || request.operation === "session.goal.set"
+    const test = await setup((request) => request.operation === "session.skill" || (request.operation === "session.autonomy.set" && typeof request.input?.goal === "string")
       ? { ok: false, code: "invalid_message", message: "Unavailable" } : "default")
     try {
       await test.store.load()
@@ -528,11 +528,11 @@ describe("remote data", () => {
       expect(test.relay.requests.filter((request) => request.operation === "session.catalog")).toHaveLength(1)
     } finally { await test.stop() }
   })
-  test("keeps the status dots and carousel when a heartbeat round trip is sampled, and rebuilds them on reopen", async () => {
+  test("keeps the status dots and carousel when a heartbeat round trip is sampled, and rebuilds them on reopen without flashing empty or loading", async () => {
     const test = await setup(undefined, 30_000, 50)
     try {
       await test.store.load()
-      await waitFor(() => test.store.state().sessionStatus !== undefined && test.store.state().carouselStatus === "ready")
+      await waitFor(() => test.store.state().sessionStatus !== undefined && test.store.state().carouselStatus === "ready" && test.store.state().sessionListStatus === "ready")
       const sessionStatus = test.store.state().sessionStatus
       const carouselSessions = test.store.state().carouselSessions
       const sampled = test.store.state().transport
@@ -540,9 +540,22 @@ describe("remote data", () => {
       expect(test.store.state().sessionStatus).toBe(sessionStatus)
       expect(test.store.state().carouselSessions).toBe(carouselSessions)
       expect(test.store.state().carouselStatus).toBe("ready")
-      test.relay.dropConnections(1012, "restart")
-      await waitFor(() => test.relay.connections === 2 && test.store.state().carouselSessions !== carouselSessions)
+      const observed: { readonly statusMissing: boolean; readonly carouselEmpty: boolean; readonly carouselLoading: boolean; readonly listLoading: boolean }[] = []
+      const unsubscribe = test.store.subscribe(() => {
+        const current = test.store.state()
+        observed.push({
+          statusMissing: current.sessionStatus === undefined,
+          carouselEmpty: (current.carouselSessions?.length ?? 0) === 0,
+          carouselLoading: current.carouselStatus === "loading",
+          listLoading: current.sessionListStatus === "loading",
+        })
+      })
+      try {
+        test.relay.dropConnections(1012, "restart")
+        await waitFor(() => test.relay.connections === 2 && test.store.state().sessionStatus !== sessionStatus && test.store.state().carouselSessions !== carouselSessions)
+      } finally { unsubscribe() }
       expect(test.store.state().sessionStatus).not.toBe(sessionStatus)
+      expect(observed.some((frame) => frame.statusMissing || frame.carouselEmpty || frame.carouselLoading || frame.listLoading)).toBe(false)
     } finally { await test.stop() }
   })
   test("reads notices and session status on connect and reopen but not on a heartbeat round trip", async () => {
@@ -564,17 +577,27 @@ describe("remote data", () => {
       await waitFor(() => test.relay.connections === 2 && count("notice.subscribe") === 2 && count("session.status") > status)
     } finally { await test.stop() }
   })
-  test("drops the catalogs of a connection that closed and opened again", async () => {
-    const test = await setup((request) => request.operation === "session.catalog"
-      ? { ok: true, value: { agents: [], models: [], commands: [], skills: [], references: [], resources: [] } } : "default")
+  test("keeps catalogs visible on reopen and refreshes them in the background", async () => {
+    let reads = 0
+    const test = await setup((request) => {
+      if (request.operation !== "catalog.get") return "default"
+      reads += 1
+      return { ok: true, value: { agents: [{ id: reads === 1 ? "build" : "plan", name: reads === 1 ? "Build" : "Plan", mode: "primary", hidden: false }], models: [], commands: [], skills: [], references: [], resources: [] } }
+    })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().sessions.length === 2)
       await test.store.selectSession("ses_a")
       await test.store.loadCatalog({ sessionID: "ses_a" })
-      test.relay.dropConnections(1012, "restart")
-      await waitFor(() => test.relay.connections === 2 && test.store.state().transport.kind === "open")
-      expect(test.store.state().catalogs).toEqual({})
+      expect(test.store.state().catalogs["session:ses_a"]).toMatchObject({ status: "ready", agents: [{ id: "build" }] })
+      const observed: (string | undefined)[] = []
+      const unsubscribe = test.store.subscribe(() => observed.push(test.store.state().catalogs["session:ses_a"]?.status))
+      try {
+        test.relay.dropConnections(1012, "restart")
+        await waitFor(() => test.relay.connections === 2 && test.store.state().catalogs["session:ses_a"]?.agents[0]?.id === "plan")
+      } finally { unsubscribe() }
+      expect(observed.every((status) => status === "ready")).toBe(true)
+      expect(reads).toBe(2)
     } finally { await test.stop() }
   })
   test("caches catalogs per target and connection, refreshes explicitly, and reads bounded file matches", async () => {

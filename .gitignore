@@ -13,10 +13,7 @@ node_modules
 playground
 tmp
 dist
-dist-node
-ts-dist
 .turbo
-.typecheck-profiles
 **/.serena
 .serena/
 **/.omo
@@ -54,3 +51,4 @@ output/
 __pycache__/
 *.pyc
 .artifacts/
+.cloudflare/

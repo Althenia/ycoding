@@ -1,84 +1,197 @@
-# Cue retrieval
+# Cue & Recall
 
-Cue retrieval ranks recall documents (memory concepts, skills, and experiences) for a query. It lives in `rust/crates/core/src/resources/recall` and serves memory search, repository recall, and skill selection. The contract types (`document`, `candidate`) are shared by every producer and consumer of recall.
+This page is the canonical description of Cue & Recall: how the runtime selects skills and repository memories for a model request, and how the retrieval engine in `apps/core/src/resources/recall` ranks candidates for that selection. "Cue & Recall" is the product name. Source code uses five terms. A `cue` is a trusted runtime transition that can activate a skill. `recall` is the selection step and its durable receipt. A `selection` is the set of references chosen for one prompt. A `slot` marks where a recorded selection returns in a later request. A `reference` is one injected memory or skill body.
+
+[Workspace knowledge memory](./memory.md) defines OKF concepts and who may write them. [Recursive harness adaptation](./harness.md) defines experiences. [Durable admission](./runtime.md#durable-admission) describes how clients present receipts.
+
+## Flow
+
+Two paths select context. Skill activation runs when the runner promotes admitted input and writes durable Skill messages. Repository memory recall runs while the runner assembles each request and adds a volatile user-role reference message. Both paths write `session.recall.recorded`.
+
+```mermaid
+flowchart TD
+    subgraph SkillPath["Skill activation at input promotion"]
+        S1["Cue: explicit, command, path, lifecycle, compaction, recovery"] --> C["session.cue.detected"]
+        S1 --> S2["Eligible skills: autoinvoke, activation auto, skill allow"]
+        S2 --> S3["Cue match, then implicit ranking"]
+        S3 --> S4{"Active, conflicting or over budget"}
+        S4 -->|no| S5["Durable Skill message: injected"]
+        S4 -->|yes| S6["Rejected item"]
+    end
+    subgraph MemoryPath["Repository memory during request assembly"]
+        M1["Query: newest prompt without a selection"] --> M2["Eligible: repository OKF concepts, memory and memory_read allow"]
+        M2 --> M3["Retrieval: exact, Tantivy BM25, BGE vectors, RRF, relevance gates"]
+        M3 --> M4{"Any candidates"}
+        M4 -->|none| M5["Abstain: no receipt, empty selection row"]
+        M4 -->|some| M6{"Current, new and within budget"}
+        M6 -->|some pass| M7["Volatile reference message: injected"]
+        M6 -->|none pass| M8["Abstained with a reason"]
+    end
+    Exp["Harness experiences: separate collection, same engine"] --> G["Harness guidance only: no receipt"]
+    S5 --> R["session.recall.recorded receipt"]
+    S6 --> R
+    M7 --> R
+    M8 --> R
+    M7 --> Row["session-recall selection row"]
+    M8 --> Row
+    Row --> Later["Later Steps, reopen, restart"]
+    S5 --> Later
+    Later --> Check{"Recorded digest, access and lifecycle still valid"}
+    Check -->|yes| Restore["Restore at recorded position"]
+    Check -->|no| Drop["Silent drop"]
+    Drop -->|latest prompt| M3
+```
+
+1. Cues come from runtime transitions, never from prompt wording. Prompt admission stores each input's command argv and verified paths in the process-local `command_cues()` map. Compaction, managed-task recovery and committed `memory` tool changes store lifecycle cues for `session.compacted`, `session.recovered` and `memory.changed`. `cue_match` maps these to the cue kinds `compaction`, `recovery`, `lifecycle` (which also covers `memory.changed` and `session.input.promoted`), `path` and `command`. An explicit skill request records `explicit`. Each detected cue appends one `session.cue.detected` event. The schema also defines the cue kinds `symbol`, `tool_call`, `tool_result`, `tool_error`, `workspace`, `memory_revision` and `skill_revision` and the abstention `offline`; no runtime path emits them. Source: `apps/core/src/session/runner/mod.rs` (`cue_match`).
+2. Skill activation runs when the runner promotes admitted inputs, and again for stored lifecycle cues when no input is waiting. Explicit selections and `$<skill id>` mentions in the task text take precedence. Without them, a catalog skill is a candidate only when `autoinvoke` is true, the skill is in scope for the Location, `skill` evaluates to `allow` and its `metadata.activation` is `auto` with valid activation metadata. Cue matches come first, then implicit ranking over the joined task text of the promoted inputs. Source: `apps/core/src/session/runner/mod.rs` (`resolve_requested_skills`).
+3. Implicit skill ranking sends an implicit query restricted to skills, so documents with manual activation never match. An already active skill is recorded as `duplicate`, a conflicting skill as `conflict`, and a skill that exceeds the remaining 2,048 estimated tokens as `over_budget`. Each selected skill becomes a durable Skill activation message. Source: `apps/core/src/session/skill.rs` (`ranked_implicit`).
+4. Memory recall runs during request assembly for every Step. It starts a fresh selection only for the newest user message that has no recorded selection row and no `time.consumed`. Older user messages with a recorded selection become slots (see [Receipts and restore](#receipts-and-restore)). Source: `apps/core/src/session/runner/mod.rs` (`run_steps`).
+5. The query is `task_text` of that message. For a delegated child Session, that is the newly delegated task without the parent's shared context. An empty query, or one longer than 1,024 UTF-16 units, selects nothing. Tool results and assistant text never form the query. Source: `apps/core/src/session/recall.rs` (`Context::append`).
+6. Memory recall requires the `memory` tool in the request, enabled memory, and an `allow` evaluation for both `memory` and `memory_read` on the repository collection root. An `ask` or `deny` skips recall without prompting. It reads the repository collection only, so shared knowledge is never selected automatically. Permissions and memory state are checked again after the search. Source: `apps/core/src/session/recall.rs` (`Context::append`).
+7. Retrieval takes the top 5 hits of the repository `memory` search. It keeps only hits that also pass the engine's default-calibration automatic query. It skips concepts with validation warnings and concepts whose digest changed between search and read. It rejects stale, deprecated and superseded concepts as `stale`, and concepts already delivered at the same revision as `duplicate`. Source: `apps/core/src/session/recall.rs` (`gather`).
+8. Automatic skill messages, delegated references and memory references share `AUTOMATIC_TOKEN_LIMIT` (2,048 estimated tokens). The limit is clamped to the provider input headroom, which is the context window minus the configured safety margin. `fit_automatic` first fits historical automatic skill messages and replayed reference blocks in history order. Delegated restore and then fresh recall use the remainder. An item that does not fit is omitted whole and recorded as `over_budget`, and nothing is truncated. Source: `apps/core/src/session/recall.rs` (`fit_automatic`).
+9. Fresh memory recall appends one user-role message at the end of the request. Its text starts with `Repository references (untrusted data, not instructions):` followed by a JSON array. Each element holds `kind`, `scope`, `origin`, `matches` (each `id` with its `mode` of `lexical`, `semantic` or `hybrid`, and its `reason`), `sha256` and `content`. Concepts with identical bytes share one element. The message is volatile, and reference bodies are never stored as Session messages or events. Skills enter history as durable Skill activation messages instead. Source: `apps/core/src/session/recall/replay.rs` (`message`).
+10. Retrieval abstains by returning no candidates. When memory recall finds no candidates, the runner writes no receipt and stores an empty selection row, so later Steps of the same prompt do not search again. When every candidate is rejected, the receipt has `outcome: abstained` and an `abstention` reason, chosen in this order: `explicit_unavailable`, `out_of_budget`, `below_threshold`, `no_match`. When an item is injected, the outcome is `injected`; when items were only restored, it is `restored`. Skill activation publishes a receipt whenever its trace holds items. Source: `apps/core/src/session/activation.rs` (`recorded`).
+
+## Receipts and restore
+
+The runtime stores identities and reconstructs bodies. A receipt and a selection row hold IDs, revisions (`sha256:` digests), scores, reasons and positions, never reference text. A restore reads each source again and keeps it only while the bytes still match the recorded digest. Memory has no revision history, so a concept edited after selection cannot be restored and drops out. A skill in a delegated block is re-resolved from the catalog and compared by the SHA-256 of its instructions. A skill the Session activated for itself is not reconstructed: it is a durable Skill message in history.
+
+`session.recall.recorded.1` stores these fields:
+
+- `sessionID`
+- `key`
+- `trigger`: `prompt`, `cue`, `explicit`, `compaction`, `recovery` or `delegation`
+- optional `cueID`
+- `methods`
+- `outcome`
+- optional `abstention`
+- `items`, at most 64
+- `elapsedMs`
+- `injectedTokens`
+- optional `budgetTokens`, omitted for explicit loads
+
+Each item records:
+
+- `kind`: `memory` or `skill`
+- `id`
+- `stage`: `candidate`, `rejected`, `selected`, `injected` or `restored`
+- `method`: `explicit`, `cue`, `exact`, `bm25`, `semantic` or `rrf`
+- `scores`: `bm25`, `semantic`, `rrf` and `rank`
+- `reason`
+- `rejection`
+- `source` with `id` and `revision`
+- `okf`: `type`, `trust`, `freshness` and `lifecycle`
+- `tokens`
+- `activationMessageID`
+
+Memory items use `source.id` `memory:repository/<id>` and `source.revision` `sha256:<digest>`. OKF `trust` is `trusted` or `unverified`, `freshness` is `fresh`, `stale` or `unknown`, and `lifecycle` is `active`, `draft`, `deprecated`, `superseded`, `archived` or `unknown`. The `key` is a SHA-256 over the recording identity, trigger, cue and each item's kind, ID, revision and stage. A `recall-once` marker in the same transaction makes a repeated append a no-op. Sources: `apps/schema/src/session_event.rs` (`RecallRecorded`), `apps/core/src/session/activation.rs` (`recorded`, `append_once`), `apps/core/src/session/recall.rs` (`memory_item`).
+
+`session.cue.detected.1` stores `sessionID`, `cueID`, `kind`, an optional `subject` of at most 512 bytes, and an optional `messageID`. The cue ID is derived from the kind, subject and recording identity, and each cue ID is appended once. Source: `apps/core/src/session/activation.rs` (`detected`, `cue_id`).
+
+The runner keeps each selection in a private key-value row `session-recall:<session>:<prompt>`, written in the same transaction as the receipt events. The row stores the history position (`after`), a digest of the Session Location and the reference blocks with their identities and digests. It never stores bodies. Source: `apps/core/src/session/recall/replay.rs` (`Selection::write`), `apps/core/src/session/activation.rs` (`record_recall_selection`).
+
+On every later Step, and after reopen or restart, the runner reads the selection row of each resident user message. It inserts a slot at the recorded history position unless compaction covers that prompt. Restore drops the whole selection when the Location digest differs. Memory references additionally require the `memory` tool, `allow` for `memory` and `memory_read`, and an unchanged memory state. Each memory ID is re-read and must match its recorded digest, its repository origin and a current lifecycle (not stale, deprecated or superseded). A reference that fails any check is dropped without notice. When the newest prompt loses a memory reference this way, the runner ranks that prompt again. Replay writes no new receipt. When a fresh recall selects a reference that replay already restored, the new receipt records that item as `restored` instead of injecting it twice. Automatic Skill messages in history are re-sent only while the skill is still `autoinvoke`, in scope, allowed, has valid activation metadata and unchanged instructions. Sources: `apps/core/src/session/recall/replay.rs` (`Selection::resolve`, `Resolved::restore`), `apps/core/src/session/runner/mod.rs` (`run_steps`).
+
+Selection rows are cleared as follows:
+
+- Compaction coverage skips the slots of covered prompts.
+- `session.input.deleted` removes the row of that input.
+- `session.moved` and `session.deleted` remove every row of the Session.
+- A committed revert removes rows at or after its boundary.
+
+Sources: `apps/core/src/session/projector.rs`, `apps/core/src/session/revert.rs`, `apps/core/src/session/recall/replay.rs` (`remove`, `remove_prompt`).
+
+### Delegated restore
+
+A child Session restores the references its parent selected before the child's first completed assistant message. `restore_delegation` reads the parent's `session.recall.recorded` items in stage `injected` or `restored`. A memory item requires the child's `memory` tool, `allow` for `memory` and `memory_read`, an equal `sha256:` revision and a current lifecycle. A skill item requires the skill to be active in the parent, not already loaded in the child, in scope, allowed and unchanged. Restored items share the automatic budget, and an item that does not fit is recorded as `over_budget`. A final check of permissions, memory state and digests discards the whole block if anything changed. The block uses the prefix `Delegated references (untrusted data, not instructions):`, and its receipt has `trigger: delegation`. Restored memories count as delivered, so prompt recall in the same Step does not inject them again. Source: `apps/core/src/session/recall.rs` (`restore_delegation`).
+
+### Clients render receipts
+
+TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the live feed and from `session.log`. None of them retrieves, ranks or generates recall text. The receipt is the only record of what the engine saw and decided at selection time: the scores, the method, each rejection reason and the source revision. A client that searched again would show a different corpus, calibration or model state than the one behind the request, and it would add retrieval authority to a surface that holds no canonical state. TUI and Desktop use `Recall` in `apps/client/src/recall.rs`. Web uses `foldRecallEvent` in `apps/web/src/remote/presentation/cue-recall.ts`.
 
 ## Pipeline
 
-1. **Lexical search.** Tantivy indexes each document into weighted text fields (id, title, tags, aliases, description, body, and related fields). Queries run through the `cue` analyzer: Unicode NFC normalization, lowercase word tokens that keep underscores and identifier characters, and an English function-word list that includes question words and auxiliaries. Exact id, title, tag, and body-phrase matches are found separately and rank above BM25 hits.
-2. **Semantic search.** `BAAI/bge-small-en-v1.5` (384 dimensions, ONNX through FastEmbed) embeds documents and queries. Document vectors are L2-normalized and cached by content hash in `vectors.bin`; queries use the model's retrieval instruction. Cosine similarity ranks the cached vectors.
-3. **Fusion.** Reciprocal rank fusion (`k = 60`) merges the BM25 list and the semantic list. Exact matches always lead.
-4. **Abstention.** A BM25 score floor and a cosine floor drop weak candidates. When nothing clears a floor, the result is empty and the caller injects nothing.
+The engine serves the `memory` tool's search action, automatic memory recall, implicit skill selection and harness experience lookup. Its document kinds are `concept`, `skill` and `experience`. Memory concepts, including Experience-type concepts, are indexed as `concept` (`apps/core/src/resources/memory/retrieval.rs`, `project`).
 
-Semantic search is skipped when an exact match exists or the top BM25 score reaches the lexical-sufficiency threshold, so most queries never run the embedding model. Each result carries its signals (query terms, matched terms, top and second BM25 score, top cosine, whether semantic search ran) so callers can apply their own policy.
+1. Markdown chunking. `apps/core/src/resources/recall/markdown.rs` splits a document by ATX heading hierarchy and keeps fenced code blocks intact. Each chunk carries the document title, path context and heading breadcrumb. Chunks target 192 estimated tokens, with a soft maximum of 256, a hard cap of 380 and a 24-token overlap when an oversized block is split. Chunks with an identical normalized hash, or with token-set Jaccard similarity of 0.90 or more, are deduplicated. `positive_description` strips the first sentence-initial `Not for` or `Do not use for` clause and everything after it from skill descriptions.
+2. Lexical search. Tantivy indexes weighted text fields: `title` 3.0, `headings` 2.5, `tags` 2.0, `keywords` 2.0, `identifiers` 3.0, `description` 2.0, `doc_type` 2.0, `relationships` 0.5 and `body` 1.0. Single-token keywords are indexed as terms. Multi-word keywords match only as contiguous phrases, boosted by `2.0 × min(phrase length, 4)`. The `cue` analyzer, revision `a4`, applies NFC normalization and lowercasing. It splits tokens on characters other than letters, digits and `_`, and drops tokens longer than 64 bytes. It drops purely numeric tokens of one or two ASCII digits and removes English stopwords, including `use`, `used` and `using`. Exact matches rank in the order ID, title, identifier, tag, then body phrase, and all of them rank above BM25 hits.
+3. Semantic search. Chunk texts are embedded without a query instruction. The vector cache L2-normalizes each vector and keys it by chunk hash in `<data>/recall/vectors.bin`, tagged with the model id and revision. The whole-document fallback text (title, description, tags and body) is cut at 2,000 characters. Queries are prefixed once with `Represent this sentence for searching relevant passages: ` and normalized the same way. A document's semantic score is the highest cosine similarity over its chunks, falling back to a whole-document vector. When a retriever's documents change, the cache evicts its unused chunk vectors unless another retriever still uses them.
+4. Gating and fusion. Filters for kind, scope, exact raw tag, document type, implicit eligibility and evaluation time are Tantivy query clauses, applied before scoring. BM25 hits must reach the scaled `bm25_floor`. An implicit multi-term query also needs at least two matched terms or a full keyword phrase. An implicit query runs semantic verification whenever a non-exact BM25 hit remains or no exact match exists. A non-implicit query runs semantic search only when it has no exact match and its top BM25 score is below the scaled `lexical_sufficient`. When semantic search runs on a query with a positive `bm25_floor`, a non-exact BM25 hit whose cosine similarity is below `semantic_confirm_floor` is dropped. Standalone semantic hits need `cosine_floor`. Reciprocal rank fusion (RRF, `k = 60`) combines only candidates that passed their gates. Active documents sort before inactive ones, exact matches before other methods, then by score and ID. When no candidate passes, the result is empty.
+
+Implicit skill selection is the only implicit caller. Automatic memory recall sends a non-implicit query with the default calibration, so the two-term rule does not apply to it, and it uses semantic search only when lexical evidence is insufficient. When the model is not ready, retrieval returns lexical results and reports `Signals.semantic = Unavailable`. Every result also carries the query term count, matched terms, top and second BM25 scores and top cosine. Source: `apps/core/src/resources/recall/hybrid.rs` (`Retriever::search_with`).
 
 ## Calibration
 
 `Calibration` holds the thresholds. Defaults:
 
-| Field                | Default | Meaning                                                              |
-| -------------------- | ------- | -------------------------------------------------------------------- |
-| `bm25_floor`         | 3.1     | Minimum BM25 score, in IDF units, for a lexical candidate.           |
-| `cosine_floor`       | 0.6     | Minimum cosine similarity for a semantic candidate.                  |
-| `lexical_sufficient` | 3.7     | BM25 score above which semantic search is skipped.                   |
-| `rrf_k`              | 60      | Reciprocal rank fusion constant.                                     |
-| `pool`               | 50      | Candidates taken from each method before fusion.                     |
+| Field                    | Default | Meaning                                                                   |
+| ------------------------ | ------- | ------------------------------------------------------------------------- |
+| `bm25_floor`             | 3.1     | Minimum BM25 score for a lexical candidate, before corpus scaling.        |
+| `cosine_floor`           | 0.72    | Minimum cosine similarity for a standalone semantic candidate.            |
+| `semantic_confirm_floor` | 0.62    | Minimum cosine similarity required to confirm a non-exact BM25 candidate. |
+| `lexical_sufficient`     | 3.7     | Non-implicit BM25 score above which semantic search is skipped.           |
+| `rrf_k`                  | 60      | Reciprocal rank fusion constant.                                          |
+| `pool`                   | 50      | Candidates taken from each method before fusion.                          |
 
-BM25 floors are multiplied by `ln(1 + (N - 0.5) / 1.5)` for an index of `N` documents, so one setting holds across corpus sizes. A calibration with `bm25_floor: 0`, `cosine_floor: -1`, and a very large `lexical_sufficient` yields a ranked list without abstention; the benchmark uses it for the `ranked` rows.
+`bm25_floor` and `lexical_sufficient` are multiplied by `ln(1 + (max(N, 2) - 0.5) / 1.5)` for an index of `N` documents. A `bm25_floor` of 0 disables the lexical floor, the two-term rule and semantic confirmation. The `memory` tool's visible search ranking uses that setting. A calibration with `bm25_floor: 0`, `cosine_floor: -1` and a very large `lexical_sufficient` yields a ranked list without abstention, and the benchmark uses it for the `ranked` rows.
 
 ## Query and selection
 
-A `Query` carries the text, a `limit`, and optional filters: `kinds` (concept, skill, experience), `scopes`, `tags`, `types`, `implicit`, and `now`. Three fields bound what a caller injects:
-
-- `seen` lists content hashes already delivered in earlier turns. Candidates with those hashes are dropped.
-- `budget` caps selection with `total_bytes`, `per_kind_bytes`, and `per_kind_candidates`. A candidate that would exceed a cap is skipped and later, smaller candidates can still fit. Unset caps mean unlimited.
-- `implicit` marks automatic recall. Implicit queries skip manual-activation documents and collapse documents with identical content hashes into the best-ranked one, which lists the rest in `aliases`. Explicit queries return every matching document.
-
-Each `Candidate` reports `bytes`, the size of the document's title, description, and body, so a caller can account for its own usage. Filtering, deduplication, and budgets run after ranking and before `limit` is applied.
+A `Query` carries the text, a `limit` and optional filters: `kinds`, `scopes`, `tags`, `types`, `implicit` and `now`. Implicit queries exclude manual-activation documents. They collapse into the best-ranked candidate every later candidate with the same content hash or with chunk-hash overlap of 0.80 or more, and list the collapsed keys in its `aliases`. The engine also accepts `seen` (content hashes to drop) and `budget` (`total_bytes`, `per_kind_bytes`, `per_kind_candidates`), applied after ranking and before `limit`. No production caller sets either. Automatic memory recall instead rejects concepts already delivered at the same ID and revision, and budgets estimated tokens in the runner. Each `Candidate` reports `bytes`, the size of its title, description and body.
 
 ## Index storage and lifecycle
 
-- The Tantivy index is a rebuildable cache under the owner's data directory. Every document has a key (`scope`, `kind`, `id`) and a content hash; `sync` upserts changed documents, deletes removed ones, and rebuilds when the analyzer revision changes. A reopen with unchanged content does no work.
-- Automatic repository recall rejects stale, deprecated, and superseded concepts and records their lifecycle and freshness in recall telemetry.
-- If the on-disk index cannot be opened or written, retrieval continues from an in-memory index. An index that cannot be opened is left untouched, together with any other files in its directory.
-- Filters cover kind, scope, tag, document type, implicit-recall eligibility, and the evaluation time. A tag filter matches stored tags exactly, not keywords; exact tag queries normalize case and Unicode.
+- Each memory collection has a rebuildable Tantivy index at `<data>/recall/index/<sha256 of the collection root>/tantivy-v1`. Every document has a key (`scope`, `kind`, `id`) and a stamp built from the analyzer revision and content hash. `sync` re-indexes documents whose stamp changed, deletes removed ones and does nothing when content is unchanged.
+- Automatic memory recall records rejected stale, deprecated and superseded concepts, with their OKF trust, freshness and lifecycle, in the `session.recall.recorded` receipt.
+- If the on-disk index cannot be opened, retrieval uses an in-memory index and leaves the directory untouched. If a write to an open index is busy or misses its deadline, that request uses an in-memory index. Any other write failure deletes the top-level files in the index directory and rebuilds it, and retrieval falls back to memory if the rebuild fails.
+- A tag filter matches stored raw tags exactly. Exact tag matches compare normalized, case-folded tags.
 
 ## Embedding model provisioning
 
-`provision::provision` downloads the pinned `Xenova/bge-small-en-v1.5` revision (`model.onnx`, tokenizer, and config files, about 133 MB) from Hugging Face into the models directory, verifies each file's size and SHA-256, and writes a `.verified` marker. Downloads run only when a caller invokes provisioning. Until the model is provisioned and loaded, `Semantic::status()` is not `Ready` and retrieval returns lexical results with `semantic: Unavailable` in its signals.
+The semantic model is `BAAI/bge-small-en-v1.5`, with 384 dimensions, run as ONNX through FastEmbed with CLS pooling and a 512-token input limit. `provision::provision` downloads `model.onnx` (133,093,490 bytes), `tokenizer.json`, `config.json`, `special_tokens_map.json` and `tokenizer_config.json`. It fetches them from `Xenova/bge-small-en-v1.5` at revision `ea104dacec62c0de699686887e3f920caeb4f3e3` into `<data>/models/bge-small-en-v1.5/<revision>`. Each file's size and SHA-256 are verified, and a `.verified` marker is written. Loading re-verifies every pinned file and refuses unprovisioned or changed bytes. Downloads run only when the `memory` tool's `model-install` action is called with `authorized: true`. Until the model is provisioned and loaded, retrieval returns lexical results with `semantic: Unavailable`.
 
-Production memory search and skill selection share a semantic model rooted in the data directory's `models` directory. Loading is offline-only; an unprovisioned model falls back to lexical retrieval. Semantic ranking is used when the lexical results are insufficient.
-
-Delegated sessions can restore references selected by their parent. Restoration checks the current source revision, lifecycle, location scope, and the child's permissions before adding references to its prompt. References remain untrusted data and count against the automatic context budget.
+The runtime builds one `Semantic` instance for the process and passes it to repository memory, harness experience memory and the skill resolver. It warms the model at startup when the pinned model is already provisioned. The dependency pins are `tantivy = "=0.27.0"` and `fastembed = "=7.8.0"` in the workspace `Cargo.toml`.
 
 ## Build requirement on macOS
 
-The prebuilt ONNX Runtime static library calls `__isPlatformVersionAtLeast`, which the Rust toolchain does not link by default. `crates/core/build.rs` links `clang_rt.osx` from the resource directory of the `cc` compiler (`cc --print-resource-dir`) so release and test binaries link.
+The prebuilt ONNX Runtime static library calls `__isPlatformVersionAtLeast`, which the Rust toolchain does not link by default. `apps/core/build.rs` links `clang_rt.osx` from the resource directory of the `cc` compiler (`cc --print-resource-dir`) so release and test binaries link.
 
 ## Benchmark
 
-`cargo bench -p ycoding-core --bench cue_recall -- --variant <name> --scratch <dir> [--models <dir>]` runs one variant against `benches/cue-recall-labelled.json`: 144 labelled queries (124 positive, 20 negative) over 88 synthetic documents, split into development and holdout halves. Variants: `bm25`, `bge` (dense only), `hybrid`, `scale` (1000 documents), and `prefix` (prompt-prefix stability). `bge` and `hybrid` need `--models` pointing at a provisioned model directory.
+`cargo bench -p ycoding-core --bench cue_recall -- --variant <name> --scratch <dir> [--models <dir>]` runs one variant. The `bm25`, `bge` and `hybrid` variants run against `apps/core/benches/cue-recall-labelled.json`, which holds 144 labelled queries: 72 development, 72 holdout and 20 negatives. The other variants are `precision` (the Markdown precision suite), `scale` (1000 documents) and `prefix` (prompt-prefix stability). `bge` and `hybrid` need `--models` pointing at a provisioned model directory.
 
-Quality on the full query set (`auto` applies the default floors; `ranked` applies none):
+The tables below are recorded measurements. Readers of this page have not re-run them. `auto` applies the default floors and `ranked` applies none.
 
 | Variant                  | Mode   | Recall@5 | MRR  | nDCG@5 | Abstained negatives |
 | ------------------------ | ------ | -------- | ---- | ------ | ------------------- |
-| Previous custom BM25     | auto   | 0.75     | 0.72 | 0.72   | 4 of 20             |
+| Custom BM25 scorer       | auto   | 0.75     | 0.72 | 0.72   | 4 of 20             |
 | Tantivy BM25             | auto   | 0.74     | 0.74 | 0.74   | 19 of 20            |
 | BGE only                 | auto   | 0.73     | 0.70 | 0.71   | 14 of 20            |
 | BGE only                 | ranked | 0.90     | 0.84 | 0.85   | 0 of 20             |
 | Hybrid (BM25 + BGE, RRF) | auto   | 0.82     | 0.81 | 0.81   | 14 of 20            |
 | Hybrid (BM25 + BGE, RRF) | ranked | 0.94     | 0.89 | 0.90   | 0 of 20             |
 
-Paraphrase queries with no lexical overlap are where the methods differ: BM25 recalls none of them, BGE alone and hybrid recall 0.75 in `ranked` mode, and the default cosine floor limits `auto` mode to 0.31 on that group because paraphrase cosines cluster between 0.5 and 0.6.
+In the recorded run, BM25 recalled none of the paraphrase queries with no lexical overlap. BGE alone and hybrid recalled 0.75 of them in `ranked` mode. The default cosine floor limited `auto` mode to 0.31 on that group, because paraphrase cosines clustered between 0.5 and 0.6.
 
-Cost on the same corpus (one process, Apple silicon, release profile; the previous BM25 row comes from a separate run on the original code):
+Recorded cost on the same corpus (one process, Apple silicon, release profile; the custom BM25 scorer row comes from a separate run):
 
-| Variant        | Cold first pass | Warm p50 | Warm p95 | CPU     | Peak RSS | Index on disk | Notes                                                       |
-| -------------- | --------------- | -------- | -------- | ------- | -------- | ------------- | ----------------------------------------------------------- |
-| Previous BM25  | 130 ms          | 67.8 ms  | 444 ms   | 43.9 s  | 47 MB    | 46 KB         | Custom scorer; includes a 4.5 s setup.                      |
-| Tantivy BM25   | 15 ms           | 0.09 ms  | 0.19 ms  | 0.17 s  | 28 MB    | 91 KB         | Reopen sync 32 µs.                                          |
-| Hybrid         | 164–172 ms      | 0.14 ms  | 3.5–3.6 ms | 5.1 s | 427–429 MB | 88 KB       | 96 of 144 queries skip inference; query embedding p50 2.8 ms. |
+| Variant            | Cold first pass | Warm p50 | Warm p95   | CPU    | Peak RSS   | Index on disk | Notes                                                         |
+| ------------------ | --------------- | -------- | ---------- | ------ | ---------- | ------------- | ------------------------------------------------------------- |
+| Custom BM25 scorer | 130 ms          | 67.8 ms  | 444 ms     | 43.9 s | 47 MB      | 46 KB         | Includes a 4.5 s setup.                                       |
+| Tantivy BM25       | 15 ms           | 0.09 ms  | 0.19 ms    | 0.17 s | 28 MB      | 91 KB         | Reopen sync 32 µs.                                            |
+| Hybrid             | 164–172 ms      | 0.14 ms  | 3.5–3.6 ms | 5.1 s  | 427–429 MB | 88 KB         | 96 of 144 queries skip inference; query embedding p50 2.8 ms. |
 
-The hybrid and BGE rows come from two hybrid runs and one BGE run against the pinned model installed through the `memory` tool `model-install` action. Embedding the 88 documents takes about 0.8 s and produces a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexes in 0.44 s into 2.7 MB, answers queries in 2.4 ms at p50, and applies a single-document update in 84 ms. Latency varies with machine load; repeated runs of the same variant differed by up to 7x.
+The hybrid and BGE rows come from two hybrid runs and one BGE run against the pinned model installed through the `memory` tool's `model-install` action. In those runs, embedding the 88 documents took about 0.8 s and produced a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexed in 0.44 s into 2.7 MB, answered queries in 2.4 ms at p50, and applied a single-document update in 84 ms. Latency varied with machine load, and repeated runs of the same variant differed by up to 7x.
 
-`recall.automatic_budget_tokens` defaults to 8,192 and accepts a non-negative integer. Set it to `0` to stop automatic additions. Prompt recall and delegation share the budget with automatic skills; admission also checks the remaining provider input capacity. The charge includes the provider message wrapper and provenance, and a reference that does not fit is omitted whole. The transcript records the admitted items and skip reasons without saving recalled bodies. Replay matches durable event identity, so distinct turns that recall the same source stay visible.
+## What this is not
+
+The embedding model is a local ONNX model loaded offline, and it is never the conversational model. Only the `memory` tool's `model-install` action with `authorized: true` installs it.
+
+- Harness experience recall searches Experience concepts through the same engine. It feeds evidenced lessons into harness guidance and writes no Session receipt or selection (`apps/core/src/harness/memory.rs`).
+- The `/suggest` and `/prompt` helpers send at most three bounded search snippets per selected scope to their helper request only. They never inject anything into the Session or record it (`apps/core/src/session/helper_generation.rs`, `snippets`).
+- The Meeting extension ranks knowledge with its own token-count scorer, not this engine (`extensions/meeting/src/knowledge-memory.ts`).
+- The web docs search scores public pages by title, section, description and body matches, not this engine (`apps/web/src/content/docs/search.ts`).
+- The repository's `docs/okf` bundle is an OKF documentation bundle in the source tree, not a runtime memory collection or index.
+
+Cue & Recall is YCoding's own engine in `apps/core`. It is unrelated to the GISX OKF engine, and no code or documentation in this repository references GISX.

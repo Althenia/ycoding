@@ -8,8 +8,8 @@
  */
 
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
-import { toolDisplayName } from "../../../../packages/client/src/tool-display"
-import { approvalModeWord, autonomyTone, type AutonomyMode } from "./autonomy"
+import { toolDisplayName } from "./presentation/tool-display"
+import { approvalModeWord, executionModeWord, type AutonomyMode, type ExecutionMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
@@ -29,6 +29,10 @@ export function boundPlacement(info: "bound" | "standalone" | undefined, view: "
   return info !== "standalone" && view !== "standalone" && (info === "bound" || view === "bound")
 }
 
+export function standalonePlacement(info: "bound" | "standalone" | undefined, view: "bound" | "standalone" | undefined) {
+  return info === "standalone" || view === "standalone"
+}
+
 export function modelEffortNotice(input: { readonly known: boolean; readonly blocked: boolean; readonly variants: number }) {
   return input.known && !input.blocked && input.variants === 0
     ? "This model has no adjustable effort; it uses its own settings."
@@ -40,11 +44,19 @@ export function providerProfileRefreshVisible(input: { readonly phase: ProviderA
 }
 
 export function providerProfileView(profile: ProviderAuthInfo["profiles"][number]) {
+  const message = profile.message?.trim() || undefined
   return {
     kind: profile.kind === "oauth" ? "OAuth" : "API key",
-    state: profile.status === "connected" ? "Connected" : profile.status === "expired" ? "Expired" : profile.message ? `Refresh failed: ${profile.message}` : "Refresh failed",
-    tone: profile.status === "connected" ? "ok" : profile.status === "expired" ? "warning" : "danger",
+    state: profile.status === "connected"
+      ? message ? `Connected: ${message}` : "Connected"
+      : profile.status === "expired"
+        ? message ? `Expired: ${message}` : "Expired"
+        : message ? `Refresh failed: ${message}` : "Refresh failed",
+    tone: profile.status === "connected"
+      ? message ? "warning" : "ok"
+      : profile.status === "expired" ? "warning" : "danger",
     canRefresh: profile.kind === "oauth",
+    ...(profile.status === "connected" && message ? { message } : {}),
   } as const
 }
 
@@ -61,6 +73,7 @@ export function dotsConnectionView(input: { readonly status?: RemoteDotsStatus; 
     configuration: status ? status.configuration.ready ? "Ready" : "Not ready" : "Unreported",
     configurationMessage: status && !status.configuration.ready ? status.configuration.message ?? "Configure dots.enabled and dots.profile on this machine, then Refresh." : status?.configuration.message,
     access: status ? status.access.enabled ? "On" : "Off" : "Unreported",
+    accessScope: "Dot threads can read and write local files and run commands with host-user access, without per-operation YCoding approvals. Direct YCoding Session tools keep their own target policy. Access covers every existing and future eligible Session on this backend. You are responsible for these actions. Turn access Off to revoke it without interrupting admitted work.",
     transport: status ? { unavailable: "Unavailable", off: "Off", connecting: "Connecting", connected: "Connected", error: "Error" }[status.connection.state] : "Unreported",
     connectionMessage: status?.connection.message,
     action: status?.access.enabled ? "Disconnect" : "Connect",
@@ -160,9 +173,7 @@ const promptReceiptOf = (state: PromptReceiptState): PromptReceipt => ({ state, 
 
 export function promptReceipt(state: "pending" | "promoted" | "consumed" | undefined, delivery: "steer" | "queue" | undefined, mutation?: Pick<PendingMutation, "state">, processing = false): PromptReceipt {
   if (state === "consumed") return promptReceiptOf("read")
-  if (mutation?.state === "failed") return promptReceiptOf("failed")
-  if (mutation?.state === "unknown") return promptReceiptOf("unknown")
-  if (mutation?.state === "sending") return promptReceiptOf("sending")
+  if (mutation !== undefined) return promptReceiptOf("sending")
   if (state === "pending") return promptReceiptOf(delivery === "queue" ? "queued" : "processing")
   if (processing) return promptReceiptOf("processing")
   return promptReceiptOf("sent")
@@ -182,7 +193,7 @@ export function formInputState(form: FormView, draft: FormDraft) {
     if (field.type !== "external" && field.when !== undefined && !field.when.every((when) => {
       const value = state.answer[when.key]
       if (value === undefined) return false
-      const equal = Array.isArray(value) ? value.includes(when.value) : value === when.value
+      const equal = Array.isArray(value) ? typeof when.value === "string" && value.includes(when.value) : value === when.value
       return when.op === "eq" ? equal : !equal
     })) return state
     const value = Object.hasOwn(draft, field.key) ? draft[field.key] : field.type === "external" ? undefined : field.default
@@ -202,13 +213,13 @@ function validFormValue(field: FormFieldView, value: FormAnswerView[string] | un
     && (field.type !== "integer" || Number.isInteger(value))
     && (field.minimum === undefined || value >= field.minimum) && (field.maximum === undefined || value <= field.maximum)
   if (field.type === "multiselect") return Array.isArray(value)
-    && value.every(item => typeof item === "string" && (field.custom || field.options.some(option => option.value === item)))
+    && value.every(item => typeof item === "string" && (field.custom || field.options.length === 0 || field.options.some(option => option.value === item)))
     && (!field.required || value.length > 0)
     && (field.minItems === undefined || value.length >= field.minItems) && (field.maxItems === undefined || value.length <= field.maxItems)
   if (typeof value !== "string" || (field.required && value.length === 0)) return false
   if (field.minLength !== undefined && value.length < field.minLength) return false
   if (field.maxLength !== undefined && value.length > field.maxLength) return false
-  if (field.options && !field.custom && !field.options.some(option => option.value === value)) return false
+  if (field.options && field.options.length > 0 && !field.custom && !field.options.some(option => option.value === value)) return false
   if (field.pattern !== undefined) {
     try {
       if (!new RegExp(field.pattern).test(value)) return false
@@ -281,6 +292,7 @@ export type RemoteSessionSummary = {
   readonly permissions?: AutonomyMode
   readonly guardrails?: AutonomyMode
   readonly answers?: AutonomyMode
+  readonly execution?: ExecutionMode
   readonly goalActive?: boolean
   readonly deferred?: boolean
   readonly updatedAt?: string
@@ -362,6 +374,7 @@ export type ConnectionSummary = {
 export type SessionChip = {
   readonly label: string
   readonly tone: "neutral" | "attention" | "success" | "danger"
+  readonly origin?: "dots-executor"
 }
 
 export function capturedChangesVisible(status: SessionView["status"] | undefined, messages: readonly ({ readonly id: string; readonly kind: string } | RemoteMessageView)[], placementMessageID: string): boolean {
@@ -500,8 +513,9 @@ export function sessionStateChips(session: RemoteSessionSummary): readonly Sessi
   if (session.autonomy !== undefined) {
     if (session.permissions !== undefined && session.guardrails !== undefined && session.answers !== undefined) {
       const modes = { permissions: session.permissions, guardrails: session.guardrails, answers: session.answers }
-      chips.push({ label: `Approval: ${approvalModeWord(modes)}`, tone: autonomyTone(modes) })
+      chips.push({ label: `Approval: ${approvalModeWord(modes)}`, tone: "neutral" })
     }
+    if (session.execution !== undefined) chips.push({ label: executionModeWord(session.execution), tone: session.execution === "full_access" ? "attention" : "neutral" })
     if (session.goalActive === true) chips.push({ label: "goal", tone: "neutral" })
     if (session.deferred === true) chips.push({ label: "deferred", tone: "success" })
   }
@@ -1049,7 +1063,7 @@ export function transcriptActivity(input: {
     return { kind: "status", tone: "attention", label: "Disconnected · Sending resumes when the machine is connected." }
   if (input.connection !== "connected" || input.transport !== "open")
     return { kind: "status", tone: "attention", label: "Reconnecting · Sending resumes when the machine is connected." }
-  if (input.requests > 0) return { kind: "status", tone: "attention", label: "Waiting for your decision" }
+  if (input.requests > 0) return undefined
   if (last?.kind !== "assistant" || last.completed !== undefined) return { kind: "typing", label: input.sending ? "Sending" : "Thinking" }
   const visible = last.parts.filter(transcriptPartVisible)
   const tool = visible.findLast((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming"))
@@ -1085,4 +1099,8 @@ export function pendingTrayItems(messages: readonly RemoteMessageView[], unadmit
 export function reasoningSummary(input: { readonly started?: number; readonly completed?: number; readonly open: boolean }) {
   const done = input.started !== undefined && input.completed !== undefined
   return { label: done ? `Thought · ${formatPartDuration(input.completed - input.started)}` : "Thinking", hint: input.open ? "Hide details" : "Show details", done }
+}
+
+export function childQuestionBlocked(view: SessionView | undefined, sessionID: string | undefined): boolean {
+  return sessionID === undefined || view?.id !== sessionID || view.requests.length > 0
 }

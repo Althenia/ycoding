@@ -13,6 +13,7 @@ import {
   PublicEventSchema,
   SessionLogItemSchema,
   EventRecordSchema,
+  EventBatchSchema,
   BulkStartSchema,
   BulkPieceSchema,
   BulkEndSchema,
@@ -23,11 +24,21 @@ import {
   encodeLossless,
   FailureCategory,
   remotePayloadCodecs,
+  WireLimit,
+  MOQ_SUBPROTOCOL,
+  MoqCarrier,
+  type MoqClose,
   type Connection,
   type Decision,
   type Frame,
   type BulkStart,
 } from "@ycoding-ai/remote"
+import {
+  MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+  MOQ_RESET_DELIVERY_TIMEOUT,
+  type MoqMode,
+  type MoqTrackEvent,
+} from "../../shared/src/protocol/v5/moq"
 import { readWireMessage, writeWireMessage } from "../src/remote/wire"
 import type { RelayRequestView } from "../src/remote/wire-views"
 import { createRemoteStore } from "../src/remote/store"
@@ -47,6 +58,7 @@ export function fixtureSession(id: string) {
     id,
     title: id,
     projectID: "prj_fixture",
+    scope: "bound",
     location: { directory: "/work" },
     time: { created: 1, updated: 1 },
     tokens: fixtureTokens,
@@ -95,20 +107,57 @@ export function requestView(dispatch: Extract<Decision, { type: "dispatch" }>): 
   }
 }
 
+export type BinarySocketOptions = {
+  readonly mode?: MoqMode
+  readonly trackSubscribe?: (requestID: number, track: string, socket: BinarySocket) => void
+}
+
+function sessionTrackID(track: string): string | undefined {
+  const prefix = "session/"
+  const suffix = "/live"
+  if (!track.startsWith(prefix) || !track.endsWith(suffix)) return undefined
+  const sessionID = track.slice(prefix.length, -suffix.length)
+  return sessionID.length > 0 && !sessionID.includes("/") ? sessionID : undefined
+}
+
+/** A relay double that answers a browser transport as a MoQ responder and carries v5 Frames over it. */
 export class BinarySocket extends EventTarget {
   readyState = 0
   binaryType = "arraybuffer"
+  protocol: string = MOQ_SUBPROTOCOL
+  readonly carrier: MoqCarrier
   readonly CLOSED = 3
+  moqClose?: MoqClose
   readonly sent: Frame[] = []
   readonly closes: { code?: number; reason?: string }[] = []
   readonly callbacks = new Map<string, EventListener>()
   readonly dispatches: Extract<Decision, { type: "dispatch" }>[] = []
   readonly failures: Error[] = []
   readonly cancelled = new Set<string>()
+  readonly trackEvents: MoqTrackEvent[] = []
+  readonly activeTracks = new Map<
+    number,
+    { readonly requestID: number; readonly track: string; readonly sessionID?: string; nextOrdinal: bigint }
+  >()
   readonly connection: Connection
   quiet = false
   holdMessages = false
-  private readonly heldMessages: (string | ArrayBuffer)[] = []
+  private readonly trackSubscribe?: BinarySocketOptions["trackSubscribe"]
+  private readonly trackBySession = new Map<string, number>()
+  private tracksConfigured = false
+  private readonly heldMessages: (
+    | { readonly kind: "control"; readonly frame: Uint8Array }
+    | {
+        readonly kind: "track"
+        readonly requestID: number
+        readonly frame: Uint8Array
+        readonly subgroup?: number
+        readonly priority?: number
+      }
+  )[] = []
+  private readonly outbox: (string | ArrayBuffer)[] = []
+  private draining = false
+  private started = false
   private readonly heldBodies: Frame["body"][] = []
   private readonly subscriptions = new Map<string, string>()
   private readonly transfers: {
@@ -130,8 +179,15 @@ export class BinarySocket extends EventTarget {
     ) => void,
     readonly backendEpoch = fixtureSourceEpoch,
     connection?: Connection,
+    options?: BinarySocketOptions,
   ) {
     super()
+    this.carrier = MoqCarrier.create({
+      side: "responder",
+      maxIncomingFrameBytes: WireLimit.CLIENT_FRAME_BYTES,
+      mode: options?.mode ?? "auto",
+    })
+    this.trackSubscribe = options?.trackSubscribe
     this.connection =
       connection ??
       createRelayConnection(
@@ -153,34 +209,146 @@ export class BinarySocket extends EventTarget {
   open() {
     this.readyState = 1
     this.dispatchEvent(new Event("open"))
+    this.start()
+  }
+  /** Sends the responder's opening records once, before any reply to the client's first message. */
+  start() {
+    if (this.started) return
+    this.started = true
+    this.transmit(this.carrier.start())
   }
   close(code?: number, reason?: string) {
     this.readyState = 3
     this.transfers.length = 0
     for (const transfer of this.httpTransfers.values()) if (!transfer.eof) transfer.body?.error(new Error("Fixture socket closed"))
     this.httpTransfers.clear()
+    this.activeTracks.clear()
+    this.trackBySession.clear()
     this.heldBodies.length = 0
     this.closes.push({ code, reason })
     this.connection.close(5)
     this.dispatchEvent(Object.assign(new Event("close"), { code: code ?? 1000, reason: reason ?? "" }))
   }
+  /** Ends the relay leg; any code but 1006 travels as the MoQ session close before the WebSocket closes. */
   drop(code = 1006, reason = "") {
+    if (code !== 1006 && this.readyState === 1) this.transmit(this.carrier.close(code, reason))
     this.close(code, reason)
   }
-  message(data: string | ArrayBuffer) {
+  transmit(messages: readonly Uint8Array[]) {
+    for (const message of messages) this.message(message.slice().buffer)
+  }
+  /** One complete v5 Frame to the client. A held Frame has no MoQ object yet, so dropping it leaves no gap. */
+  deliver(frame: Uint8Array) {
     if (this.holdMessages) {
-      this.heldMessages.push(data)
+      this.heldMessages.push({ kind: "control", frame })
       return
     }
-    this.dispatchEvent(new MessageEvent("message", { data }))
+    this.transmit(this.carrier.send(frame))
+  }
+  /** One complete v5 Frame on a dynamic MoQ track to the client. */
+  sendOnTrack(requestID: number, frame: Uint8Array, options?: { readonly subgroup?: number; readonly priority?: number }) {
+    if (this.holdMessages) {
+      this.heldMessages.push({
+        kind: "track",
+        requestID,
+        frame,
+        subgroup: options?.subgroup,
+        priority: options?.priority,
+      })
+      return
+    }
+    this.transmit(this.carrier.sendOnTrack(requestID, frame, options))
+  }
+  acceptTrackSubscribe(requestID: number, track: string, priority = 0) {
+    const sessionID = sessionTrackID(track)
+    this.activeTracks.set(requestID, { requestID, track, sessionID, nextOrdinal: 1n })
+    if (sessionID) this.trackBySession.set(sessionID, requestID)
+    this.transmit(this.carrier.acceptSubscribe(requestID, priority))
+  }
+  rejectTrackSubscribe(requestID: number, code: number, reason: string) {
+    this.transmit(this.carrier.rejectSubscribe(requestID, code, reason))
+  }
+  publishDone(requestID: number, code: number, reason = "") {
+    const active = this.activeTracks.get(requestID)
+    this.activeTracks.delete(requestID)
+    if (active?.sessionID && this.trackBySession.get(active.sessionID) === requestID)
+      this.trackBySession.delete(active.sessionID)
+    this.transmit(this.carrier.publishDone(requestID, code, reason))
+  }
+  resetSubgroup(requestID: number, subgroup: number, code = MOQ_RESET_DELIVERY_TIMEOUT) {
+    this.transmit(this.carrier.resetSubgroup(requestID, subgroup, code))
+  }
+  finishSubgroup(requestID: number, subgroup: number) {
+    this.transmit(this.carrier.finishSubgroup(requestID, subgroup))
+  }
+  trackRequestID(sessionID: string): number | undefined {
+    return this.trackBySession.get(sessionID)
+  }
+  /** One WebSocket message to the client. A synchronous double drains in order so a re-entrant reply never overtakes earlier output. */
+  message(data: string | ArrayBuffer) {
+    this.outbox.push(data)
+    if (this.draining) return
+    this.draining = true
+    try {
+      while (this.outbox.length) this.dispatchEvent(new MessageEvent("message", { data: this.outbox.shift() }))
+    } finally {
+      this.draining = false
+    }
   }
   releaseMessages() {
     this.holdMessages = false
-    for (const data of this.heldMessages.splice(0)) this.message(data)
+    for (const item of this.heldMessages.splice(0)) {
+      if (item.kind === "control") {
+        this.deliver(item.frame)
+        continue
+      }
+      this.sendOnTrack(item.requestID, item.frame, { subgroup: item.subgroup, priority: item.priority })
+    }
   }
   send(data: Uint8Array) {
-    this.receive(data.slice().buffer)
+    this.accept(data.slice().buffer)
   }
+  private handleTrackEvent(event: MoqTrackEvent) {
+    this.trackEvents.push(event)
+    if (event.type === "subscribe") {
+      if (this.trackSubscribe) {
+        this.trackSubscribe(event.requestID, event.track, this)
+        return
+      }
+      this.acceptTrackSubscribe(event.requestID, event.track)
+      return
+    }
+    if (event.type === "unsubscribe") {
+      const active = this.activeTracks.get(event.requestID)
+      this.activeTracks.delete(event.requestID)
+      if (active?.sessionID && this.trackBySession.get(active.sessionID) === event.requestID)
+        this.trackBySession.delete(active.sessionID)
+    }
+  }
+  /** One WebSocket message from the client. */
+  accept(data: string | ArrayBuffer) {
+    if (this.quiet) return
+    if (typeof data === "string") {
+      this.receive(data)
+      return
+    }
+    this.start()
+    const received = this.carrier.receive(new Uint8Array(data))
+    this.transmit(received.send)
+    if (received.failure) this.failures.push(new Error(`Fixture carrier ${received.failure} failure`))
+    if (received.close) this.moqClose = received.close
+    if (
+      received.ready &&
+      !this.tracksConfigured &&
+      (this.connection.state === "hello" || this.connection.state === "ready")
+    ) {
+      this.tracksConfigured = true
+      this.connection.setTracks(this.carrier.mode === "tracks")
+    }
+    for (const frame of received.frames) this.receive(frame.slice().buffer)
+    for (const event of received.events) this.handleTrackEvent(event)
+  }
+  /** One complete v5 Frame from the client. */
   receive(data: string | ArrayBuffer) {
     if (this.quiet) return
     const incoming = receiveBinary(this.connection, data, this.now())
@@ -293,7 +461,7 @@ export class BinarySocket extends EventTarget {
           this.failures.push(new Error(`Fixture send closed: ${closed.category}`))
           return
         }
-        this.message(bytes.slice().buffer)
+        this.deliver(bytes)
       } finally {
         this.connection.reservation.release(prepared.reservedBytes)
       }
@@ -383,7 +551,7 @@ export class BinarySocket extends EventTarget {
       (frame) => frame.body.case === "request" && frame.body.value.requestId === dispatch.requestID,
     )
     if (!request) throw new Error("Malformed result fixture requires its observed request frame")
-    this.message(
+    this.deliver(
       encodeStrict(
         FrameSchema,
         create(FrameSchema, {
@@ -405,7 +573,7 @@ export class BinarySocket extends EventTarget {
             }),
           },
         }),
-      ).slice().buffer,
+      ),
     )
   }
   asset(dispatch: Extract<Decision, { type: "dispatch" }>, data: Uint8Array, mime = "image/png", http = false) {
@@ -473,7 +641,76 @@ export class BinarySocket extends EventTarget {
     this.transfers.push({ start, data, offset: 0, index: 0 })
     this.flush()
   }
-  events(sessionID: string, events: readonly unknown[]) {
+  endEvents(sessionID: string, options?: { readonly code?: number; readonly reason?: string }) {
+    const trackRequestID = this.trackBySession.get(sessionID)
+    if (trackRequestID !== undefined) {
+      this.publishDone(
+        trackRequestID,
+        options?.code ?? MOQ_PUBLISH_DONE_INTERNAL_ERROR,
+        options?.reason ?? "stream_ended",
+      )
+      return
+    }
+    const subscriptionId = this.subscriptions.get(sessionID)
+    if (!subscriptionId) throw new Error("Fixture has no live subscription")
+    this.subscriptions.delete(sessionID)
+    this.body({ case: "streamEnd", value: { $typeName: "ycoding.v5.StreamEnd", subscriptionId } })
+  }
+  events(
+    sessionID: string,
+    events: readonly unknown[],
+    options?: { readonly subgroup?: number; readonly priority?: number; readonly requestID?: number },
+  ) {
+    const trackRequestID = options?.requestID ?? this.trackBySession.get(sessionID)
+    if (trackRequestID !== undefined) {
+      const active = this.activeTracks.get(trackRequestID)
+      if (!active) return
+      const subgroup = options?.subgroup ?? 0
+      const records = events.map((event) => {
+        const value = readWireMessage(PublicEventSchema, writeWireMessage(PublicEventSchema, event)) as {
+          id: string
+          created: number
+          durable?: { aggregateID: string; seq: number; version: number }
+        }
+        return create(EventRecordSchema, {
+          eventId: value.id,
+          createdMs: BigInt(value.created),
+          ...(value.durable
+            ? {
+                durable: {
+                  aggregateId: value.durable.aggregateID,
+                  sequence: BigInt(value.durable.seq),
+                  version: value.durable.version,
+                },
+              }
+            : {}),
+          event: {
+            typeName: PublicEventSchema.typeName,
+            payload: encodeStrict(PublicEventSchema, writeWireMessage(PublicEventSchema, event)),
+          },
+        })
+      })
+      const frame = create(FrameSchema, {
+        revision: 5,
+        connectionEpoch: this.connection.connectionEpoch,
+        ledger: LedgerClass.EVENT,
+        ...(subgroup === 0 ? { deliveryOrdinal: active.nextOrdinal++ } : {}),
+        body: {
+          case: "eventBatch",
+          value: create(EventBatchSchema, {
+            scope: create(ScopeSchema, { target: { case: "session", value: sessionID } }),
+            subscriptionId: `track:${trackRequestID}`,
+            sourceEpoch: this.backendEpoch,
+            events: records,
+          }),
+        },
+      })
+      this.sendOnTrack(trackRequestID, encodeStrict(FrameSchema, frame), {
+        subgroup,
+        priority: options?.priority,
+      })
+      return
+    }
     const subscriptionID = this.subscriptions.get(sessionID)
     if (!subscriptionID) return
     for (const event of events) {
@@ -633,6 +870,8 @@ export function transportFixture(
     readonly open?: boolean
     readonly quiet?: boolean
     readonly handler?: BinarySocket["handler"]
+    readonly mode?: MoqMode
+    readonly trackSubscribe?: BinarySocketOptions["trackSubscribe"]
   } = {},
 ) {
   const document = new Signals()
@@ -665,7 +904,7 @@ export function transportFixture(
     sockets.forEach((socket) => socket.flush())
   }
   const transport = createRemoteTransport({
-    url: "wss://fixture.invalid/ws/v5/client",
+    url: "wss://fixture.invalid/moq/v5/client",
     document,
     window,
     now: () => clock.now,
@@ -682,7 +921,10 @@ export function transportFixture(
       ...options.handlers,
     },
     createSocket: () => {
-      const socket = new BinarySocket(() => clock.now, options.handler)
+      const socket = new BinarySocket(() => clock.now, options.handler, undefined, undefined, {
+        mode: options.mode,
+        trackSubscribe: options.trackSubscribe,
+      })
       socket.quiet = options.quiet ?? false
       sockets.push(socket)
       return socket as unknown as WebSocket

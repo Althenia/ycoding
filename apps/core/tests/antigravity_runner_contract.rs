@@ -1,0 +1,1377 @@
+#![cfg(unix)]
+
+const SETTINGS_PATTERN: &str = r#"*'"modelProvider":""'*'"useG1Credits":false'*'"allow":['*'"read_file(*)"'*'"write_file(*)"'*'"command(*)"'*'"read_url(*)"'*'"execute_url(*)"'*'"download_url(*)"'*'"subagent(*)"'*'"mcp(*)"'*'"ask":["mcp(ycoding/*)","mcp(ycoding*/*)"]'*) ;;"#;
+
+mod runner {
+    use super::SETTINGS_PATTERN;
+    include!("session_runner_integration.rs");
+
+    #[tokio::test]
+    async fn antigravity_follow_ups_continue_the_live_session_and_restarts_replay_history_once() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::policy::{Authority, permissions::Permissions},
+            tools::{
+                builtin::{antigravity::CatalogSource, task_complete::TaskComplete},
+                context::policy::LeafPolicy,
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                "    *'Normal runner fixture instruction'*) printf '%s\\n' assembled >> \"$marker_dir/instructions\" ;;",
+                "    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\\n' assembled >> \"$marker_dir/instructions\" ;;",
+            )
+            .replace(
+                "    case \"$line\" in *'\"text\":\".\"'*|*'Current user request:\\n.\"'*|*'\\\"text\\\":\\\".\\\"'*) ;; *) exit 9 ;; esac",
+                "    printf '%s\\n' \"$line\" >> \"$marker_dir/prompts\"",
+            )
+            .replace(
+                "    [ -f \"$marker_dir/instructions\" ] || exit 9",
+                r#"    [ -f "$marker_dir/instructions" ] || exit 9
+    case "$line" in
+    *'Current user request:\nNew sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":57000}}}' ;;
+    *'Current user request:'*) ;;
+    *'First question'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":42000}}}' ;;
+    *'Zero sample'*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;
+    esac"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"configOptions":%s}}\n' "$id" "$options" ;;"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"    case "$line" in
+    *'Third question'*) usage=',"usage":{"inputTokens":-1,"cachedReadTokens":20,"outputTokens":8,"totalTokens":108}' ;;
+    *'Follow-up question'*) usage='' ;;
+    *'New sample'*|*'Zero sample'*) usage='' ;;
+    *'First question'*) usage=',"usage":{"inputTokens":80,"cachedReadTokens":20,"outputTokens":8,"thoughtTokens":3,"totalTokens":108}' ;;
+    *) exit 9 ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"%s}}\n' "$id" "$usage" ;;"#,
+            );
+        assert!(script.contains(SETTINGS_PATTERN));
+        assert!(script.contains("$marker_dir/prompts"));
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_contract");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+        let tools = registry();
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            tools.clone(),
+        );
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let host = || {
+            AntigravityHost::new(
+                CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                autonomy.clone(),
+            )
+        };
+        let runner = Arc::new(Local::new(services).with_antigravity(host()));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_contract").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+        // A launch is reviewed once per ACP connection: a follow-up turn reuses the live
+        // session without asking again, while a restarted runtime launches and asks anew.
+        let launches = || {
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let mut coordinator = coordinator;
+        for (message, text, now, restart, expected_context) in [
+            ("msg_foo", "First question", 4, false, Some(42_000)),
+            ("msg_bar", "Follow-up question", 5, false, Some(42_000)),
+            ("msg_next", "New sample", 6, false, Some(57_000)),
+            ("msg_baz", "Third question", 7, true, None),
+            ("msg_zero", "Zero sample", 8, false, Some(0)),
+        ] {
+            let _changed_tools = (message == "msg_next").then(|| {
+                tools
+                    .register(
+                        vec![("fixture_signal".into(), Arc::new(TaskComplete))],
+                        ycoding_core::tools::registry::Options::direct(),
+                    )
+                    .unwrap()
+            });
+            if restart {
+                assert_eq!(
+                    launches(),
+                    2,
+                    "one metadata probe and one private ACP process"
+                );
+                coordinator = Coordinator::new(Arc::new(
+                    Local::new(recovery_services(
+                        &store,
+                        "http://127.0.0.1:1",
+                        &fixture.0,
+                        Vec::new(),
+                        false,
+                        registry(),
+                    ))
+                    .with_antigravity(host()),
+                ));
+            }
+            let launch = message == "msg_foo" || restart;
+            checkpoint::admit(&service, "ses_agy_contract", message, text, now).await;
+            let completion = tokio::spawn({
+                let coordinator = coordinator.clone();
+                let id = id.clone();
+                async move { coordinator.run(&id).await }
+            });
+            if launch {
+                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(asked.type_, "permission.asked");
+                let pending = permissions.list();
+                assert_eq!(pending.len(), 1);
+                permissions
+                    .reply(&pending[0].id, permission::Reply("once".into()), None)
+                    .unwrap();
+                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(asked.type_, "guardrail.asked");
+                let pending = guardrails.list_ordered();
+                assert_eq!(pending.len(), 1);
+                guardrails
+                    .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+                    .unwrap();
+            }
+            let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                tokio::select! {
+                    event = events.recv() => panic!("{message} requested a second ACP launch: {:?}", event.map(|event| event.type_)),
+                    done = completion => done,
+                }
+            })
+                .await
+                .unwrap();
+            done.unwrap().unwrap();
+            let reopened = ycoding_core::session::store::Service::new(store.client());
+            let diagnostics = reopened
+                .diagnostics(
+                    &id,
+                    None,
+                    &ycoding_core::generation_activity::Service::new(0, 0),
+                )
+                .unwrap();
+            let used = diagnostics.as_ref().map(|info| info.context.total.get());
+            assert_eq!(used, expected_context, "{message}");
+            if let Some(diagnostics) = diagnostics {
+                assert_eq!(
+                    diagnostics.context.limit.map(|limit| limit.get()),
+                    Some(500_000),
+                    "YCoding's effective context window must cap ACP's reported capacity"
+                );
+            }
+            assert!(
+                events.try_recv().is_err(),
+                "{message} asked for an unexpected review"
+            );
+        }
+        assert_eq!(
+            launches(),
+            4,
+            "each backend owns one probe and one private ACP process"
+        );
+        let requests = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            id.as_lossless(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| {
+                    let row = &request.record;
+                    let usage = row.tokens.domain().unwrap();
+                    (
+                        usage.input.get(),
+                        usage.output.get(),
+                        usage.reasoning.get(),
+                        usage.cache.read.get(),
+                        row.cache_read_reported,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            [
+                (80.0, 5.0, 3.0, 20.0, Some(1)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0)),
+                (0.0, 0.0, 0.0, 0.0, Some(0))
+            ]
+        );
+        let prompts = std::fs::read_to_string(fixture.0.join("prompts")).unwrap();
+        let prompts: Vec<serde_json::Value> = prompts
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(prompts.len(), 5);
+        assert_eq!(
+            prompts[4]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Zero sample"}])
+        );
+        assert_eq!(
+            prompts[0]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"First question"}])
+        );
+        assert_eq!(
+            prompts[1]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Follow-up question"}])
+        );
+        assert_eq!(
+            prompts[0]["params"]["sessionId"],
+            prompts[1]["params"]["sessionId"]
+        );
+        let changed = prompts[2]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(changed.contains("Follow-up question"));
+        assert!(changed.ends_with("\n\nCurrent user request:\nNew sample"));
+        let follow = prompts[3]["params"]["prompt"].as_array().unwrap();
+        assert_eq!(follow.len(), 1);
+        assert_eq!(follow[0]["type"], "text");
+        let text = follow[0]["text"].as_str().unwrap();
+        let history = text
+            .strip_prefix("Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n")
+            .unwrap()
+            .strip_suffix("\n\nCurrent user request:\nThird question")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(history).unwrap(),
+            serde_json::json!([
+                {"role":"user","content":[{"type":"text","text":"First question"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]},
+                {"role":"user","content":[{"type":"text","text":"Follow-up question"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]},
+                {"role":"user","content":[{"type":"text","text":"New sample"}]},
+                {"role":"assistant","content":[{"type":"text","text":"Antigravity fixture reply."}]}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_recovers_answerless_turn_on_fresh_session_without_relaunch() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::policy::{Authority, permissions::Permissions},
+            tools::{builtin::antigravity::CatalogSource, context::policy::LeafPolicy},
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    case "$line" in
+    *'Tools are disabled for this response'*) printf '%s\n' recovery >> "$marker_dir/recovery-session" ;;
+    esac
+    count=0
+    if [ -f "$marker_dir/sessions" ]; then count=$(wc -l < "$marker_dir/sessions" | tr -d ' '); fi
+    count=$((count + 1))
+    session_id="fixture-session-$count"
+    printf '%s\n' "$session_id" >> "$marker_dir/sessions"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" "$session_id" ;;"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$session_id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}\n' "$session_id" ;;"#,
+            )
+            .replace(
+                r#"  *'"method":"session/prompt"'*)
+    case "$line" in *'"text":"."'*|*'Current user request:\n."'*|*'\"text\":\".\"'*) ;; *) exit 9 ;; esac
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/prompt"'*)
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' "$session_id" >> "$marker_dir/prompt-sessions"
+    if [ ! -f "$marker_dir/first-done" ]; then
+      printf '%s\n' done > "$marker_dir/first-done"
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking without text"}}}}\n' "$session_id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+    else
+      if [ ! -f "$marker_dir/recovery-session" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Recovered text answer."}}}}\n' "$session_id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+    fi ;;"#,
+            );
+        assert!(script.contains(SETTINGS_PATTERN));
+        assert!(script.contains("recovery-session"));
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_recover");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            registry(),
+        );
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let runner = Arc::new(Local::new(services).with_antigravity(AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+            Some(executable.clone()),
+            LeafPolicy {
+                permissions: permissions.clone(),
+                guardrails: guardrails.clone(),
+            },
+            autonomy.clone(),
+        )));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_recover").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+        checkpoint::admit(&service, "ses_agy_recover", "msg_recover", "Answer me", 4).await;
+        let completion = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        permissions
+            .reply(&pending[0].id, permission::Reply("once".into()), None)
+            .unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "guardrail.asked");
+        let pending = guardrails.list_ordered();
+        guardrails
+            .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+            .unwrap();
+        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::select! {
+                event = events.recv() => panic!("recovery requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = completion => done,
+            }
+        })
+        .await
+        .unwrap();
+        done.unwrap().unwrap();
+        assert!(
+            fixture.0.join("recovery-session").exists(),
+            "recovery session must include the text-only system directive"
+        );
+        let events = service.log(&id, None, 100).unwrap().events;
+        assert!(
+            events.iter().any(|entry| {
+                entry.event.0.event_type.as_str() == Some("session.text.ended")
+                    && ycoding_schema::stringify_json(&entry.event.0.data.encode())
+                        .contains("Recovered text answer.")
+            }),
+            "recovery must record the recovered assistant text"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|entry| entry.event.0.event_type.as_str() == Some("session.execution.failed")),
+            "recovery must succeed without failing the execution"
+        );
+        let prompt_sessions: Vec<String> =
+            std::fs::read_to_string(fixture.0.join("prompt-sessions"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+        assert_eq!(prompt_sessions.len(), 2);
+        assert_ne!(
+            prompt_sessions[0], prompt_sessions[1],
+            "text-only recovery must open a fresh ACP session"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            2,
+            "recovery should reuse the approved ACP process without relaunching"
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_activated_compaction_checkpoint_reaches_fresh_acp_session_on_next_prompt()
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            resources::domain_state::DomainState,
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::{
+                builtin::antigravity::CatalogSource,
+                context::policy::LeafPolicy,
+                policy::{
+                    Authority, Event,
+                    helper::{CompactionScope, ModelSelection},
+                    permissions::Permissions,
+                },
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+        use ycoding_store::session::ContextStateTable;
+
+        async fn approve_launch(
+            events: &mut mpsc::UnboundedReceiver<Event>,
+            permissions: &Permissions,
+            guardrails: &Guardrails,
+            id: &session::Id,
+        ) {
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "permission.asked");
+            let pending = permissions.list();
+            assert_eq!(pending.len(), 1);
+            permissions
+                .reply(&pending[0].id, permission::Reply("once".into()), None)
+                .unwrap();
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(asked.type_, "guardrail.asked");
+            let pending = guardrails.list_ordered();
+            assert_eq!(pending.len(), 1);
+            guardrails
+                .reply(id, &pending[0].1.id, guardrail::Reply::Once)
+                .unwrap();
+        }
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let script = include_str!("fixtures/antigravity/acp.sh")
+            .replace(
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/new"'*)
+    case "$line" in
+    *'You are a downstream inference provider operating within YCoding.'*'Normal runner fixture instruction'*) printf '%s\n' assembled >> "$marker_dir/instructions" ;;
+    esac
+    count=0
+    if [ -f "$marker_dir/sessions" ]; then count=$(wc -l < "$marker_dir/sessions" | tr -d ' '); fi
+    count=$((count + 1))
+    session_id="fixture-session-$count"
+    printf '%s\n' "$session_id" >> "$marker_dir/sessions"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s","_meta":{"antigravity":{"tier":{"id":"g1-pro-tier","name":"Google AI Pro"}}}}}\n' "$id" "$session_id" ;;"#,
+            )
+            .replace(
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$options"
+    printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}' ;;"#,
+                r#"    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"config_option_update","configOptions":%s}}}\n' "$session_id" "$options"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"usage_update","size":1048576,"used":0}}}\n' "$session_id" ;;"#,
+            )
+            .replace(
+                r#"  *'"method":"session/close"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/close"'*)
+    printf '%s\n' "$line" >> "$marker_dir/closes"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;"#,
+            )
+            .replace(
+                r#"  *'"method":"session/prompt"'*)
+    case "$line" in *'"text":"."'*|*'Current user request:\n."'*|*'\"text\":\".\"'*) ;; *) exit 9 ;; esac
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}' \
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}'
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+                r#"  *'"method":"session/prompt"'*)
+    [ -f "$marker_dir/instructions" ] || exit 9
+    printf '%s\n' "$session_id" >> "$marker_dir/prompt-sessions"
+    printf '%s\n' "$line" >> "$marker_dir/prompts"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Antigravity "}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"fixture reply."}}}}\n' "$session_id"
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;"#,
+            );
+        assert!(script.contains(SETTINGS_PATTERN));
+        assert!(script.contains("$marker_dir/sessions"));
+        assert!(script.contains("$marker_dir/closes"));
+        assert!(script.contains("$marker_dir/prompt-sessions"));
+        assert!(script.contains("$marker_dir/prompts"));
+        assert!(!script.contains(r#""sessionId":"fixture-session""#));
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_compact");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| {
+                ycoding_store::session::SessionTable::insert(tx, &record)?;
+                ycoding_store::session::RevisionTable::insert(
+                    tx,
+                    &ycoding_store::session::Revision {
+                        session_id: "ses_agy_compact".into(),
+                        revision: 0,
+                        parent_revision: None,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activation_event_id: None,
+                        activation_sequence: None,
+                        time_created: 0,
+                    },
+                )?;
+                ContextStateTable::insert(
+                    tx,
+                    &ycoding_store::session::ContextState {
+                        session_id: "ses_agy_compact".into(),
+                        status: "active".into(),
+                        revision: 0,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activated_event_id: None,
+                        time_activated: None,
+                        error_code: None,
+                    },
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+
+        let mut services = recovery_services(
+            &store,
+            "http://127.0.0.1:1",
+            &fixture.0,
+            Vec::new(),
+            false,
+            registry(),
+        );
+        services.compaction.keep_recent_messages = 0;
+        services
+            .helpers
+            .compaction_scopes
+            .insert(CompactionScope::Main, ModelSelection::Session);
+        let mut compaction_agent = agent::empty("compaction".into());
+        compaction_agent.model = Some(
+            Ref::decode(&parse_json(r#"{"providerID":"openai","id":"gpt-reasoning"}"#).unwrap())
+                .unwrap(),
+        );
+        services.agents = DomainState::new(agent::Service::new(vec![
+            agent::empty("build".into()),
+            compaction_agent,
+        ]));
+        services
+            .instructions
+            .push(ycoding_core::instructions::constant(
+                "fixture/antigravity",
+                "Normal runner fixture instruction",
+            ));
+        let service = services.store.clone();
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "acp-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        services.guardrails = guardrails.clone();
+        let autonomy = AutonomyService::new(store.client());
+        let runner = Arc::new(Local::new(services).with_antigravity(AntigravityHost::new(
+            CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())),
+            Some(executable.clone()),
+            LeafPolicy {
+                permissions: permissions.clone(),
+                guardrails: guardrails.clone(),
+            },
+            autonomy.clone(),
+        )));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_compact").unwrap();
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+
+        let launches = || {
+            std::fs::read_to_string(fixture.0.join("launches"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let sessions = || {
+            std::fs::read_to_string(fixture.0.join("sessions"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let closes = || {
+            std::fs::read_to_string(fixture.0.join("closes"))
+                .unwrap()
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["params"]["sessionId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let prompt_sessions = || {
+            std::fs::read_to_string(fixture.0.join("prompt-sessions"))
+                .unwrap()
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let prompts = || {
+            std::fs::read_to_string(fixture.0.join("prompts"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let turn_one = format!(
+            "Objective: ship ACP compaction checkpoint handoff. {}",
+            "Detailed synthetic session diagnostic context entry for compaction reduction verification. "
+                .repeat(120)
+        );
+        checkpoint::admit(&service, "ses_agy_compact", "msg_1", &turn_one, 4).await;
+        let turn_one_done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::select! {
+                event = events.recv() => panic!("turn 1 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = turn_one_done => done,
+            }
+        })
+        .await
+        .unwrap();
+        done.unwrap().unwrap();
+        assert_eq!(launches(), 2);
+        let turn_one_sessions = prompt_sessions();
+        assert_eq!(turn_one_sessions.len(), 1);
+        let turn_one_session = turn_one_sessions[0].clone();
+        assert!(!closes().contains(&turn_one_session));
+
+        let compaction = tokio::spawn({
+            let runner = runner.clone();
+            let id = id.clone();
+            async move { runner.compact(&id, None).await }
+        });
+        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        let job = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::select! {
+                event = events.recv() => panic!("compaction requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = compaction => done,
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(job.status.as_str(), Some("ended"));
+        let helper_child_id = session::Id::new(format!(
+            "ses_compaction_{}",
+            &ycoding_core::session::prompt_cache::sha256(job.id.as_str().unwrap())[..24]
+        ))
+        .unwrap();
+        assert!(service.get(&helper_child_id).unwrap().is_none());
+        let recorded = service.log(&id, None, 100).unwrap().events;
+        assert!(recorded.iter().any(|entry| {
+            entry.event.0.event_type.as_str() == Some("session.compaction.ended")
+        }));
+        let context_state = store
+            .snapshot()
+            .unwrap()
+            .get::<ContextStateTable>(&ycoding_store::tuple_key(&[
+                ycoding_store::KeyPart::String(&"ses_agy_compact".into()),
+            ]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(context_state.status.as_str(), Some("active"));
+        assert_eq!(context_state.revision, 1);
+        assert!(
+            context_state
+                .manifest_digest
+                .as_ref()
+                .and_then(|digest| digest.as_str())
+                .is_some_and(|digest| !digest.is_empty())
+        );
+        let launches_after_compaction = launches();
+        assert_eq!(launches_after_compaction, 3);
+        assert!(!closes().contains(&turn_one_session));
+
+        checkpoint::admit(
+            &service,
+            "ses_agy_compact",
+            "msg_2",
+            "Continue after compaction",
+            5,
+        )
+        .await;
+        let turn_two_done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::select! {
+                event = events.recv() => panic!("turn 2 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = turn_two_done => done,
+            }
+        })
+        .await
+        .unwrap();
+        done.unwrap().unwrap();
+        assert_eq!(launches(), launches_after_compaction);
+        assert!(closes().contains(&turn_one_session));
+        let sessions_after_turn_two = sessions();
+        let turn_two_sessions = prompt_sessions();
+        assert_eq!(turn_two_sessions.len(), 2);
+        assert_ne!(turn_two_sessions[1], turn_two_sessions[0]);
+        let recorded_prompts = prompts();
+        assert_eq!(recorded_prompts.len(), 2);
+        assert_eq!(
+            recorded_prompts[0]["params"]["sessionId"].as_str(),
+            Some(turn_one_session.as_str())
+        );
+        assert_eq!(
+            recorded_prompts[1]["params"]["sessionId"].as_str(),
+            Some(turn_two_sessions[1].as_str())
+        );
+        let turn_two_text = recorded_prompts[1]["params"]["prompt"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(turn_two_text.contains("Previous YCoding conversation, encoded as JSON."));
+        assert!(turn_two_text.contains("<conversation-checkpoint>"));
+        assert!(turn_two_text.contains("<summary>"));
+        assert!(turn_two_text.contains("ship ACP compaction checkpoint handoff"));
+        assert!(turn_two_text.contains("Current user request:\nContinue after compaction"));
+
+        checkpoint::admit(
+            &service,
+            "ses_agy_compact",
+            "msg_3",
+            "Follow-up after checkpoint",
+            6,
+        )
+        .await;
+        let turn_three_done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::select! {
+                event = events.recv() => panic!("turn 3 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = turn_three_done => done,
+            }
+        })
+        .await
+        .unwrap();
+        done.unwrap().unwrap();
+        assert_eq!(launches(), launches_after_compaction);
+        assert_eq!(sessions().len(), sessions_after_turn_two.len());
+        let final_prompt_sessions = prompt_sessions();
+        assert_eq!(final_prompt_sessions.len(), 3);
+        assert_eq!(final_prompt_sessions[2], final_prompt_sessions[1]);
+        let final_prompts = prompts();
+        assert_eq!(final_prompts.len(), 3);
+        assert_eq!(
+            final_prompts[2]["params"]["sessionId"].as_str(),
+            Some(final_prompt_sessions[1].as_str())
+        );
+        assert_eq!(
+            final_prompts[2]["params"]["prompt"],
+            serde_json::json!([{"type":"text","text":"Follow-up after checkpoint"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn antigravity_headless_streams_tools_and_reuses_session_across_turns_and_restarts() {
+        use std::os::unix::fs::PermissionsExt;
+        use ycoding_core::{
+            process::guardrails::{Guardrails, Limits, Settings},
+            session::{
+                autonomy::{ExecutionMode, Service as AutonomyService},
+                runner::AntigravityHost,
+            },
+            tools::policy::{Authority, permissions::Permissions},
+            tools::{
+                builtin::antigravity::{CatalogSource, Route},
+                context::policy::LeafPolicy,
+            },
+        };
+        use ycoding_schema::{guardrail, model::Ref, permission, project_id::ProjectId};
+
+        let fixture = delegation_filesystem_fixture::Fixture::new();
+        let acp_script = include_str!("fixtures/antigravity/acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$3" = models ] || [ "$3" = acp ]; then
+{acp_script}
+  exit $?
+fi
+marker_dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$marker_dir/headless-argv"
+printf '%s\n' launched >> "$marker_dir/headless-launches"
+conv="cid-headless-1"
+prev_conv=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--conversation" ]; then
+    prev_conv="$arg"
+  fi
+  prev="$arg"
+done
+if [ -n "$prev_conv" ]; then
+  conv="$prev_conv"
+fi
+printf '{{"event":"init","conversation_id":"%s","init":{{"cwd":"%s","tools":["run_command"],"permission_mode":"always-proceed"}}}}\n' "$conv" "$PWD"
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  printf '%s\n' "$line" >> "$marker_dir/headless-prompts"
+  case "$line" in
+  *'First headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":0,"state":"DONE","step_type":"user_input"}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{{"name":"run_command","parameters":{{"CommandLine":"echo ok"}},"output":"ok\\n"}}}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"Headless "}}}}\n' "$conv"
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"reply one.","usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply one.","duration_seconds":1.2,"num_turns":1,"usage":{{"input_tokens":1000,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":1020}}}}}}\n' "$conv"
+    ;;
+  *'Follow-up headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Headless reply two.","usage":{{"input_tokens":150,"output_tokens":10,"thinking_tokens":2,"cache_read_tokens":1100,"total_tokens":160}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Headless reply two.","duration_seconds":2.0,"num_turns":2,"usage":{{"input_tokens":1150,"output_tokens":30,"thinking_tokens":7,"cache_read_tokens":1300,"total_tokens":1180}}}}}}\n' "$conv"
+    ;;
+  *'After restart headless question'*)
+    printf '{{"event":"step_update","step_update":{{"conversation_id":"%s","step_index":4,"state":"DONE","step_type":"agent_response","text_delta":"Resumed after restart.","usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
+    printf '{{"event":"result","result":{{"conversation_id":"%s","status":"SUCCESS","response":"Resumed after restart.","duration_seconds":0.9,"num_turns":3,"usage":{{"input_tokens":200,"output_tokens":12,"thinking_tokens":3,"cache_read_tokens":1250,"total_tokens":212}}}}}}\n' "$conv"
+    ;;
+  *) exit 9 ;;
+  esac
+done
+"#
+        );
+        let executable = fixture.write("agy", &script);
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let store = support::store();
+        let directory = fixture.0.to_str().unwrap();
+        let mut record = support::record("ses_agy_headless");
+        record.directory = directory.into();
+        record.agent = Some("build".into());
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .await
+            .unwrap();
+
+        let make_services = |guardrails: &Guardrails| {
+            let mut services = recovery_services(
+                &store,
+                "http://127.0.0.1:1",
+                &fixture.0,
+                Vec::new(),
+                false,
+                registry(),
+            );
+            let mut catalog = (*services.models.catalog()).clone();
+            catalog.set_antigravity_route(Route::Headless);
+            services.models.replace(catalog).unwrap();
+            services.guardrails = guardrails.clone();
+            services
+        };
+        let (requests, mut events) = mpsc::unbounded_channel();
+        let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
+            if matches!(event.type_, "permission.asked" | "guardrail.asked") {
+                requests.send(event).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(|_| Some(("build".into(), Vec::new()))),
+        };
+        let permissions = Permissions::new(
+            authority.clone(),
+            ProjectId::new("prj_one").unwrap(),
+            publish.clone(),
+        );
+        let guardrails = Guardrails::new(
+            authority,
+            Settings {
+                workdir: directory.into(),
+                custom: Arc::new(|| {
+                    vec![ycoding_core::process::guardrails::CustomLayer {
+                        rules: vec![guardrail::Rule {
+                            id: "headless-review".into(),
+                            source: guardrail::RuleSource::Custom,
+                            decision: guardrail::RuleDecision::Ask,
+                            actions: vec!["shell".into()],
+                            resources: vec!["*".into()],
+                            reason: "Review shell launch".into(),
+                            priority: ycoding_schema::schema::Int::new(0).unwrap(),
+                        }],
+                        invalid_files: vec![],
+                    }]
+                }),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            publish,
+        );
+        let autonomy = AutonomyService::new(store.client());
+        let catalog_source = CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone()));
+        let make_host = || {
+            AntigravityHost::new(
+                catalog_source.clone(),
+                Some(executable.clone()),
+                LeafPolicy {
+                    permissions: permissions.clone(),
+                    guardrails: guardrails.clone(),
+                },
+                autonomy.clone(),
+            )
+        };
+
+        let runner = Arc::new(Local::new(make_services(&guardrails)).with_antigravity(make_host()));
+        let coordinator = Coordinator::new(runner.clone());
+        let id = session::Id::new("ses_agy_headless").unwrap();
+        let selected = Ref::decode(
+            &parse_json(r#"{"providerID":"antigravity","id":"gemini-4-neon","variant":"low"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        runner
+            .switch_model(&coordinator, &id, &selected, None)
+            .await
+            .unwrap();
+
+        let service = ycoding_core::session::store::Service::new(store.client());
+
+        // Sandboxed execution must fail closed.
+        checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
+        let sandbox_err = coordinator.run(&id).await.unwrap_err().to_string();
+        assert!(
+            sandbox_err.contains(
+                "Antigravity CLI models run only in Full Access execution mode. Switch this Session to Full Access in /autonomous."
+            ),
+            "expected the Full Access requirement while Sandboxed, got: {sandbox_err}"
+        );
+
+        autonomy
+            .set_execution(&id, ExecutionMode::FullAccess)
+            .await
+            .unwrap();
+
+        // Turn 1: fresh headless process + provider-executed tool + launch approval once.
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h1",
+            "First headless question",
+            4,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        let pending = permissions.list();
+        assert_eq!(pending.len(), 1);
+        permissions
+            .reply(&pending[0].id, permission::Reply("once".into()), None)
+            .unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "guardrail.asked");
+        let pending = guardrails.list_ordered();
+        assert_eq!(pending.len(), 1);
+        guardrails
+            .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
+            .unwrap();
+        done.await.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("headless-launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+
+        // Turn 2: reuses the exact warm headless process without re-launching or re-asking.
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h2",
+            "Follow-up headless question",
+            5,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = coordinator.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                event = events.recv() => panic!("turn 2 triggered unexpected launch review: {:?}", event.map(|e| e.type_)),
+                done = done => done,
+            }
+        })
+        .await
+        .unwrap();
+        settled.unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fixture.0.join("headless-launches"))
+                .unwrap()
+                .lines()
+                .count(),
+            1,
+            "turn 2 must reuse the live headless process"
+        );
+
+        // Turn 3 after runtime restart: resumes persisted conversation via --conversation cid-headless-1.
+        coordinator.shutdown().await.unwrap();
+        let restarted = Coordinator::new(Arc::new(
+            Local::new(make_services(&guardrails)).with_antigravity(make_host()),
+        ));
+        checkpoint::admit(
+            &service,
+            "ses_agy_headless",
+            "msg_h3",
+            "After restart headless question",
+            6,
+        )
+        .await;
+        let done = tokio::spawn({
+            let coordinator = restarted.clone();
+            let id = id.clone();
+            async move { coordinator.run(&id).await }
+        });
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "permission.asked");
+        permissions
+            .reply(
+                &permissions.list()[0].id,
+                permission::Reply("once".into()),
+                None,
+            )
+            .unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(asked.type_, "guardrail.asked");
+        guardrails
+            .reply(
+                &id,
+                &guardrails.list_ordered()[0].1.id,
+                guardrail::Reply::Once,
+            )
+            .unwrap();
+        done.await.unwrap().unwrap();
+
+        let argv_lines: Vec<String> = std::fs::read_to_string(fixture.0.join("headless-argv"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(argv_lines.len(), 2);
+        assert!(argv_lines[0].contains("--input-format stream-json"));
+        assert!(argv_lines[0].contains("--output-format stream-json"));
+        assert!(argv_lines[0].contains("--model gemini-4-neon-low"));
+        assert!(!argv_lines[0].contains("--conversation"));
+        assert!(argv_lines[1].contains("--conversation cid-headless-1"));
+
+        let prompt_lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(fixture.0.join("headless-prompts"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(prompt_lines.len(), 3);
+        assert_eq!(
+            prompt_lines[1]["message"]["content"].as_str(),
+            Some("Follow-up headless question")
+        );
+        assert_eq!(
+            prompt_lines[2]["message"]["content"].as_str(),
+            Some("After restart headless question")
+        );
+
+        let requests = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            id.as_lossless(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(requests.len(), 3);
+        let usage = |index: usize| {
+            let row = &requests[index].record;
+            let tokens = row.tokens.domain().unwrap();
+            (
+                tokens.input.get(),
+                tokens.output.get(),
+                tokens.reasoning.get(),
+                tokens.cache.read.get(),
+            )
+        };
+        assert_eq!(usage(0), (1000.0, 15.0, 5.0, 200.0));
+        assert_eq!(usage(1), (150.0, 8.0, 2.0, 1100.0));
+        assert_eq!(usage(2), (200.0, 9.0, 3.0, 1250.0));
+
+        restarted.shutdown().await.unwrap();
+    }
+}

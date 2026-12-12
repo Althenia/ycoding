@@ -7,7 +7,7 @@ import {
   type PreviewInput,
   type PreviewMethod,
   type PreviewResult,
-} from "../../../../packages/remote/src/index"
+} from "../../../../apps/shared/src/remote/index"
 import { readBoundedText } from "../http"
 import type { PreviewAccess, PreviewDevice, PreviewLeaseRecord } from "./directory-store"
 

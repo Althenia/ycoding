@@ -10,10 +10,8 @@ const privateMarker = "SYNTHETIC PRIVATE INTERNAL DOCUMENT"
 
 async function makeFixture(options: { readonly label: string } = { label: "assets" }) {
   const fixture = await fs.mkdtemp(path.join(os.tmpdir(), `ycoding-web-assets-${options.label}-`))
-  await Promise.all(
-    ["packages", "node_modules"].map((entry) => fs.symlink(path.join(root, entry), path.join(fixture, entry))),
-  )
   await fs.mkdir(path.join(fixture, "script"), { recursive: true })
+  await fs.copyFile(path.join(root, "script", "ycoding.schema.json"), path.join(fixture, "script", "ycoding.schema.json"))
   await fs.mkdir(path.join(fixture, "docs", "examples"), { recursive: true })
   await fs.mkdir(path.join(fixture, "assets", "brand", "fonts"), { recursive: true })
   await Bun.write(path.join(fixture, "assets", "brand", "fonts", "OFL.txt"), Bun.file(path.join(root, "assets", "brand", "fonts", "OFL.txt")))
@@ -47,6 +45,33 @@ async function listFiles(directory: string, prefix = ""): Promise<string[]> {
 }
 
 describe("web build asset publisher", () => {
+  test("publishes native harness, prediction and extensions configuration", async () => {
+    const { fixture, outdir } = await makeFixture({ label: "native-config" })
+    try {
+      await buildWebAssets({ root: fixture, outdir })
+      const publishedSchema = await Bun.file(path.join(outdir, "ycoding.schema.json")).text()
+      expect(publishedSchema).toBe(await Bun.file(path.join(root, "script", "ycoding.schema.json")).text())
+      const schema = JSON.parse(publishedSchema)
+      const config = schema.$defs[schema.$ref.slice("#/$defs/".length)]
+      expect(Object.keys(config.properties).sort()).toEqual([
+        "$schema", "account_connectors", "agents", "analytics_retention", "attachments", "autonomy", "autoupdate", "capabilities", "commands", "compaction", "coordination", "default_agent", "dots", "efficiency", "enterprise", "experimental", "extensions", "formatter", "goal", "guardrails", "harness", "image_analyzer", "instruction_max_bytes", "instructions", "lsp", "mcp", "memory", "model", "model_context_window_tokens", "model_fallbacks", "permissions", "plugins", "prediction", "provider_usage", "providers", "references", "sandbox", "session_retention", "share", "shell", "shell_memory_limit_mb", "skills", "snapshots", "tool_output", "username", "watcher",
+      ])
+      const harness = schema.$defs["Config.Harness"]
+      expect(harness.additionalProperties).toBe(false)
+      expect(harness.properties.mode.enum).toEqual(["adaptive", "parallel", "sequential", "disabled"])
+      expect(harness.properties.max_depth.allOf).toContainEqual({ minimum: 1, maximum: 255 })
+      expect(Object.keys(harness.properties)).toEqual(["enabled", "mode", "steps", "max_concurrency", "max_depth", "max_tokens", "max_latency_ms", "min_signals", "recall_limit", "ceiling"])
+      expect(Object.keys(schema.$defs["Config.Harness.Ceiling"].properties)).toEqual(["skills", "agents", "plugins", "scripts", "max_item_bytes", "max_items"])
+      expect(config.properties.prediction).toMatchObject({
+        type: "object",
+        properties: { enabled: { type: "boolean" }, memory: { type: "boolean" } },
+        additionalProperties: false,
+      })
+      expect(config.properties.extensions.type).toBe("array")
+    } finally {
+      await fs.rm(fixture, { recursive: true, force: true })
+    }
+  })
   test("rejects the retired second-shell CLI option without changing the build", async () => {
     const { fixture, outdir } = await makeFixture({ label: "retired-option" })
     try {

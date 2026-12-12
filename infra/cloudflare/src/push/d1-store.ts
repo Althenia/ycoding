@@ -1,4 +1,4 @@
-import { RemoteLimits, parseCoordinationPushFilter, type CoordinationPushFilter, type PushRegistration, type PushRenewal } from "../../../../packages/remote/src/index"
+import { RemoteLimits, parseCoordinationPushFilter, type CoordinationPushFilter, type PushRegistration, type PushRenewal } from "../../../../apps/shared/src/remote/index"
 import type { PushStore, PushSubscription } from "./store"
 
 type Row = {

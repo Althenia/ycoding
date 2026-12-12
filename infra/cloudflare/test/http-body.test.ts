@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { RemoteLimits } from "../../../packages/remote/src/index"
+import { RemoteLimits } from "../../../apps/shared/src/remote/index"
 import { readBoundedText } from "../src/http"
 
 describe("bounded body", () => {

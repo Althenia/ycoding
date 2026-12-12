@@ -96,7 +96,7 @@ The fixture is an extra build input only when `YCODING_WEB_VERIFY=1` is set, and
 
 The fixture's device answers `session.shell.output` with exactly one page per request under absolute byte cursors, including a capture whose second page carries multi-byte characters, a running shell whose first read holds an incomplete character, a shell the device does not serve paged output for, and a backgrounded shell tool. With `?connection=offline`, it instead keeps the synthetic browser relay open, advertises sessions, and rejects the list read with the relay's structured `agent_unavailable` response. `window.remoteShellOutputReport()` reports the rendered text, device-limit notice, page control, and request state per captured output, so a browser check reads what the real components painted instead of querying the DOM ad hoc.
 
-Fixture limitations: the transport, account responses, devices, sessions, and transcripts are local stubs. It proves interface behavior only — dialog and drawer behavior, stream rendering, request replies including hard guardrail reviews, reconnect handling, and settings — and it is not evidence for account authentication, device enrollment, relay authorization, or session ownership, which require a configured deployment.
+Fixture limitations: the transport, account responses, devices, sessions, and transcripts are local stubs. It proves interface behavior only — dialog and drawer behavior, stream rendering, request replies including guardrail reviews, reconnect handling, and settings — and it is not evidence for account authentication, device enrollment, relay authorization, or session ownership, which require a configured deployment.
 
 ### Interface requirements the browser check verifies
 

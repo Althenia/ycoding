@@ -3,7 +3,7 @@ import { createRemoteHttp, type RemoteHttp } from "../src/remote/http"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import { noResend } from "./transport-fence"
-import { startRelayDouble, waitFor, type RelayDouble } from "./relay-double"
+import { startRelayDouble, waitFor, type RelayDouble, type RelayRequestHandler } from "./relay-double"
 
 type Deferred = {
   readonly promise: Promise<void>
@@ -47,8 +47,9 @@ async function accountHarness(options: {
   readonly gate?: (call: number) => Promise<void> | undefined
   /** Holds the sign-out request open, so an account read can settle during it. */
   readonly gateLogout?: Promise<void>
+  readonly handler?: RelayRequestHandler
 } = {}): Promise<AccountHarness> {
-  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"] })
+  const relay = await startRelayDouble({ advertisedSessions: ["ses_a"], handler: options.handler })
   let calls = 0
   // `RemoteHttpOptions.fetch` is the platform fetch type, which also carries
   // `preconnect`, so the gate keeps that and replaces only the call.
@@ -302,15 +303,21 @@ describe("remote account lifecycle", () => {
   })
 
   test("an account refresh preserves the selected machine when it goes offline instead of switching devices", async () => {
+    let answering = true
     const test = await accountHarness({
       me: (call) => ({ body: account(call === 1
         ? [device("dev_studio", "Studio Mac")]
         : [{ ...device("dev_studio", "Studio Mac"), online: false }, device("dev_laptop", "Laptop")]) }),
+      handler: (request) =>
+        answering || request.operation.startsWith("notice.") || request.operation.startsWith("telemetry.") ? "default" : new Promise(() => {}),
     })
     try {
       await test.store.load()
       await waitFor(() => test.store.state().connection.kind === "connected")
       await waitFor(() => test.store.state().sessions.length === 2)
+      answering = false
+      test.relay.dropConnections(1012, "Agent gone")
+      await waitFor(() => test.store.state().transport.kind === "open" && test.relay.connections >= 2)
       await test.store.load()
       expect(test.store.state().activeDeviceID).toBe("dev_studio")
       expect(test.store.state().connection).toEqual({ kind: "offline", deviceName: "Studio Mac" })

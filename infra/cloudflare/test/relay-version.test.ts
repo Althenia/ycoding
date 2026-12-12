@@ -13,8 +13,8 @@ import {
   ScopeSchema,
   Settlement,
   toBinary,
-} from "../../../packages/protocol/src/v5"
-import { handoffBinary } from "../../../packages/remote/src/index"
+} from "../../../apps/shared/src/protocol/v5"
+import { handoffBinary } from "../../../apps/shared/src/remote/index"
 import { harness } from "./support/relay"
 
 test("v5 relay accepts a different Hello digest and logs it once", async () => {

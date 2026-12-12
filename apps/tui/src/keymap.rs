@@ -1,0 +1,978 @@
+use crate::{
+    palette::Command,
+    session::App,
+    terminal::{self, Key, Mods},
+};
+use serde_json::{Map, Value};
+
+pub(crate) const DIALOG_PROMPT_SUBMIT: &str = "dialog.prompt.submit";
+
+const DEFAULTS: &[(&str, &str)] = &[
+    ("command_list", "ctrl+p"),
+    ("help_show", "<leader>?"),
+    ("sidebar_toggle", "<leader>b"),
+    ("session_new", "<leader>n"),
+    ("session_list", "<leader>l"),
+    ("dot_thread_list", "<leader>k"),
+    ("session_fork", "none"),
+    ("session_rename", "ctrl+r"),
+    ("session_share", "none"),
+    ("session_skill_conflict_resolve", "<leader>i"),
+    ("session_interrupt", "escape"),
+    ("session_compact", "<leader>c"),
+    ("session_queued_prompts", "<leader>q"),
+    ("session_child_first", "down,<leader>down"),
+    ("session_task_pin_toggle", "p"),
+    (crate::composer::ANSWER, "r"),
+    ("swarm_board", "<leader>w"),
+    ("project_members", "<leader>p"),
+    ("app_exit", "ctrl+c,ctrl+d,<leader>q"),
+    ("input_clear", "ctrl+c"),
+    ("input_paste", "ctrl+v,super+v"),
+    ("prompt.autocomplete.prev", "up,ctrl+p"),
+    ("prompt.autocomplete.next", "down,ctrl+n"),
+    ("prompt.autocomplete.hide", "escape"),
+    ("prompt.autocomplete.select", "return"),
+    ("prompt.autocomplete.complete", "tab"),
+    ("prompt_submit", "none"),
+    ("input_submit", "return"),
+    ("input_undo", "ctrl+-,super+z"),
+    ("input_redo", "ctrl+.,super+shift+z"),
+    (
+        "input_newline",
+        "shift+return,ctrl+return,alt+return,ctrl+j",
+    ),
+    ("input_visual_line_home", "alt+a"),
+    ("input_visual_line_end", "alt+e"),
+    ("input_buffer_home", "home"),
+    ("input_buffer_end", "end"),
+    ("input_delete_line", "ctrl+shift+d"),
+    ("input_word_forward", "alt+f,alt+right,ctrl+right"),
+    ("input_word_backward", "alt+b,alt+left,ctrl+left"),
+    ("input_delete_word_forward", "alt+d,alt+delete,ctrl+delete"),
+    ("history_previous", "up"),
+    ("history_next", "down"),
+    ("input_move_up", "up"),
+    ("input_move_down", "down"),
+    ("input_backspace", "backspace,shift+backspace"),
+    ("input_delete", "ctrl+d,delete,shift+delete"),
+    ("dialog.mcp.toggle", "space"),
+    ("dialog.autonomous.mode_previous", "left"),
+    ("dialog.autonomous.mode_next", "right"),
+    ("dialog.autonomous.all_manual", "1"),
+    ("dialog.autonomous.all_auto", "2"),
+    ("dialog.autonomous.default_save", "s"),
+    ("dialog.autonomous.default_reset", "r"),
+    ("shell_output_back", "escape"),
+    ("shell_output_kill", "ctrl+d"),
+    ("input_select_left", "shift+left"),
+    ("input_select_right", "shift+right"),
+    ("input_select_up", "shift+up"),
+    ("input_select_down", "shift+down"),
+    ("input_select_visual_line_home", "alt+shift+a"),
+    ("input_select_visual_line_end", "alt+shift+e"),
+    ("input_select_all", "super+a"),
+    ("input_select_word_forward", "alt+shift+f,alt+shift+right"),
+    ("input_select_word_backward", "alt+shift+b,alt+shift+left"),
+    ("input_select_line_home", "ctrl+shift+a"),
+    ("input_select_line_end", "ctrl+shift+e"),
+    ("input_select_buffer_home", "shift+home"),
+    ("input_select_buffer_end", "shift+end"),
+    ("input_move_left", "left,ctrl+b"),
+    ("input_move_right", "right,ctrl+f"),
+    ("input_line_home", "ctrl+a"),
+    ("input_line_end", "ctrl+e"),
+    ("input_delete_to_line_start", "ctrl+u"),
+    ("input_delete_to_line_end", "ctrl+k"),
+    (
+        "input_delete_word_backward",
+        "ctrl+w,ctrl+backspace,alt+backspace",
+    ),
+    ("model_list", "<leader>m"),
+    ("model_provider_list", "ctrl+a"),
+    ("model_favorite_toggle", "ctrl+f"),
+    ("model_cycle_recent", "f2"),
+    ("model_cycle_recent_reverse", "shift+f2"),
+    ("model_cycle_favorite", "none"),
+    ("model_cycle_favorite_reverse", "none"),
+    ("mcp_list", "none"),
+    ("agent_list", "<leader>a"),
+    ("agent_cycle", "tab"),
+    ("agent_cycle_reverse", "none"),
+    ("variant_cycle", "ctrl+t"),
+    ("messages_page_up", "pageup,ctrl+alt+b"),
+    ("messages_page_down", "pagedown,ctrl+alt+f"),
+    ("messages_undo", "<leader>u"),
+    ("messages_redo", "<leader>r"),
+    ("prompt_steer", "<leader>d"),
+    ("scrollbar_toggle", "none"),
+    ("session_background", "ctrl+b"),
+    ("session_child_cycle", "right"),
+    ("session_child_cycle_reverse", "left"),
+    ("session_parent", "up"),
+    ("session_quick_switch_1", "<leader>1"),
+    ("session_quick_switch_2", "<leader>2"),
+    ("session_quick_switch_3", "<leader>3"),
+    ("session_quick_switch_4", "<leader>4"),
+    ("session_quick_switch_5", "<leader>5"),
+    ("session_quick_switch_6", "<leader>6"),
+    ("session_quick_switch_7", "<leader>7"),
+    ("session_quick_switch_8", "<leader>8"),
+    ("session_quick_switch_9", "<leader>9"),
+    ("stash_delete", "ctrl+d"),
+    ("messages_first", "ctrl+g,home,alt+home"),
+    ("messages_last", "ctrl+alt+g,end"),
+    ("messages_last_user", "alt+end"),
+    ("prompt_stash", "none"),
+    ("prompt_stash_pop", "none"),
+    ("prompt_stash_list", "none"),
+    ("session_find", "ctrl+shift+g"),
+    ("messages_copy", "<leader>o"),
+    ("messages_line_up", "ctrl+alt+y"),
+    ("messages_line_down", "ctrl+alt+e"),
+    ("messages_half_page_up", "ctrl+alt+u"),
+    ("messages_half_page_down", "ctrl+alt+d"),
+    ("messages_next", "alt+down"),
+    ("messages_previous", "alt+up"),
+    ("messages_next_user", "alt+shift+down"),
+    ("messages_previous_user", "alt+shift+up"),
+    ("theme_switch_mode", "none"),
+    ("theme_mode_lock", "none"),
+    ("terminal_suspend", "ctrl+z"),
+    ("terminal_title_toggle", "none"),
+    ("app_toggle_animations", "none"),
+    ("app_toggle_file_context", "none"),
+    ("app_toggle_diffwrap", "none"),
+    ("app_toggle_paste_summary", "none"),
+    ("dialog.select.prev", "up,ctrl+p"),
+    ("dialog.select.next", "down,ctrl+n"),
+    ("dialog.select.page_up", "pageup"),
+    ("dialog.select.page_down", "pagedown"),
+    ("dialog.select.home", "home"),
+    ("dialog.select.end", "end"),
+    ("dialog.select.submit", "return"),
+    (DIALOG_PROMPT_SUBMIT, "return"),
+    ("workspaces.back", "escape"),
+    ("workspaces.open", "return"),
+    ("workspaces.delete", "ctrl+d"),
+    ("workspaces.forget", "ctrl+x"),
+    ("workspaces.refresh", "ctrl+r"),
+    ("docs_open", "none"),
+    ("diff_open", "none"),
+    ("editor_open", "<leader>e"),
+    ("prompt_editor_context_clear", "none"),
+    ("prompt.prediction.accept", "right"),
+    ("theme_list", "<leader>t"),
+    ("status_view", "<leader>s"),
+    ("debug_view", "none"),
+    ("session_export", "<leader>x"),
+    ("session_copy", "none"),
+    ("session_move", "none"),
+    ("dialog.move_session.refresh", "ctrl+r"),
+    ("dialog.move_session.new", "ctrl+m"),
+    ("dialog.move_session.delete", "ctrl+d"),
+    ("dialog.project_copy.generate", "tab"),
+    ("session_timeline", "<leader>g"),
+    ("provider_connect", "none"),
+    ("variant_list", "<leader>v"),
+    ("display_thinking", "none"),
+    ("prompt_skills", "none"),
+    ("session_delete", "ctrl+d"),
+    ("session_archive", "ctrl+a"),
+    ("session_pin_toggle", "ctrl+f"),
+    ("diff_close", "escape,q"),
+    ("diff_toggle", "enter,space"),
+    ("diff_expand", "right"),
+    ("diff_expand_all", "E"),
+    ("diff_collapse", "left"),
+    ("diff_switch_focus", "tab"),
+    ("diff_next_hunk", "]"),
+    ("diff_previous_hunk", "["),
+    ("diff_next_file", "n"),
+    ("diff_previous_file", "p"),
+    ("diff_toggle_file_tree", "b"),
+    ("diff_single_patch", "s"),
+    ("diff_switch_source", "d"),
+    ("diff_toggle_view", "v"),
+    ("diff_help", "?"),
+];
+
+const COMMANDS: &[(&str, Command)] = &[
+    ("help_show", Command::Help),
+    ("sidebar_toggle", Command::Sidebar),
+    ("session_new", Command::New),
+    ("session_list", Command::Sessions),
+    ("dot_thread_list", Command::DotThreads),
+    ("session_fork", Command::Fork),
+    ("session_rename", Command::Rename),
+    ("session_share", Command::Share),
+    ("session_compact", Command::Compact),
+    ("session_queued_prompts", Command::Pending),
+    ("session_child_first", Command::Subagents),
+    ("swarm_board", Command::Swarm),
+    ("project_members", Command::ProjectMembers),
+    ("app_exit", Command::Exit),
+    ("model_list", Command::Models),
+    ("model_cycle_recent", Command::ModelCycle),
+    ("model_cycle_recent_reverse", Command::ModelCycleReverse),
+    ("model_cycle_favorite", Command::FavoriteCycle),
+    (
+        "model_cycle_favorite_reverse",
+        Command::FavoriteCycleReverse,
+    ),
+    ("mcp_list", Command::Mcp),
+    ("agent_list", Command::Agents),
+    ("agent_cycle", Command::AgentCycle),
+    ("agent_cycle_reverse", Command::AgentCycleReverse),
+    ("variant_cycle", Command::VariantCycle),
+    ("messages_undo", Command::Undo),
+    ("messages_redo", Command::Redo),
+    ("scrollbar_toggle", Command::Scrollbar),
+    ("session_background", Command::Background),
+    ("session_child_cycle", Command::NextChild),
+    ("session_child_cycle_reverse", Command::PreviousChild),
+    ("session_parent", Command::Parent),
+    ("session_quick_switch_1", Command::QuickSwitch(1)),
+    ("session_quick_switch_2", Command::QuickSwitch(2)),
+    ("session_quick_switch_3", Command::QuickSwitch(3)),
+    ("session_quick_switch_4", Command::QuickSwitch(4)),
+    ("session_quick_switch_5", Command::QuickSwitch(5)),
+    ("session_quick_switch_6", Command::QuickSwitch(6)),
+    ("session_quick_switch_7", Command::QuickSwitch(7)),
+    ("session_quick_switch_8", Command::QuickSwitch(8)),
+    ("session_quick_switch_9", Command::QuickSwitch(9)),
+    ("messages_first", Command::FirstMessage),
+    ("messages_last", Command::LastMessage),
+    ("messages_last_user", Command::LastUser),
+    ("prompt_stash", Command::Stash),
+    ("prompt_stash_pop", Command::StashPop),
+    ("prompt_stash_list", Command::StashList),
+    ("session_find", Command::Find),
+    ("messages_copy", Command::CopyLast),
+    ("messages_line_up", Command::LineUp),
+    ("messages_line_down", Command::LineDown),
+    ("messages_half_page_up", Command::HalfPageUp),
+    ("messages_half_page_down", Command::HalfPageDown),
+    ("messages_next", Command::NextMessage),
+    ("messages_previous", Command::PreviousMessage),
+    ("messages_next_user", Command::NextUser),
+    ("messages_previous_user", Command::PreviousUser),
+    ("theme_switch_mode", Command::ThemeMode),
+    ("theme_mode_lock", Command::ThemeLock),
+    ("terminal_suspend", Command::Suspend),
+    ("terminal_title_toggle", Command::TerminalTitle),
+    ("app_toggle_animations", Command::Animations),
+    ("app_toggle_file_context", Command::FileContext),
+    ("app_toggle_diffwrap", Command::DiffWrap),
+    ("app_toggle_paste_summary", Command::PasteSummary),
+    ("docs_open", Command::Docs),
+    ("diff_open", Command::Diff),
+    ("editor_open", Command::Editor),
+    ("prompt_editor_context_clear", Command::ClearEditorSelection),
+    ("theme_list", Command::Themes),
+    ("status_view", Command::Status),
+    ("debug_view", Command::Debug),
+    ("session_export", Command::Export),
+    ("session_copy", Command::Copy),
+    ("session_move", Command::Move),
+    ("session_timeline", Command::Timeline),
+    ("provider_connect", Command::Connect),
+    ("variant_list", Command::Variants),
+    ("display_thinking", Command::Thinking),
+    ("prompt_skills", Command::Skills),
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stroke {
+    name: String,
+    ctrl: bool,
+    shift: bool,
+    meta: bool,
+    command: bool,
+    hyper: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sequence {
+    leader: bool,
+    stroke: Stroke,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SelectAction {
+    Previous,
+    Next,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Submit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorkspaceAction {
+    Back,
+    Open,
+    Delete,
+    Forget,
+    Refresh,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MovePickerAction {
+    New,
+    Delete,
+    Refresh,
+}
+
+const MOVE_PICKER_ACTIONS: [(&str, MovePickerAction); 3] = [
+    ("dialog.move_session.refresh", MovePickerAction::Refresh),
+    ("dialog.move_session.new", MovePickerAction::New),
+    ("dialog.move_session.delete", MovePickerAction::Delete),
+];
+
+#[derive(Clone, Debug)]
+pub(crate) struct Keymap {
+    leader: Option<Stroke>,
+    bindings: Vec<(&'static str, Vec<Sequence>)>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Self::new(&Value::Null)
+    }
+}
+
+impl Keymap {
+    pub(crate) fn new(overrides: &Value) -> Self {
+        let leader = binding(&overrides["leader"])
+            .filter(|items| items.len() <= 1)
+            .unwrap_or_else(|| text("ctrl+x").unwrap_or_default())
+            .into_iter()
+            .find_map(|item| item.single());
+        let bindings = DEFAULTS
+            .iter()
+            .map(|(name, fallback)| {
+                let items = binding(&overrides[*name])
+                    .or_else(|| binding(&Value::from(*fallback)))
+                    .unwrap_or_default();
+                let sequences = items
+                    .into_iter()
+                    .filter_map(|item| item.sequence(leader.as_ref()))
+                    .collect();
+                (*name, sequences)
+            })
+            .collect();
+        Self { leader, bindings }
+    }
+
+    pub(crate) fn leader(&self, key: &Key) -> bool {
+        self.leader.is_some() && self.leader == pressed(key)
+    }
+
+    pub(crate) fn commands(&self, leader: bool, key: &Key) -> Vec<&'static str> {
+        let Some(stroke) = pressed(key) else {
+            return Vec::new();
+        };
+        let sequence = Sequence { leader, stroke };
+        self.bindings
+            .iter()
+            .filter(|(_, sequences)| sequences.contains(&sequence))
+            .map(|(name, _)| *name)
+            .collect()
+    }
+
+    pub(crate) fn uses_leader(&self, name: &str) -> bool {
+        self.sequences(name).iter().any(|sequence| sequence.leader)
+    }
+
+    pub(crate) fn move_picker_uses_leader(&self) -> bool {
+        MOVE_PICKER_ACTIONS
+            .iter()
+            .any(|(name, _)| self.uses_leader(name))
+    }
+
+    pub(crate) fn move_picker(&self, leader: bool, key: &Key) -> Option<MovePickerAction> {
+        let commands = self.commands(leader, key);
+        MOVE_PICKER_ACTIONS
+            .into_iter()
+            .find_map(|(name, action)| commands.contains(&name).then_some(action))
+    }
+
+    pub(crate) fn child_answer_uses_leader(&self) -> bool {
+        [
+            "input_submit",
+            "prompt_submit",
+            "input_newline",
+            "input_undo",
+            "input_redo",
+            "input_word_forward",
+            "input_word_backward",
+            "input_delete_word_forward",
+        ]
+        .into_iter()
+        .any(|name| self.uses_leader(name))
+    }
+
+    pub(crate) fn prediction_hint(&self, hide_right: bool) -> String {
+        let hidden = pressed(&Key::Right)
+            .filter(|_| hide_right)
+            .map(|stroke| Sequence {
+                leader: false,
+                stroke,
+            });
+        self.shown("prompt.prediction.accept", hidden.as_slice())
+    }
+
+    pub(crate) fn dialog_prompt_submit(&self, key: &Key, prefixed: bool) -> bool {
+        self.commands(prefixed, key).contains(&DIALOG_PROMPT_SUBMIT)
+    }
+
+    pub(crate) fn dialog_prompt_hint(&self) -> String {
+        self.display(DIALOG_PROMPT_SUBMIT).replace("enter", "Enter")
+    }
+
+    const SELECT_ACTIONS: [(&'static str, SelectAction); 7] = [
+        ("dialog.select.prev", SelectAction::Previous),
+        ("dialog.select.next", SelectAction::Next),
+        ("dialog.select.page_up", SelectAction::PageUp),
+        ("dialog.select.page_down", SelectAction::PageDown),
+        ("dialog.select.home", SelectAction::Home),
+        ("dialog.select.end", SelectAction::End),
+        ("dialog.select.submit", SelectAction::Submit),
+    ];
+
+    pub(crate) fn select_uses_leader(&self) -> bool {
+        Self::SELECT_ACTIONS
+            .iter()
+            .any(|(name, _)| self.uses_leader(name))
+    }
+
+    pub(crate) fn select_in_scope(&self, prefixed: bool, key: &Key) -> Option<SelectAction> {
+        self.commands(prefixed, key).into_iter().find_map(|name| {
+            Self::SELECT_ACTIONS
+                .iter()
+                .find(|(control, _)| *control == name)
+                .map(|(_, action)| *action)
+        })
+    }
+
+    pub(crate) fn workspace(&self, leader: bool, key: &Key) -> Option<WorkspaceAction> {
+        self.commands(leader, key).into_iter().find_map(|name| {
+            Some(match name {
+                "workspaces.back" => WorkspaceAction::Back,
+                "workspaces.open" => WorkspaceAction::Open,
+                "workspaces.delete" => WorkspaceAction::Delete,
+                "workspaces.forget" => WorkspaceAction::Forget,
+                "workspaces.refresh" => WorkspaceAction::Refresh,
+                _ => return None,
+            })
+        })
+    }
+
+    pub(crate) fn diff_key(&self, key: &Key) -> Option<Key> {
+        if let Some(mapped) = self.commands(false, key).into_iter().find_map(|name| {
+            Some(match name {
+                "diff_close" => Key::Escape,
+                "diff_toggle" => Key::Enter,
+                "diff_expand" => Key::Right,
+                "diff_expand_all" => Key::Char('E'),
+                "diff_collapse" => Key::Left,
+                "diff_switch_focus" => Key::Tab,
+                "diff_next_hunk" => Key::Char(']'),
+                "diff_previous_hunk" => Key::Char('['),
+                "diff_next_file" => Key::Char('n'),
+                "diff_previous_file" => Key::Char('p'),
+                "diff_toggle_file_tree" => Key::Char('b'),
+                "diff_single_patch" => Key::Char('s'),
+                "diff_switch_source" => Key::Char('d'),
+                "diff_toggle_view" => Key::Char('v'),
+                "diff_help" => Key::Char('?'),
+                _ => return None,
+            })
+        }) {
+            return Some(mapped);
+        }
+        match key {
+            Key::Escape
+            | Key::Enter
+            | Key::Left
+            | Key::Right
+            | Key::Tab
+            | Key::Char('q' | ' ' | 'E' | '[' | ']' | 'n' | 'p' | 'b' | 's' | 'd' | 'v' | '?') => {
+                None
+            }
+            _ => Some(key.clone()),
+        }
+    }
+
+    pub(crate) fn display(&self, name: &str) -> String {
+        self.shown(name, &[])
+    }
+
+    fn shown(&self, name: &str, hidden: &[Sequence]) -> String {
+        let mut items = Vec::new();
+        for sequence in self.sequences(name) {
+            if hidden.contains(sequence) || key(&sequence.stroke).is_none() {
+                continue;
+            }
+            let item = match (&self.leader, sequence.leader) {
+                (Some(leader), true) => format!("{} {}", show(leader), show(&sequence.stroke)),
+                (None, true) => continue,
+                (_, false) => show(&sequence.stroke),
+            };
+            let item = item.replace("ctrl+", "⌃");
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        items.join(", ")
+    }
+
+    fn sequences(&self, name: &str) -> &[Sequence] {
+        self.bindings
+            .iter()
+            .find(|(item, _)| *item == name)
+            .map_or(&[], |(_, sequences)| sequences.as_slice())
+    }
+
+    pub(crate) fn led(&self, text: &str) -> String {
+        let Some(rest) = text.strip_prefix("⌃x ") else {
+            return text.to_owned();
+        };
+        self.leader.as_ref().map_or_else(String::new, |leader| {
+            format!("{} {rest}", show(leader).replace("ctrl+", "⌃"))
+        })
+    }
+}
+
+pub(crate) fn command(name: &str) -> Option<Command> {
+    COMMANDS
+        .iter()
+        .find(|(item, _)| *item == name)
+        .map(|(_, command)| *command)
+}
+
+pub(crate) fn footer(app: &App, command: Command, fallback: &str) -> String {
+    let Some((name, _)) = COMMANDS.iter().find(|(_, item)| *item == command) else {
+        return app.keymap.led(fallback);
+    };
+    let hidden = if command == Command::Exit && app.id.is_some() {
+        app.keymap.sequences("session_queued_prompts")
+    } else {
+        &[]
+    };
+    app.keymap.shown(name, hidden)
+}
+
+enum Item {
+    Text(String),
+    Stroke(Stroke),
+}
+
+impl Item {
+    fn single(self) -> Option<Stroke> {
+        match self {
+            Item::Stroke(stroke) => Some(stroke),
+            Item::Text(text) => match strokes(&text)?.as_slice() {
+                [(false, stroke)] => Some(stroke.clone()),
+                _ => None,
+            },
+        }
+    }
+
+    fn sequence(self, leader: Option<&Stroke>) -> Option<Sequence> {
+        let parts = match self {
+            Item::Stroke(stroke) => vec![(false, stroke)],
+            Item::Text(text) => strokes(&text)?,
+        };
+        match parts.as_slice() {
+            [(token, stroke)] => Some(Sequence {
+                leader: *token,
+                stroke: stroke.clone(),
+            }),
+            [(false, first), (false, stroke)] if Some(first) == leader => Some(Sequence {
+                leader: true,
+                stroke: stroke.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+fn binding(value: &Value) -> Option<Vec<Item>> {
+    match value {
+        Value::Bool(false) => Some(Vec::new()),
+        Value::String(value) if value == "none" => Some(Vec::new()),
+        Value::Array(items) => items
+            .iter()
+            .map(entry)
+            .collect::<Option<Vec<_>>>()
+            .map(|items| items.into_iter().flatten().collect()),
+        value => entry(value),
+    }
+}
+
+fn entry(value: &Value) -> Option<Vec<Item>> {
+    match value {
+        Value::String(value) => text(value),
+        Value::Object(object) => match object.get("key") {
+            Some(Value::String(value)) => text(value),
+            Some(Value::Object(object)) => Some(vec![Item::Stroke(object_stroke(object)?)]),
+            Some(_) => None,
+            None => Some(vec![Item::Stroke(object_stroke(object)?)]),
+        },
+        _ => None,
+    }
+}
+
+fn text(value: &str) -> Option<Vec<Item>> {
+    let parts = value.split(',').map(str::trim).collect::<Vec<_>>();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    parts
+        .into_iter()
+        .map(|part| strokes(part).map(|_| Item::Text(part.to_owned())))
+        .collect()
+}
+
+fn strokes(text: &str) -> Option<Vec<(bool, Stroke)>> {
+    let (token, rest) = match text.get(..8) {
+        Some(head) if head.eq_ignore_ascii_case("<leader>") => (true, text[8..].trim()),
+        _ => (false, text),
+    };
+    if rest.starts_with('<') && rest.len() > 1 {
+        return None;
+    }
+    let parts = rest
+        .split_whitespace()
+        .map(stroke)
+        .collect::<Option<Vec<_>>>()?;
+    match (token, parts.as_slice()) {
+        (_, []) => None,
+        (true, [stroke]) => Some(vec![(true, stroke.clone())]),
+        (true, _) => Some(Vec::new()),
+        (false, _) => Some(parts.into_iter().map(|stroke| (false, stroke)).collect()),
+    }
+}
+
+fn stroke(text: &str) -> Option<Stroke> {
+    let mut stroke = Stroke {
+        name: String::new(),
+        ctrl: false,
+        shift: false,
+        meta: false,
+        command: false,
+        hyper: false,
+    };
+    for part in text
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => stroke.ctrl = true,
+            "shift" => stroke.shift = true,
+            "meta" | "alt" | "option" => stroke.meta = true,
+            "super" => stroke.command = true,
+            "hyper" => stroke.hyper = true,
+            _ if !stroke.name.is_empty() => return None,
+            _ => stroke.name = name(part, &mut stroke.shift),
+        }
+    }
+    (!stroke.name.is_empty()).then_some(stroke)
+}
+
+fn name(part: &str, shift: &mut bool) -> String {
+    let mut chars = part.chars();
+    if let (Some(letter), None) = (chars.next(), chars.next())
+        && letter.is_ascii_uppercase()
+    {
+        *shift = true;
+        return letter.to_ascii_lowercase().to_string();
+    }
+    let lower = part.to_lowercase();
+    match lower.as_str() {
+        "enter" => "return".into(),
+        "esc" => "escape".into(),
+        "pgdown" => "pagedown".into(),
+        "pgup" => "pageup".into(),
+        _ => lower,
+    }
+}
+
+fn object_stroke(object: &Map<String, Value>) -> Option<Stroke> {
+    let flag = |field: &str| match object.get(field) {
+        None => Some(false),
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => None,
+    };
+    let mut shift = flag("shift")?;
+    let name = name(object.get("name")?.as_str()?.trim(), &mut shift);
+    (!name.is_empty()).then_some(Stroke {
+        name,
+        ctrl: flag("ctrl")?,
+        shift,
+        meta: flag("meta")?,
+        command: flag("super")?,
+        hyper: flag("hyper")?,
+    })
+}
+
+fn pressed(key: &Key) -> Option<Stroke> {
+    let (name, mods) = key.stroke()?;
+    Some(Stroke {
+        name,
+        ctrl: mods.ctrl,
+        shift: mods.shift,
+        meta: mods.alt,
+        command: mods.command,
+        hyper: mods.hyper,
+    })
+}
+
+fn key(stroke: &Stroke) -> Option<Key> {
+    let key = terminal::chord(
+        &stroke.name,
+        Mods {
+            ctrl: stroke.ctrl,
+            shift: stroke.shift,
+            alt: stroke.meta,
+            command: stroke.command,
+            hyper: stroke.hyper,
+        },
+    )?;
+    (pressed(&key).as_ref() == Some(stroke)).then_some(key)
+}
+
+fn show(stroke: &Stroke) -> String {
+    let name = match stroke.name.as_str() {
+        "return" => "enter",
+        "up" => "↑",
+        "down" => "↓",
+        "left" => "←",
+        "right" => "→",
+        "pageup" => "pgup",
+        "pagedown" => "pgdn",
+        "delete" => "del",
+        name => name,
+    };
+    [
+        (stroke.ctrl, "ctrl"),
+        (stroke.shift, "shift"),
+        (stroke.meta, "alt"),
+        (stroke.command, "super"),
+        (stroke.hyper, "hyper"),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, modifier)| modifier)
+    .chain([name])
+    .collect::<Vec<_>>()
+    .join("+")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Keymap;
+    use crate::terminal::{Key, Mods, chord};
+    use serde_json::json;
+
+    #[test]
+    fn defaults_follow_the_bun_keybinds() {
+        let keys = Keymap::default();
+        assert!(keys.leader(&Key::Ctrl('x')));
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            [
+                "prompt.autocomplete.complete",
+                "agent_cycle",
+                "dialog.project_copy.generate",
+                "diff_switch_focus"
+            ]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Function(2, true)),
+            ["model_cycle_recent_reverse"]
+        );
+        assert_eq!(
+            keys.commands(true, &Key::Char('q')),
+            ["session_queued_prompts", "app_exit"]
+        );
+        assert_eq!(keys.commands(true, &Key::Down), ["session_child_first"]);
+        assert_eq!(
+            keys.commands(false, &Key::Down),
+            [
+                "session_child_first",
+                "prompt.autocomplete.next",
+                "history_next",
+                "input_move_down",
+                "dialog.select.next"
+            ]
+        );
+        assert_eq!(keys.commands(false, &Key::Char('q')), ["diff_close"]);
+        assert_eq!(keys.display("session_child_first"), "↓, ⌃x ↓");
+        assert_eq!(keys.display("app_exit"), "⌃c, ⌃d, ⌃x q");
+        assert_eq!(keys.display("model_cycle_recent_reverse"), "shift+f2");
+        assert_eq!(keys.display("messages_page_up"), "pgup, ⌃alt+b");
+        assert_eq!(keys.display("mcp_list"), "");
+    }
+
+    #[test]
+    fn modified_default_strokes_match_and_show() {
+        let keys = Keymap::default();
+        let stroke = |name: &str, ctrl: bool, shift: bool, alt: bool| {
+            chord(
+                name,
+                Mods {
+                    ctrl,
+                    shift,
+                    alt,
+                    ..Mods::default()
+                },
+            )
+            .unwrap()
+        };
+        for (key, command) in [
+            (stroke("end", false, false, true), "messages_last_user"),
+            (stroke("home", false, false, true), "messages_first"),
+            (stroke("g", true, false, true), "messages_last"),
+            (stroke("g", true, true, false), "session_find"),
+            (stroke("b", true, false, true), "messages_page_up"),
+            (stroke("f", true, false, true), "messages_page_down"),
+            (stroke("y", true, false, true), "messages_line_up"),
+            (stroke("e", true, false, true), "messages_line_down"),
+            (stroke("u", true, false, true), "messages_half_page_up"),
+            (stroke("d", true, false, true), "messages_half_page_down"),
+            (stroke("down", false, false, true), "messages_next"),
+            (stroke("up", false, false, true), "messages_previous"),
+            (stroke("down", false, true, true), "messages_next_user"),
+            (stroke("up", false, true, true), "messages_previous_user"),
+        ] {
+            assert_eq!(keys.commands(false, &key), [command]);
+        }
+        assert_eq!(keys.display("messages_first"), "⌃g, home, alt+home");
+        assert_eq!(keys.display("messages_last"), "⌃alt+g, end");
+        assert_eq!(keys.display("messages_last_user"), "alt+end");
+        assert_eq!(keys.display("session_find"), "⌃shift+g");
+        assert_eq!(keys.display("messages_next_user"), "shift+alt+↓");
+        let rebound = Keymap::new(&json!({
+            "session_new": "super+n, hyper+f5, ctrl+h, f13, ctrl+bogus",
+        }));
+        assert_eq!(rebound.display("session_new"), "super+n, hyper+f5, ⌃h, f13");
+        assert_eq!(
+            rebound.commands(false, &Key::Function(13, false)),
+            ["session_new"]
+        );
+    }
+
+    #[test]
+    fn overrides_replace_defaults_with_alternatives_and_none() {
+        let keys = Keymap::new(&json!({
+            "leader": "ctrl+a",
+            "command_list": "ctrl+k, <leader>K",
+            "model_list": ["f2", {"key": "<leader>o"}],
+            "mcp_list": {"name": "y", "ctrl": true},
+            "session_new": "ctrl+a N",
+            "session_list": "g g, Esc",
+            "agent_cycle": "none",
+            "variant_cycle": false,
+            "unknown_command": "ctrl+y",
+        }));
+        assert!(keys.leader(&Key::Ctrl('a')));
+        assert!(!keys.leader(&Key::Ctrl('x')));
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            ["prompt.autocomplete.prev", "dialog.select.prev"]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('k')),
+            ["command_list", "input_delete_to_line_end"]
+        );
+        assert_eq!(keys.commands(true, &Key::Char('K')), ["command_list"]);
+        assert!(keys.commands(true, &Key::Char('k')).is_empty());
+        assert_eq!(
+            keys.commands(false, &Key::Function(2, false)),
+            ["model_list", "model_cycle_recent"]
+        );
+        assert_eq!(
+            keys.commands(true, &Key::Char('o')),
+            ["model_list", "messages_copy"]
+        );
+        assert!(keys.commands(true, &Key::Char('m')).is_empty());
+        assert_eq!(keys.commands(false, &Key::Ctrl('y')), ["mcp_list"]);
+        assert_eq!(keys.commands(true, &Key::Char('N')), ["session_new"]);
+        assert_eq!(
+            keys.commands(false, &Key::Escape),
+            [
+                "session_list",
+                "session_interrupt",
+                "prompt.autocomplete.hide",
+                "shell_output_back",
+                "workspaces.back",
+                "diff_close"
+            ]
+        );
+        assert_eq!(
+            keys.commands(false, &Key::Tab),
+            [
+                "prompt.autocomplete.complete",
+                "dialog.project_copy.generate",
+                "diff_switch_focus"
+            ]
+        );
+        assert!(keys.commands(false, &Key::Ctrl('t')).is_empty());
+        assert_eq!(keys.display("command_list"), "⌃k, ⌃a shift+k");
+        assert_eq!(keys.display("session_list"), "escape");
+        assert_eq!(keys.display("session_child_first"), "↓, ⌃a ↓");
+        assert_eq!(keys.led("⌃x r"), "⌃a r");
+    }
+
+    #[test]
+    fn invalid_entries_keep_their_defaults() {
+        let keys = Keymap::new(&json!({
+            "leader": 7,
+            "command_list": 5,
+            "session_list": "ctrl+,,x",
+            "model_list": "ctrl+shift",
+            "agent_list": ["<leader>z", 3],
+            "help_show": "<bogus>h",
+            "mcp_list": {"name": "y", "ctrl": "yes"},
+            "session_new": {"key": 1},
+        }));
+        assert!(keys.leader(&Key::Ctrl('x')));
+        assert_eq!(
+            keys.commands(false, &Key::Ctrl('p')),
+            [
+                "command_list",
+                "prompt.autocomplete.prev",
+                "dialog.select.prev"
+            ]
+        );
+        assert_eq!(keys.commands(true, &Key::Char('l')), ["session_list"]);
+        assert_eq!(keys.commands(true, &Key::Char('m')), ["model_list"]);
+        assert_eq!(keys.commands(true, &Key::Char('a')), ["agent_list"]);
+        assert!(keys.commands(true, &Key::Char('z')).is_empty());
+        assert_eq!(keys.commands(true, &Key::Char('?')), ["help_show"]);
+        assert_eq!(keys.commands(true, &Key::Char('n')), ["session_new"]);
+        assert_eq!(keys.display("mcp_list"), "");
+    }
+
+    #[test]
+    fn an_unset_leader_disables_leader_sequences() {
+        let keys = Keymap::new(&json!({"leader": "none"}));
+        assert!(!keys.leader(&Key::Ctrl('x')));
+        assert_eq!(keys.display("session_child_first"), "↓");
+        assert_eq!(keys.display("session_list"), "");
+        assert_eq!(keys.led("⌃x r"), "");
+    }
+}

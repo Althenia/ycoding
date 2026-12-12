@@ -75,7 +75,7 @@ export const helpPages: readonly DocPage[] = [
             kind: "list",
             items: [
               "**Symptom:** A permission request is visible in the transcript. **Cause:** The next tool action needs a permission decision. **Fix:** Read the requested action and resource, then choose an available permission response or reject it in the TUI.",
-              "**Symptom:** A guardrail review is visible. **Cause:** A high-impact action needs a Session-family review, independently of tool permissions. **Fix:** Inspect the action and choose the available review response. Hard reviews require a fresh human decision.",
+              "**Symptom:** A guardrail review is visible. **Cause:** An action matched an `ask` rule in your guardrail configuration files, independently of tool permissions. **Fix:** Inspect the action and rule ID, then choose Deny, Allow once, or Allow for this Session. To stop a default rule from asking, set `enabled: false` in its file under `~/.config/ycoding/guardrails/`.",
               "**Symptom:** The command is still running and output is incomplete. **Cause:** Foreground shell commands that continue beyond 300 seconds move to the background and report their eventual result. **Fix:** Use the terminal's shell status and output controls to inspect it; do not start a duplicate command unless the first has settled or been cancelled.",
               "**Symptom:** A direct run exits unsuccessfully while an approval is pending. **Cause:** Non-interactive runs cannot accept human input and reject or cancel unresolved blockers. **Fix:** Repeat the task with `ycoding` in an interactive terminal and answer the request there.",
             ],

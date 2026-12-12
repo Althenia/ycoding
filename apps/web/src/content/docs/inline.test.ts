@@ -3,11 +3,11 @@ import { inlineSegments } from "./inline"
 
 describe("inlineSegments", () => {
   test("marks every backtick pair as inline code", () => {
-    expect(inlineSegments("Run `ycoding` or `ycoding run --yolo`.")).toEqual([
+    expect(inlineSegments("Run `ycoding` or `ycoding run --permissions auto`.")).toEqual([
       { code: false, text: "Run " },
       { code: true, text: "ycoding" },
       { code: false, text: " or " },
-      { code: true, text: "ycoding run --yolo" },
+      { code: true, text: "ycoding run --permissions auto" },
       { code: false, text: "." },
     ])
   })

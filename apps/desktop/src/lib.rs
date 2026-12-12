@@ -1,0 +1,56 @@
+#[cfg(target_os = "macos")]
+mod appkit;
+pub mod application;
+pub mod attention;
+pub mod backend;
+pub mod captured_origin;
+pub mod client;
+#[cfg(test)]
+mod command_palette_tests;
+pub mod commands;
+pub mod companion;
+pub mod connection;
+pub mod dot_thread;
+pub mod editor_context;
+pub mod folders;
+#[cfg(target_os = "macos")]
+pub mod gpui_host;
+#[cfg(target_os = "macos")]
+pub mod gpui_input;
+#[cfg(target_os = "macos")]
+pub mod gpui_view;
+pub mod inspector;
+pub mod interaction;
+pub mod keyboard;
+pub(crate) mod live_overlay;
+pub mod management;
+pub mod members;
+mod model_picker;
+pub mod palette;
+pub mod paste;
+pub mod pending;
+pub mod preferences;
+pub mod presentation;
+#[cfg(any(target_os = "macos", test))]
+mod reasoning_markdown;
+#[cfg(any(target_os = "macos", test))]
+mod reasoning_syntax;
+pub mod resources;
+#[cfg(test)]
+mod session_rail_tests;
+pub mod session_tools;
+pub mod settings;
+pub mod shortcuts;
+pub mod slash;
+pub mod stash;
+pub mod team;
+pub mod ui;
+#[cfg(test)]
+mod ui_state_tests;
+mod updates;
+pub mod usage;
+mod view;
+pub mod workspace;
+
+pub use application::{ApplicationError, DesktopApplication};
+pub use workspace::{Workspace, WorkspaceError};

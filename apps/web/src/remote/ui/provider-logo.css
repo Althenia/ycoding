@@ -28,25 +28,3 @@
   mask-repeat: no-repeat;
   mask-size: contain;
 }
-
-.provider-logo .provider-logo__dark {
-  display: none;
-}
-
-:root[data-theme="dark"] .provider-logo .provider-logo__light {
-  display: none;
-}
-
-:root[data-theme="dark"] .provider-logo .provider-logo__dark {
-  display: block;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .provider-logo .provider-logo__light {
-    display: none;
-  }
-
-  :root:not([data-theme]) .provider-logo .provider-logo__dark {
-    display: block;
-  }
-}

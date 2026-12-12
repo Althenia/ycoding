@@ -10,6 +10,15 @@ import { SharedActivityBar, SharedDeliveryStatus, SharedListColumn, SharedSessio
 import { readStylesheet } from "../../styles/css-rules"
 import { Icon, type IconName } from "../../ui/icon"
 
+test("context diagnostics omit unknown cache counters and show a reported zero", () => {
+  const html = renderToString(() => createComponent(SharedContextBreakdownPanel, {
+    used: "20", capacity: "100", stepDiagnostics: { uncachedInput: 15, output: 5, reasoning: 0, cacheRead: 0, hitRatio: 0 },
+  }))
+  expect(html).toContain("Cache read</dt><dd>0</dd>")
+  expect(html).toContain("0.0%</dd>")
+  expect(html).not.toContain("Cache write")
+})
+
 const withWindow = <T>(render: () => T): T => {
   const host = globalThis as { window?: unknown }
   const previous = host.window
@@ -804,6 +813,16 @@ test("delivery status renders three bouncing dots while sending, one check once 
   expect(read).toContain("delivery-status__double")
   expect(read.match(/<path/g)?.length).toBe(2)
   expect(render("failed", "Send failed")).toContain("Send failed")
+})
+
+test("prompt sending never renders red send-error strips or disables the composer while offline", async () => {
+  const conversation = await Bun.file(new URL("./conversation.tsx", import.meta.url)).text()
+  expect(conversation).not.toContain("transcript-message__send-error")
+  const shell = await Bun.file(new URL("./shell.tsx", import.meta.url)).text()
+  expect(shell).not.toContain('state().transport.kind === "open" &&\n                    state().connection.kind !== "offline"')
+  expect(shell).not.toContain("sendDisabled={!boundPlacement(")
+  const transcript = await Bun.file(new URL("./transcript.css", import.meta.url)).text()
+  expect(transcript).toContain('@media (prefers-reduced-motion:no-preference) { :root:not([data-motion="off"]) .delivery-status__dots i')
 })
 
 test("a user turn keeps the receipt time in the owned tooltip and the copy button labelled", () => {

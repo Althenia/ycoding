@@ -121,20 +121,18 @@ for (const [width, height] of [[320, 700], [390, 844], [820, 1180]] as const) fo
       const shell = await page.evaluate(`(() => {
         const composer = document.querySelector('.workspace__main .composer').getBoundingClientRect(), draft = document.querySelector('.workspace__main textarea').getBoundingClientRect(), transcript = document.querySelector('.workspace__scroll').getBoundingClientRect()
         const small = [...document.querySelectorAll('.workspace__main .composer button')].filter(item => item.getClientRects().length > 0).filter(item => ${width < 768 ? "item.getBoundingClientRect().height < 44" : "false"}).map(item => item.outerHTML.slice(0,300))
-        const main = document.querySelector('.workspace__main'), label = main.querySelector('.composer__mobile-label'), slot = document.querySelector('.workspace__scroll .transcript-activity'), slotLabel = slot.querySelector('.transcript-activity__status span'), preview = main.querySelector('.session-status__active-goal')
+        const main = document.querySelector('.workspace__main'), label = main.querySelector('.composer__mobile-label'), slot = document.querySelector('.workspace__scroll .transcript-activity'), preview = main.querySelector('.session-status__active-goal')
         const prefixVisible = () => { if (!label) return null; const text = label.firstChild, parts = label.textContent.split(' · '), range = document.createRange(); range.setStart(text, 0); range.setEnd(text, parts[0].length + 3 + parts[1].length); return range.getBoundingClientRect().right <= label.getBoundingClientRect().right + 0.5 }
         const identity = main.querySelector('.composer__mobile-trigger')
-        const slotRange = document.createRange(); slotRange.selectNodeContents(slotLabel)
-        return { overflow: document.documentElement.scrollWidth > innerWidth, composerInside: composer.left >= 0 && composer.right <= innerWidth && composer.bottom <= innerHeight + 1, draft: draft.height, transcript: transcript.height, targets: small, identityVisible: prefixVisible(), identityLine: identity ? Math.abs(identity.getBoundingClientRect().top - main.querySelector('.session-status__autonomous-trigger').getBoundingClientRect().top) <= 1 : null, activityText: slotLabel.textContent.trim(), activityFits: getComputedStyle(slotLabel).position !== 'absolute' && slotLabel.scrollWidth <= slotLabel.clientWidth + 1 && slot.scrollWidth <= slot.clientWidth + 1 && slotRange.getBoundingClientRect().right <= slot.getBoundingClientRect().right, activityOutsideComposer: !main.querySelector('.composer').contains(slot), goalAbsent: !preview }
-      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), composerInside: (decodeBoolean)(record["composerInside"]), draft: (decodeNumber)(record["draft"]), transcript: (decodeNumber)(record["transcript"]), targets: (decodeArray(decodeString))(record["targets"]), identityVisible: (decodeNullable(decodeUnion(decodeLiteral(false), decodeLiteral(true))))(record["identityVisible"]), identityLine: (decodeNullable(decodeUnion(decodeLiteral(false), decodeLiteral(true))))(record["identityLine"]), activityText: (decodeString)(record["activityText"]), activityFits: (decodeBoolean)(record["activityFits"]), activityOutsideComposer: (decodeBoolean)(record["activityOutsideComposer"]), goalAbsent: (decodeBoolean)(record["goalAbsent"]) } })
+        return { overflow: document.documentElement.scrollWidth > innerWidth, composerInside: composer.left >= 0 && composer.right <= innerWidth && composer.bottom <= innerHeight + 1, draft: draft.height, transcript: transcript.height, targets: small, identityVisible: prefixVisible(), identityLine: identity ? Math.abs(identity.getBoundingClientRect().top - main.querySelector('.session-status__autonomous-trigger').getBoundingClientRect().top) <= 1 : null, activityText: slot?.textContent.trim() ?? '', docked: document.querySelector('#pending-requests .request') !== null, goalAbsent: !preview }
+      })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, overflow: (decodeBoolean)(record["overflow"]), composerInside: (decodeBoolean)(record["composerInside"]), draft: (decodeNumber)(record["draft"]), transcript: (decodeNumber)(record["transcript"]), targets: (decodeArray(decodeString))(record["targets"]), identityVisible: (decodeNullable(decodeUnion(decodeLiteral(false), decodeLiteral(true))))(record["identityVisible"]), identityLine: (decodeNullable(decodeUnion(decodeLiteral(false), decodeLiteral(true))))(record["identityLine"]), activityText: (decodeString)(record["activityText"]), docked: (decodeBoolean)(record["docked"]), goalAbsent: (decodeBoolean)(record["goalAbsent"]) } })
       expect(shell.overflow).toBe(false)
       expect(shell.composerInside).toBe(true)
       expect(shell.draft).toBeGreaterThanOrEqual(44)
       expect(shell.transcript).toBeGreaterThanOrEqual(height * 0.3)
       expect(shell.targets).toEqual([])
-      expect(shell.activityText).toBe("Waiting for your decision")
-      expect(shell.activityFits).toBe(true)
-      expect(shell.activityOutsideComposer).toBe(true)
+      expect(shell.activityText).toBe("")
+      expect(shell.docked).toBe(true)
       if (width < 768) {
         expect(shell.identityVisible).toBe(true)
         expect(shell.identityLine).toBe(true)
@@ -194,7 +192,7 @@ test("send follows the draft, a missing connection disables editing without hidi
   }
 }, 90_000)
 
-test("below tablet width Autonomous and Goal open named focus-contained sheets and return focus; wider widths keep the Goal popover", async () => {
+test("below tablet width the approval chip toggles in place and Goal opens a named focus-contained sheet; wider widths keep the Goal popover", async () => {
   for (const reduced of [false, true]) for (const width of [320, 390, 820]) {
     const page = await browser!.openPage()
     try {
@@ -209,17 +207,11 @@ test("below tablet width Autonomous and Goal open named focus-contained sheets a
       if (width < 768) await wait(page, `${overflow} !== null`)
       await page.evaluate(`if (${overflow}?.getAttribute('aria-expanded') === 'false') ${overflow}.click()`)
       await wait(page, `!${autonomy}.closest('[inert]') && getComputedStyle(${autonomy}).visibility === 'visible'`)
+      await page.evaluate(`window.composerSetModes({ permissions: 'auto', guardrails: 'auto', answers: 'auto' })`)
+      await wait(page, `${autonomy}.querySelector('.session-status__autonomous-label')?.textContent === 'Auto'`)
       await page.evaluate(`${autonomy}.focus(); ${autonomy}.click()`)
-      await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
-      await settle(page)
-      expect(await page.evaluate(`({ label: document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label'), rows: ['permissions','guardrails','answers'].map(category => document.querySelector('#autonomous-row-' + category).getAttribute('aria-label')), inside: (() => { const rect = document.querySelector('dialog.overlay--autonomous .overlay__surface').getBoundingClientRect(); return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight })() })`)).toEqual({ label: "Autonomous", rows: ["Permissions: Auto, default Manual", "Guardrails: Auto, default Manual", "Answers: Manual, default Manual"], inside: true })
-      if (!reduced) await capture(page, `mobile-autonomous-sheet-${width}`)
-      for (let step = 0; step < 8; step += 1) {
-        await page.pressKey("Tab", "Tab", 9)
-        expect(await page.evaluate(`document.querySelector('dialog.overlay--autonomous').contains(document.activeElement)`)).toBe(true)
-      }
-      await page.pressEscape()
-      await wait(page, `document.querySelector('dialog.overlay--autonomous') === null`)
+      await wait(page, `${autonomy}.querySelector('.session-status__autonomous-label')?.textContent === 'Always Ask'`)
+      expect(await page.evaluate(`document.querySelector('dialog[open]')`)).toBeNull()
       expect(await page.evaluate(`document.activeElement === ${autonomy}`)).toBe(true)
 
       const goal = `document.querySelector('${composer} .session-status__goal-trigger')`

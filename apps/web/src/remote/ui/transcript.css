@@ -156,16 +156,14 @@
 .transcript-md th { background:var(--yc-plane-hover); font-weight:var(--yc-weight-semibold); }
 .transcript-md tbody tr:nth-child(even) td { background:var(--yc-plane-raised); }
 .transcript-md :is(button,a,pre,.transcript-md__table):focus-visible, .transcript-message :is(button,summary):focus-visible { outline:2px solid var(--yc-focus); outline-offset:2px; }
-.conversation-pane .request:not(.request--hard) { --request-line:var(--yc-line-subtle); --request-tonal:var(--yc-plane-hover); --request-ink:var(--yc-ink); padding:0; border:var(--yc-border-width) solid var(--request-line); border-radius:var(--yc-radius-card); background:var(--yc-plane-raised); box-shadow:none; overflow:hidden; }
-.conversation-pane :is(.request--permission, .request--guardrail):not(.request--hard) { --request-line:var(--yc-amber-graphic); --request-tonal:var(--yc-amber-tonal); --request-ink:var(--yc-amber-ink); }
-.conversation-pane :is(.request--form, .request--question, .request--subagent_question):not(.request--hard) { --request-line:var(--yc-sky-graphic); --request-tonal:var(--yc-sky-tonal); --request-ink:var(--yc-sky-ink); }
-.conversation-pane .request--review:not(.request--hard) { --request-line:var(--yc-violet-graphic); --request-tonal:var(--yc-violet-tonal); --request-ink:var(--yc-violet-ink); }
-.conversation-pane .request:not(.request--hard) .request__header { min-block-size:40px; padding-inline:var(--yc-space-3); border-block-end:var(--yc-border-width) solid var(--yc-line-divider); background:var(--request-tonal); color:var(--request-ink); }
-.conversation-pane .request:not(.request--hard) :is(.request__body,.request__note,.question__assessment) { padding-inline:var(--yc-space-3); background:transparent; }
-.conversation-pane .request:not(.request--hard) .request__actions { justify-content:flex-start; padding:var(--yc-space-2) var(--yc-space-3); border-block-start:var(--yc-border-width) solid var(--yc-line-divider); background:transparent; }
-.conversation-pane .request:not(.request--hard) .request__footer { border-block-start:var(--yc-border-width) solid var(--yc-line-divider); }
-.conversation-pane .request:not(.request--hard) .request__footer > .request__actions { border-block-start:0; }
-.conversation-pane .transcript .request:not(.request--hard) { border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-raised); box-shadow:none; }
+.conversation-pane .request { --request-line:var(--yc-line-subtle); --request-tonal:var(--yc-plane-hover); --request-ink:var(--yc-ink); padding:0; border:var(--yc-border-width) solid var(--request-line); border-radius:var(--yc-radius-card); background:var(--yc-plane-raised); box-shadow:none; overflow:hidden; }
+.conversation-pane :is(.request--permission, .request--guardrail) { --request-line:var(--yc-amber-graphic); --request-tonal:var(--yc-amber-tonal); --request-ink:var(--yc-amber-ink); }
+.conversation-pane :is(.request--form, .request--question, .request--subagent_question) { --request-line:var(--yc-sky-graphic); --request-tonal:var(--yc-sky-tonal); --request-ink:var(--yc-sky-ink); }
+.conversation-pane .request--review { --request-line:var(--yc-violet-graphic); --request-tonal:var(--yc-violet-tonal); --request-ink:var(--yc-violet-ink); }
+.conversation-pane .request .request__header { min-block-size:40px; padding-inline:var(--yc-space-3); background:var(--request-tonal); color:var(--request-ink); }
+.conversation-pane .request :is(.request__body,.request__note,.question__assessment) { padding-inline:var(--yc-space-3); background:transparent; }
+.conversation-pane .request .request__actions { justify-content:flex-start; padding:var(--yc-space-2) var(--yc-space-3); background:transparent; }
+.conversation-pane .transcript .request { border:0; border-radius:var(--yc-radius-card); background:var(--yc-plane-raised); box-shadow:none; }
 .conversation-pane .decision-grades li { padding-inline:var(--yc-space-3); border:0; border-radius:var(--yc-radius-card); background:transparent; }
 .conversation-pane .decision-grades li[data-selected="true"] { background:var(--yc-green-tonal); }
 @media (max-width:767px), (pointer:coarse) { .transcript-reasoning__toggle, .transcript-tool__toggle { min-block-size:var(--yc-hit-min); } }

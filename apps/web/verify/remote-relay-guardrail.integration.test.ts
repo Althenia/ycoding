@@ -35,10 +35,11 @@ afterAll(async () => {
 })
 
 for (const [decision, reply] of [
-  ["Reject", "reject"],
-  ["Approve once", "once"],
+  ["Deny", "reject"],
+  ["Allow once", "once"],
+  ["Allow for this Session", "always"],
 ] as const) {
-  test(`a rendered hard review sends one ${decision} over the relay wire and removes its card`, async () => {
+  test(`a rendered guardrail review sends one ${decision} over the relay wire and removes its card`, async () => {
     const requests: RemoteRequest[] = []
     const invalidFrames: string[] = []
     let acknowledge: (() => void) | undefined
@@ -69,19 +70,19 @@ for (const [decision, reply] of [
     const page = await browser!.openPage()
     try {
       await page.navigate(
-        `http://127.0.0.1:${port}/verify/remote.html?scenario=permission-guardrail-hard-review-form-requests-1440&relay=${encodeURIComponent(`ws://127.0.0.1:${relay.port}`)}`,
+        `http://127.0.0.1:${port}/verify/remote.html?scenario=permission-guardrail-form-requests-768&relay=${encodeURIComponent(`ws://127.0.0.1:${relay.port}`)}`,
       )
       for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (await page.evaluate(`document.querySelector('.request--hard') !== null`)) break
+        if (await page.evaluate(`document.querySelector('.request--guardrail .request__header')?.textContent?.includes('Guardrail · destructive-git')`)) break
         await Bun.sleep(100)
       }
       expect(
         await page.evaluate(
-          `[...document.querySelectorAll('.request--hard .request__actions button')].map(button => button.textContent.trim())`,
+          `[...document.querySelectorAll('.request--guardrail .request__actions button')].map(button => button.textContent.trim())`,
         ),
-      ).toEqual(["Approve once", "Reject"])
+      ).toEqual(["Deny", "Allow once", "Allow for this Session"])
       await page.evaluate(
-        `[...document.querySelectorAll('.request--hard .request__actions button')].find(button => button.textContent.trim() === ${JSON.stringify(decision)})?.click()`,
+        `[...document.querySelectorAll('.request--guardrail .request__actions button')].find(button => button.textContent.trim() === ${JSON.stringify(decision)})?.click()`,
       )
       for (let attempt = 0; attempt < 50; attempt += 1) {
         if (requests.length > 0) break
@@ -95,16 +96,16 @@ for (const [decision, reply] of [
           input: request.input,
         })),
       ).toEqual([
-        { operation: "session.guardrail.reply", sessionID: "ses_fixture", input: { requestID: "grq_hard", reply } },
+        { operation: "session.guardrail.reply", sessionID: "ses_fixture", input: { requestID: "grq_force", reply } },
       ])
-      expect(await page.evaluate(`document.querySelector('.request--hard') !== null`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.request--guardrail') !== null`)).toBe(true)
       if (!acknowledge) throw new Error("The relay did not receive a guardrail reply")
       acknowledge()
       for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (await page.evaluate(`document.querySelector('.request--hard') === null`)) break
+        if (await page.evaluate(`document.querySelector('.request--guardrail') === null`)) break
         await Bun.sleep(50)
       }
-      expect(await page.evaluate(`document.querySelector('.request--hard') === null`)).toBe(true)
+      expect(await page.evaluate(`document.querySelector('.request--guardrail') === null`)).toBe(true)
       expect(requests).toHaveLength(1)
     } finally {
       await page.close()

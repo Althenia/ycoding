@@ -66,14 +66,14 @@ describe("project escalation on pending requests", () => {
 
   test("live asked events carry the chain onto the pending request", () => {
     let state = apply(createSessionView("ses_root"), "permission.asked", { id: "per_1", action: "edit", resources: [], coordinationEscalation: chain })
-    state = apply(state, "guardrail.asked", { id: "grq_1", sessionID: "ses_member", action: "write", resources: ["/tmp/x"], reason: "Outside", hardReview: false, coordinationEscalation: chain })
+    state = apply(state, "guardrail.asked", { id: "grq_1", sessionID: "ses_member", action: "write", resources: ["/tmp/x"], reason: "Outside", coordinationEscalation: chain })
     state = apply(state, "form.created", { form: form({ coordinationEscalation: chain }) })
     expect(state.requests.map((request) => [request.kind, request.projectEscalation])).toEqual([["permission", view], ["guardrail", view], ["form", view]])
   })
 
   test("the escalated event attaches to the matching request kind and identifier only", () => {
     let state = apply(createSessionView("ses_root"), "permission.asked", { id: "per_1", action: "edit", resources: [] })
-    state = apply(state, "guardrail.asked", { id: "grq_1", sessionID: "ses_member", action: "write", resources: [], reason: "Outside", hardReview: false })
+    state = apply(state, "guardrail.asked", { id: "grq_1", sessionID: "ses_member", action: "write", resources: [], reason: "Outside" })
     state = apply(state, "form.created", { form: form() })
     state = apply(state, "coordination.request.escalated", { sessionID: "ses_member", kind: "permission", requestID: "per_1", coordinationEscalation: chain })
     state = apply(state, "coordination.request.escalated", { sessionID: "ses_member", kind: "review", requestID: "grq_1", coordinationEscalation: chain })
@@ -105,7 +105,7 @@ describe("project escalation on review items", () => {
   test("permission, guardrail and form payloads carry the chain; the legacy question payload never does", () => {
     const items = readReviewItems({ data: [
       { ...base, itemID: "rvw_p", kind: "permission", payload: { type: "permission", action: "edit", resources: ["a"], coordinationEscalation: chain } },
-      { ...base, itemID: "rvw_g", kind: "guardrail", payload: { type: "guardrail", action: "write", resources: ["a"], ruleIDs: [], reason: "Outside", hardReview: false, directories: [], coordinationEscalation: chain } },
+      { ...base, itemID: "rvw_g", kind: "guardrail", payload: { type: "guardrail", action: "write", resources: ["a"], ruleIDs: [], reason: "Outside", directories: [], coordinationEscalation: chain } },
       { ...base, itemID: "rvw_f", kind: "question", payload: { type: "form", title: "Question", fields: [{ key: "q0", type: "string", title: "Which?" }], coordinationEscalation: chain } },
       { ...base, itemID: "rvw_q", kind: "question", payload: { type: "question", questions: [{ question: "Which?", header: "Pick", options: [{ label: "A" }] }], coordinationEscalation: chain } },
       { ...base, itemID: "rvw_n", kind: "permission", payload: { type: "permission", action: "edit", resources: [] } },

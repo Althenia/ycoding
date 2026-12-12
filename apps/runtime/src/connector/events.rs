@@ -1,0 +1,1140 @@
+use super::Driver;
+use crate::{Dispatcher, Environment, Settled, connector::Error, convert};
+use prost::{Message, Name};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
+use ycoding_core::event_feed::{Item, Payload, SUBSCRIBER_CAPACITY, Scope, Subscriber};
+use ycoding_protocol::{
+    connection::{Direction, EventMetadata, ProtocolError},
+    decode_compatible, decode_strict, v5,
+};
+
+pub(super) struct Interests {
+    pending_logs: BTreeMap<String, v5::SessionLogRequest>,
+    logs: BTreeMap<String, Log>,
+    pub(super) environment: Arc<Environment>,
+    identities: BTreeMap<String, String>,
+    pub(super) associations: BTreeMap<String, (String, v5::Scope)>,
+    ready: BTreeSet<String>,
+    observer: Option<Subscriber>,
+    wake: Arc<tokio::sync::Notify>,
+    pending: BTreeMap<String, VecDeque<Arc<Item>>>,
+    pending_count: usize,
+}
+
+struct Log {
+    session: ycoding_core::ycoding_schema::session::Id,
+    owner: ycoding_core::ycoding_schema::session::Info,
+    scope: v5::Scope,
+    after: Option<i64>,
+    follow: bool,
+    dirty: bool,
+    created: i64,
+}
+
+impl Interests {
+    pub(super) fn new(environment: Arc<Environment>, wake: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            pending_logs: BTreeMap::new(),
+            logs: BTreeMap::new(),
+            environment,
+            identities: BTreeMap::new(),
+            associations: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            observer: None,
+            wake,
+            pending: BTreeMap::new(),
+            pending_count: 0,
+        }
+    }
+
+    pub(super) fn take_log_for_track(
+        &mut self,
+        session: &ycoding_core::ycoding_schema::session::Id,
+        sub_id: &str,
+        epoch: &str,
+    ) -> Option<(Option<i64>, bool)> {
+        if self
+            .logs
+            .get(sub_id)
+            .is_some_and(|log| log.session == *session)
+        {
+            let log = self.logs.remove(sub_id)?;
+            self.ready.remove(sub_id);
+            self.environment.subscriptions.remove(epoch, sub_id);
+            return Some((log.after, log.follow));
+        }
+        None
+    }
+
+    pub(super) fn drop_track(&mut self, track_id: &str, epoch: &str) {
+        if let Some(session) = track_id
+            .strip_prefix("session/")
+            .and_then(|rest| rest.strip_suffix("/live"))
+        {
+            if let Some(pending) = self.pending.remove(session) {
+                self.pending_count -= pending.len();
+            }
+            if let Some(id) = self.identities.remove(session) {
+                self.ready.remove(&id);
+                self.environment.subscriptions.remove(epoch, &id);
+            }
+            return;
+        }
+        if let Some(rest) = track_id.strip_prefix("session/")
+            && let Some((session, sub_id)) = rest.split_once("/log/")
+            && self
+                .logs
+                .get(sub_id)
+                .is_some_and(|log| log.session.as_lossless().as_str() == Some(session))
+        {
+            self.logs.remove(sub_id);
+            self.ready.remove(sub_id);
+            self.environment.subscriptions.remove(epoch, sub_id);
+        }
+    }
+}
+
+impl Driver {
+    pub(super) fn stash_log(&mut self, request: &v5::Request, name: &str) -> Result<(), Error> {
+        if name == "session.log" {
+            self.events.pending_logs.insert(
+                request.request_id.clone(),
+                decode_compatible(&request.payload).map_err(|_| Error::Incompatible)?,
+            );
+        }
+        Ok(())
+    }
+    pub(super) async fn snapshot(
+        &mut self,
+        snapshot: v5::SubscriptionSnapshot,
+        dispatcher: &Dispatcher,
+    ) -> Result<(), Error> {
+        let delta = self
+            .machine
+            .update_relay_interests(snapshot, self.now())
+            .map_err(super::protocol_error)?;
+        for session in delta.removed {
+            if let Some(pending) = self.events.pending.remove(&session) {
+                self.events.pending_count -= pending.len();
+            }
+            if let Some(id) = self.events.identities.remove(&session) {
+                self.events.ready.remove(&id);
+                self.events
+                    .environment
+                    .subscriptions
+                    .remove(&self.epoch, &id);
+            }
+        }
+        if self.events.identities.is_empty() && self.events.logs.is_empty() {
+            self.events.observer = None;
+            self.events.pending.clear();
+            self.events.pending_count = 0;
+        }
+        for session in delta.added {
+            let scope = v5::Scope {
+                target: Some(v5::scope::Target::Session(session.clone())),
+            };
+            let request = v5::Request {
+                request_id: format!("interest:{session}"),
+                operation_id: dispatcher
+                    .operation_id("event.subscribe")
+                    .ok_or(Error::Setup)?,
+                scope: scope.clone(),
+                payload: v5::EventSubscribeRequest {
+                    scope: scope.clone(),
+                }
+                .encode_to_vec(),
+            };
+            let settled = dispatcher
+                .invoke_remote(
+                    self.events.environment.clone(),
+                    self.epoch.clone(),
+                    &self.peer,
+                    request,
+                )
+                .await;
+            let Some(Settled::Result(v5::Result {
+                outcome: Some(v5::result::Outcome::Success(payload)),
+                ..
+            })) = settled
+            else {
+                continue;
+            };
+            let accepted = decode_strict::<v5::EventSubscribeResult>(&payload.payload)
+                .map_err(|_| Error::Incompatible)?;
+            let id = convert::domain(&accepted.subscription_id)
+                .map_err(|_| Error::Incompatible)?
+                .to_utf8()
+                .map_err(|_| Error::Incompatible)?;
+            if self.events.observer.is_none() {
+                let wake = self.events.wake.clone();
+                self.events.observer = Some(
+                    self.events
+                        .environment
+                        .services
+                        .core
+                        .as_ref()
+                        .ok_or(Error::Setup)?
+                        .events
+                        .subscribe_with_watermark(Scope::Global, None, move || wake.notify_one())
+                        .map(|(subscriber, _)| subscriber)
+                        .map_err(|_| Error::Transport)?,
+                );
+            }
+            let epoch = self
+                .events
+                .environment
+                .services
+                .identity
+                .source_epoch
+                .clone();
+            self.machine
+                .register_relay_interest(session.clone(), id.clone(), epoch.clone(), self.now())
+                .map_err(super::protocol_error)?;
+            self.events
+                .environment
+                .subscriptions
+                .arm(&self.epoch, id.clone());
+            self.events.identities.insert(session, id);
+            let body = v5::frame::Body::Control(v5::Control {
+                kind: Some(v5::control::Kind::ResyncRequired(v5::ResyncRequired {
+                    scope,
+                    source_epoch: epoch,
+                    message_id: None,
+                })),
+            });
+            self.machine
+                .enqueue(
+                    body.clone(),
+                    self.reserve(v5::LedgerClass::Normal, body),
+                    self.now(),
+                )
+                .map_err(super::protocol_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn subscription_result(
+        &mut self,
+        settled: Option<Settled>,
+        scope: v5::Scope,
+    ) -> Result<Option<Settled>, Error> {
+        let Some(Settled::Result(mut result)) = settled else {
+            return Ok(settled);
+        };
+        if let Some(request) = self.events.pending_logs.remove(&result.request_id) {
+            if let Some(v5::result::Outcome::Success(payload)) = &result.outcome {
+                let answer = decode_strict::<v5::SessionLogResult>(&payload.payload)
+                    .map_err(|_| Error::Incompatible)?;
+                let id = convert::readable(
+                    &convert::domain(&answer.subscription_id).map_err(|_| Error::Incompatible)?,
+                );
+                let session = convert::identifier(&request.params.session_id)
+                    .map_err(|_| Error::Incompatible)?;
+                self.events
+                    .environment
+                    .subscriptions
+                    .arm(&self.epoch, id.clone());
+                let owner = crate::remote_derived::target::verify(
+                    self.events
+                        .environment
+                        .services
+                        .core
+                        .as_ref()
+                        .ok_or(Error::Setup)?,
+                    &session,
+                )
+                .map_err(|_| Error::Transport)?
+                .0;
+                self.events.logs.insert(
+                    id.clone(),
+                    Log {
+                        session,
+                        owner,
+                        scope: scope.clone(),
+                        after: request.query.after.map(|after| after as i64),
+                        follow: request.query.follow.unwrap_or(false),
+                        dirty: true,
+                        created: 0,
+                    },
+                );
+                if self.events.observer.is_none() {
+                    let wake = self.events.wake.clone();
+                    self.events.observer = Some(
+                        self.events
+                            .environment
+                            .services
+                            .core
+                            .as_ref()
+                            .ok_or(Error::Setup)?
+                            .events
+                            .subscribe_with_watermark(Scope::Global, None, move || {
+                                wake.notify_one()
+                            })
+                            .map(|(subscriber, _)| subscriber)
+                            .map_err(|_| Error::Transport)?,
+                    );
+                }
+                self.events
+                    .associations
+                    .insert(result.request_id.clone(), (id, scope));
+            }
+            return Ok(Some(Settled::Result(result)));
+        }
+        if !ycoding_protocol::OPERATIONS.iter().any(|operation| {
+            operation.operation_id == result.operation_id
+                && operation.diagnostic_name == "event.subscribe"
+        }) {
+            return Ok(Some(Settled::Result(result)));
+        }
+        if let Some(v5::result::Outcome::Success(payload)) = &mut result.outcome {
+            let Some(v5::scope::Target::Session(session)) = &scope.target else {
+                return Err(Error::Incompatible);
+            };
+            let id = self
+                .events
+                .identities
+                .get(session)
+                .ok_or(Error::Transport)?
+                .clone();
+            payload.payload = v5::EventSubscribeResult {
+                subscription_id: convert::text(&id),
+            }
+            .encode_to_vec();
+            self.events
+                .associations
+                .insert(result.request_id.clone(), (id, scope));
+        }
+        Ok(Some(Settled::Result(result)))
+    }
+
+    pub(super) fn settle_subscription(&mut self, request_id: &str) -> Result<(), Error> {
+        let Some((id, scope)) = self.events.associations.remove(request_id) else {
+            return Ok(());
+        };
+        self.machine
+            .accept_subscription(
+                request_id,
+                id.clone(),
+                scope,
+                self.now(),
+                Direction::Send,
+                Some(
+                    self.events
+                        .environment
+                        .services
+                        .identity
+                        .source_epoch
+                        .clone(),
+                ),
+            )
+            .map_err(super::protocol_error)?;
+        self.events.ready.insert(id);
+        Ok(())
+    }
+
+    pub(super) fn feed_events(&mut self) -> Result<(), Error> {
+        self.feed_logs()?;
+        if self.events.observer.is_none() {
+            return Ok(());
+        }
+        let pending_sessions = self.events.pending.keys().cloned().collect::<Vec<_>>();
+        for session in pending_sessions {
+            while let Some(item) = self
+                .events
+                .pending
+                .get(&session)
+                .and_then(|pending| pending.front())
+                .cloned()
+            {
+                if !self.enqueue_observed(&session, &item)? {
+                    break;
+                }
+                if let Some(pending) = self.events.pending.get_mut(&session) {
+                    pending.pop_front();
+                    self.events.pending_count -= 1;
+                }
+            }
+            if self
+                .events
+                .pending
+                .get(&session)
+                .is_some_and(VecDeque::is_empty)
+            {
+                self.events.pending.remove(&session);
+            }
+        }
+        loop {
+            let item = match self
+                .events
+                .observer
+                .as_ref()
+                .unwrap()
+                .next()
+                .map_err(|_| Error::Transport)?
+            {
+                Some(item) => item,
+                None => return self.feed_logs(),
+            };
+            let session = match &item.payload {
+                Payload::Durable(event) => event
+                    .aggregate_id
+                    .to_utf8()
+                    .map_err(|_| Error::Incompatible)?,
+                Payload::Ephemeral(event) => match &event.session {
+                    Some(id) => id
+                        .as_lossless()
+                        .to_utf8()
+                        .map_err(|_| Error::Incompatible)?,
+                    None => continue,
+                },
+            };
+            for log in self.events.logs.values_mut() {
+                if log.session.as_lossless().as_str() == Some(session.as_str()) {
+                    log.dirty = true;
+                }
+            }
+            if !self.events.identities.contains_key(&session) {
+                continue;
+            }
+            if self.events.pending.contains_key(&session)
+                || !self.enqueue_observed(&session, &item)?
+            {
+                if self.events.pending_count >= SUBSCRIBER_CAPACITY {
+                    return Err(Error::Transport);
+                }
+                self.events
+                    .pending
+                    .entry(session)
+                    .or_default()
+                    .push_back(item);
+                self.events.pending_count += 1;
+            }
+        }
+    }
+
+    fn enqueue_observed(&mut self, session: &str, item: &Item) -> Result<bool, Error> {
+        let Some(id) = self.events.identities.get(session).cloned() else {
+            return Ok(true);
+        };
+        if !self.events.ready.contains(&id) {
+            return Ok(false);
+        }
+        let source_epoch = self
+            .events
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .clone();
+        let record = match crate::connection::event_streams::event_record(
+            item,
+            &source_epoch.as_str().into(),
+            self.events.environment.services.core.as_ref(),
+        ) {
+            Ok(Some(record)) => record,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                tracing::warn!(
+                    subscription = %id,
+                    event_type = crate::connection::event_streams::item_type(item),
+                    reason = error.0,
+                    "remote event stream ended because an event has no wire shape"
+                );
+                return self.retire_interest(session);
+            }
+        };
+        match self.machine.enqueue_event(
+            record,
+            EventMetadata {
+                subscription_id: id,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Session(session.into())),
+                },
+                source_epoch: source_epoch.clone(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            self.now(),
+        ) {
+            Ok(()) => Ok(true),
+            Err(ProtocolError::Limit) => Ok(false),
+            Err(error) => Err(super::protocol_error(error)),
+        }
+    }
+
+    fn retire_interest(&mut self, session: &str) -> Result<bool, Error> {
+        let Some(id) = self.events.identities.get(session).cloned() else {
+            return Ok(true);
+        };
+        let body = v5::frame::Body::StreamEnd(v5::StreamEnd {
+            subscription_id: id.clone(),
+        });
+        match self.machine.enqueue(
+            body.clone(),
+            self.reserve(v5::LedgerClass::Event, body),
+            self.now(),
+        ) {
+            Ok(()) => {}
+            Err(ProtocolError::Limit) => return Ok(false),
+            Err(error) => return Err(super::protocol_error(error)),
+        }
+        self.events.identities.remove(session);
+        self.events.ready.remove(&id);
+        if let Some(pending) = self.events.pending.remove(session) {
+            self.events.pending_count -= pending.len();
+        }
+        self.events
+            .environment
+            .subscriptions
+            .remove(&self.epoch, &id);
+        Ok(true)
+    }
+
+    fn feed_logs(&mut self) -> Result<(), Error> {
+        let core = self
+            .events
+            .environment
+            .services
+            .core
+            .as_ref()
+            .ok_or(Error::Setup)?;
+        let epoch = self
+            .events
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .clone();
+        let now = self.now();
+        let mut ended = Vec::new();
+        for (id, log) in &mut self.events.logs {
+            if !self.events.ready.contains(id) {
+                continue;
+            }
+            if self.events.environment.subscriptions.ended(&self.epoch, id) == Some(true) {
+                ended.push(id.clone());
+                continue;
+            }
+            if !log.dirty {
+                if !log.follow {
+                    ended.push(id.clone());
+                }
+                continue;
+            }
+            let current = crate::remote_derived::target::verify(core, &log.session)
+                .map_err(|_| Error::Transport)?
+                .0;
+            if current.parent_id != log.owner.parent_id
+                || current.location != log.owner.location
+                || current.project_id != log.owner.project_id
+            {
+                return Err(Error::Transport);
+            }
+            let Ok(page) = core.sessions.log(&log.session, log.after, 128) else {
+                tracing::warn!(
+                    subscription = %id,
+                    "remote event stream ended because its Session log could not be read"
+                );
+                ended.push(id.clone());
+                continue;
+            };
+            let mut records = Vec::new();
+            let mut retired = false;
+            for entry in &page.events {
+                let versioned = format!(
+                    "{}.{}",
+                    entry.event.0.event_type.as_str().unwrap_or(""),
+                    entry.version
+                );
+                if crate::log::excluded(&versioned) {
+                    records.push((Some(entry.seq), None));
+                    continue;
+                }
+                let record = match crate::log::record(entry, &log.session, &epoch.as_str().into()) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        tracing::warn!(
+                            subscription = %id,
+                            event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
+                            reason = error.0,
+                            "remote event stream ended because an event has no wire shape"
+                        );
+                        retired = true;
+                        break;
+                    }
+                };
+                records.push((
+                    Some(entry.seq),
+                    Some(v5::EventRecord {
+                        event_id: record.event_id,
+                        created_ms: record.created_ms,
+                        durable: Some(v5::DurablePosition {
+                            aggregate_id: convert::readable(log.session.as_lossless()),
+                            sequence: record.seq,
+                            version: record.version,
+                        }),
+                        event: v5::TypedPayload {
+                            type_name: v5::SessionLogItem::full_name(),
+                            payload: record.item.encode_to_vec(),
+                        },
+                    }),
+                ));
+            }
+            if retired {
+                ended.push(id.clone());
+                continue;
+            }
+            if page.events.len() < 128 {
+                records.push((
+                    None,
+                    Some(v5::EventRecord {
+                        event_id: format!("log-synced-{}", page.watermark.unwrap_or(-1)),
+                        created_ms: log.created,
+                        durable: Some(v5::DurablePosition {
+                            aggregate_id: convert::readable(log.session.as_lossless()),
+                            sequence: page.watermark.unwrap_or(0) as u64,
+                            version: 1,
+                        }),
+                        event: v5::TypedPayload {
+                            type_name: v5::SessionLogItem::full_name(),
+                            payload: crate::log::synced(
+                                &log.session,
+                                page.watermark,
+                                &epoch.as_str().into(),
+                            )
+                            .encode_to_vec(),
+                        },
+                    }),
+                ));
+            }
+            for (seq, record) in records {
+                let Some(record) = record else {
+                    log.after = seq;
+                    continue;
+                };
+                let created = record.created_ms;
+                match self.machine.enqueue_event(
+                    record,
+                    EventMetadata {
+                        subscription_id: id.clone(),
+                        scope: log.scope.clone(),
+                        source_epoch: epoch.clone(),
+                        message_id: None,
+                        priority: v5::PriorityMode::Interactive,
+                    },
+                    now,
+                ) {
+                    Ok(()) => {
+                        if let Some(seq) = seq {
+                            log.after = Some(seq);
+                            log.created = created;
+                        } else {
+                            log.dirty = false;
+                            if !log.follow {
+                                ended.push(id.clone());
+                            }
+                        }
+                    }
+                    Err(ProtocolError::Limit) => break,
+                    Err(error) => return Err(super::protocol_error(error)),
+                }
+            }
+        }
+        for id in ended {
+            let body = v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: id.clone(),
+            });
+            match self.machine.enqueue(
+                body.clone(),
+                self.reserve(v5::LedgerClass::Event, body),
+                self.now(),
+            ) {
+                Ok(()) => {}
+                Err(ProtocolError::Limit) => continue,
+                Err(error) => return Err(super::protocol_error(error)),
+            }
+            self.events.logs.remove(&id);
+            self.events.ready.remove(&id);
+            self.events
+                .environment
+                .subscriptions
+                .remove(&self.epoch, &id);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings};
+    use std::{collections::VecDeque, path::PathBuf, time::Instant};
+    use ycoding_core::{
+        event_feed::{Data, Ephemeral, Feed, SUBSCRIBER_CAPACITY, ephemeral::Fragment},
+        process::guardrails::{Limits, Settings},
+        resources::agent,
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{
+            DomainDecode, parse_json, schema::NonNegativeInt, session, session_message,
+        },
+        ycoding_store::{Metadata, Options, Store, native},
+    };
+    use ycoding_protocol::connection::{Budgets, Config, Connection};
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    fn transfer(from: &mut Connection, to: &mut Connection) {
+        let prepared = from.prepare_handoff(0).unwrap();
+        let frame = prepared.frame().clone();
+        let size = frame.encoded_len() as u64;
+        from.handoff(prepared, size, 0).unwrap();
+        let token = to.admit_incoming(size).unwrap();
+        to.accept_incoming(&token, frame, 0).unwrap();
+    }
+
+    struct Fixture {
+        driver: Driver,
+        feed: Feed,
+        _store: Store,
+    }
+
+    fn fixture(budgets: Budgets, a_ready: bool) -> Fixture {
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([9; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let execution = execution::Execution::install(
+            SessionStore::new(client.clone()),
+            Arc::new(NoLocations),
+            ycoding_core::job::Jobs::new(),
+            None,
+        )
+        .unwrap();
+        let configuration = Configuration {
+            agents: Arc::new(agent::Service::new(vec![])),
+            publisher: Arc::new(|_| Ok(())),
+            helpers: None,
+            guardrails: Settings {
+                workdir: "/synthetic".into(),
+                custom: Arc::new(Vec::new),
+                enabled: true,
+                limits: Limits::default(),
+            },
+            snapshots: SnapshotSettings {
+                git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                data: PathBuf::from("/synthetic"),
+                enabled: false,
+            },
+        };
+        let core = Core::new(
+            client,
+            execution,
+            configuration,
+            ycoding_core::generation_activity::Service::new(0, 0),
+            PathBuf::from("/synthetic"),
+        );
+        let feed = core.events.clone();
+        let environment = Arc::new(Environment {
+            services: Services {
+                identity: Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "source".into(),
+                },
+                auth: LocalAuth::disabled(),
+                cors: vec![],
+                budgets: budgets.clone(),
+                core: Some(core),
+            },
+            urls: vec![],
+            subscriptions: Default::default(),
+            uploads: Default::default(),
+        });
+        let config = |local_role, peer_role| Config {
+            local_role,
+            peer_role,
+            source_epoch: "source".into(),
+            connection_epoch: "epoch".into(),
+            budgets: budgets.clone(),
+            authorized_sessions: BTreeSet::new(),
+            authorized_workspaces: BTreeSet::new(),
+            reservation: None,
+            event_types: BTreeSet::from([
+                v5::PublicEvent::full_name(),
+                v5::SessionLogItem::full_name(),
+                v5::IndexNotice::full_name(),
+            ]),
+            tracks: false,
+        };
+        let mut machine = Connection::new(
+            config(v5::PeerRole::Agent, v5::PeerRole::Relay),
+            ycoding_protocol::OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        let mut relay = Connection::new(
+            config(v5::PeerRole::Relay, v5::PeerRole::Agent),
+            ycoding_protocol::OPERATIONS.clone(),
+            0,
+        )
+        .unwrap();
+        machine.start(0).unwrap();
+        transfer(&mut machine, &mut relay);
+        transfer(&mut relay, &mut machine);
+        transfer(&mut machine, &mut relay);
+        transfer(&mut relay, &mut machine);
+        machine
+            .update_relay_interests(
+                v5::SubscriptionSnapshot {
+                    client_id: "client".into(),
+                    session_ids: vec!["ses_a".into(), "ses_b".into()],
+                },
+                0,
+            )
+            .unwrap();
+        for (session, id) in [("ses_a", "sub_a"), ("ses_b", "sub_b")] {
+            machine
+                .register_relay_interest(session.into(), id.into(), "source".into(), 0)
+                .unwrap();
+        }
+        let credential = crate::connector::Credential::new(
+            "synthetic".into(),
+            i64::MAX,
+            "https://example.test".into(),
+            "device".into(),
+        );
+        let enrolled =
+            crate::connector::Enrolled::new("https://example.test", "device".into()).unwrap();
+        let (track_stop, _) = tokio::sync::watch::channel(false);
+        let mut driver = Driver {
+            machine,
+            peer: credential.authenticate(&enrolled, 0).unwrap(),
+            epoch: "epoch".into(),
+            started: Instant::now(),
+            work: BTreeMap::new(),
+            transfers: VecDeque::new(),
+            active_transfers: BTreeSet::new(),
+            next_transfer: 1,
+            established: true,
+            events: Interests::new(environment, Arc::new(tokio::sync::Notify::new())),
+            notifications: super::super::notifications::Notifications::new(),
+            track_stop,
+            bound_tracks: BTreeMap::new(),
+        };
+        driver.events.observer = Some(
+            feed.subscribe_with_watermark(Scope::Global, None, || {})
+                .unwrap()
+                .0,
+        );
+        driver
+            .events
+            .identities
+            .insert("ses_a".into(), "sub_a".into());
+        driver
+            .events
+            .identities
+            .insert("ses_b".into(), "sub_b".into());
+        if a_ready {
+            driver.events.ready.insert("sub_a".into());
+        }
+        driver.events.ready.insert("sub_b".into());
+        Fixture {
+            driver,
+            feed,
+            _store: store,
+        }
+    }
+
+    fn isolated(name: &str) -> bool {
+        const CHILD: &str = "YCODING_CONNECTOR_EVENTS_TEST";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let path = format!("{}::{name}", module_path!());
+        let test_name = path.split_once("::").unwrap().1;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success()
+                && String::from_utf8_lossy(&result.stdout).contains("running 1 test"),
+            "child test failed:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        false
+    }
+
+    fn publish(feed: &Feed, session: &str, event: &str, delta: &str) {
+        let id = session::Id::new(session).unwrap();
+        feed.publish(Ephemeral {
+            id: event.into(),
+            created: 0,
+            session: Some(id.clone()),
+            location: None,
+            metadata: None,
+            data: Data::SessionTextDelta(Box::new(Fragment {
+                session_id: id,
+                assistant_message_id: session_message::Id::new("msg_test").unwrap(),
+                ordinal: NonNegativeInt::new(0).unwrap(),
+                delta: delta.into(),
+            })),
+        });
+    }
+
+    fn next_event(driver: &mut Driver) -> (String, Vec<String>) {
+        let now = driver.now();
+        let prepared = driver
+            .machine
+            .prepare_handoff(now)
+            .expect("event must be queued");
+        let Some(v5::frame::Body::EventBatch(batch)) = &prepared.frame().body else {
+            panic!("event batch expected")
+        };
+        let result = (
+            batch.subscription_id.clone(),
+            batch
+                .events
+                .iter()
+                .map(|event| event.event_id.clone())
+                .collect(),
+        );
+        let bytes = prepared.frame().encoded_len() as u64;
+        driver.machine.handoff(prepared, bytes, now).unwrap();
+        result
+    }
+
+    fn budgets() -> Budgets {
+        Budgets {
+            interactive_coalesce_ms: 0,
+            ..Budgets::default()
+        }
+    }
+
+    #[test]
+    fn observed_event_refreshes_ready_log_before_returning() {
+        if !isolated("observed_event_refreshes_ready_log_before_returning") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        let owner = session::Info::decode(&parse_json(r#"{"id":"ses_a","projectID":"prj_a","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1,"updated":1},"title":"Synthetic","location":{"directory":"/synthetic"}}"#).unwrap()).unwrap();
+        fixture.driver.events.logs.insert(
+            "log_a".into(),
+            Log {
+                session: session::Id::new("ses_a").unwrap(),
+                owner,
+                scope: v5::Scope {
+                    target: Some(v5::scope::Target::Session("ses_a".into())),
+                },
+                after: None,
+                follow: true,
+                dirty: false,
+                created: 0,
+            },
+        );
+        fixture.driver.events.ready.insert("log_a".into());
+        publish(&fixture.feed, "ses_a", "event_a", "delta");
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
+    }
+
+    #[test]
+    fn unready_session_does_not_block_other_session() {
+        if !isolated("unready_session_does_not_block_other_session") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        publish(&fixture.feed, "ses_a", "a_first", "first");
+        publish(&fixture.feed, "ses_b", "b_first", "other");
+        publish(&fixture.feed, "ses_a", "a_second", "second");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_first".into()])
+        );
+        fixture.driver.events.ready.insert("sub_a".into());
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_first".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_second".into()])
+        );
+    }
+
+    #[test]
+    fn limited_large_event_does_not_block_fitting_event() {
+        if !isolated("limited_large_event_does_not_block_fitting_event") {
+            return;
+        }
+        let mut limits = budgets();
+        limits.event_queue_bytes = 4096;
+        let mut fixture = fixture(limits, true);
+        publish(&fixture.feed, "ses_b", "b_fill", &"x".repeat(2500));
+        publish(&fixture.feed, "ses_a", "a_first", &"x".repeat(2500));
+        publish(&fixture.feed, "ses_b", "b_small", "small");
+        publish(&fixture.feed, "ses_a", "a_second", "second");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_fill".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_small".into()])
+        );
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_first".into()])
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_a".into(), vec!["a_second".into()])
+        );
+    }
+
+    #[test]
+    fn pending_overflow_returns_transport_error() {
+        if !isolated("pending_overflow_returns_transport_error") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        for chunk in 0..SUBSCRIBER_CAPACITY / 256 {
+            for index in 0..256 {
+                publish(&fixture.feed, "ses_a", &format!("a_{chunk}_{index}"), "x");
+            }
+            fixture.driver.feed_events().unwrap();
+        }
+        publish(&fixture.feed, "ses_a", "overflow", "x");
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
+    }
+
+    fn next_body(driver: &mut Driver) -> v5::frame::Body {
+        let now = driver.now();
+        let prepared = driver
+            .machine
+            .prepare_handoff(now)
+            .expect("frame must be queued");
+        let body = prepared.frame().body.clone().expect("frame body expected");
+        let bytes = prepared.frame().encoded_len() as u64;
+        driver.machine.handoff(prepared, bytes, now).unwrap();
+        body
+    }
+
+    fn unrepresentable_durable_item(session: &str, id: &str, seq: i64) -> Item {
+        Item {
+            position: seq as u64,
+            payload: Payload::Durable(ycoding_core::ycoding_store::session::Event {
+                id: id.into(),
+                aggregate_id: session.into(),
+                seq,
+                created: 42,
+                type_: "session.future.99".into(),
+                data: parse_json(&format!(r#"{{"sessionID":"{session}"}}"#)).unwrap(),
+            }),
+        }
+    }
+
+    #[test]
+    fn unrepresentable_observed_event_ends_only_its_interest_and_keeps_sibling_delivering() {
+        if !isolated(
+            "unrepresentable_observed_event_ends_only_its_interest_and_keeps_sibling_delivering",
+        ) {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        let bad = unrepresentable_durable_item("ses_a", "evt_future_a", 1);
+        assert!(fixture.driver.enqueue_observed("ses_a", &bad).unwrap());
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert!(!fixture.driver.events.ready.contains("sub_a"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        publish(&fixture.feed, "ses_a", "a_ignored_after_end", "ignored");
+        publish(&fixture.feed, "ses_b", "b_after_a_ended", "still live");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_after_a_ended".into()])
+        );
+    }
+
+    #[test]
+    fn queued_unrepresentable_event_retires_pending_interest_without_breaking_sibling() {
+        if !isolated(
+            "queued_unrepresentable_event_retires_pending_interest_without_breaking_sibling",
+        ) {
+            return;
+        }
+        let mut fixture = fixture(budgets(), false);
+        fixture.driver.events.pending.insert(
+            "ses_a".into(),
+            VecDeque::from([Arc::new(unrepresentable_durable_item(
+                "ses_a",
+                "evt_pending_future_a",
+                1,
+            ))]),
+        );
+        fixture.driver.events.pending_count = 1;
+        fixture.driver.events.ready.insert("sub_a".into());
+        publish(&fixture.feed, "ses_b", "b_while_a_retires", "still live");
+        fixture.driver.feed_events().unwrap();
+        assert_eq!(fixture.driver.events.pending_count, 0);
+        assert!(!fixture.driver.events.pending.contains_key("ses_a"));
+        assert!(!fixture.driver.events.identities.contains_key("ses_a"));
+        assert_eq!(
+            next_body(&mut fixture.driver),
+            v5::frame::Body::StreamEnd(v5::StreamEnd {
+                subscription_id: "sub_a".into(),
+            })
+        );
+        assert_eq!(
+            next_event(&mut fixture.driver),
+            ("sub_b".into(), vec!["b_while_a_retires".into()])
+        );
+    }
+
+    #[test]
+    fn undrained_stream_overflow_returns_transport_error() {
+        if !isolated("undrained_stream_overflow_returns_transport_error") {
+            return;
+        }
+        let mut fixture = fixture(budgets(), true);
+        for index in 0..=SUBSCRIBER_CAPACITY {
+            publish(&fixture.feed, "ses_a", &format!("overflow_{index}"), "x");
+        }
+        assert!(matches!(
+            fixture.driver.feed_events(),
+            Err(Error::Transport)
+        ));
+    }
+}

@@ -1,4 +1,4 @@
-import type { RemotePublicKey } from "../../../../packages/remote/src/index"
+import type { RemotePublicKey } from "../../../../apps/shared/src/remote/index"
 
 /**
  * Storage port for durable authentication metadata. The Durable Object and HTTP

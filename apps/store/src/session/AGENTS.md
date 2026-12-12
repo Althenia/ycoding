@@ -1,0 +1,40 @@
+# Session tables guide
+
+This folder declares the event log, the projected Session rows and the ledgers around them, with the typed operations on them. It must never decide what an event means or when a Session may run: Core's projector and runner own that, and this folder only keeps their writes atomic, ordered and replay-safe.
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `tables.rs` | The `TableSpec` records and indexes: sequences, events, Sessions, messages, pending inputs, receipts, todos, tasks, context revisions, instructions |
+| `mod.rs` | `TABLES`, the list that `native::catalog` includes in the Core database |
+| `operations.rs` | `append`, sequence reservation and claim, `admit` and `promote`, deletes, pruning, task and notification lookups |
+| `codec.rs` | Record codec version 1 and `Document<T>` |
+| `cleanup.rs` | Expired-Session pages and projection cleanup transactions |
+| `tool_result.rs` | Storage of a tool result without a second copy that can be rebuilt from its content |
+
+## Rules
+
+- `append` assigns each aggregate's next sequence and writes the event and its `event_sequence` row in one transaction. Sequences start at 0, and `latest_sequence` returns -1 for an aggregate with no events. A `Replay` carries the expected sequence and owner: an identical stored event returns `Replayed` and writes nothing, a different one at that sequence fails as `replay_diverged`, and an event from another owner is `Ignored`.
+- Sequence numbers can skip. `reserve_sequence` raises the watermark for a forked Session, and pruning deletes stored events. Readers key on `(aggregate_id, seq)`, never on position or count.
+- `admit` inserts the pending row, returns the first admission for a repeated input ID, and rejects an ID used by another Session or kind; Core writes the admission receipt in the same transaction (`apps/core/src/session/pending.rs`). `promote` removes the pending row in the transaction that stores the message, and a pending compaction admission blocks promotion. Do not write either table directly.
+- Child records point at their Session by cascading references; manifest blobs are shared and deleted only through `delete_manifest` after `manifest_references` is zero. Delete a Session only through `delete`.
+- Pruning (`prune_messages`, `prune_events`) is bounded to 50 messages or 100 events and a 2 MiB record budget per call, and deletes strictly below the given sequence. Eligibility, the backup precondition and checkpoint rules stay in `apps/core/src/session/history_pruning.rs`.
+- `cleanup_sessions` returns at most 200 Sessions per page in ascending `(time_updated, id)` order with a strict cutoff. Cleanup never mutates events, sequences, messages, Session rows, revisions or manifest blobs.
+- A stored schema-valued column keeps its complete JSON through `Document<T>`. Do not replace it with a filtered projection.
+- A new or changed table is a catalog change: follow the predecessor steps in the [Store guide](../../AGENTS.md#changing-it).
+
+## Changing it
+
+1. Add the failing case to `apps/store/tests/session_tables.rs` (tables, indexes, references, pruning, cleanup) or `session_scope_upgrade.rs` and `session_origin_upgrade.rs` (stored-data upgrades).
+2. Edit `tables.rs` and `operations.rs`, and add new tables to `TABLES`.
+3. Update the Core consumer under `apps/core/src/session`, then the Session-core section of [`README.md`](../../README.md) and [Architecture: Storage](../../../../docs/architecture.md#storage).
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-store --test session_tables --test session_scope_upgrade --test session_origin_upgrade --test core_upgrade
+cargo test --locked -p ycoding-core --test session_ingress
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-store --all-targets -- -D warnings
+```

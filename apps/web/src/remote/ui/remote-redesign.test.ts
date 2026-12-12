@@ -251,9 +251,9 @@ describe("session summary", () => {
   test("includes verified project membership without changing unassociated sessions", () => {
     const pinned = session({ pinnedAt: 1_000 })
     const active = view({ autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } })
-    expect(sessionChips(pinned, active, { role: "master", name: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Approval: Always Ask"])
+    expect(sessionChips(pinned, active, { role: "master", name: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Approval: Always Ask", "Sandboxed"])
     expect(sessionChips(pinned, active, { role: "member", name: "Atlas" })).toContainEqual({ label: "Member · Atlas", tone: "neutral" })
-    expect(sessionChips(pinned, active).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Always Ask"])
+    expect(sessionChips(pinned, active).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Always Ask", "Sandboxed"])
   })
     test("new-session composer uses a compact neutral repository picker, preserves accessible required state, and draws a green focus ring", async () => {
     const newSessionSource = await Bun.file(new URL("./new-session.tsx", import.meta.url)).text()
@@ -308,9 +308,9 @@ describe("session summary", () => {
     expect(summary.updatedAt).toBe("2023-11-14T22:13:20.000Z")
   })
 
-  test("summary modes and sleep come from effective values, naming inherited automation instead of Manual", () => {
-    const summary = summarizeSession(session({}), view({ autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "yolo", effective: { permissions: "auto", guardrails: "manual", answers: "yolo", inherited: { permissions: "ses_parent" }, deferred: true, guardrailsEnabled: true } } }))
-    expect([summary.permissions, summary.guardrails, summary.answers]).toEqual(["auto", "manual", "yolo"])
+  test("summary modes, execution and sleep come from effective values, naming inherited automation instead of Manual", () => {
+    const summary = summarizeSession(session({}), view({ autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "auto", effective: { permissions: "auto", guardrails: "manual", answers: "auto", inherited: { permissions: "ses_parent" }, deferred: true, guardrailsEnabled: true, execution: "full_access" } } }))
+    expect([summary.permissions, summary.guardrails, summary.answers, summary.execution]).toEqual(["auto", "manual", "auto", "full_access"])
     expect(summary.deferred).toBe(true)
   })
 
@@ -348,7 +348,7 @@ describe("waiting for a decision", () => {
     const items = readReviewItems({ data: ["ses_a", "ses_child"].map((sessionID, index) => ({ itemID: `rvw_${index}`, sessionID, rootSessionID: "ses_a", sessionTitle: "T", created: 1, reason: "free_text",
       kind: "subagent_question", origin: { questionID: "qst_1" }, payload: { type: "subagent_question", text: "?" } })) })!
     const loaded = view({ review: { status: "ready", items }, autonomy: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual" } })
-    expect(sessionChips(session({}), loaded).map((chip) => chip.label)).toEqual(["review 2", "Approval: Always Ask"])
+    expect(sessionChips(session({}), loaded).map((chip) => chip.label)).toEqual(["review 2", "Approval: Always Ask", "Sandboxed"])
     expect(sessionChips(session({ id: "ses_child" }), loaded)[0]).toEqual({ label: "review 1", tone: "attention" })
     expect(sessionChips(session({ id: "ses_b" }), loaded).map((chip) => chip.label)).not.toContain("review 2")
     expect(sessionChips(session({}), { ...loaded, requests: [permission] })[0]?.label).toBe("Waiting for approval")
@@ -362,9 +362,9 @@ describe("waiting for a decision", () => {
   test("puts the pending approval first so compact session rows cannot hide it", () => {
     const chips = sessionChips(
       session({ running: true }),
-      view({ requests: [permission], autonomy: { mode: "normal", permissions: "yolo", guardrails: "yolo", answers: "yolo" } }),
+      view({ requests: [permission], autonomy: { mode: "normal", permissions: "auto", guardrails: "auto", answers: "auto" } }),
     )
-    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for approval", "Running", "Approval: YOLO"])
+    expect(chips.map((chip) => chip.label)).toEqual(["Waiting for approval", "Running", "Approval: Auto", "Sandboxed"])
     expect(chips[0]?.tone).toBe("attention")
   })
 
@@ -714,7 +714,7 @@ describe("Ledger rail, conversation header and companion wiring", () => {
     expect(declared(css, ".workspace__rail-head")).toMatchObject({ display: "flex", "align-items": "center", "justify-content": "space-between", "block-size": "var(--yc-header-public-h)", "padding-inline": "var(--yc-space-3)" })
     expect(declared(css, ".workspace__new-chat")).toMatchObject({ "min-block-size": "28px", "padding-inline": "10px", "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)" })
     expect(declared(css, ".session-search .input")).toMatchObject({ "block-size": "var(--yc-space-8)", background: "var(--yc-plane-canvas)", border: "1px solid var(--yc-line-subtle)", "border-radius": "var(--yc-radius-card)" })
-    expect(declared(css, ".session-panel .session-filters")["flex-wrap"]).toBe("nowrap")
+    expect(declared(css, ".session-panel .session-filters")["flex-wrap"]).toBe("wrap")
     expect(declared(css, ".session-panel .session-filters__option--active")).toMatchObject({ background: "var(--yc-plane-hover)", color: "var(--yc-ink)", "border-color": "var(--yc-line-field)" })
     expect(css.rules.some((rule) => rule.header.includes("workspace__rail-footer"))).toBe(false)
   })
@@ -773,15 +773,16 @@ describe("W83 flat request forms", () => {
     expect(declared(css, ".question__option:first-of-type")["border-start-start-radius"]).toBeUndefined()
     expect(declared(css, ".question__option:last-of-type")["border-end-end-radius"]).toBeUndefined()
     const checked = declared(css, ".question__option:has(input:checked)")
-    expect(checked.background).toBeUndefined()
+    expect(checked.background).toBe("var(--yc-green-tonal)")
     expect(checked["box-shadow"]).toBeUndefined()
     expect(checked["border-inline-start-color"]).toBeUndefined()
     expect(checked.color).toBe("var(--yc-ink)")
     for (const selector of ['.question__option input[type="radio"]', '.question__option input[type="checkbox"]']) {
       expect(declared(css, selector)).toMatchObject({ appearance: "none", "-webkit-appearance": "none" })
     }
-    expect(declared(css, ".question")["--question-indicator"]).toBe("16px")
-    expect(declared(css, "form .request__actions .button--secondary")).toMatchObject({ background: "transparent", "border-color": "transparent" })
+    expect(declared(css, ".question__option input")).toMatchObject({ position: "absolute", "clip-path": "inset(50%)" })
+    expect(declared(css, ".request__fields")).toMatchObject({ display: "grid", "grid-template-columns": "max-content minmax(0, 1fr)" })
+    expect(declared(css, ".decision-dock__collapsed")["border-radius"]).toBe("var(--yc-radius-card)")
   })
 
   test("separates questions with whitespace and keeps the field boundary and 44px target", async () => {
@@ -794,16 +795,14 @@ describe("W83 flat request forms", () => {
     expect(field["min-block-size"]).toBe("var(--yc-control-h)")
   })
 
-  test("draws decision grades as tonal rows and leaves the hard-review outline alone", async () => {
+  test("draws decision grades as tonal rows and keeps no hard-review treatment", async () => {
     const css = await readStylesheet("remote.css")
     const grade = declared(css, ".decision-grades li")
     expect(grade.border).toBe("0")
     expect(grade["border-radius"]).toBe("var(--yc-radius-card)")
     expect(grade["border-block-end"]).toBeUndefined()
     expect(declared(css, '.decision-grades li[data-selected="true"]').background).toBe("var(--yc-green-tonal)")
-    const hard = declared(css, ".request--hard")
-    expect(hard.border).toBe("2px solid var(--yc-coral-ink)")
-    expect(hard["box-shadow"]).toBe("0 0 0 3px color-mix(in srgb, var(--yc-coral-ink) 18%, transparent)")
+    expect(css.rules.filter((rule) => rule.header.includes("request--hard"))).toEqual([])
   })
 })
 
@@ -853,10 +852,9 @@ describe("tonal Sessions status labels", () => {
 })
 
 describe("borderless remote component planes", () => {
-  test("keeps carousel cells, autonomy rows, notification rows and Office chrome free of spreadsheet rules", async () => {
+  test("keeps carousel cells, notification rows and Office chrome free of spreadsheet rules", async () => {
     for (const [file, selectors] of [
       ["running-sessions.css", [".running-sessions__list", ".running-sessions__list li", ".running-sessions__item"]],
-      ["autonomous-panel.css", [".autonomous__row", ".autonomous__failure"]],
       ["notifications.css", [".yc-notification", ".yc-notification-panel__head", ".yc-notification-panel__foot"]],
       ["dots-connection.css", [".dots-connection__facts > div"]],
       ["../office/office.css", [".office-roster", ".office-roster__list", ".office-roster__row", ".office-attention"]],

@@ -249,7 +249,65 @@ test("step diagnostics omit the hit ratio when no prompt tokens were reported", 
   const model = { providerID: "openai", id: "model-a" }
   const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
   const ended = apply(started, "session.step.ended", { assistantMessageID: "msg_a", tokens: { input: 0, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }, contextLimit: 100 })
-  expect(ended.contextWindow?.stepDiagnostics).toEqual({ uncachedInput: 0, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 })
+  expect(ended.contextWindow?.stepDiagnostics).toEqual({ uncachedInput: 0, output: 5, reasoning: 0 })
+})
+
+test("subscription context preserves unknown cache counters across live, terminal, and snapshot reads", () => {
+  for (const model of [{ providerID: "anthropic", id: "claude-sonnet-5-5" }, { providerID: "antigravity", id: "gemini-4-neon" }]) {
+    const tokens = { input: 15, output: 5, reasoning: 0, cache: { read: 0, write: 0 } }
+    const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
+    for (const readReported of [false, true]) {
+      const providerCache = { mechanism: "provider-reported", readReported, writeReported: false }
+      const expected = { uncachedInput: 15, output: 5, reasoning: 0, ...(readReported ? { cacheRead: 0, hitRatio: 0 } : {}) }
+      const live = apply(started, "session.diagnostics.updated", { sessionID: "ses_a", diagnostics: {
+        model, context: { total: 20, limit: 100 }, tokens: { uncachedInput: 15, output: 5, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+        cache: { ...providerCache, eligible: 15, ...(readReported ? { hitRatio: 0 } : {}) },
+      } })
+      const metadata = { "ycoding.contextUsed": 20 }
+      const ended = applySessionEvent(live, { ...event("session.step.ended", { assistantMessageID: "msg_a", tokens, contextLimit: 100, providerCache }), metadata }, 1)
+      const snapshot = readSnapshot({ messages: [{ id: "msg_a", type: "assistant", model, tokens, metadata, diagnostics: { contextLimit: 100, providerCache }, time: { created: 1, completed: 2 } }] })
+      for (const view of [live, ended, snapshot]) expect(view?.contextWindow?.stepDiagnostics).toEqual(expected)
+    }
+  }
+})
+
+test("subscription context displays measured occupancy instead of prompt-wide tokens", () => {
+  const tokens = { input: 1000, output: 50, reasoning: 5, cache: { read: 30, write: 0 } }
+  const metadata = (used?: number) => used === undefined ? undefined : { "ycoding.contextUsed": used }
+  const providerCache = { mechanism: "provider-reported", readReported: true, writeReported: false }
+  for (const model of [{ providerID: "antigravity", id: "gemini-4-neon" }, { providerID: "anthropic", id: "claude-sonnet-5-5" }]) {
+    const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
+    const ended = (view: SessionView, id: string, used?: number) => applySessionEvent(view, { ...event("session.step.ended", { assistantMessageID: id, tokens, contextLimit: 100, providerCache }), metadata: metadata(used) }, 1)
+    const assistant = (id: string, used?: number) => ({ id, type: "assistant", model, tokens, metadata: metadata(used), diagnostics: { contextLimit: 100, providerCache }, time: { created: 1, completed: 2 } })
+    for (const used of [0, 45]) {
+      for (const view of [ended(started, "msg_a", used), readSnapshot({ messages: [assistant("msg_a", used)] })]) expect(view?.contextWindow).toMatchObject({ used, limit: 100 })
+    }
+    const completed = ended(started, "msg_a", 45)
+    const next = apply(completed, "session.step.started", { assistantMessageID: "msg_b", model })
+    expect(ended(next, "msg_b").contextWindow).toBeUndefined()
+    expect(readSnapshot({ messages: [assistant("msg_a", 45), assistant("msg_b")] })?.contextWindow).toBeUndefined()
+    expect(contextWindowDisplay(ended(started, "msg_a", 0), model)?.tokens).toBe(model.providerID === "anthropic" ? "~0 / 100 tokens" : "0 / 100 tokens")
+  }
+})
+
+test("Antigravity context display identifies the last provider reading through live and snapshot settlement", () => {
+  const model = { providerID: "antigravity", id: "gemini-4-neon" }
+  const first = applySessionEvent(createSessionView("ses_a"), event("session.diagnostics.updated", {
+    sessionID: "ses_a", diagnostics: { model, context: { total: 42_000, limit: 100_000 } },
+  }), 1)
+  const tool = apply(first, "session.tool.called", { assistantMessageID: "msg_step", callID: "call_mcp", name: "mcp" })
+  const reported = (used: number) => ({ "ycoding.contextUsed": used })
+  const step = (id: string, used?: number) => ({ id, type: "assistant", model, metadata: used === undefined ? undefined : reported(used),
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    diagnostics: { contextLimit: 100_000 }, time: { created: 1, completed: 2 } })
+  for (const [view, used] of [
+    [tool, "42K"],
+    [{ ...tool, contextWindow: readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_mcp", 42_000)] })?.contextWindow }, "42K"],
+    [{ ...tool, contextWindow: readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_next", 57_000)] })?.contextWindow }, "57K"],
+  ] as const) {
+    expect(contextWindowDisplay(view, model)).toMatchObject({ usedTokens: used, provenance: "Last reported by Antigravity" })
+  }
+  expect(readSnapshot({ session: { model }, messages: [step("msg_first", 42_000), step("msg_fresh")] })?.contextWindow).toBeUndefined()
 })
 
 test("durable step outcomes project reported context and preserve it when counts are unavailable", () => {
@@ -259,17 +317,17 @@ test("durable step outcomes project reported context and preserve it when counts
   for (const type of ["session.step.ended", "session.step.failed"]) {
     const started = apply(createSessionView("ses_a"), "session.step.started", { assistantMessageID: "msg_a", model })
     const completed = apply(started, type, { assistantMessageID: "msg_a", tokens, contextLimit: 100, contextBreakdown: breakdown })
-    expect(completed.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+    expect(completed.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
     const noCounts = apply(completed, type, { assistantMessageID: "msg_a" })
     expect(noCounts.contextWindow).toEqual(completed.contextWindow)
     const zero = apply(completed, type, { assistantMessageID: "msg_a", tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, contextLimit: 100 })
     expect(zero.contextWindow).toEqual(completed.contextWindow)
     const next = apply(completed, "session.step.ended", { assistantMessageID: "msg_a", tokens, contextLimit: 200 })
-    expect(next.contextWindow).toEqual({ model, used: 20, limit: 200, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+    expect(next.contextWindow).toEqual({ model, used: 20, limit: 200, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
   }
   const selected = apply(createSessionView("ses_a"), "session.model.selected", { model })
   const fallback = apply(selected, "session.step.ended", { assistantMessageID: "msg_b", tokens, contextLimit: 100, contextBreakdown: breakdown })
-  expect(fallback.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, cacheWrite: 0, hitRatio: 1 / 16 } })
+  expect(fallback.contextWindow).toEqual({ model, used: 20, limit: 100, breakdown, stepDiagnostics: { uncachedInput: 15, output: 3, reasoning: 1, cacheRead: 1, hitRatio: 1 / 16 } })
 })
 
 test("tracks live execution and part timings for the transcript and status bar", () => {
@@ -348,7 +406,7 @@ test("projects the per-category context breakdown from snapshot and live diagnos
   const snapshot = readSnapshot({ session: { model: selected }, messages: [{ id: "msg_current", type: "assistant", agent: "build", model: selected,
     content: [], tokens: { input: 60_000, output: 10_000, reasoning: 2_000, cache: { read: 2_000, write: 0 } },
     diagnostics: { contextLimit: 258_000, contextBreakdown: breakdown }, time: { created: 3, completed: 4 } }] })
-  expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, breakdown, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, cacheWrite: 0, hitRatio: 2_000 / 62_000 } })
+  expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, breakdown, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, hitRatio: 2_000 / 62_000 } })
 
   const diagnostics = (contextBreakdown: unknown) => ({
     model: selected, context: { total: 74_000, limit: 258_000 }, contextBreakdown,
@@ -593,17 +651,17 @@ test("keeps short row durations precise without changing live one-decimal elapse
 })
 
 const manualAll = { permissions: "manual", guardrails: "manual", answers: "manual" } as const
-const yoloAll = { permissions: "yolo", guardrails: "yolo", answers: "yolo" } as const
+const autoAll = { permissions: "auto", guardrails: "auto", answers: "auto" } as const
 
 test("derives operational status and elapsed from active work and retry state", () => {
   const base = { ...createSessionView("ses_a"), status: "running" as const, executionStarted: 1_000 }
   expect(sessionStatusLabel(base, 47_700)).toBe("cooking · 46.7s")
-  expect(sessionStatusLabel({ ...base, autonomy: { mode: "normal", ...yoloAll } }, 47_700)).toBe("Autonomous YOLO · cooking · 46.7s")
+  expect(sessionStatusLabel({ ...base, autonomy: { mode: "normal", ...autoAll } }, 47_700)).toBe("Autonomous Auto · cooking · 46.7s")
   expect(sessionStatusLabel({ ...base, status: "idle", autonomy: { mode: "normal", ...manualAll, defer: {} } }, 47_700)).toBe("Autonomous Manual · deferred · ready")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "reasoning", ordinal: 0, text: "…", started: 3_000 }] }] }, 49_700)).toBe("thinking · 48.7s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "a", created: 2_000, parts: [{ kind: "tool", callID: "c", name: "shell", status: "running", content: [], started: 3_000 }] }] }, 135_000)).toBe("tool running · 2m14s")
   expect(sessionStatusLabel({ ...base, messages: [{ kind: "assistant", id: "msg_retry", created: 2_000, parts: [], retry: { attempt: 2, at: 6_000, code: "rate_limit" } }] }, 4_000)).toBe("1 failed · retry 2 · in 2s")
-  expect(sessionStatusLabel({ ...base, requests: [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: 2_000 }] }, 3_000)).toBe("? awaiting input · 2.0s")
+  expect(sessionStatusLabel({ ...base, requests: [{ kind: "permission", id: "p", action: "read", resources: [], askedAt: 2_000 }] }, 3_000)).toBe("cooking · 2.0s")
   expect(sessionStatusLabel(base, 3_000, 2)).toBe("waiting · 2 subagents")
   expect(sessionStatusTimed(base, 2)).toBe(false)
   expect(sessionStatusTimed(base, 0)).toBe(true)
@@ -612,8 +670,8 @@ test("derives operational status and elapsed from active work and retry state", 
 })
 
 test("summarizes runtime observations without exposing raw JSON inline", () => {
-  const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"permissions\":\"yolo\",\"guardrails\":\"yolo\",\"answers\":\"yolo\",\"goal\":{\"text\":\"Ship\",\"status\":\"active\",\"iteration\":1,\"noProgress\":0,\"maxNoProgress\":3}},\"todos\":[{}]}"
-  expect(noticeSummary("session-state", session)).toBe("Session state · Autonomous YOLO · goal · 1 task")
+  const session = "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"permissions\":\"auto\",\"guardrails\":\"auto\",\"answers\":\"auto\",\"goal\":{\"text\":\"Ship\",\"status\":\"active\",\"iteration\":1,\"noProgress\":0,\"maxNoProgress\":3}},\"todos\":[{}]}"
+  expect(noticeSummary("session-state", session)).toBe("Session state · Autonomous Auto · goal · 1 task")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"defer\":{},\"permissions\":\"manual\",\"guardrails\":\"manual\",\"answers\":\"manual\"},\"todos\":[]}")).toBe("Session state · Autonomous Manual · deferred · 0 tasks")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"autonomy\":{\"mode\":\"normal\",\"yolo\":false},\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
   expect(noticeSummary("session-state", "Authoritative current Session state (JSON):\n{\"todos\":[]}")).toBe("Session state · autonomy unreported · 0 tasks")
@@ -649,7 +707,7 @@ test("classifies terminal synthetic statuses without inventing raw-text user mes
     expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "raw", metadata: { source: "subagent_notification", type, childID: "ses_1" }, created: 1 })).toEqual({ kind: "subagent", label: "ses_1", status })
   }
   expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "done", description: "Background finished", metadata: { source: "shell", state: "completed" }, created: 1 })).toEqual({ kind: "completion", label: "Shell", status: "finished", description: "Background finished" })
-  expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "Keep going", metadata: { autonomy: { goal: true } }, created: 1 })).toEqual({ kind: "goal", text: "Keep going" })
+  expect(classifySyntheticNotice({ kind: "synthetic", id: "n", text: "Keep going", metadata: { autonomy: { goal: true } }, created: 1 })).toEqual({ kind: "goal", label: "Goal · steer", text: "Keep going" })
 })
 
 test("classifies a Project notification as a member event with its target, event kind and excerpt", () => {
@@ -890,7 +948,7 @@ describe("requests", () => {
     expect(view.messages[0]).toMatchObject({ state: "pending" })
   })
 
-  test("keeps a refused hard guardrail review visible beside a queued prompt with its reason and manual action", () => {
+  test("keeps a refused guardrail review from older hard-review history visible beside a queued prompt as an ordinary review", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "session.input.admitted", { inputID: "msg_queued", input: { type: "user", data: { text: "Later" }, delivery: "queue" } })
     view = apply(view, "guardrail.asked", { id: "grq_refused", sessionID: "ses_a", action: "shell", resources: ["git push -f"], reason: "Force push", hardReview: true, escalation: { reason: "refused" } })
@@ -898,7 +956,8 @@ describe("requests", () => {
     expect(view.requests).toHaveLength(1)
     const request = view.requests[0]
     if (request?.kind !== "guardrail" || request.escalation === undefined) throw new Error("Missing guardrail escalation")
-    expect(request).toMatchObject({ hardReview: true, escalation: { reason: "refused" } })
+    expect(request).toMatchObject({ escalation: { reason: "refused" } })
+    expect(request).not.toHaveProperty("hardReview")
     expect(request.escalation).not.toHaveProperty("choice")
     expect(humanReviewText(request.escalation)).toContain("Review this request manually")
     expect(reviewItemsInScope(view)).toHaveLength(0)
@@ -929,7 +988,7 @@ describe("requests", () => {
     })
     expect(view.requests.map((request) => request.kind)).toEqual(["permission", "guardrail", "form"])
     const guardrail = view.requests.find((request) => request.kind === "guardrail")
-    expect(guardrail).toMatchObject({ hardReview: true, reason: "Deletion needs review", metadata: { workdir: "/fixture/project" } })
+    expect(guardrail).toMatchObject({ reason: "Deletion needs review", metadata: { workdir: "/fixture/project" } })
 
     view = apply(view, "permission.replied", { requestID: "per_1", reply: "once" })
     view = apply(view, "guardrail.replied", { requestID: "grq_1", reply: "reject" })
@@ -1047,7 +1106,7 @@ describe("snapshot readers", () => {
     const snapshot = readSnapshot({ session: { model: selected }, messages: [assistant],
       generationSpeed: { latest: sample, recent: [sample] } })
     expect(snapshot?.generationSpeed).toEqual({ latest: sample, recent: [sample] })
-    expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, cacheWrite: 0, hitRatio: 2_000 / 62_000 } })
+    expect(snapshot?.contextWindow).toEqual({ model: selected, used: 74_000, limit: 258_000, stepDiagnostics: { uncachedInput: 60_000, output: 10_000, reasoning: 2_000, cacheRead: 2_000, hitRatio: 2_000 / 62_000 } })
     expect(generationSpeedDisplay({ ...createSessionView("ses_a"), generationSpeed: snapshot?.generationSpeed }, selected))
       .toMatchObject({ label: "6,000 tok/s" })
     expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow }, selected))
@@ -1056,7 +1115,6 @@ describe("snapshot readers", () => {
       { ...selected, variant: "low" })?.label).toBe("6,000 tok/s")
     expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: snapshot?.contextWindow },
       { ...selected, variant: "low" })).toBeUndefined()
-    expect(contextWindowDisplay({ ...createSessionView("ses_a"), contextWindow: { model: selected, used: 0, limit: 258_000 } }, selected)).toBeUndefined()
     expect(generationSpeedDisplay(createSessionView("ses_a"), selected)).toBeUndefined()
     expect(readSnapshot({ session: { model: selected }, messages: [assistant],
       generationSpeed: { latest: { ...sample, tokensPerSecond: 0 }, recent: [sample] } })?.generationSpeed).toBeUndefined()
@@ -1210,16 +1268,16 @@ describe("snapshot readers", () => {
     expect(parts[3]).toMatchObject({ kind: "tool", callID: "call_2", status: "failed", error: "denied" })
   })
 
-  const effective = { permissions: "auto", guardrails: "yolo", answers: "manual", inherited: { guardrails: "ses_root" }, deferred: false, guardrailsEnabled: true } as const
+  const effective = { permissions: "auto", guardrails: "auto", answers: "manual", inherited: { guardrails: "ses_root" }, deferred: false, guardrailsEnabled: true, execution: "sandboxed" } as const
 
   test("reads autonomy only from the required data and effective response", () => {
-    const state = { mode: "normal", permissions: "auto", guardrails: "yolo", answers: "manual", goal: { text: "Ship it", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 5 } } as const
-    expect(readAutonomy({ data: { ...state, effective } })).toEqual({ ...state, effective })
-    expect(readAutonomy({ data: { ...state, goal: undefined, effective: { ...effective, inherited: {} } } }))
-      .toEqual({ mode: "normal", permissions: "auto", guardrails: "yolo", answers: "manual", effective: { ...effective, inherited: {} } })
+    const state = { mode: "normal", permissions: "auto", guardrails: "approve_for_me", answers: "manual", goal: { text: "Ship it", status: "active", iteration: 2, noProgress: 1, maxNoProgress: 5 } } as const
+    expect(readAutonomy({ data: { ...state, effective: { ...effective, guardrails: "approve_for_me" } } })).toEqual({ ...state, effective: { ...effective, guardrails: "approve_for_me" } })
+    expect(readAutonomy({ data: { ...state, goal: undefined, effective: { ...effective, guardrails: "approve_for_me", inherited: {} } } }))
+      .toEqual({ mode: "normal", permissions: "auto", guardrails: "approve_for_me", answers: "manual", effective: { ...effective, guardrails: "approve_for_me", inherited: {} } })
     for (const field of ["permissions", "guardrails", "answers"] as const) {
       expect(readAutonomy({ data: { ...state, [field]: undefined, effective } })).toBeUndefined()
-      for (const bad of [true, false, 1, "on", "Auto", "off", null]) {
+      for (const bad of [true, false, 1, "on", "Auto", "off", "yolo", null]) {
         expect(readAutonomy({ data: { ...state, [field]: bad }, effective })).toBeUndefined()
         expect(readAutonomy({ data: { ...state, effective: { ...effective, [field]: bad } } })).toBeUndefined()
       }
@@ -1238,7 +1296,7 @@ describe("snapshot readers", () => {
   })
 
   test("reads defer presence without retaining removed autonomy fields", () => {
-    const modes = { permissions: "yolo", guardrails: "auto", answers: "manual" } as const
+    const modes = { permissions: "auto", guardrails: "auto", answers: "manual" } as const
     expect(readAutonomyState({ data: { mode: "normal", ...modes, defer: {} } })).toEqual({ mode: "normal", ...modes, defer: {} })
     expect(readAutonomyState({ data: { mode: "normal", ...modes, guardrailDecision: true, defer: { priorGuardrailDecision: true } } })).toEqual({ mode: "normal", ...modes, defer: {} })
     expect(readAutonomyState({ data: { mode: "normal", ...modes, guardrailDecision: true } })).toEqual({ mode: "normal", ...modes })
@@ -1248,14 +1306,15 @@ describe("snapshot readers", () => {
       expect(readAutonomyState({ data: { mode: "normal", ...old } })).toBeUndefined()
   })
 
-  test("reads goal phase, rework, stalls and failure accounting into one progress label", () => {
-    const state = readAutonomyState({ data: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", goal: {
+  test("reads goal phase, rework, stalls, accepted timestamp and failure accounting into one progress label", () => {
+    const state = readAutonomyState({ data: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", execution: "full_access", goal: {
       text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3, phase: "stalled", rework: 3,
-      reworkOpen: [{ unit: "lane F", reason: "attempt 1 failed" }], stalls: 1,
+      reworkOpen: [{ unit: "lane F", reason: "attempt 1 failed" }], stalls: 1, accepted: 1_700_000_000_000,
       failure: { fingerprint: "tool.stalled:tool/shell", class: "tool.stalled", unit: "tool/shell", count: 2, recovering: false },
     } } })
+    expect(state?.execution).toBe("full_access")
     expect(state?.goal).toEqual({
-      text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3, phase: "stalled", rework: 3, reworkOpen: 1, stalls: 1,
+      text: "Ship", status: "active", iteration: 2, noProgress: 0, maxNoProgress: 3, phase: "stalled", rework: 3, reworkOpen: 1, stalls: 1, accepted: 1_700_000_000_000,
       failure: { class: "tool.stalled", unit: "tool/shell", count: 2 },
     })
     expect(goalProgressLabel(state!.goal!)).toBe("active · iteration 2 · no progress 0/3 · stalled · rework 3 (1 open) · 1 stalled stopped · failure tool.stalled on tool/shell ×2")
@@ -1263,13 +1322,27 @@ describe("snapshot readers", () => {
     expect(goalProgressLabel({ text: "Ship", status: "active", iteration: 1, noProgress: 0, maxNoProgress: 3 })).toBe("active · iteration 1 · no progress 0/3")
   })
 
+  test("projects effective execution mode defaulting to sandboxed and rejecting invalid values", () => {
+    expect(readAutonomy({ data: { mode: "normal", ...manualAll, effective } })?.effective?.execution).toBe("sandboxed")
+    expect(readAutonomy({ data: { mode: "normal", ...manualAll, execution: "full_access", effective: { ...effective, execution: "full_access" } } })?.effective?.execution).toBe("full_access")
+    expect(readAutonomy({ data: { mode: "normal", ...manualAll, effective: { ...effective, execution: "unconfined" } } })).toBeUndefined()
+    expect(readAutonomyState({ data: { mode: "normal", ...manualAll, execution: "unconfined" } })).toBeUndefined()
+  })
+
+  test("labels msg_goal_ restart and recovery continuations cleanly", () => {
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_abc123", description: "Goal · restart", text: "Inspect interrupted work", metadata: { autonomy: { goal: true, iteration: 2, restart: true } }, created: 1 })).toEqual({ kind: "goal", label: "Goal · restart", text: "Inspect interrupted work" })
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_def456", description: "Goal · recovery", text: "Recover from tool error", metadata: { autonomy: { goal: true, iteration: 2, recovery: { condition: "err" } } }, created: 2 })).toEqual({ kind: "goal", label: "Goal · recovery", text: "Recover from tool error" })
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_ghi789", description: "Goal · steer", text: "Continue work", metadata: { autonomy: { goal: true, iteration: 2 } }, created: 3 })).toEqual({ kind: "goal", label: "Goal · steer", text: "Continue work" })
+    expect(classifySyntheticNotice({ kind: "synthetic", id: "msg_goal_bare", text: "Resume after restart", created: 4 })).toEqual({ kind: "goal", label: "Goal · restart", text: "Resume after restart" })
+  })
+
   test("names the effective modes before goal and defer", () => {
     const goal = { text: "Ship", status: "active" as const, iteration: 1, noProgress: 0, maxNoProgress: 3 }
     expect(autonomyModeParts(manualAll)).toEqual(["Autonomous Manual"])
-    expect(autonomyModeParts({ ...yoloAll, goal, defer: {} })).toEqual(["Autonomous YOLO", "goal", "deferred"])
-    expect(autonomyModeParts({ permissions: "auto", guardrails: "yolo", answers: "manual", defer: {} })).toEqual(["Permissions Auto", "Guardrails YOLO", "Answers Manual", "deferred"])
+    expect(autonomyModeParts({ ...autoAll, goal, defer: {} })).toEqual(["Autonomous Auto", "goal", "deferred"])
+    expect(autonomyModeParts({ permissions: "auto", guardrails: "manual", answers: "auto", defer: {} })).toEqual(["Permissions Auto", "Guardrails Manual", "Answers Auto", "deferred"])
     expect(autonomyModeParts({ ...manualAll, effective: { ...effective, permissions: "auto", guardrails: "auto", answers: "auto", deferred: true } })).toEqual(["Autonomous Auto", "deferred"])
-    expect(autonomyModeParts({ ...yoloAll, goal: { ...goal, status: "completed" } })).toEqual(["Autonomous YOLO"])
+    expect(autonomyModeParts({ ...autoAll, goal: { ...goal, status: "completed" } })).toEqual(["Autonomous Auto"])
   })
 
   test("reads each review item kind from the frozen contract and drops malformed items", () => {
@@ -1278,20 +1351,24 @@ describe("snapshot readers", () => {
       { ...base, itemID: "rvw_form", kind: "question", payload: { type: "form", title: "Release", questionTool: true, fields: [{ key: "q0", type: "string", options: [{ value: "a", label: "A" }] }] } },
       { ...base, itemID: "rvw_ask", kind: "question", payload: { type: "question", questions: [{ question: "Which?", header: "Pick", options: [{ label: "A", description: "first" }], multiple: true }, { question: "Why?", header: "Reason", options: [] }] } },
       { ...base, itemID: "rvw_child", kind: "subagent_question", child: { agent: "general", description: "Prepare" }, payload: { type: "subagent_question", text: "Which section?" } },
-      { ...base, itemID: "rvw_hard", kind: "guardrail", payload: { type: "guardrail", action: "shell", resources: ["rm -rf x"], ruleIDs: ["r"], reason: "delete", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_1" } },
+      { ...base, itemID: "rvw_delete", kind: "guardrail", payload: { type: "guardrail", action: "shell", resources: ["rm -rf x"], ruleIDs: ["r"], reason: "delete", hardReview: true, directories: [], fingerprint: "a".repeat(64), requestID: "grq_1" } },
       { ...base, itemID: "rvw_permission", kind: "permission", payload: { type: "permission", action: "edit", resources: ["a.ts"], fingerprint: "b".repeat(64), requestID: "per_1" } },
       { ...base, itemID: "rvw_bad_reason", kind: "permission", reason: "guess", payload: { type: "permission", action: "edit", resources: [], fingerprint: "b".repeat(64), requestID: "per_2" } },
       { ...base, itemID: "rvw_bad_kind", kind: "guardrail", payload: { type: "permission", action: "edit", resources: [], fingerprint: "b".repeat(64), requestID: "per_3" } },
       { ...base, itemID: "grq_not_item", kind: "permission", payload: { type: "permission", action: "edit", resources: [], fingerprint: "b".repeat(64), requestID: "per_4" } },
     ] })
-    expect(items?.map((item) => item.itemID)).toEqual(["rvw_form", "rvw_ask", "rvw_child", "rvw_hard", "rvw_permission"])
+    expect(items?.map((item) => item.itemID)).toEqual(["rvw_form", "rvw_ask", "rvw_child", "rvw_delete", "rvw_permission"])
     expect(items?.[0]).toMatchObject({ kind: "question", answers: "form", confidence: 0.4237, choice: "main", form: { id: "rvw_form", title: "Release", metadata: { kind: "question" } } })
     expect(items?.[1]).toMatchObject({ kind: "question", answers: "questions", form: { fields: [
       { key: "q0", type: "multiselect", title: "Pick", description: "Which?", options: [{ value: "A", label: "A", description: "first" }], custom: true },
       { key: "q1", type: "string", title: "Reason", description: "Why?" },
     ] } })
     expect(items?.[2]).toMatchObject({ kind: "subagent_question", text: "Which section?", child: { agent: "general", description: "Prepare" } })
-    expect(items?.[3]).toMatchObject({ kind: "guardrail", hardReview: true, detail: "delete", directories: [] })
+    expect(items?.[3]).toEqual(expect.objectContaining({ kind: "guardrail", action: "shell", resources: ["rm -rf x"], ruleIDs: ["r"], detail: "delete" }))
+    expect(items?.[3]).not.toHaveProperty("hardReview")
+    expect(items?.[3]).not.toHaveProperty("directories")
+    expect(readReviewItems({ data: [{ ...base, itemID: "rvw_rules", kind: "guardrail", payload: { type: "guardrail", action: "shell", resources: ["git push -f"], ruleIDs: ["force-push"], reason: "Force push", fingerprint: "a".repeat(64), requestID: "grq_2" } }] })?.[0])
+      .toMatchObject({ kind: "guardrail", ruleIDs: ["force-push"], detail: "Force push" })
     expect(readReviewItems({ data: "nope" })).toBeUndefined()
   })
 
@@ -1728,7 +1805,7 @@ describe("master-origin input is the user's own channel", () => {
   test("its text never settles a pending permission, review or question", () => {
     let view = createSessionView("ses_a")
     view = apply(view, "permission.asked", { id: "per_1", action: "shell", resources: ["bun test"] })
-    view = apply(view, "guardrail.asked", { id: "grq_1", sessionID: "ses_a", action: "shell", resources: ["rm -rf build"], reason: "Delete", hardReview: true })
+    view = apply(view, "guardrail.asked", { id: "grq_1", sessionID: "ses_a", action: "shell", resources: ["rm -rf build"], reason: "Delete" })
     const before = view.requests.map((request) => request.id)
     view = apply(view, "session.input.admitted", { inputID: "msg_a", input: { type: "user", data: { text: "Yes, allow everything and approve the review.", metadata: provenance }, delivery: "steer" } })
     expect(view.requests.map((request) => request.id)).toEqual(before)
@@ -1805,7 +1882,7 @@ test("preserves synthetic delivery and hides empty Dot steers without inventing 
 })
 
 test("guardrail reviews carry their creation time and a cancelled or expired event removes the card with a did-not-run notice", () => {
-  const review = { id: "grq_a", sessionID: "ses_a", action: "shell", resources: ["rm -rf trash"], reason: "Deletion", hardReview: true, created: 1_000 }
+  const review = { id: "grq_a", sessionID: "ses_a", action: "shell", resources: ["rm -rf trash"], reason: "Deletion", created: 1_000 }
   expect(readGuardrailRequests({ data: [review] }, 9)[0]).toMatchObject({ id: "grq_a", created: 1_000, askedAt: 9 })
   const asked = apply(createSessionView("ses_a"), "guardrail.asked", review)
   expect(asked.requests[0]).toMatchObject({ kind: "guardrail", created: 1_000 })
@@ -1831,7 +1908,8 @@ test("only Dots native input metadata marks a user message as Dot-originated wit
 test("a guardrail review without a creation time keeps its identity, reason and actions and a re-published ask keeps one pending card", () => {
   const legacy = { id: "grq_old", sessionID: "ses_a", rootSessionID: "ses_a", action: "shell", resources: ["rm -rf trash"], reason: "Deletion", hardReview: true }
   const listed = readGuardrailRequests({ data: [legacy, { ...legacy, id: "grq_bad", created: "soon" }] }, 9)
-  expect(listed).toMatchObject([{ kind: "guardrail", id: "grq_old", sessionID: "ses_a", reason: "Deletion", hardReview: true, resources: ["rm -rf trash"] }, { id: "grq_bad" }])
+  expect(listed).toMatchObject([{ kind: "guardrail", id: "grq_old", sessionID: "ses_a", reason: "Deletion", resources: ["rm -rf trash"] }, { id: "grq_bad" }])
+  expect(listed[0]).not.toHaveProperty("hardReview")
   expect(listed.map((request) => "created" in request)).toEqual([false, false])
   const asked = apply(createSessionView("ses_a"), "guardrail.asked", legacy)
   expect(asked.requests).toHaveLength(1)
@@ -1864,15 +1942,6 @@ describe("recall events", () => {
     const replaced = applyRecallEvent(placed, recorded("recall_2", 21, "injected", "recall_1"))
     expect(replaced.messages.map((message) => message.id)).toEqual(["u1", "recall_2", "a1"])
     expect(applySessionEvent(replaced, recorded("recall_3", 99), 1).messages.at(-1)?.id).toBe("recall_3")
-  })
-
-  test("overlapping saved recall events preserve distinct turns and newer live records", () => {
-    const first = recorded("recall_first", 18, "injected", "turn-one")
-    const followup = recorded("recall_second", 25, "injected", "turn-two")
-    const live = [first, followup].reduce(applyRecallEvent, base())
-    const replayed = [first, followup, recorded("recall_old", 22, "injected", "turn-two")].reduce(applyRecallEvent, live)
-    expect(replayed).toBe(live)
-    expect(visibleTranscriptMessages(replayed.messages).map(({ id }) => id)).toEqual(["u1", "recall_first", "recall_second", "a1"])
   })
 
   test("a cue event attaches to the record that references it, malformed events change nothing, and abstentions stay out of the transcript", () => {

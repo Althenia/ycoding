@@ -1,0 +1,2078 @@
+#[cfg(unix)]
+use super::client::{Client, Incoming, PromptResponse};
+use super::{Connected, Error, Host, Selection};
+#[cfg(unix)]
+use agent_client_protocol::JsonRpcMessage;
+use agent_client_protocol::v1::schema;
+use serde_json::{Value, json};
+use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::sync::{Mutex, mpsc};
+use ycoding_ai::{
+    llm,
+    route::{
+        LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
+    },
+};
+use ycoding_schema::{JsonObject, JsonValue, LosslessString};
+
+use crate::resources::downstream;
+#[cfg(unix)]
+use crate::resources::provider_mcp::{Bridge, Proposal};
+
+#[cfg(unix)]
+type Prompt = Pin<Box<dyn Future<Output = agent_client_protocol::Result<PromptResponse>> + Send>>;
+#[cfg(unix)]
+#[derive(Default)]
+struct Permissions {
+    entries: std::collections::BTreeMap<String, Option<(String, Value)>>,
+    order: std::collections::VecDeque<String>,
+}
+
+#[cfg(unix)]
+impl Permissions {
+    fn contains_key(&self, id: &str) -> bool {
+        self.entries.contains_key(id)
+    }
+
+    fn insert_pending(&mut self, id: String, name: String, args: Value) {
+        self.entries.insert(id.clone(), Some((name, args)));
+        self.order.push_back(id);
+    }
+
+    fn take_matching(
+        &mut self,
+        native_id: Option<&str>,
+        name: &str,
+        args: &Value,
+    ) -> Option<String> {
+        if let Some(native) = native_id {
+            let slot = self.entries.get_mut(native)?;
+            if slot
+                .as_ref()
+                .is_some_and(|(other_name, other_args)| other_name == name && other_args == args)
+            {
+                *slot = None;
+                return Some(native.to_owned());
+            }
+            return None;
+        }
+        let id = self
+            .order
+            .iter()
+            .find(|id| {
+                self.entries.get(*id).and_then(Option::as_ref).is_some_and(
+                    |(other_name, other_args)| other_name == name && other_args == args,
+                )
+            })?
+            .clone();
+        if let Some(slot) = self.entries.get_mut(&id) {
+            *slot = None;
+        }
+        Some(id)
+    }
+
+    fn has_pending(&self) -> bool {
+        self.entries.values().any(Option::is_some)
+    }
+}
+
+#[cfg(unix)]
+enum PromptOutcome {
+    Tools {
+        text: bool,
+        reasoning: bool,
+        calls: Vec<(String, Proposal)>,
+        context: Option<(u64, u64)>,
+    },
+    Finished {
+        text: bool,
+        reasoning: bool,
+        answered: bool,
+        response: Result<PromptResponse, ycoding_ai::Error>,
+        context: Option<(u64, u64)>,
+    },
+}
+
+struct AcpProtocol;
+
+impl Protocol for AcpProtocol {
+    fn uses_mcp_tools(&self) -> bool {
+        true
+    }
+
+    fn id(&self) -> &'static str {
+        ycoding_ai::ai_sdk::Protocol.id()
+    }
+
+    fn lower(&self, request: &llm::Request) -> Result<JsonValue, ycoding_ai::Error> {
+        let mut request = request.clone();
+        let base_sections: Vec<String> = request
+            .system
+            .iter()
+            .map(|part| part.text.to_utf8().unwrap_or_default())
+            .collect();
+        let tool_names: Vec<&str> = request
+            .tools
+            .iter()
+            .filter_map(|tool| tool.name.as_str())
+            .collect();
+        let composed = downstream::compose_system_prompt(
+            downstream::ProviderKind::Antigravity,
+            &base_sections,
+            &tool_names,
+            request.tool_choice == Some(llm::ToolChoice::None),
+        );
+        request.system = vec![llm::TextPart::from(LosslessString::from(composed))];
+        let mut system_updates = Vec::new();
+        let mut tool_payloads = JsonObject::new();
+        for message in &request.messages {
+            for part in &message.content {
+                if let llm::Part::ToolResult(result) = part {
+                    tool_payloads.insert(
+                        result.id.clone(),
+                        downstream::ToolResultPayload::from_llm_tool_result(result).encode_wire(),
+                    );
+                }
+            }
+        }
+        request.messages.retain(|message| {
+            if message.role != llm::Role::System {
+                return true;
+            }
+            system_updates.extend(message.content.iter().filter_map(|part| match part {
+                llm::Part::Text(part) => Some(JsonValue::String(part.text.clone())),
+                _ => None,
+            }));
+            false
+        });
+        let mut body = ycoding_ai::ai_sdk::Protocol.lower(&request)?;
+        let JsonValue::Object(fields) = &mut body else {
+            return Err(ycoding_ai::Error::invalid("Invalid ACP request body"));
+        };
+        if let Some(JsonValue::Array(lowered_tools)) = fields.get_mut(&"tools".into()) {
+            for (definition, lowered) in request.tools.iter().zip(lowered_tools.iter_mut()) {
+                let JsonValue::Object(entry) = lowered else {
+                    continue;
+                };
+                let sanitized_input = downstream::sanitize_input_schema(
+                    &definition.input_schema,
+                    downstream::ProviderKind::Antigravity,
+                )
+                .map_err(ycoding_ai::Error::invalid)?;
+                let sanitized_input = ycoding_schema::parse_json(&sanitized_input.to_string())
+                    .map_err(|_| {
+                        ycoding_ai::Error::invalid("Invalid sanitized tool input schema")
+                    })?;
+                entry.insert("inputSchema".into(), sanitized_input);
+                if let Some(output_schema) = &definition.output_schema
+                    && let Some(sanitized_output) =
+                        downstream::sanitize_output_schema(output_schema)
+                {
+                    let sanitized_output =
+                        ycoding_schema::parse_json(&sanitized_output.to_string()).map_err(
+                            |_| ycoding_ai::Error::invalid("Invalid sanitized tool output schema"),
+                        )?;
+                    entry.insert("outputSchema".into(), sanitized_output);
+                }
+                if let Some(metadata) = &definition.metadata {
+                    entry.insert("metadata".into(), metadata.clone());
+                }
+            }
+        }
+        fields.insert("acpSystemUpdates".into(), JsonValue::Array(system_updates));
+        fields.insert("acpToolPayloads".into(), JsonValue::Object(tool_payloads));
+        Ok(body)
+    }
+
+    fn parser(&self, request: &llm::Request) -> Box<dyn StreamParser> {
+        ycoding_ai::ai_sdk::Protocol.parser(request)
+    }
+
+    fn terminal(&self, event: &JsonValue) -> bool {
+        ycoding_ai::ai_sdk::Protocol.terminal(event)
+    }
+}
+
+#[cfg(unix)]
+struct Live {
+    provider: Prepared,
+    bridge: Bridge,
+    name_map: downstream::NameMap,
+    /// The outstanding `session/prompt`, or `None` while the session is parked between turns.
+    prompt: Option<Prompt>,
+    session: schema::SessionId,
+    pending: downstream::PendingBatch,
+    permissions: Permissions,
+    history: Vec<Value>,
+    tools: Value,
+    system: String,
+    system_updates: Vec<String>,
+    deferred_context: bool,
+    selection: Vec<(String, String)>,
+    context: Option<(u64, u64)>,
+}
+
+struct Prepared {
+    connection: Connected,
+    initialized: schema::InitializeResponse,
+    capacity: i64,
+}
+
+#[cfg(unix)]
+#[allow(clippy::large_enum_variant)]
+enum SessionSlot {
+    Live(Live),
+    Idle(Prepared),
+}
+
+#[cfg(unix)]
+impl SessionSlot {
+    fn capacity(&self) -> i64 {
+        match self {
+            Self::Live(live) => live.provider.capacity,
+            Self::Idle(provider) => provider.capacity,
+        }
+    }
+
+    async fn cancel(self) {
+        match self {
+            Self::Live(live) => live.cancel().await,
+            Self::Idle(provider) => {
+                let _ = provider.connection.shutdown().await;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct SessionSlot;
+
+#[derive(Clone, Default)]
+pub(crate) struct Conversation {
+    live: Arc<Mutex<Option<SessionSlot>>>,
+    stopped: crate::tools::code_mode::Cancellation,
+}
+
+impl Conversation {
+    pub(crate) async fn cancel(&self) {
+        self.stopped.cancel();
+        #[cfg(unix)]
+        if let Some(live) = self.live.lock().await.take() {
+            live.cancel().await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Live {
+    async fn close(self) -> Result<Prepared, Error> {
+        let Self {
+            mut provider,
+            prompt,
+            session,
+            bridge,
+            mut pending,
+            ..
+        } = self;
+        pending.cancel_all("ACP provider session closed");
+        if let Some(prompt) = prompt {
+            let _ = provider
+                .connection
+                .client
+                .cancel_prompt(&session, prompt)
+                .await;
+        }
+        let closed = provider.connection.close_session(&session).await;
+        drop(bridge);
+        if let Err(error) = closed {
+            let _ = provider.connection.shutdown().await;
+            return Err(error);
+        }
+        Ok(provider)
+    }
+
+    async fn cancel(self) {
+        if let Ok(provider) = self.close().await {
+            let _ = provider.connection.shutdown().await;
+        }
+    }
+}
+
+struct Attempt {
+    host: Host,
+    selection: Selection,
+    context: crate::tools::context::Context,
+    conversation: Conversation,
+    prepared: Arc<Mutex<Option<Prepared>>>,
+}
+
+impl Host {
+    pub(crate) async fn model(
+        &self,
+        selection: Selection,
+        context: &crate::tools::context::Context,
+        conversation: &Conversation,
+    ) -> Result<(llm::Model, i64), Error> {
+        let id = selection
+            .options
+            .iter()
+            .find(|(name, _)| name == "model")
+            .map(|(_, id)| id.clone())
+            .ok_or(Error::Options)?;
+        #[cfg(unix)]
+        let existing = conversation
+            .live
+            .lock()
+            .await
+            .as_ref()
+            .map(SessionSlot::capacity);
+        #[cfg(not(unix))]
+        let existing: Option<i64> = None;
+        let (capacity, prepared) = match existing {
+            Some(capacity) => (capacity, None),
+            None => {
+                let (connection, capacity, initialized) =
+                    self.prepare(selection.clone(), context).await?;
+                (
+                    capacity,
+                    Some(Prepared {
+                        connection,
+                        initialized,
+                        capacity,
+                    }),
+                )
+            }
+        };
+        let mut route = Route::openai_chat();
+        route.id = "antigravity-acp".into();
+        route.provider = ycoding_schema::provider::Id("antigravity".into());
+        route.protocol = Arc::new(AcpProtocol);
+        route.transport = Transport::Language(Arc::new(Attempt {
+            host: self.clone(),
+            selection,
+            context: context.clone(),
+            conversation: conversation.clone(),
+            prepared: Arc::new(Mutex::new(prepared)),
+        }));
+        let mut model = route.model(id);
+        model.defaults.context_limit = Some(capacity as f64);
+        model.supports_temperature = false;
+        Ok((model, capacity))
+    }
+}
+
+impl LanguageAttempt for Attempt {
+    fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
+        Box::pin(async move {
+            let (sender, receiver) = mpsc::channel(32);
+            let host = self.host.clone();
+            let selection = self.selection.clone();
+            let context = self.context.clone();
+            let conversation = self.conversation.clone();
+            let prepared = self.prepared.clone();
+            tokio::spawn(async move {
+                let result = run(
+                    host,
+                    selection,
+                    context,
+                    conversation,
+                    prepared,
+                    input,
+                    &sender,
+                )
+                .await;
+                if let Err(error) = result {
+                    let _ = sender.send(Err(error)).await;
+                }
+            });
+            Ok(receiver)
+        })
+    }
+}
+
+#[cfg(not(unix))]
+async fn run(
+    _: Host,
+    _: Selection,
+    _: crate::tools::context::Context,
+    _: Conversation,
+    _: Arc<Mutex<Option<Prepared>>>,
+    _: ProcessInput,
+    _: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<(), ycoding_ai::Error> {
+    Err(ycoding_ai::Error::invalid(
+        "ACP tool bridge requires a Unix runtime",
+    ))
+}
+
+#[cfg(unix)]
+async fn run(
+    host: Host,
+    selection: Selection,
+    context: crate::tools::context::Context,
+    conversation: Conversation,
+    prepared: Arc<Mutex<Option<Prepared>>>,
+    input: ProcessInput,
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<(), ycoding_ai::Error> {
+    let failed = |phase: &'static str| {
+        ycoding_ai::Error::output(format!("ACP provider session failed: {phase}"))
+    };
+    if input
+        .caller
+        .as_ref()
+        .is_some_and(|caller| caller.session_id != *context.session_id.as_lossless())
+    {
+        return Err(failed("Session binding did not match"));
+    }
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(&input.body))
+        .map_err(|_| failed("invalid request body"))?;
+    let prompt = body["prompt"]
+        .as_array()
+        .ok_or_else(|| failed("invalid prompt format"))?
+        .clone();
+    let tools = body["tools"]
+        .as_array()
+        .ok_or_else(|| failed("invalid tool list"))?
+        .clone();
+    let system = prompt
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .map(|message| {
+            message["content"]
+                .as_str()
+                .ok_or_else(|| failed("invalid system instructions"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n\n");
+    let system_updates = body["acpSystemUpdates"]
+        .as_array()
+        .ok_or_else(|| failed("invalid system instructions"))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| failed("invalid system instructions"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let tool_payloads = body.get("acpToolPayloads").and_then(Value::as_object);
+    let history = prompt
+        .into_iter()
+        .filter(|message| message["role"] != "system")
+        .collect::<Vec<_>>();
+    let cancelled = async {
+        tokio::select! {
+            _ = context.cancellation.cancelled() => {},
+            _ = conversation.stopped.cancelled() => {},
+            _ = sender.closed() => {},
+        }
+    };
+    tokio::pin!(cancelled);
+    let mut slot = tokio::select! {
+        biased;
+        _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
+        slot = conversation.live.lock() => slot,
+    };
+    let mut recycled = None;
+    let reused = match slot.take() {
+        Some(SessionSlot::Idle(provider)) => {
+            if provider.connection.client.is_closed() {
+                let _ = provider.connection.shutdown().await;
+            } else {
+                recycled = Some(provider);
+            }
+            None
+        }
+        Some(SessionSlot::Live(mut previous)) => match resume(
+            &previous,
+            &system,
+            &system_updates,
+            &tools,
+            tool_payloads,
+            &selection,
+            &history,
+            &input.current_user_inputs,
+        ) {
+            Err(error) => {
+                previous.cancel().await;
+                return Err(error);
+            }
+            Ok(Resume::Tool {
+                results,
+                deferred_context,
+            }) => {
+                if let Err(reason) = previous
+                    .pending
+                    .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
+                {
+                    previous.cancel().await;
+                    return Err(failed(reason));
+                }
+                previous.deferred_context |= deferred_context;
+                Some(previous)
+            }
+            Ok(Resume::Turn(text)) => {
+                previous.prompt = Some(prompt_text(
+                    &previous.provider.connection.client,
+                    &previous.session,
+                    text,
+                ));
+                Some(previous)
+            }
+            Ok(Resume::Fresh(reason)) => {
+                tracing::info!(reason, "ACP conversation opens a new provider session");
+                let had_pending = !previous.pending.is_empty();
+                if had_pending {
+                    previous.pending.cancel_all(reason);
+                }
+                if previous.provider.connection.client.is_closed() {
+                    previous.cancel().await;
+                } else {
+                    match previous.close().await {
+                        Ok(provider) => recycled = Some(provider),
+                        Err(_) => {
+                            if !had_pending {
+                                return Err(failed(
+                                    "could not close the previous provider session",
+                                ));
+                            }
+                        }
+                    }
+                }
+                None
+            }
+        },
+        None => None,
+    };
+    let mut live = if let Some(live) = reused {
+        live
+    } else {
+        let logical_names = tools
+            .iter()
+            .map(|tool| {
+                tool["name"]
+                    .as_str()
+                    .ok_or_else(|| failed("missing tool name"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let name_map = downstream::NameMap::from_logical_names(
+            downstream::ProviderKind::Antigravity,
+            &logical_names,
+        )
+        .map_err(|_| failed("duplicate or invalid tool names"))?;
+        let definitions = tools
+            .iter()
+            .map(|tool| {
+                let logical_name = tool["name"]
+                    .as_str()
+                    .ok_or_else(|| failed("missing tool name"))?;
+                let mcp_name = name_map
+                    .mcp_name(logical_name)
+                    .ok_or_else(|| failed("missing mapped tool name"))?;
+                let description = tool["description"]
+                    .as_str()
+                    .ok_or_else(|| failed("missing tool description"))?;
+                let schema = ycoding_schema::parse_json(&tool["inputSchema"].to_string())
+                    .map_err(|_| failed("invalid tool input schema"))?;
+                let output_schema = match tool.get("outputSchema") {
+                    Some(value) if !value.is_null() => Some(
+                        ycoding_schema::parse_json(&value.to_string())
+                            .map_err(|_| failed("invalid tool output schema"))?,
+                    ),
+                    _ => None,
+                };
+                let metadata = match tool.get("metadata") {
+                    Some(value) if !value.is_null() => Some(
+                        ycoding_schema::parse_json(&value.to_string())
+                            .map_err(|_| failed("invalid tool metadata"))?,
+                    ),
+                    _ => None,
+                };
+                Ok((
+                    logical_name.to_owned(),
+                    llm::ToolDefinition {
+                        name: mcp_name.into(),
+                        description: description.into(),
+                        input_schema: schema,
+                        output_schema,
+                        cache: None,
+                        metadata,
+                        native: None,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>, ycoding_ai::Error>>()?;
+        let bridge = Bridge::open_with_names(&definitions, &host.runtime, false)
+            .map_err(|_| failed("could not start the MCP relay"))?;
+        let relay = bridge.relay();
+        let mcp: schema::McpServer = serde_json::from_value(json!({"name":"ycoding","command":relay.command,"args":relay.args,"env":relay.env.iter().map(|(name,value)| json!({"name":name,"value":value})).collect::<Vec<_>>()})).map_err(|_| failed("invalid MCP relay configuration"))?;
+        let prepared_connection = match recycled {
+            Some(connection) => Some(connection),
+            None => prepared.lock().await.take(),
+        };
+        let mut provider = match prepared_connection {
+            Some(prepared) => prepared,
+            None => {
+                let (connection, capacity, initialized) = tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
+                    result = host.prepare(selection.clone(), &context) => {
+                        result.map_err(|cause| match cause {
+                            Error::AuthenticationRequired => ycoding_ai::Error::new(
+                                ycoding_ai::provider_error::Reason::Authentication,
+                                "ACP provider authentication is required",
+                            ),
+                            _ => failed("provider could not prepare a new connection"),
+                        })?
+                    }
+                };
+                Prepared {
+                    connection,
+                    initialized,
+                    capacity,
+                }
+            }
+        };
+        let caps = serde_json::to_value(&provider.initialized)
+            .map_err(|_| failed("invalid agent capabilities"))?;
+        if caps
+            .pointer("/agentCapabilities/_meta/antigravity/systemPrompt/append")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return Err(failed(
+                "provider does not support appending system instructions",
+            ));
+        }
+        let request = build_session_request(&host.spawn.cwd, mcp, &system, &system_updates)?;
+        let session = async {
+            let opened = provider
+                .connection
+                .client
+                .new_session(request)
+                .await
+                .map_err(|cause| match Error::session_open(cause) {
+                    Error::AuthenticationRequired => ycoding_ai::Error::new(
+                        ycoding_ai::provider_error::Reason::Authentication,
+                        "ACP provider authentication is required",
+                    ),
+                    _ => failed("provider could not open the Session"),
+                })?;
+            if let Some(validate) = selection.validate {
+                validate(&provider.initialized, &opened)
+                    .map_err(|_| failed("provider authorization check failed"))?;
+            }
+            provider
+                .connection
+                .client
+                .configure(
+                    &opened.session_id,
+                    &selection.options,
+                    opened.config_options,
+                )
+                .await
+                .map_err(|_| failed("provider did not confirm the selected model options"))?;
+            Ok::<_, ycoding_ai::Error>(opened.session_id)
+        };
+        let session = match tokio::select! {
+            biased;
+            _ = &mut cancelled => Err(ycoding_ai::Error::interrupted()),
+            session = session => session,
+        } {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = provider.connection.shutdown().await;
+                return Err(error);
+            }
+        };
+        while let Ok(event) = provider.connection.client.incoming.try_recv() {
+            if let Incoming::Request(_, responder) = event {
+                (*responder)
+                    .respond_with_error(agent_client_protocol::Error::method_not_found())
+                    .map_err(|_| failed("could not finish provider session setup"))?;
+            }
+        }
+        let pending = send_prompt(
+            &provider.connection.client,
+            &session,
+            &history,
+            &input.current_user_inputs,
+        )?;
+        Live {
+            provider,
+            bridge,
+            name_map,
+            prompt: Some(pending),
+            session,
+            pending: downstream::PendingBatch::default(),
+            permissions: Default::default(),
+            history: history.clone(),
+            tools: Value::Array(tools.clone()),
+            system: system.clone(),
+            system_updates: system_updates.clone(),
+            deferred_context: false,
+            selection: selection.options.clone(),
+            context: None,
+        }
+    };
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut cancelled => {
+            live.cancel().await;
+            return Err(ycoding_ai::Error::interrupted());
+        }
+        result = async {
+            emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
+            let prompt = live.prompt.as_mut().ok_or_else(|| failed("no prompt is outstanding"))?;
+            pump(
+                &mut live.provider.connection.client,
+                &mut live.bridge,
+                prompt,
+                &live.session,
+                &tools,
+                &live.name_map,
+                &mut live.permissions,
+                sender,
+            )
+            .await
+        } => result,
+    };
+    match outcome {
+        Ok(PromptOutcome::Tools {
+            text,
+            reasoning,
+            calls,
+            context,
+        }) => {
+            let mut frames = Vec::with_capacity(calls.len());
+            let mut batch = downstream::PendingBatch::default();
+            for (id, proposal) in calls {
+                let Some(logical_name) = live.name_map.logical_from_mcp(&proposal.name) else {
+                    let _ = proposal
+                        .reply
+                        .send(downstream::ToolResultPayload::error("unknown bridged tool"));
+                    batch.cancel_all("unknown bridged tool");
+                    live.cancel().await;
+                    return Err(failed("unknown bridged tool"));
+                };
+                frames.push(json!({
+                    "type": "tool-call",
+                    "toolCallId": id,
+                    "toolName": logical_name,
+                    "input": proposal.arguments.to_string(),
+                }));
+                batch.push(id, proposal);
+            }
+            let context = context.or(live.context);
+            live.context = context;
+            live.pending = batch;
+            live.history = history;
+            live.system_updates = system_updates;
+            *slot = Some(SessionSlot::Live(live));
+            let sent = async {
+                close_blocks(sender, text, reasoning).await?;
+                for frame in frames {
+                    emit(sender, frame).await?;
+                }
+                finish(sender, "tool-calls", None, context).await
+            }
+            .await;
+            if let Err(error) = sent {
+                if let Some(live) = slot.take() {
+                    live.cancel().await;
+                }
+                return Err(error);
+            }
+            Ok(())
+        }
+        Ok(PromptOutcome::Finished {
+            text,
+            reasoning,
+            answered: true,
+            response: Ok(response),
+            context,
+        }) if response.stop_reason != schema::StopReason::Cancelled => {
+            // The ACP session stays open for the next user turn; only the settled prompt ends.
+            let context = context.or(live.context);
+            live.context = context;
+            live.prompt = None;
+            live.history = history;
+            live.system_updates = system_updates;
+            *slot = Some(SessionSlot::Live(live));
+            let finished = finish_prompt(sender, text, reasoning, response, context).await;
+            if finished.is_err()
+                && let Some(live) = slot.take()
+            {
+                live.cancel().await;
+            }
+            finished
+        }
+        Ok(PromptOutcome::Finished {
+            text,
+            reasoning,
+            answered: false,
+            response: Ok(response),
+            context,
+        }) if response.stop_reason != schema::StopReason::Cancelled => {
+            // Close an answerless session so text-only recovery opens a fresh ACP session
+            // while keeping the already-approved provider process parked for reuse.
+            let context = context.or(live.context);
+            live.prompt = None;
+            if let Ok(provider) = live.close().await {
+                *slot = Some(SessionSlot::Idle(provider));
+            }
+            let finished = finish_prompt(sender, text, reasoning, response, context).await;
+            if finished.is_err()
+                && let Some(idle) = slot.take()
+            {
+                idle.cancel().await;
+            }
+            finished
+        }
+        Ok(PromptOutcome::Finished {
+            text,
+            reasoning,
+            response,
+            context,
+            ..
+        }) => {
+            live.prompt = None;
+            live.cancel().await;
+            finish_prompt(sender, text, reasoning, response?, context).await
+        }
+        Err(error) => {
+            live.cancel().await;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn send_prompt(
+    client: &Client,
+    session: &schema::SessionId,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<Prompt, ycoding_ai::Error> {
+    let invalid =
+        || ycoding_ai::Error::output("ACP provider session failed: invalid user message format");
+    let text = current_user_prompt(history, current_user_inputs, user_text).ok_or_else(invalid)?;
+    Ok(prompt_text(client, session, text))
+}
+
+#[cfg(unix)]
+fn prompt_text(client: &Client, session: &schema::SessionId, text: String) -> Prompt {
+    let request =
+        schema::PromptRequest::new(session.clone(), vec![schema::ContentBlock::from(text)]);
+    let request = match request.to_untyped_message() {
+        Ok(request) => request,
+        Err(error) => return Box::pin(std::future::ready(Err(error))),
+    };
+    let response = client.connection.send_request(request).block_task();
+    Box::pin(async move { Ok(serde_json::from_value(response.await?)?) })
+}
+
+#[cfg(unix)]
+fn build_session_request(
+    cwd: &std::path::Path,
+    mcp: schema::McpServer,
+    system: &str,
+    system_updates: &[String],
+) -> Result<schema::NewSessionRequest, ycoding_ai::Error> {
+    let mut request = schema::NewSessionRequest::new(cwd).mcp_servers(vec![mcp]);
+    let system_prompt = std::iter::once(system)
+        .chain(system_updates.iter().map(String::as_str))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    request.meta = Some(
+        json!({"antigravity":{"systemPrompt":{"append":system_prompt}}})
+            .as_object()
+            .ok_or_else(|| {
+                ycoding_ai::Error::output("ACP provider session failed: invalid session metadata")
+            })?
+            .clone(),
+    );
+    Ok(request)
+}
+
+/// How a parked ACP session continues with the current request.
+#[cfg(unix)]
+enum Resume {
+    /// Deliver the pending YCoding tool results to the prompt that requested them.
+    Tool {
+        results: Vec<(String, String, downstream::ToolResultPayload)>,
+        deferred_context: bool,
+    },
+    /// Start the next prompt on the same session with only the new user text.
+    Turn(String),
+    /// The conversation diverged from the session (edit, revert, compaction, changed
+    /// instructions or tools) or the agent exited: open a new session with history.
+    Fresh(&'static str),
+}
+
+#[cfg(unix)]
+struct ResumeContext<'a> {
+    client_closed: bool,
+    system: &'a str,
+    system_updates: &'a [String],
+    tools: &'a Value,
+    selection: &'a [(String, String)],
+    history: &'a [Value],
+    pending: &'a downstream::PendingBatch,
+    name_map: &'a downstream::NameMap,
+    deferred_context: bool,
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn resume(
+    previous: &Live,
+    system: &str,
+    system_updates: &[String],
+    tools: &[Value],
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
+    selection: &Selection,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<Resume, ycoding_ai::Error> {
+    resume_state(
+        &ResumeContext {
+            client_closed: previous.provider.connection.client.is_closed(),
+            system: &previous.system,
+            system_updates: &previous.system_updates,
+            tools: &previous.tools,
+            selection: &previous.selection,
+            history: &previous.history,
+            pending: &previous.pending,
+            name_map: &previous.name_map,
+            deferred_context: previous.deferred_context,
+        },
+        system,
+        system_updates,
+        tools,
+        tool_payloads,
+        selection,
+        history,
+        current_user_inputs,
+    )
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn resume_state(
+    previous: &ResumeContext<'_>,
+    system: &str,
+    system_updates: &[String],
+    tools: &[Value],
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
+    selection: &Selection,
+    history: &[Value],
+    current_user_inputs: &[usize],
+) -> Result<Resume, ycoding_ai::Error> {
+    let tools_match = previous
+        .tools
+        .as_array()
+        .is_some_and(|known| known == tools);
+    let matches = previous.system == system
+        && system_updates.starts_with(previous.system_updates)
+        && tools_match
+        && previous.selection == selection.options.as_slice()
+        && history.starts_with(previous.history);
+    let tail = history.get(previous.history.len()..).unwrap_or_default();
+    let before = previous
+        .history
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .count();
+    let new_system_updates = system_updates.len() != previous.system_updates.len();
+    if !previous.pending.is_empty() {
+        if previous.client_closed {
+            return Ok(Resume::Fresh("the agent connection ended"));
+        }
+        if current_user_inputs.iter().any(|&index| index >= before) {
+            return Ok(Resume::Fresh(
+                "a new user steer superseded the pending prompt",
+            ));
+        }
+        if !matches {
+            return Ok(Resume::Fresh(
+                "continuation diverged from the pending request",
+            ));
+        }
+        if !tail.iter().any(|entry| entry["role"] == "tool") {
+            return Ok(Resume::Fresh("the pending tool call was abandoned"));
+        }
+        return Ok(Resume::Tool {
+            results: tool_results(tail, previous.pending, previous.name_map, tool_payloads)?,
+            deferred_context: new_system_updates
+                || tail.iter().any(|entry| entry["role"] == "user"),
+        });
+    }
+    if previous.client_closed {
+        return Ok(Resume::Fresh("the agent connection ended"));
+    }
+    if !tools_match {
+        return Ok(Resume::Fresh("the tool catalog changed"));
+    }
+    if !matches || new_system_updates || previous.deferred_context {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
+    let mut index = before;
+    let mut current = Vec::new();
+    let mut matched_inputs = 0;
+    for message in tail {
+        match message["role"].as_str() {
+            Some("assistant") if current.is_empty() => {}
+            Some("user") => {
+                let Some(text) = user_text(message) else {
+                    return Ok(Resume::Fresh("the conversation changed"));
+                };
+                if current_user_inputs.contains(&index) {
+                    matched_inputs += 1;
+                }
+                current.push(text);
+                index += 1;
+            }
+            _ => return Ok(Resume::Fresh("the conversation changed")),
+        }
+    }
+    let text = current.join("\n\n");
+    if matched_inputs != current_user_inputs.len()
+        || current_user_inputs.is_empty()
+        || text.trim().is_empty()
+    {
+        return Ok(Resume::Fresh("the conversation changed"));
+    }
+    Ok(Resume::Turn(text))
+}
+
+#[cfg(unix)]
+fn user_text(message: &Value) -> Option<String> {
+    let parts = message["content"]
+        .as_array()?
+        .iter()
+        .map(|part| {
+            (part["type"] == "text")
+                .then(|| part["text"].as_str())
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(parts.join("\n"))
+}
+
+#[cfg(unix)]
+fn tool_results(
+    tail: &[Value],
+    pending: &downstream::PendingBatch,
+    name_map: &downstream::NameMap,
+    tool_payloads: Option<&serde_json::Map<String, Value>>,
+) -> Result<Vec<(String, String, downstream::ToolResultPayload)>, ycoding_ai::Error> {
+    let missing = || {
+        ycoding_ai::Error::output(
+            "ACP provider session failed: missing or invalid pending tool result",
+        )
+    };
+    let mut results = Vec::with_capacity(pending.len());
+    for (call_id, proposal) in pending.iter() {
+        let logical_name = name_map
+            .logical_from_mcp(&proposal.name)
+            .ok_or_else(missing)?;
+        let matched = tail
+            .iter()
+            .filter(|entry| entry["role"] == "tool")
+            .flat_map(|entry| entry["content"].as_array().into_iter().flatten())
+            .filter(|part| {
+                part["toolCallId"].as_str() == Some(call_id)
+                    && part["toolName"].as_str() == Some(logical_name)
+            })
+            .collect::<Vec<_>>();
+        let [part] = matched.as_slice() else {
+            return Err(missing());
+        };
+        let payload = tool_payloads
+            .and_then(|map| map.get(call_id))
+            .and_then(downstream::ToolResultPayload::decode_wire)
+            .or_else(|| {
+                let output = part.get("output").or_else(|| part.get("result"))?;
+                decode_ai_sdk_tool_output(output)
+            })
+            .ok_or_else(missing)?;
+        results.push((call_id.to_owned(), logical_name.to_owned(), payload));
+    }
+    Ok(results)
+}
+
+#[cfg(unix)]
+fn decode_ai_sdk_tool_output(output: &Value) -> Option<downstream::ToolResultPayload> {
+    if output["type"].as_str() == Some("content")
+        && let Some(items) = output.get("value").and_then(Value::as_array)
+        && items
+            .iter()
+            .any(|item| item["type"].as_str() == Some("image-data"))
+    {
+        let normalized = items
+            .iter()
+            .map(|item| {
+                if item["type"].as_str() == Some("image-data") {
+                    let mut cloned = item.clone();
+                    if let Some(map) = cloned.as_object_mut() {
+                        map.insert("type".into(), Value::String("media".into()));
+                    }
+                    cloned
+                } else {
+                    item.clone()
+                }
+            })
+            .collect();
+        return downstream::ToolResultPayload::from_ai_sdk_output(&json!({
+            "type": "content",
+            "value": Value::Array(normalized),
+        }));
+    }
+    downstream::ToolResultPayload::from_ai_sdk_output(output)
+}
+
+pub(crate) fn current_user_prompt(
+    history: &[Value],
+    current_user_inputs: &[usize],
+    read_text: impl Fn(&Value) -> Option<String>,
+) -> Option<String> {
+    let last_role = history.last()?["role"].as_str()?;
+    if current_user_inputs.is_empty() || !matches!(last_role, "user" | "tool") {
+        return None;
+    }
+    let mut previous = Vec::new();
+    let mut current = Vec::new();
+    let mut user_index = 0;
+    let mut selected = current_user_inputs.iter().copied().peekable();
+    for message in history {
+        if message["role"] == "user" {
+            let index = user_index;
+            user_index += 1;
+            if selected.next_if_eq(&index).is_some() {
+                current.push(read_text(message)?);
+                if last_role == "user" {
+                    continue;
+                }
+            }
+        }
+        previous.push(message);
+    }
+    if selected.peek().is_some() {
+        return None;
+    }
+    let current = current.join("\n\n");
+    if current.trim().is_empty() {
+        return None;
+    }
+    if last_role == "tool" {
+        let history = serde_json::to_string(&previous).ok()?;
+        return Some(format!(
+            "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{history}\n\nContinue from the latest tool results and answer the current user request directly:\n{current}"
+        ));
+    }
+    if previous.is_empty() {
+        return Some(current);
+    }
+    let history = serde_json::to_string(&previous).ok()?;
+    Some(format!(
+        "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.\n{history}\n\nCurrent user request:\n{current}"
+    ))
+}
+
+#[cfg(unix)]
+async fn emit(
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    part: Value,
+) -> Result<(), ycoding_ai::Error> {
+    let value = ycoding_schema::parse_json(&part.to_string())
+        .map_err(|_| ycoding_ai::Error::output("ACP response was invalid"))?;
+    sender
+        .send(Ok(value))
+        .await
+        .map_err(|_| ycoding_ai::Error::output("ACP response stream closed"))
+}
+
+#[cfg(unix)]
+async fn close_blocks(
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    text: bool,
+    reasoning: bool,
+) -> Result<(), ycoding_ai::Error> {
+    if reasoning {
+        emit(sender, json!({"type":"reasoning-end","id":"reasoning"})).await?;
+    }
+    if text {
+        emit(sender, json!({"type":"text-end","id":"text"})).await?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn finish(
+    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    reason: &str,
+    usage: Option<Value>,
+    context: Option<(u64, u64)>,
+) -> Result<(), ycoding_ai::Error> {
+    let mut frame = json!({"type":"finish","finishReason":{"unified":reason},"usage":usage.unwrap_or_else(|| json!({"inputTokens":{},"outputTokens":{}}))});
+    if let Some((used, size)) = context {
+        frame["providerMetadata"] = json!({"antigravity":{"context":{"used":used,"size":size}}});
+    }
+    emit(sender, frame).await
+}
+
+#[cfg(unix)]
+async fn finish_prompt(
+    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    text: bool,
+    reasoning: bool,
+    response: PromptResponse,
+    context: Option<(u64, u64)>,
+) -> Result<(), ycoding_ai::Error> {
+    let reason = match response.stop_reason {
+        schema::StopReason::EndTurn => "stop",
+        schema::StopReason::MaxTokens | schema::StopReason::MaxTurnRequests => "length",
+        schema::StopReason::Refusal => "content-filter",
+        schema::StopReason::Cancelled => return Err(ycoding_ai::Error::interrupted()),
+        _ => {
+            return Err(ycoding_ai::Error::output(
+                "ACP provider protocol failed: unsupported stop reason",
+            ));
+        }
+    };
+    close_blocks(sender, text, reasoning).await?;
+    finish(sender, reason, prompt_usage(&response.usage), context).await
+}
+
+#[cfg(unix)]
+const MAX_TOKEN_COUNT: u64 = (1 << 53) - 1;
+
+#[cfg(unix)]
+fn token_count(value: &Value) -> Option<u64> {
+    value.as_u64().filter(|&value| value <= MAX_TOKEN_COUNT)
+}
+
+#[cfg(unix)]
+fn prompt_usage(usage: &Value) -> Option<Value> {
+    let optional = |key| match usage.get(key) {
+        None | Some(Value::Null) => Some(None),
+        Some(value) => token_count(value).map(Some),
+    };
+    let uncached = token_count(&usage["inputTokens"])?;
+    let output = token_count(&usage["outputTokens"])?;
+    let read = optional("cachedReadTokens")?;
+    let write = optional("cachedWriteTokens")?;
+    let reasoning = optional("thoughtTokens")?;
+    let _ = optional("totalTokens")?;
+    let input = uncached + read.unwrap_or(0) + write.unwrap_or(0);
+    if input + output > MAX_TOKEN_COUNT || reasoning.is_some_and(|count| count > output) {
+        return None;
+    }
+    Some(json!({
+        "inputTokens":{"total":input,"noCache":uncached,"cacheRead":read,"cacheWrite":write},
+        "outputTokens":{"total":output,"reasoning":reasoning}
+    }))
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+enum PermissionAction {
+    Bridged {
+        id: String,
+        mcp_name: String,
+        args: Value,
+    },
+    Passthrough,
+}
+
+#[cfg(unix)]
+fn is_bridged_ycoding_server(name: &str) -> bool {
+    name == "ycoding"
+        || name.strip_prefix("ycoding_").is_some_and(|hash| {
+            hash.len() == 8 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
+#[cfg(unix)]
+fn permission_call(
+    call: &Value,
+    tools: &[Value],
+    name_map: &downstream::NameMap,
+) -> Option<PermissionAction> {
+    if tools.is_empty() {
+        return None;
+    }
+    let id = call["toolCallId"].as_str().filter(|id| !id.is_empty())?;
+    let reported = call.get("args").filter(|value| value.is_object())?;
+    if call.get("rawInput") != Some(reported) {
+        return None;
+    }
+    let dispatch = call["name"].as_str().filter(|name| !name.is_empty())?;
+    let (mcp_name, mut args) = if dispatch == "call_mcp_tool" {
+        if reported.as_object()?.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "ServerName" | "ToolName" | "Arguments" | "toolSummary"
+            )
+        }) || reported
+            .get("toolSummary")
+            .is_some_and(|summary| !summary.is_string())
+        {
+            return None;
+        }
+        let server_name = reported["ServerName"]
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        let tool_name = reported["ToolName"]
+            .as_str()
+            .filter(|name| !name.is_empty())?;
+        let arguments = reported
+            .get("Arguments")
+            .filter(|value| value.is_object())?
+            .clone();
+        if !is_bridged_ycoding_server(server_name) {
+            return Some(PermissionAction::Passthrough);
+        }
+        (tool_name, arguments)
+    } else if let Some(rest) = dispatch.strip_prefix("mcp_ycoding_") {
+        let mcp_name = if name_map.logical_from_mcp(rest).is_some() {
+            rest
+        } else if let Some((hash, suffix)) = rest.split_once('_')
+            && hash.len() == 8
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && name_map.logical_from_mcp(suffix).is_some()
+        {
+            suffix
+        } else if rest
+            .strip_prefix("app_")
+            .is_some_and(|tool| !tool.is_empty())
+        {
+            return Some(PermissionAction::Passthrough);
+        } else {
+            return None;
+        };
+        (mcp_name, reported.clone())
+    } else {
+        return Some(PermissionAction::Passthrough);
+    };
+    let logical_name = name_map.logical_from_mcp(mcp_name)?;
+    let matching = tools
+        .iter()
+        .filter(|tool| tool["name"].as_str() == Some(logical_name))
+        .collect::<Vec<_>>();
+    let [tool] = matching.as_slice() else {
+        return None;
+    };
+    let has_tool_summary = tool["inputSchema"]["properties"]
+        .as_object()
+        .is_some_and(|properties| properties.contains_key("toolSummary"));
+    if dispatch != "call_mcp_tool" && !has_tool_summary && args.get("toolSummary").is_some() {
+        if !args["toolSummary"].is_string() {
+            return None;
+        }
+        args.as_object_mut()?.remove("toolSummary");
+    }
+    Some(PermissionAction::Bridged {
+        id: id.to_owned(),
+        mcp_name: mcp_name.to_owned(),
+        args,
+    })
+}
+
+#[cfg(unix)]
+fn meaningful_text(text: &str) -> bool {
+    text.chars()
+        .any(|character| !character.is_whitespace() && character != '\u{feff}')
+}
+
+#[cfg(unix)]
+struct PumpState {
+    text: bool,
+    reasoning: bool,
+    answered: bool,
+    context: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+async fn handle_session_update(
+    message: agent_client_protocol::UntypedMessage,
+    session: &schema::SessionId,
+    state: &mut PumpState,
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<(), ycoding_ai::Error> {
+    if message.method != "session/update"
+        || message.params["sessionId"].as_str() != Some(session.0.as_ref())
+    {
+        return Ok(());
+    }
+    let Some(kind) = message.params["update"]["sessionUpdate"].as_str() else {
+        return Ok(());
+    };
+    if kind == "usage_update" {
+        let update = &message.params["update"];
+        if let Some(sample) =
+            token_count(&update["used"]).zip(token_count(&update["size"]).filter(|&size| size > 0))
+        {
+            state.context = Some(sample);
+        }
+        return Ok(());
+    }
+    if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
+        return Ok(());
+    }
+    let update: schema::SessionNotification =
+        serde_json::from_value(message.params).map_err(|_| {
+            ycoding_ai::Error::output("ACP provider protocol failed: invalid session update")
+        })?;
+    match update.update {
+        schema::SessionUpdate::AgentMessageChunk(chunk) => {
+            if let schema::ContentBlock::Text(chunk) = chunk.content {
+                if state.reasoning {
+                    emit(sender, json!({"type":"reasoning-end","id":"reasoning"})).await?;
+                    state.reasoning = false;
+                }
+                if !state.text {
+                    emit(sender, json!({"type":"text-start","id":"text"})).await?;
+                    state.text = true;
+                }
+                state.answered |= meaningful_text(&chunk.text);
+                emit(
+                    sender,
+                    json!({"type":"text-delta","id":"text","delta":chunk.text}),
+                )
+                .await?;
+            }
+        }
+        schema::SessionUpdate::AgentThoughtChunk(chunk) => {
+            if let schema::ContentBlock::Text(chunk) = chunk.content {
+                if state.text {
+                    emit(sender, json!({"type":"text-end","id":"text"})).await?;
+                    state.text = false;
+                }
+                if !state.reasoning {
+                    emit(sender, json!({"type":"reasoning-start","id":"reasoning"})).await?;
+                    state.reasoning = true;
+                }
+                emit(
+                    sender,
+                    json!({"type":"reasoning-delta","id":"reasoning","delta":chunk.text}),
+                )
+                .await?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+const PARALLEL_SETTLE_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
+#[cfg(unix)]
+const PARALLEL_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(unix)]
+fn reject_permission_request(
+    request: &Value,
+    responder: Box<agent_client_protocol::v1::Responder<Value>>,
+) -> Result<(), ycoding_ai::Error> {
+    let option = request["options"]
+        .as_array()
+        .and_then(|options| {
+            options
+                .iter()
+                .find(|option| option["kind"] == "reject_once")
+                .or_else(|| {
+                    options
+                        .iter()
+                        .find(|option| option["kind"] == "reject_always")
+                })
+        })
+        .and_then(|option| option["optionId"].as_str());
+    match option {
+        Some(option) => {
+            (*responder).respond(json!({"outcome":{"outcome":"selected","optionId":option}}))
+        }
+        None => (*responder).respond_with_error(agent_client_protocol::Error::request_cancelled()),
+    }
+    .map_err(|_| {
+        ycoding_ai::Error::output(
+            "ACP provider protocol failed: could not send permission response",
+        )
+    })
+}
+
+#[cfg(unix)]
+async fn handle_incoming(
+    event: Incoming,
+    session: &schema::SessionId,
+    tools: &[Value],
+    name_map: &downstream::NameMap,
+    permissions: &mut Permissions,
+    state: &mut PumpState,
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<bool, ycoding_ai::Error> {
+    let failed =
+        |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
+    match event {
+        Incoming::Notification(message) => {
+            handle_session_update(message, session, state, sender).await?;
+            Ok(false)
+        }
+        Incoming::Request(message, responder) if message.method == "session/request_permission" => {
+            let request = &message.params;
+            if request["sessionId"].as_str() != Some(session.0.as_ref()) {
+                return Err(failed("permission request belongs to another session"));
+            }
+            if tools.is_empty() {
+                reject_permission_request(request, responder)?;
+                return Ok(false);
+            }
+            let Some(action) = permission_call(&request["toolCall"], tools, name_map) else {
+                reject_permission_request(request, responder)?;
+                return Ok(false);
+            };
+            if let PermissionAction::Bridged { id, .. } = &action
+                && permissions.contains_key(id)
+            {
+                return Err(failed("duplicate tool permission request"));
+            }
+            let option = request["options"]
+                .as_array()
+                .and_then(|options| options.iter().find(|option| option["kind"] == "allow_once"))
+                .and_then(|option| option["optionId"].as_str())
+                .ok_or_else(|| failed("missing one-time permission option"))?;
+            let tracked = match action {
+                PermissionAction::Bridged { id, mcp_name, args } => {
+                    permissions.insert_pending(id, mcp_name, args);
+                    true
+                }
+                PermissionAction::Passthrough => false,
+            };
+            (*responder)
+                .respond(json!({"outcome":{"outcome":"selected","optionId":option}}))
+                .map_err(|_| failed("could not send permission response"))?;
+            Ok(tracked)
+        }
+        Incoming::Request(_, responder) => {
+            (*responder)
+                .respond_with_error(agent_client_protocol::Error::method_not_found())
+                .map_err(|_| failed("could not reject unsupported request"))?;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn match_proposal(
+    proposal: Proposal,
+    tools: &[Value],
+    name_map: &downstream::NameMap,
+    permissions: &mut Permissions,
+) -> Result<(String, Proposal), ycoding_ai::Error> {
+    let failed =
+        |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
+    if proposal.cancelled.is_cancelled() {
+        return Err(failed("provider cancelled tool call"));
+    }
+    let authorized = name_map
+        .logical_from_mcp(&proposal.name)
+        .is_some_and(|logical| {
+            tools
+                .iter()
+                .any(|tool| tool["name"].as_str() == Some(logical))
+        });
+    if !authorized {
+        let _ = proposal.reply.send(downstream::ToolResultPayload::error(
+            "unauthorized tool call",
+        ));
+        return Err(failed("tool call did not match a permission request"));
+    }
+    let id = match permissions.take_matching(
+        proposal.native_tool_use_id.as_deref(),
+        &proposal.name,
+        &proposal.arguments,
+    ) {
+        Some(id) => id,
+        None => proposal
+            .native_tool_use_id
+            .clone()
+            .unwrap_or_else(|| format!("mcp_{}", proposal.id)),
+    };
+    Ok((id, proposal))
+}
+
+#[cfg(unix)]
+fn cancel_batch(batch: &mut Vec<(String, Proposal)>, reason: &str) {
+    for (_, proposal) in batch.drain(..) {
+        let _ = proposal
+            .reply
+            .send(downstream::ToolResultPayload::error(reason));
+    }
+}
+
+#[cfg(unix)]
+async fn finish_pump_response(
+    client: &mut Client,
+    response: agent_client_protocol::Result<PromptResponse>,
+    session: &schema::SessionId,
+    permissions: &Permissions,
+    mut state: PumpState,
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<PromptOutcome, ycoding_ai::Error> {
+    let failed =
+        |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
+    while let Ok(event) = client.incoming.try_recv() {
+        match event {
+            Incoming::Notification(message) => {
+                handle_session_update(message, session, &mut state, sender).await?;
+            }
+            Incoming::Request(_, responder) => {
+                let _ = (*responder)
+                    .respond_with_error(agent_client_protocol::Error::request_cancelled());
+            }
+        }
+    }
+    let response = response
+        .map_err(|_| failed("prompt was rejected"))
+        .and_then(|response| {
+            if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
+                return Err(failed("prompt ended before permitted tools ran"));
+            }
+            Ok(response)
+        });
+    Ok(PromptOutcome::Finished {
+        text: state.text,
+        reasoning: state.reasoning,
+        answered: state.answered,
+        response,
+        context: state.context,
+    })
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn pump(
+    client: &mut Client,
+    bridge: &mut Bridge,
+    prompt: &mut Prompt,
+    session: &schema::SessionId,
+    tools: &[Value],
+    name_map: &downstream::NameMap,
+    permissions: &mut Permissions,
+    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+) -> Result<PromptOutcome, ycoding_ai::Error> {
+    let failed =
+        |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
+    let mut state = PumpState {
+        text: false,
+        reasoning: false,
+        answered: false,
+        context: None,
+    };
+    let mut batch: Vec<(String, Proposal)> = Vec::new();
+    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    loop {
+        if batch.is_empty() {
+            tokio::select! {
+                biased;
+                event = client.incoming.recv() => {
+                    handle_incoming(
+                        event.ok_or_else(|| failed("provider disconnected"))?,
+                        session,
+                        tools,
+                        name_map,
+                        permissions,
+                        &mut state,
+                        sender,
+                    )
+                    .await?;
+                }
+                proposal = bridge.next() => {
+                    let proposal = proposal.ok_or_else(|| failed("tool bridge disconnected"))?;
+                    let matched = match_proposal(proposal, tools, name_map, permissions)?;
+                    batch.push(matched);
+                    settle_deadline = Some(
+                        tokio::time::Instant::now()
+                            + if permissions.has_pending() {
+                                PARALLEL_PENDING_TIMEOUT
+                            } else {
+                                PARALLEL_SETTLE_WINDOW
+                            },
+                    );
+                }
+                response = &mut *prompt => {
+                    return finish_pump_response(client, response, session, permissions, state, sender).await;
+                }
+            }
+            continue;
+        }
+        while let Ok(event) = client.incoming.try_recv() {
+            match handle_incoming(
+                event,
+                session,
+                tools,
+                name_map,
+                permissions,
+                &mut state,
+                sender,
+            )
+            .await
+            {
+                Ok(true) => {
+                    settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    cancel_batch(&mut batch, "ACP provider protocol error");
+                    return Err(error);
+                }
+            }
+        }
+        if batch.len() >= 64 {
+            return Ok(PromptOutcome::Tools {
+                text: state.text,
+                reasoning: state.reasoning,
+                calls: batch,
+                context: state.context,
+            });
+        }
+        let deadline = settle_deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now()
+                + if permissions.has_pending() {
+                    PARALLEL_PENDING_TIMEOUT
+                } else {
+                    PARALLEL_SETTLE_WINDOW
+                }
+        });
+        tokio::select! {
+            biased;
+            event = client.incoming.recv() => {
+                let Some(event) = event else {
+                    cancel_batch(&mut batch, "ACP provider disconnected");
+                    return Err(failed("provider disconnected"));
+                };
+                match handle_incoming(
+                    event,
+                    session,
+                    tools,
+                    name_map,
+                    permissions,
+                    &mut state,
+                    sender,
+                )
+                .await
+                {
+                    Ok(true) => {
+                        settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        cancel_batch(&mut batch, "ACP provider protocol error");
+                        return Err(error);
+                    }
+                }
+            }
+            proposal = bridge.next() => {
+                let Some(proposal) = proposal else {
+                    cancel_batch(&mut batch, "ACP tool bridge disconnected");
+                    return Err(failed("tool bridge disconnected"));
+                };
+                match match_proposal(proposal, tools, name_map, permissions) {
+                    Ok(matched) => {
+                        batch.push(matched);
+                        settle_deadline = Some(
+                            tokio::time::Instant::now()
+                                + if permissions.has_pending() {
+                                    PARALLEL_PENDING_TIMEOUT
+                                } else {
+                                    PARALLEL_SETTLE_WINDOW
+                                },
+                        );
+                    }
+                    Err(error) => {
+                        cancel_batch(&mut batch, "ACP provider protocol error");
+                        return Err(error);
+                    }
+                }
+            }
+            response = &mut *prompt => {
+                cancel_batch(&mut batch, "ACP prompt ended before tool execution");
+                return finish_pump_response(client, response, session, permissions, state, sender).await;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                return Ok(PromptOutcome::Tools {
+                    text: state.text,
+                    reasoning: state.reasoning,
+                    calls: batch,
+                    context: state.context,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "conformance.rs"]
+mod conformance;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn names(logical: &[&str]) -> downstream::NameMap {
+        downstream::NameMap::from_logical_names(downstream::ProviderKind::Antigravity, logical)
+            .unwrap()
+    }
+
+    #[test]
+    fn binds_permission_to_registered_name_id_and_arguments() {
+        let tools = vec![
+            json!({"name":"ping","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}}),
+        ];
+        let map = names(&["ping"]);
+        let call = json!({"toolCallId":"native-1","name":"mcp_ycoding_ping","args":{"value":"VIOLET","toolSummary":"description"},"rawInput":{"value":"VIOLET","toolSummary":"description"}});
+        assert_eq!(
+            permission_call(&call, &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "native-1".into(),
+                mcp_name: "ping".into(),
+                args: json!({"value":"VIOLET"}),
+            })
+        );
+        let mut mismatched = call.clone();
+        mismatched["rawInput"]["value"] = json!("OTHER");
+        assert!(permission_call(&mismatched, &tools, &map).is_none());
+        let mut other_server = call.clone();
+        other_server["name"] = json!("mcp_other_ping");
+        assert_eq!(
+            permission_call(&other_server, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&other_server, &[], &map).is_none());
+        let mut unauthorized_bridged = call.clone();
+        unauthorized_bridged["name"] = json!("mcp_ycoding_write");
+        assert!(permission_call(&unauthorized_bridged, &tools, &map).is_none());
+        assert!(permission_call(&call, &[tools[0].clone(), tools[0].clone()], &map).is_none());
+        let preserved = vec![
+            json!({"name":"ping","inputSchema":{"properties":{"toolSummary":{"type":"string"}}}}),
+        ];
+        assert_eq!(
+            permission_call(&call, &preserved, &map),
+            Some(PermissionAction::Bridged {
+                id: "native-1".into(),
+                mcp_name: "ping".into(),
+                args: call["args"].clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn permission_call_resolves_deterministic_mapped_tool_names() {
+        let logical = "mcp.very.long.external.namespace.with.special.chars.and.extra.length.tool";
+        let map = names(&[logical]);
+        let mcp = map.mcp_name(logical).unwrap().to_owned();
+        assert_ne!(mcp, logical);
+        let tools = vec![
+            json!({"name":logical,"inputSchema":{"type":"object","properties":{"q":{"type":"string"}}}}),
+        ];
+        let call = json!({
+            "toolCallId":"mapped-1",
+            "name":format!("mcp_ycoding_{mcp}"),
+            "args":{"q":"ok"},
+            "rawInput":{"q":"ok"}
+        });
+        assert_eq!(
+            permission_call(&call, &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "mapped-1".into(),
+                mcp_name: mcp,
+                args: json!({"q":"ok"}),
+            })
+        );
+    }
+
+    #[test]
+    fn permission_call_accepts_object_schema_without_properties() {
+        let tools = vec![json!({"name":"status","inputSchema":{"type":"object"}})];
+        let map = names(&["status"]);
+        let plain =
+            json!({"toolCallId":"native-2","name":"mcp_ycoding_status","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&plain, &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "native-2".into(),
+                mcp_name: "status".into(),
+                args: json!({}),
+            })
+        );
+        let with_summary = json!({"toolCallId":"native-3","name":"mcp_ycoding_status","args":{"toolSummary":"Checking"},"rawInput":{"toolSummary":"Checking"}});
+        assert_eq!(
+            permission_call(&with_summary, &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "native-3".into(),
+                mcp_name: "status".into(),
+                args: json!({}),
+            })
+        );
+        let bad_summary = json!({"toolCallId":"native-4","name":"mcp_ycoding_status","args":{"toolSummary":42},"rawInput":{"toolSummary":42}});
+        assert!(permission_call(&bad_summary, &tools, &map).is_none());
+    }
+
+    #[test]
+    fn lazy_tool_permissions_bind_the_server_name_and_nested_arguments() {
+        let tools = [json!({"name":"subagent","inputSchema":{"type":"object"}})];
+        let map = names(&["subagent"]);
+        let envelope = json!({"ServerName":"ycoding","ToolName":"subagent","Arguments":{"agent":"worker"},"toolSummary":"Start worker"});
+        let call = |args: &Value, raw: &Value| json!({"toolCallId":"child-1","name":"call_mcp_tool","args":args,"rawInput":raw});
+        assert_eq!(
+            permission_call(&call(&envelope, &envelope), &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "child-1".into(),
+                mcp_name: "subagent".into(),
+                args: json!({"agent":"worker"}),
+            })
+        );
+        let hashed = json!({"ServerName":"ycoding_9d26fff8","ToolName":"subagent","Arguments":{"agent":"worker"}});
+        assert_eq!(
+            permission_call(&call(&hashed, &hashed), &tools, &map),
+            Some(PermissionAction::Bridged {
+                id: "child-1".into(),
+                mcp_name: "subagent".into(),
+                args: json!({"agent":"worker"}),
+            })
+        );
+        let hashed_unlisted =
+            json!({"ServerName":"ycoding_9d26fff8","ToolName":"shell","Arguments":{}});
+        assert!(permission_call(&call(&hashed_unlisted, &hashed_unlisted), &tools, &map).is_none());
+        let external_app =
+            json!({"ServerName":"ycoding_app","ToolName":"health_get","Arguments":{}});
+        assert_eq!(
+            permission_call(&call(&external_app, &external_app), &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&call(&external_app, &external_app), &[], &map).is_none());
+        let external_dash = json!({"ServerName":"ycoding-ops","ToolName":"status","Arguments":{}});
+        assert_eq!(
+            permission_call(&call(&external_dash, &external_dash), &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        let external_other = json!({"ServerName":"other","ToolName":"read","Arguments":{}});
+        assert_eq!(
+            permission_call(&call(&external_other, &external_other), &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&call(&external_other, &external_other), &[], &map).is_none());
+        let external_playwright =
+            json!({"ServerName":"playwright","ToolName":"browser_navigate","Arguments":{}});
+        assert_eq!(
+            permission_call(
+                &call(&external_playwright, &external_playwright),
+                &tools,
+                &map
+            ),
+            Some(PermissionAction::Passthrough)
+        );
+        let direct_app = json!({"toolCallId":"app-1","name":"mcp_ycoding_app_health_get","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&direct_app, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        assert!(permission_call(&direct_app, &[], &map).is_none());
+        let direct_dash =
+            json!({"toolCallId":"dash-1","name":"mcp_ycoding-ops_status","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&direct_dash, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        let direct_playwright =
+            json!({"toolCallId":"pw-1","name":"mcp_playwright_click","args":{},"rawInput":{}});
+        assert_eq!(
+            permission_call(&direct_playwright, &tools, &map),
+            Some(PermissionAction::Passthrough)
+        );
+        for native_name in [
+            "read_file",
+            "write_file",
+            "edit_file",
+            "run_command",
+            "search_web",
+            "invoke_subagent",
+        ] {
+            let native_call = json!({
+                "toolCallId": format!("native-{native_name}"),
+                "name": native_name,
+                "args": {"value":"ok"},
+                "rawInput": {"value":"ok"}
+            });
+            assert_eq!(
+                permission_call(&native_call, &tools, &map),
+                Some(PermissionAction::Passthrough)
+            );
+            assert!(permission_call(&native_call, &[], &map).is_none());
+        }
+        let unauth_write =
+            json!({"toolCallId":"bad-1","name":"mcp_ycoding_write","args":{},"rawInput":{}});
+        assert!(permission_call(&unauth_write, &tools, &map).is_none());
+        let unauth_hashed_shell = json!({"toolCallId":"bad-2","name":"mcp_ycoding_9d26fff8_shell","args":{},"rawInput":{}});
+        assert!(permission_call(&unauth_hashed_shell, &tools, &map).is_none());
+        let empty_app_tool =
+            json!({"toolCallId":"bad-3","name":"mcp_ycoding_app_","args":{},"rawInput":{}});
+        assert!(permission_call(&empty_app_tool, &tools, &map).is_none());
+        for (field, value) in [
+            ("ServerName", json!("")),
+            ("ToolName", json!("absent")),
+            ("ToolName", json!("")),
+            ("Arguments", json!("not an object")),
+            ("override", json!(true)),
+            ("toolSummary", json!({})),
+        ] {
+            let mut changed = envelope.clone();
+            changed[field] = value;
+            assert!(permission_call(&call(&changed, &changed), &tools, &map).is_none());
+            assert!(permission_call(&call(&envelope, &changed), &tools, &map).is_none());
+        }
+        assert!(permission_call(&call(&envelope, &external_other), &tools, &map).is_none());
+    }
+
+    #[test]
+    fn permissions_allow_distinct_ids_with_identical_name_and_args() {
+        let mut permissions = Permissions::default();
+        permissions.insert_pending("call-2".into(), "ping".into(), json!({"v":1}));
+        permissions.insert_pending("call-1".into(), "ping".into(), json!({"v":1}));
+        assert!(permissions.contains_key("call-2"));
+        assert!(permissions.contains_key("call-1"));
+        assert!(permissions.has_pending());
+        // Native ID match takes the exact ID even if inserted second.
+        assert_eq!(
+            permissions.take_matching(Some("call-1"), "ping", &json!({"v":1})),
+            Some("call-1".into())
+        );
+        // Consumed ID cannot match again, and stays registered for duplicate-ID rejection.
+        assert_eq!(
+            permissions.take_matching(Some("call-1"), "ping", &json!({"v":1})),
+            None
+        );
+        assert!(permissions.contains_key("call-1"));
+        // Without native ID, remaining matching entry is returned deterministically.
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":1})),
+            Some("call-2".into())
+        );
+        assert!(!permissions.has_pending());
+        // Insertion-order FIFO when neither has native ID.
+        permissions.insert_pending("call-b".into(), "ping".into(), json!({"v":2}));
+        permissions.insert_pending("call-a".into(), "ping".into(), json!({"v":2}));
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":2})),
+            Some("call-b".into())
+        );
+        assert_eq!(
+            permissions.take_matching(None, "ping", &json!({"v":2})),
+            Some("call-a".into())
+        );
+        assert!(!permissions.has_pending());
+    }
+}
