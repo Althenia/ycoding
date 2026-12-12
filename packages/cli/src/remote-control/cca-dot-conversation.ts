@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto"
 import type { DotsAccess } from "@ycoding-ai/core/dots/access"
 import type { NativeDots } from "@ycoding-ai/core/dots/native"
 import type { RemoteControlCredential } from "@ycoding-ai/core/remote-control/credential"
+import { Schema } from "effect"
 import { RemoteLimits } from "@ycoding-ai/remote"
 import type { Dots } from "@ycoding-ai/schema/dots"
 import { CcaComputerFailure, ccaPinnedCredential, ccaResolveDot, ccaRestGet, ccaRestSend } from "./cca-computer"
-import { ccaDurableAdmissionTimeoutMs, ccaDurableHistoryBaseURL, listCcaDurableThreads, type CcaDurableClient, type CcaDurableServerRequest } from "./cca-durable-host"
+import { ccaDurableAdmissionTimeoutMs, ccaDurableHistoryBaseURL, listCcaDurableThreads, type CcaDurableClient, type CcaDurableReply, type CcaDurableServerRequest } from "./cca-durable-host"
 import type { CcaFetch } from "./cca-executor-registration"
 
 export const ccaConversationDeadlineMs = 30_000
@@ -20,6 +21,7 @@ const identifierPattern = /^[a-z][a-z0-9_-]{0,63}$/
 const itemTypePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/
 const turnStatuses = ["inProgress", "completed", "interrupted", "failed"] as const
 const decisions = new Set(["accept", "acceptForSession", "decline", "cancel"])
+const decodeJson = Schema.decodeUnknownPromise(Schema.fromJsonString(Schema.Unknown))
 
 export interface CcaDotConversationDeps {
   readonly native: Pick<NativeDots.Host, "configuration" | "credential">
@@ -35,9 +37,11 @@ type Details = Pick<Dots.ConversationThread, "name" | "preview" | "status" | "up
 
 class Failure extends Error {
   readonly problem: Problem
-  constructor(problem: Problem) {
+  readonly rejection: DotsAccess.Rejection | undefined
+  constructor(problem: Problem, rejection?: DotsAccess.Rejection) {
     super(problem)
     this.problem = problem
+    this.rejection = rejection
   }
 }
 
@@ -68,6 +72,32 @@ const cursorOf = (value: unknown) => {
   return value
 }
 
+function rejected(reply: Extract<CcaDurableReply, { readonly kind: "error" }>) {
+  const errorCode = label(reply.errorCode, 128)
+  const errorType = label(reply.errorType, 128)
+  const message = label(reply.message, 1000)
+  const rejection = {
+    ...(reply.code !== undefined && Number.isSafeInteger(reply.code) ? { code: reply.code } : {}),
+    ...(errorCode === undefined ? {} : { errorCode }),
+    ...(errorType === undefined ? {} : { errorType }),
+    ...(message === undefined ? {} : { message }),
+  }
+  return new Failure("rejected", Object.keys(rejection).length ? rejection : undefined)
+}
+
+const isArchived = (reply: Extract<CcaDurableReply, { readonly kind: "error" }>) => reply.errorType === "thread_archived" || /is archived\b/i.test(reply.message)
+
+async function unarchiveAndWatch(durable: CcaDurableClient, threadID: string): Promise<"ok" | "unknown"> {
+  const unarchived = await durable.request("thread/unarchive", { threadId: threadID }, ccaDurableAdmissionTimeoutMs)
+  if (unarchived.kind === "not-sent") throw new Failure("durable-unavailable")
+  if (unarchived.kind === "unknown") return "unknown"
+  if (unarchived.kind === "error") throw rejected(unarchived)
+  const resumed = await durable.watch(threadID, { force: true })
+  if (resumed.kind === "error") throw rejected(resumed)
+  if (resumed.kind !== "result") throw new Failure("durable-unavailable")
+  return "ok"
+}
+
 function problemOf(error: unknown): Problem {
   if (error instanceof Failure) return error.problem
   if (error instanceof CcaComputerFailure) {
@@ -81,7 +111,8 @@ async function run<T>(work: () => Promise<T>): Promise<Result<T>> {
   try {
     return { ok: true, value: await work() }
   } catch (error) {
-    return { ok: false, problem: problemOf(error) }
+    const rejection = error instanceof Failure ? error.rejection : undefined
+    return { ok: false, problem: problemOf(error), ...(rejection === undefined ? {} : { rejection }) }
   }
 }
 
@@ -275,8 +306,8 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
   async function catalog() {
     const client = deps.durable()
     if (!client?.connected()) return new Map<string, Details>()
-    const threads = await listCcaDurableThreads(client).catch(() => undefined)
-    return new Map((threads ?? []).flatMap((thread): [string, Details][] => typeof thread.id === "string" ? [[thread.id, details(thread)]] : []))
+    const listed = await listCcaDurableThreads(client).catch(() => undefined)
+    return new Map((listed?.kind === "listed" ? listed.threads : []).flatMap((thread): [string, Details][] => typeof thread.id === "string" ? [[thread.id, details(thread)]] : []))
   }
 
   async function member(threadID: string, signal: AbortSignal) {
@@ -291,19 +322,84 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
     return current
   }
 
+  async function postMessaging(owner: Context, path: string, signal: AbortSignal, body?: unknown): Promise<{ readonly body: unknown } | undefined> {
+    const response = await ccaRestSend(fetchFn, "POST", path, {}, owner.credential, signal, undefined, {}, body).catch(() => undefined)
+    if (response === undefined) return undefined
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {})
+      throw new Failure("authentication")
+    }
+    if (response.status === 408 || response.status === 429 || response.status >= 500) {
+      await response.body?.cancel().catch(() => {})
+      return undefined
+    }
+    const content = await response.text().catch(() => undefined)
+    const parsed = content === undefined ? undefined : await decodeJson(content).catch(() => undefined)
+    if (response.ok) return { body: parsed }
+    const detail = isRecord(parsed) ? parsed.detail : undefined
+    throw rejected({
+      kind: "error", code: response.status,
+      ...(isRecord(detail) && typeof detail.code === "string" ? { errorCode: detail.code } : {}),
+      message: typeof detail === "string" ? detail : isRecord(detail) && typeof detail.message === "string" ? detail.message : content ?? "",
+    })
+  }
+
+  async function room(owner: Context, profile: Record<string, unknown>, signal: AbortSignal) {
+    if (profile.scope === "shared") {
+      const direct = await postMessaging(owner, `/messaging/dots/${encodeURIComponent(owner.dotID)}/dm`, signal)
+      return direct === undefined ? undefined : id(fields(direct.body).id)
+    }
+    if (profile.messaging_room_id !== undefined && profile.messaging_room_id !== null) return id(profile.messaging_room_id)
+    const created = await postMessaging(owner, `/tbo/${encodeURIComponent(owner.dotID)}/messaging-room`, signal)
+    if (created === undefined) return undefined
+    const body = fields(created.body)
+    if (body.id !== owner.dotID) throw new Failure("malformed")
+    return id(body.messaging_room_id)
+  }
+
+  async function sendRoom(owner: Context, input: Dots.ThreadSend, signal: AbortSignal): Promise<Dots.SendResult> {
+    const profile = await ccaRestGet(fetchFn, `/tbo/${encodeURIComponent(owner.dotID)}`, {}, owner.credential, signal)
+    const roomID = await room(owner, profile, signal)
+    if (roomID === undefined) return { admission: "unknown" }
+    if (profile.is_paused === true) {
+      const resumed = await resumeRuntime(owner)
+      if (resumed.outcome !== "resumed" || resumed.threadID !== owner.rootThreadID) return { admission: "unknown" }
+    }
+    const sent = await postMessaging(owner, `/messaging/rooms/${encodeURIComponent(roomID)}/messages`, signal, {
+      content: { text: input.text },
+      request_id: input.clientMessageID,
+      idempotency_token: input.clientMessageID,
+      timezone_offset_min: new Date().getTimezoneOffset(),
+    })
+    return { admission: sent !== undefined && isRecord(sent.body) && typeof sent.body.id === "string" ? "started" : "unknown" }
+  }
+
   async function send(threadID: string, input: Dots.ThreadSend): Promise<Dots.SendResult> {
-    await member(threadID, deadline())
+    const signal = deadline()
+    const owner = await member(threadID, signal)
+    if (threadID === owner.rootThreadID) return sendRoom(owner, input, signal)
     const durable = client()
-    durable.watch(threadID)
-    const reply = await durable.request("turn/addUserMessage", {
+    const subscription = await durable.watch(threadID)
+    let unarchivedOnce = false
+    if (subscription.kind === "error") {
+      if (!isArchived(subscription)) throw rejected(subscription)
+      unarchivedOnce = true
+      if ((await unarchiveAndWatch(durable, threadID)) === "unknown") return { admission: "unknown" }
+    } else if (subscription.kind !== "result") throw new Failure("durable-unavailable")
+    const params = {
       threadId: threadID,
       input: [{ type: "text", text: input.text, text_elements: [] }],
       clientUserMessageId: input.clientMessageID,
       messageThreadId: randomUUID(),
       ...(input.mode === "queue" ? { mode: "queue" } : {}),
-    }, ccaDurableAdmissionTimeoutMs)
+    }
+    let reply = await durable.request("turn/addUserMessage", params, ccaDurableAdmissionTimeoutMs)
+    if (reply.kind === "error" && !unarchivedOnce && isArchived(reply)) {
+      if ((await unarchiveAndWatch(durable, threadID)) === "unknown") return { admission: "unknown" }
+      reply = await durable.request("turn/addUserMessage", params, ccaDurableAdmissionTimeoutMs)
+    }
     if (reply.kind === "not-sent") throw new Failure("durable-unavailable")
-    if (reply.kind === "error") throw new Failure("rejected")
+    if (reply.kind === "error") throw rejected(reply)
     if (reply.kind === "unknown") return { admission: "unknown" }
     const result = isRecord(reply.result) ? reply.result : {}
     const turnValue = isRecord(result.turn) ? result.turn.id : undefined
@@ -312,8 +408,7 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
     return { admission, ...(turnID === undefined ? {} : { turnID }) }
   }
 
-  async function resume(): Promise<Dots.ResumeResult> {
-    const owner = await context(deadline())
+  async function resumeRuntime(owner: Context): Promise<Dots.ResumeResult> {
     const response = await ccaRestSend(fetchFn, "POST", `/tbo/${encodeURIComponent(owner.dotID)}/runtime/resume`, {}, owner.credential, AbortSignal.timeout(RemoteLimits.dotsConnectMs)).catch(() => undefined)
     if (response === undefined) return { outcome: "unknown" }
     if (response.status === 401 || response.status === 403) {
@@ -380,7 +475,7 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
       if (!Array.isArray(history.data) || history.data.length > 50) throw new Failure("malformed")
       const turns = history.data.map(turn).reverse()
       const nextCursor = cursorOf(history.nextCursor)
-      deps.durable()?.watch(threadID)
+      void deps.durable()?.watch(threadID)
       return {
         thread: { threadID, kind: threadID === owner.rootThreadID ? "root" as const : "task" as const, ...details(thread) },
         turns,
@@ -406,7 +501,7 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
     }),
     resume: () => {
       if (resuming) return resuming
-      const attempt = run(resume)
+      const attempt = run(async () => resumeRuntime(await context(deadline())))
       resuming = attempt
       void attempt.finally(() => { if (resuming === attempt) resuming = undefined })
       return attempt
@@ -414,7 +509,7 @@ export function createCcaDotConversation(deps: CcaDotConversationDeps): DotsAcce
     requests: (threadID) => run(async () => {
       await member(threadID, deadline())
       const durable = client()
-      durable.watch(threadID)
+      void durable.watch(threadID)
       return { threadID, requests: durable.pending(threadID).map(pendingRequest) }
     }),
     respond: (threadID, requestID, input) => run(async () => {

@@ -7,6 +7,11 @@ import { createRemoteStore, readSessionInfo, type RemoteStore } from "../src/rem
 import { createRemoteTransport, type RemoteRequestTiming, type RemoteTransport, type RemoteTransportStatus } from "../src/remote/transport"
 import { startRelayDouble, waitFor, type RelayDouble, type RelayHandlerOutcome, type RelayHandlerResult } from "./relay-double"
 
+test("daily usage table provides a fallback for unreported spend", async () => {
+  const usage = await Bun.file(new URL("../src/remote/ui/usage.tsx", import.meta.url)).text()
+  expect(usage).toContain('<td>{spendCostText(entry) || "—"}</td>')
+})
+
 const manualModes = { permissions: "manual", guardrails: "manual", answers: "manual" } as const
 
 const autonomyData = (state: Record<string, unknown>) => ({
@@ -39,6 +44,7 @@ async function harness(options: {
   guardrailRequests?: readonly unknown[]
   forms?: readonly unknown[]
   now?: () => number
+  monotonicNow?: () => number
   paceLongTimers?: boolean
   requestTimeoutMs?: number
   latencyUploadIntervalMs?: number
@@ -82,6 +88,7 @@ async function harness(options: {
     schedule,
     batchMs: 20,
     now: options.now ?? (() => 1_000),
+    ...(options.monotonicNow === undefined ? {} : { monotonicNow: options.monotonicNow }),
     createMessageID: () => "msg_local_1",
     ...(options.latencyUploadIntervalMs === undefined ? {} : { latencyUploadIntervalMs: options.latencyUploadIntervalMs }),
   })
@@ -597,6 +604,51 @@ describe("remote store integration", () => {
       await test.runUntil(() => test.store.state().carouselStatus === "ready")
       expect(test.store.state().carouselSessions).toEqual([])
     } finally { release(); await test.stop() }
+  })
+
+  test("refreshes failed empty Session inventory without replacing its connection or selected draft", async () => {
+    let mode: "failed" | "empty" | "populated" = "failed"
+    let now = 1_000
+    const test = await harness({ monotonicNow: () => now, handler: (request) => {
+      if (request.operation === "workspace.list") return { ok: true, value: { data: [] } }
+      if (request.operation !== "session.list") return "default"
+      if (mode === "failed") return { ok: false, code: "internal_error", message: "Synthetic Session inventory failed" }
+      return { ok: true, value: { data: mode === "populated" && request.input?.status === "idle" ? [{ id: "ses_a", title: "Recovered Session", time: { created: 1, updated: 2 } }] : [] } }
+    } })
+    try {
+      await test.store.load()
+      await test.runUntil(() => test.store.state().sessionListStatus === "ready")
+      test.relay.pushSessions([])
+      await test.runUntil(() => test.store.state().carouselStatus === "error")
+      expect(test.store.state().connection.kind).toBe("connected")
+      expect(test.store.state().sessionGroups).toEqual([])
+      expect(test.store.state().sessions).toEqual([])
+      await test.store.selectSession("ses_a")
+      test.store.setDraft("ses_a", "Keep this synthetic draft")
+      const generation = test.store.state().generation
+      const deviceID = test.store.state().activeDeviceID
+      const requestsBefore = test.relay.requests.length
+      mode = "empty"
+      now += 6_000
+      test.store.refreshSessions()
+      test.store.refreshSessions()
+      await test.runUntil(() => test.store.state().carouselStatus === "ready")
+      expect(test.store.state().carouselSessions).toEqual([])
+      mode = "populated"
+      now += 6_000
+      test.store.refreshSessions()
+      await test.runUntil(() => test.store.state().carouselSessions?.some((session) => session.title === "Recovered Session") === true)
+      expect(test.store.state().generation).toBe(generation)
+      expect(test.store.state().activeDeviceID).toBe(deviceID)
+      expect(test.store.state().activeSessionID).toBe("ses_a")
+      expect(test.store.state().drafts.ses_a).toBe("Keep this synthetic draft")
+      expect(test.relay.requests.slice(requestsBefore).every((request) => !/^(session\.(create|prompt|command|switchModel|interrupt))$/.test(request.operation))).toBe(true)
+      test.store.disconnect()
+      const disconnectedRequests = test.relay.requests.length
+      test.store.refreshSessions()
+      await test.flush()
+      expect(test.relay.requests.length).toBe(disconnectedRequests)
+    } finally { await test.stop() }
   })
 
   test("keeps resident Sessions stable through a delayed filter until the keyed result settles", async () => {
@@ -2904,6 +2956,65 @@ describe("remote store integration", () => {
     } finally {
       await test.stop()
     }
+  })
+
+  test("permission replies reject duplicate in-flight decisions and retain a conflict", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const test = await harness({ permissions: [{ id: "per_1", action: "edit", resources: ["src/**"] }],
+      handler: (request) => request.operation === "session.permission.reply" ? held.promise : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      const first = test.store.replyPermission("per_1", "once")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.permission.reply"))
+      const duplicate = test.store.replyPermission("per_1", "reject")
+      expect(await Promise.race([duplicate.then(() => true), Bun.sleep(150).then(() => false)])).toBe(true)
+      expect(test.relay.requests.filter((request) => request.operation === "session.permission.reply")).toHaveLength(1)
+      held.resolve({ ok: false, code: "internal_error", message: "already settled from another browser" })
+      await first
+      expect(test.store.state().view?.requests.map((request) => request.id)).toContain("per_1")
+      expect(test.store.state().mutations.find((mutation) => mutation.kind === "permission")).toMatchObject({ state: "failed", detail: "already settled from another browser" })
+    } finally { held.resolve("default"); await test.stop() }
+  })
+
+  test("a settled permission reply cannot remove another selected Session's request", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const test = await harness({ permissions: [{ id: "per_1", action: "edit", resources: ["src/**"] }],
+      handler: (request) => request.operation === "session.permission.reply" ? held.promise : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      const pending = test.store.replyPermission("per_1", "once")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.permission.reply"))
+      await test.store.selectSession("ses_b")
+      expect(test.store.state().view?.requests.map((request) => request.id)).toContain("per_1")
+      held.resolve({ ok: true, value: null })
+      await pending
+      expect(test.store.state().view?.requests.map((request) => request.id)).toContain("per_1")
+    } finally { held.resolve("default"); await test.stop() }
+  })
+
+  test("a disconnected permission reply cannot settle a reconnected Session's request", async () => {
+    const held = Promise.withResolvers<RelayHandlerOutcome>()
+    const test = await harness({ permissions: [{ id: "per_1", action: "edit", resources: ["src/**"] }],
+      handler: (request) => request.operation === "session.permission.reply" ? held.promise : "default" })
+    try {
+      await test.store.load()
+      await waitFor(() => test.store.state().sessions.length > 0)
+      await test.store.selectSession("ses_a")
+      const pending = test.store.replyPermission("per_1", "once")
+      await waitFor(() => test.relay.requests.some((request) => request.operation === "session.permission.reply"))
+      test.store.disconnect()
+      await pending
+      test.store.connect("dev_1")
+      await waitFor(() => test.store.state().transport.kind === "open")
+      await test.store.selectSession("ses_a")
+      expect(test.store.state().view?.requests.map((request) => request.id)).toContain("per_1")
+      held.resolve({ ok: true, value: null })
+      expect(test.store.state().view?.requests.map((request) => request.id)).toContain("per_1")
+    } finally { held.resolve("default"); await test.stop() }
   })
 
   test("removes a request locally after a successful reply and keeps it on failure", async () => {

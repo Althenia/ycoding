@@ -5,6 +5,8 @@ import { Form } from "@ycoding-ai/schema/form"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
 import type { Model } from "@ycoding-ai/schema/model"
 import { Permission } from "@ycoding-ai/schema/permission"
+import path from "node:path"
+import fs from "node:fs/promises"
 import { and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm"
 import { Cause, Context, Effect, Layer, Schema, Stream } from "effect"
 import { CoordinationDecisionRuntime } from "../coordination/decisions"
@@ -13,6 +15,11 @@ import { CoordinationMemberTable } from "../coordination/sql"
 import { Database } from "../database/database"
 import { makeGlobalNode, type Node } from "../effect/app-node"
 import { Job } from "../job"
+import { KVTable } from "../kv/sql"
+import { Project } from "../project"
+import { ProjectTable } from "../project/sql"
+import { CoordinationModel } from "./coordination-model"
+import { SessionStepBoundary } from "./step-boundary"
 import { SessionCompletion } from "./completion"
 import { DecisionChoice } from "../decision-choice"
 import { CoordinationEscalation } from "./coordination-escalation"
@@ -95,14 +102,14 @@ export interface OwnershipResult {
   readonly owner?: { readonly sessionID: SessionSchema.ID; readonly title: string }
 }
 
-export interface CreateInput {
+export type CreateInput = {
+  readonly id: SessionSchema.ID
   readonly agentPermissions: Permission.Ruleset
-  readonly name: string
   readonly ownerSessionID?: SessionSchema.ID
   readonly title?: string
   readonly prompt?: string
   readonly model?: Model.Ref
-}
+} & ({ readonly projectID: Project.ID; readonly name?: never } | { readonly name: string; readonly projectID?: never })
 
 export interface Worktree {
   readonly directory: AbsolutePath
@@ -112,7 +119,10 @@ export interface Worktree {
 export interface CreateResult {
   readonly sessionID: SessionSchema.ID
   readonly directory: AbsolutePath
-  readonly branch: string
+  readonly location: SessionSchema.Info["location"]
+  readonly model: Model.Ref | null
+  readonly enrollment: { readonly groupID: Coordination.GroupID; readonly member: boolean; readonly error?: string }
+  readonly branch?: string
   readonly owner?: { readonly sessionID: SessionSchema.ID; readonly title: string }
   readonly prompt?: SendResult | { readonly refused: string }
 }
@@ -128,6 +138,7 @@ export interface EscalateInput {
 export interface EscalateResult {
   readonly sessionID: SessionSchema.ID
   readonly requestID: string
+  readonly requestSessionID?: SessionSchema.ID
   readonly messageID?: SessionMessage.ID
   readonly delivered: boolean
   readonly decision: CoordinationDecisions.EscalateResult
@@ -135,10 +146,11 @@ export interface EscalateResult {
 
 export type Delegation = "routine" | "decline-only" | `explicit-decision:${string}`
 
-export type RequestDetail =
+export type RequestDetail = { readonly requestSessionID?: SessionSchema.ID } & (
   | { readonly kind: "permission"; readonly requestID: string; readonly fingerprint: string; readonly action: string; readonly resources: ReadonlyArray<string>; readonly delegation: Delegation; readonly coordinationEscalation?: Coordination.Escalation }
   | { readonly kind: "review"; readonly requestID: string; readonly fingerprint: string; readonly action: string; readonly resources: ReadonlyArray<string>; readonly ruleIDs: ReadonlyArray<string>; readonly reason: string; readonly hardReview: boolean; readonly standard: boolean; readonly delegation: Delegation; readonly coordinationEscalation?: Coordination.Escalation }
   | { readonly kind: "question"; readonly requestID: string; readonly fingerprint: string; readonly title: string; readonly fields: ReadonlyArray<{ readonly key: string; readonly type: string; readonly title?: string; readonly required?: boolean; readonly options?: ReadonlyArray<string> }>; readonly delegation: Delegation; readonly coordinationEscalation?: Coordination.Escalation }
+)
 
 export type NotificationEvent = "started" | "progress" | "completed" | "failed" | "interrupted" | "question" | "permission" | "review" | "escalated"
 
@@ -166,28 +178,47 @@ type HandledEvent = EventRuntime.SubscribePayload<typeof handledEvents>
 const staleOwnerStates: ReadonlySet<string> = new Set(["cancelling", "cancelled", "failed", "lost"])
 const ownerEndingChanges: ReadonlySet<string> = new Set(["cancelled", "failed", "lost", "question_asked"])
 
+export type RecoverError = Session.ScopeUnavailableError | SessionOrchestration.ServiceUnavailableError | EventRuntime.TaskOwnerUnavailableError
+
 export interface Interface {
+  readonly member: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID }) => Effect.Effect<MemberResult, RefusedError>
+  readonly setModel: (caller: SessionSchema.ID, input: ModelInput) => Effect.Effect<MemberResult, RefusedError>
   readonly get: (groupID: Coordination.GroupID) => Effect.Effect<Coordination.Info, CoordinationService.NotFoundError>
   readonly summaries: () => Effect.Effect<ReadonlyArray<Coordination.GroupSummary>>
   readonly roster: (caller: SessionSchema.ID) => Effect.Effect<Roster, RefusedError>
-  readonly send: (caller: SessionSchema.ID, input: SendInput) => Effect.Effect<SendResult, RefusedError>
+  readonly send: (caller: SessionSchema.ID, input: SendInput) => Effect.Effect<SendResult, RefusedError | Session.ScopeUnavailableError>
   readonly answer: (caller: SessionSchema.ID, input: AnswerInput) => Effect.Effect<CoordinationDecisions.Result, RefusedError>
   readonly interrupt: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID }) => Effect.Effect<{ readonly sessionID: SessionSchema.ID; readonly state: Coordination.MemberState }, RefusedError>
   readonly inspect: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID; readonly requestID: string }) => Effect.Effect<RequestDetail, RefusedError>
-  readonly escalate: (caller: SessionSchema.ID, input: EscalateInput) => Effect.Effect<EscalateResult, RefusedError>
-  readonly assign: (caller: SessionSchema.ID, input: AssignInput) => Effect.Effect<OwnershipResult, RefusedError>
+  readonly escalate: (caller: SessionSchema.ID, input: EscalateInput) => Effect.Effect<EscalateResult, RefusedError | Session.ScopeUnavailableError | SessionOrchestration.ServiceUnavailableError>
+  readonly assign: (caller: SessionSchema.ID, input: AssignInput) => Effect.Effect<OwnershipResult, RefusedError | EventRuntime.TaskOwnerUnavailableError>
   readonly release: (caller: SessionSchema.ID, input: ReleaseInput) => Effect.Effect<OwnershipResult, RefusedError>
-  readonly create: <E>(
+  readonly remove: (caller: SessionSchema.ID, input: { readonly sessionID: SessionSchema.ID }) => Effect.Effect<{ readonly sessionID: SessionSchema.ID; readonly removed: true }, RefusedError | EventRuntime.TaskOwnerUnavailableError>
+  readonly create: <E = never>(
     caller: SessionSchema.ID,
     input: CreateInput,
-    worktree: (name: string) => Effect.Effect<Worktree, E>,
-  ) => Effect.Effect<CreateResult, RefusedError | E>
+    worktree?: (name: string) => Effect.Effect<Worktree, E>,
+  ) => Effect.Effect<CreateResult, RefusedError | E | Session.ScopeUnavailableError | EventRuntime.TaskOwnerUnavailableError>
+}
+
+export interface MemberResult {
+  readonly sessionID: SessionSchema.ID
+  readonly location: SessionSchema.Info["location"]
+  readonly model: Model.Ref | null
+  readonly state: Coordination.MemberState
+  readonly owner?: OwnershipResult["owner"]
+}
+
+export interface ModelInput {
+  readonly sessionID: SessionSchema.ID
+  readonly expectedModel: Model.Ref | null
+  readonly model: Model.Ref
 }
 
 export interface Options {
   readonly db: Database.Interface["db"]
   readonly events: EventRuntime.Interface
-  readonly coordination: Pick<CoordinationService.Interface, "get" | "list" | "scopeOf" | "memberOf" | "accessOf" | "withOwnership" | "activate" | "pause" | "setOwner" | "addMember">
+  readonly coordination: Pick<CoordinationService.Interface, "get" | "list" | "scopeOf" | "memberOf" | "accessOf" | "withOwnership" | "activate" | "pause" | "setOwner" | "addMember" | "removeMember">
   readonly decisions: Pick<CoordinationDecisions.Interface, "pending" | "evaluate" | "escalate">
   readonly execution: Pick<SessionExecution.Interface, "active" | "wake" | "interrupt">
   readonly sessions: Pick<Session.Interface, "create" | "get" | "outstanding">
@@ -205,6 +236,7 @@ const executionTypes = [
 const failedType = versionedType(SessionEvent.Execution.Failed.type, SessionEvent.Execution.Failed.durable.version)
 
 const refuse = (message: string) => new RefusedError({ message })
+const CreationPlacement = Schema.Struct({ digest: Schema.String, directory: AbsolutePath, branch: Schema.optional(Schema.String) })
 
 export const authorizeMember = Effect.fn("CoordinationRuntime.authorizeMember")(function* (
   coordination: Pick<CoordinationService.Interface, "accessOf" | "scopeOf">,
@@ -228,10 +260,11 @@ export const authorizeMember = Effect.fn("CoordinationRuntime.authorizeMember")(
 
 const clip = (text: string) => (text.length > maxExcerpt ? `${text.slice(0, maxExcerpt - 1)}…` : text)
 
-export function make(options: Options): Interface & { readonly handle: (event: HandledEvent) => Effect.Effect<void>; readonly recover: () => Effect.Effect<void> } {
+export function make(options: Options): Omit<Interface, "setModel"> & { readonly handle: (event: HandledEvent) => Effect.Effect<void>; readonly recover: () => Effect.Effect<void, RecoverError> } {
   const { db, events, coordination, decisions, execution, sessions, orchestration, jobs } = options
   const senders = new Map<SessionSchema.ID, SessionSchema.ID>()
   const sendLock = KeyedMutex.makeUnsafe<Coordination.GroupID>()
+  const createLock = KeyedMutex.makeUnsafe<SessionSchema.ID>()
 
   const underOwnership = <A, E, R>(caller: SessionSchema.ID, effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
@@ -298,7 +331,7 @@ export function make(options: Options): Interface & { readonly handle: (event: H
   })
 
   const create: Interface["create"] = (caller, input, worktree) =>
-    Effect.gen(function* () {
+    createLock.withLock(input.id)(Effect.gen(function* () {
       const scope = yield* underOwnership(caller, Effect.gen(function* () {
         const current = yield* scopeFor(caller)
         if (caller !== current.masterSessionID) return yield* refuse("Only the Project's Master creates member Sessions")
@@ -309,46 +342,108 @@ export function make(options: Options): Interface & { readonly handle: (event: H
       if (input.model !== undefined) yield* options.validateModel(caller, input.model)
       if (input.prompt !== undefined && !scope.active) return yield* refuse(inactiveMessage)
       const master = yield* sessions.get(caller).pipe(Effect.mapError(() => refuse(`Session ${caller} does not exist`)))
-      const created = yield* worktree(input.name)
+      const recorded = yield* sessions.get(input.id).pipe(Effect.catchTag("Session.NotFoundError", () => Effect.succeed(undefined)))
+      const key = `project.member.create:${input.id}`
+      const digest = Hash.json({ caller, groupID: scope.groupID, input })
+      const saved = (yield* db.select({ value: KVTable.value }).from(KVTable).where(eq(KVTable.key, key)).get().pipe(Effect.orDie))?.value
+      const placement = saved === undefined ? undefined : yield* Schema.decodeUnknownEffect(CreationPlacement)(saved).pipe(Effect.mapError(() => refuse(`Creation receipt for Session ${input.id} is invalid`)))
+      if (placement !== undefined && placement.digest !== digest) return yield* refuse(`Session ${input.id} creation identity was already used with different input`)
+      const selected = input.projectID === undefined ? undefined : yield* db.select().from(ProjectTable).where(eq(ProjectTable.id, input.projectID)).get().pipe(Effect.orDie)
+      if (input.projectID !== undefined && selected === undefined) return yield* refuse(`Project ${input.projectID} does not exist`)
+      const canonical = selected === undefined ? undefined : AbsolutePath.make(selected.worktree)
+      if (canonical !== undefined && placement !== undefined && canonical !== placement.directory)
+        return yield* refuse(`Project ${input.projectID} canonical Location changed after creation was recorded`)
+      if (canonical !== undefined) {
+        const exists = yield* Effect.tryPromise({ try: () => fs.stat(canonical), catch: () => refuse(`Project directory ${canonical} is unavailable`) })
+        if (!exists.isDirectory()) return yield* refuse(`Project directory ${canonical} is not a directory`)
+      }
+      if (recorded !== undefined && (recorded.parentID !== undefined || recorded.location.workspaceID !== undefined ||
+        (canonical !== undefined && recorded.location.directory !== canonical) || (placement !== undefined && recorded.location.directory !== placement.directory)))
+        return yield* refuse(`Session ${input.id} already exists at a different Location`)
+      if (recorded !== undefined && canonical === undefined && placement === undefined)
+        return yield* refuse(`Session ${input.id} has no matching worktree creation receipt`)
+      const created = canonical !== undefined
+        ? { directory: canonical }
+        : placement !== undefined
+          ? { directory: placement.directory, branch: placement.branch }
+          : worktree !== undefined && input.name !== undefined
+            ? yield* worktree(input.name)
+            : yield* refuse("Explicit worktree creation requires a worktree provider")
+      if (placement === undefined) yield* db.insert(KVTable).values({ key, value: { digest, directory: created.directory, ...("branch" in created && created.branch !== undefined ? { branch: created.branch } : {}) } })
+        .onConflictDoNothing().run().pipe(Effect.orDie)
       const partial = (message: string, sessionID?: SessionSchema.ID) =>
-        refuse(`Created worktree ${created.directory} on branch ${created.branch}${sessionID === undefined ? "" : ` and Session ${sessionID}`}, but ${message}; nothing was removed`)
-      const member = yield* sessions.create({
+        refuse(`Created ${"branch" in created ? `worktree ${created.directory} on branch ${created.branch}` : `Session at ${created.directory}`}${sessionID === undefined ? "" : ` and Session ${sessionID}`}, but ${message}; nothing was removed`)
+      const member = recorded ?? (yield* sessions.create({
+        id: input.id,
         location: { directory: created.directory },
-        title: input.title ?? input.name,
+        title: input.title ?? input.name ?? selected?.name ?? path.basename(created.directory),
         permissionCeiling: SessionPermissionCeiling.inherit(master.permissionCeiling, input.agentPermissions),
         ...(input.model === undefined ? {} : { model: input.model }),
-      }).pipe(Effect.mapError((error) => partial(`creating its Session failed: ${error.message}`)))
-      yield* coordination.withOwnership(scope.groupID, Effect.gen(function* () {
+      }).pipe(Effect.catch(error => sessions.get(input.id).pipe(
+        Effect.mapError(() => partial(`creating its Session failed: ${error.message}`, input.id)),
+        Effect.flatMap(session => session.parentID === undefined && session.location.directory === created.directory
+          ? Effect.succeed(session)
+          : Effect.fail(partial("its Session identity has conflicting placement", input.id))),
+      ))))
+      const enrollment = yield* coordination.withOwnership(scope.groupID, Effect.gen(function* () {
         const access = yield* coordination.accessOf(caller)
         if (access?.role !== "master" || access.scope.groupID !== scope.groupID)
           return yield* partial(`Session ${caller} is no longer this Project's Master`, member.id)
         const problem = input.ownerSessionID === undefined ? undefined : yield* ownerProblem(access.scope, input.ownerSessionID)
         if (problem !== undefined) return yield* partial(problem, member.id)
-        yield* coordination.addMember(scope.groupID, { sessionID: member.id, ...(input.ownerSessionID === undefined ? {} : { ownerSessionID: input.ownerSessionID }) })
+        if (!access.scope.memberSessionIDs.includes(member.id)) yield* coordination.addMember(scope.groupID, { sessionID: member.id, ...(input.ownerSessionID === undefined ? {} : { ownerSessionID: input.ownerSessionID }) })
           .pipe(Effect.mapError((error) => partial(`adding it to the Project failed: ${error.message}`, member.id)))
         if (input.ownerSessionID !== undefined) yield* SessionTask.superviseAttached(db, events, input.ownerSessionID)
-      }))
-      const prompt = input.prompt === undefined
+        return { groupID: scope.groupID, member: true } as CreateResult["enrollment"]
+      })).pipe(Effect.catchTag("Coordination.RefusedError", error => Effect.succeed({ groupID: scope.groupID, member: false, error: error.message })))
+      const prompt = input.prompt === undefined || !enrollment.member
         ? undefined
-        : yield* underOwnership(caller, send(caller, { sessionID: member.id, text: input.prompt })).pipe(
+        : yield* underOwnership(caller, send(caller, { sessionID: member.id, text: input.prompt, messageID: SessionMessage.ID.make(`msg_project_create_${input.id}`) })).pipe(
           Effect.catchTag("Coordination.RefusedError", (error) => Effect.succeed({ refused: error.message })),
         )
+      const confirmed = yield* sessions.get(member.id).pipe(Effect.mapError(() => partial("its Session could not be read back", member.id)))
       return {
         sessionID: member.id,
-        directory: created.directory,
-        branch: created.branch,
+        directory: confirmed.location.directory,
+        location: confirmed.location,
+        model: confirmed.model ?? null,
+        enrollment,
+        ...("branch" in created ? { branch: created.branch } : {}),
         ...ownership(yield* ownerOf(scope.groupID, member.id)),
         ...(prompt === undefined ? {} : { prompt }),
       } satisfies CreateResult
-    }).pipe(Effect.withSpan("CoordinationRuntime.create"))
+    })).pipe(Effect.withSpan("CoordinationRuntime.create"))
 
-  const summarize = (item: CoordinationDecisions.PendingSnapshot): Coordination.PendingRequest => {
+  const summarize = (member: SessionSchema.ID, item: CoordinationDecisions.PendingSnapshot): Coordination.PendingRequest => {
+    const origin = requestOrigin(member, item)
     if (item.kind === "permission")
-      return { kind: "permission", requestID: item.request.id, fingerprint: item.fingerprint, summary: clip([item.request.action, ...item.request.resources].join(" ")) }
+      return { kind: "permission", requestID: item.request.id, fingerprint: item.fingerprint, summary: clip([item.request.action, ...item.request.resources].join(" ")), ...origin }
     if (item.kind === "review")
-      return { kind: "review", requestID: item.request.id, fingerprint: item.fingerprint, summary: clip(`${item.request.action} ${item.request.resources.join(" ")}: ${item.request.reason}`) }
-    return { kind: "question", requestID: item.form.id, fingerprint: item.fingerprint, summary: clip(item.form.title) }
+      return { kind: "review", requestID: item.request.id, fingerprint: item.fingerprint, summary: clip(`${item.request.action} ${item.request.resources.join(" ")}: ${item.request.reason}`), ...origin }
+    return { kind: "question", requestID: item.form.id, fingerprint: item.fingerprint, summary: clip(item.form.title), ...origin }
   }
+
+  const descendantsOf = (member: SessionSchema.ID) =>
+    db.all<{ id: SessionSchema.ID }>(sql`WITH RECURSIVE family(id) AS (
+      SELECT ${SessionTable.id} FROM ${SessionTable} WHERE ${SessionTable.id} = ${member}
+      UNION SELECT child.id FROM session child JOIN family ON child.parent_id = family.id WHERE child.time_archived IS NULL
+    ) SELECT id FROM family WHERE id != ${member}`).pipe(Effect.orDie, Effect.map((rows) => rows.map((row) => row.id)))
+
+  const familyPending = Effect.fnUntraced(function* (scope: CoordinationService.Scope, coordinatorSessionID: SessionSchema.ID, member: SessionSchema.ID) {
+    return yield* decisions.pending({
+      groupID: scope.groupID, coordinatorSessionID, targetSessionID: member, descendantSessionIDs: yield* descendantsOf(member), limit: Coordination.maxPending,
+    })
+  })
+
+  const rootOf = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+    let root = sessionID
+    for (let depth = 0; depth < 64; depth++) {
+      const row = yield* db.select({ parent: SessionTable.parent_id }).from(SessionTable).where(eq(SessionTable.id, root)).get().pipe(Effect.orDie)
+      if (row?.parent === null || row?.parent === undefined) break
+      root = row.parent
+    }
+    return root
+  })
 
   const lastFailed = (sessionID: SessionSchema.ID) =>
     db
@@ -377,9 +472,10 @@ export function make(options: Options): Interface & { readonly handle: (event: H
       .where(eq(SessionTable.id, sessionID))
       .get()
       .pipe(Effect.orDie)
-    const pending = (yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: scope.masterSessionID, targetSessionID: sessionID, limit: Coordination.maxPending })).map(summarize)
+    const own = yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: scope.masterSessionID, targetSessionID: sessionID, limit: Coordination.maxPending })
+    const pending = (sessionID === scope.masterSessionID ? own : yield* familyPending(scope, scope.masterSessionID, sessionID)).map((item) => summarize(sessionID, item))
     const state: Coordination.MemberState =
-      pending.length > 0 ? "waiting" : running.has(sessionID) ? "running" : (yield* lastFailed(sessionID)) ? "failed" : "idle"
+      own.length > 0 ? "waiting" : running.has(sessionID) ? "running" : (yield* lastFailed(sessionID)) ? "failed" : "idle"
     const sender = yield* runningSender(scope, sessionID, running)
     const driver = sender !== undefined
       ? yield* db.select({ sessionID: SessionTable.id, title: SessionTable.title }).from(SessionTable).where(eq(SessionTable.id, sender)).get().pipe(Effect.orDie)
@@ -399,6 +495,13 @@ export function make(options: Options): Interface & { readonly handle: (event: H
 
   const stateOf = (scope: CoordinationService.Scope, sessionID: SessionSchema.ID) =>
     sessions.outstanding().pipe(Effect.flatMap(({ running }) => participant(scope, sessionID, running)), Effect.map((value) => value.state))
+
+  const member: Interface["member"] = (caller, input) => underOwnership(caller, Effect.gen(function* () {
+    const scope = yield* memberScope(caller, input.sessionID)
+    const session = yield* sessions.get(input.sessionID).pipe(Effect.mapError(() => refuse(`Session ${input.sessionID} does not exist`)))
+    return { sessionID: session.id, location: session.location, model: session.model ?? null,
+      state: yield* stateOf(scope, session.id), ...ownership(yield* ownerOf(scope.groupID, session.id)) }
+  }))
 
   const get: Interface["get"] = Effect.fn("CoordinationRuntime.get")(function* (groupID) {
     const group = yield* coordination.get(groupID)
@@ -459,7 +562,8 @@ export function make(options: Options): Interface & { readonly handle: (event: H
           const current = yield* memberScope(caller, input.sessionID)
           if (current?.groupID !== scope.groupID || !current.memberSessionIDs.includes(input.sessionID)) return yield* refuse(`Session ${input.sessionID} is not a member of this Project`)
           if (current === undefined || !current.active) return yield* refuse(inactiveMessage)
-          const waiting = (yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: caller, targetSessionID: input.sessionID, limit: Coordination.maxPending })).map(summarize)
+          const waiting = (yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: caller, targetSessionID: input.sessionID, limit: Coordination.maxPending }))
+            .map((item) => summarize(input.sessionID, item))
           if (waiting.length > 0) return yield* refuse(waitingMessage(input.sessionID, waiting))
           const { running } = yield* sessions.outstanding()
           const queued = yield* hasPendingInput(scope.memberSessionIDs)
@@ -497,6 +601,7 @@ export function make(options: Options): Interface & { readonly handle: (event: H
       groupID: scope.groupID,
       coordinatorSessionID: caller,
       targetSessionID: input.sessionID,
+      descendantSessionIDs: yield* descendantsOf(input.sessionID),
       requestID: input.requestID,
       kind: input.kind,
       fingerprint: input.fingerprint,
@@ -511,6 +616,18 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     const scope = yield* memberScope(caller, input.sessionID)
     yield* execution.interrupt(input.sessionID)
     return { sessionID: input.sessionID, state: yield* stateOf(scope, input.sessionID) }
+  })
+
+  const remove: Interface["remove"] = Effect.fn("CoordinationRuntime.remove")(function* (caller, input) {
+    const access = yield* coordination.accessOf(caller)
+    if (access?.role !== "master") return yield* refuse("Only the Project's Master removes member Sessions")
+    const scope = access.scope
+    if (!scope.memberSessionIDs.includes(input.sessionID)) return yield* refuse(`Session ${input.sessionID} is not a member of this Project`)
+    if ((yield* execution.active).has(input.sessionID) || (yield* workRemains(input.sessionID)) || (yield* familyPending(scope, caller, input.sessionID)).length > 0)
+      return yield* refuse(`Session ${input.sessionID} has active work or pending requests; wait for it to settle or interrupt it before removing it from the Project`)
+    yield* coordination.removeMember(scope.groupID, { sessionID: input.sessionID }).pipe(Effect.mapError((error) => refuse(error.message)))
+    yield* SessionTask.completeUnownedSupervisors(db, events)
+    return { sessionID: input.sessionID, removed: true as const }
   })
 
   const excerptOf = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
@@ -578,12 +695,13 @@ export function make(options: Options): Interface & { readonly handle: (event: H
 
   const handoff = Effect.fnUntraced(function* (scope: CoordinationService.Scope, member: SessionSchema.ID, receiver: SessionSchema.ID | undefined, wake: boolean, reason = "unowned") {
     const target = receiver ?? scope.masterSessionID
-    const pending = yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: target, targetSessionID: member, limit: Coordination.maxPending })
+    const pending = yield* familyPending(scope, target, member)
     yield* Effect.forEach(pending, (item) => {
-      const request = summarize(item)
+      const request = summarize(member, item)
       return deliver({ scope, member, event: item.kind, identity: handoffIdentity(target, request), receiver: target, resume: wake,
         ...(receiver === undefined ? { escalationReason: reason } : {}),
-        detail: { requestID: request.requestID, fingerprint: request.fingerprint, ...(receiver === undefined ? {} : { excerpt: request.summary }) } })
+        detail: { requestID: request.requestID, fingerprint: request.fingerprint, ...(request.requestSessionID === undefined ? {} : { requestSessionID: request.requestSessionID }),
+          ...(receiver === undefined ? {} : { excerpt: request.summary }) } })
     }, { discard: true })
     let after: SessionSchema.ID | undefined
     while (true) {
@@ -607,9 +725,9 @@ export function make(options: Options): Interface & { readonly handle: (event: H
   })
 
   const heldByHandoff = Effect.fnUntraced(function* (scope: CoordinationService.Scope, member: SessionSchema.ID, receiver: SessionSchema.ID, requestID: string) {
-    const pending = yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: receiver, targetSessionID: member, limit: Coordination.maxPending })
+    const pending = yield* familyPending(scope, receiver, member)
     for (const item of pending) {
-      const request = summarize(item)
+      const request = summarize(member, item)
       if (request.requestID === requestID && (yield* noticeDelivered(receiver, noticeID(scope, member, item.kind, handoffIdentity(receiver, request))))) return true
     }
     return false
@@ -648,8 +766,8 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     const receiver = yield* receiverOf(scope, member, wake)
     if (detail.requestID !== undefined && (yield* heldByHandoff(scope, member, receiver ?? scope.masterSessionID, detail.requestID))) return
     const pending = detail.requestID === undefined ? undefined :
-      (yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: scope.masterSessionID, targetSessionID: member, limit: Coordination.maxPending }))
-        .map(summarize).find(request => request.requestID === detail.requestID)
+      (yield* familyPending(scope, scope.masterSessionID, member))
+        .map((item) => summarize(member, item)).find(request => request.requestID === detail.requestID)
     if (receiver === undefined) {
       if (!urgentEvents.has(event)) return
       yield* deliver({ scope, member, event, identity: pending === undefined ? identity : handoffIdentity(scope.masterSessionID, pending),
@@ -698,16 +816,19 @@ export function make(options: Options): Interface & { readonly handle: (event: H
 
   const escalate: Interface["escalate"] = Effect.fn("CoordinationRuntime.escalate")(function* (caller, input) {
     const scope = yield* memberScope(caller, input.sessionID)
+    const descendantSessionIDs = yield* descendantsOf(input.sessionID)
     const decision = yield* decisions.escalate({
       groupID: scope.groupID,
       coordinatorSessionID: caller,
       targetSessionID: input.sessionID,
+      descendantSessionIDs,
       requestID: input.requestID,
       kind: input.kind,
       fingerprint: input.fingerprint,
       reason: input.reason,
     })
-    if (decision.to !== "master") return { sessionID: input.sessionID, requestID: input.requestID, delivered: false, decision }
+    const origin = decision.requestSessionID === undefined ? {} : { requestSessionID: decision.requestSessionID }
+    if (decision.to !== "master") return { sessionID: input.sessionID, requestID: input.requestID, ...origin, delivered: false, decision }
     const messageID = yield* deliver({
       scope,
       member: input.sessionID,
@@ -716,17 +837,17 @@ export function make(options: Options): Interface & { readonly handle: (event: H
       receiver: scope.masterSessionID,
       resume: true,
       escalationReason: input.reason,
-      detail: { requestID: input.requestID, fingerprint: input.fingerprint, kind: input.kind, escalatedBy: { sessionID: caller, title: yield* titleOf(caller) } },
+      detail: { requestID: input.requestID, fingerprint: input.fingerprint, kind: input.kind, ...origin, escalatedBy: { sessionID: caller, title: yield* titleOf(caller) } },
     })
-    return { sessionID: input.sessionID, requestID: input.requestID, messageID, delivered: true, decision }
+    return { sessionID: input.sessionID, requestID: input.requestID, ...origin, messageID, delivered: true, decision }
   })
 
   const inspect: Interface["inspect"] = Effect.fn("CoordinationRuntime.inspect")(function* (caller, input) {
     const scope = yield* memberScope(caller, input.sessionID)
-    const item = (yield* decisions.pending({ groupID: scope.groupID, coordinatorSessionID: caller, targetSessionID: input.sessionID, limit: Coordination.maxPending }))
+    const item = (yield* familyPending(scope, caller, input.sessionID))
       .find((pending) => (pending.kind === "question" ? pending.form.id : pending.request.id) === input.requestID)
     if (item === undefined) return yield* refuse(`Request ${input.requestID} is not pending for Session ${input.sessionID}`)
-    return requestDetail(item)
+    return { ...requestDetail(item), ...requestOrigin(input.sessionID, item) }
   })
 
   const memberEvent = Effect.fnUntraced(function* (
@@ -739,6 +860,15 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     const scope = yield* coordination.memberOf(sessionID)
     if (scope === undefined) return
     yield* notify(scope, sessionID, event, identity, typeof detail === "function" ? yield* detail() : detail)
+  })
+
+  const requestEvent = Effect.fnUntraced(function* (sessionID: string, event: NotificationEvent, requestID: string, excerpt: string) {
+    if (!Schema.is(SessionSchema.ID)(sessionID)) return
+    const member = yield* rootOf(sessionID)
+    const scope = yield* coordination.memberOf(member)
+    if (scope === undefined) return
+    if (member !== sessionID && !(yield* descendantsOf(member)).includes(sessionID)) return
+    yield* notify(scope, member, event, requestID, { requestID, excerpt, ...(member === sessionID ? {} : { requestSessionID: sessionID }) })
   })
 
   const workRemains = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
@@ -784,12 +914,7 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     }
     if (event.type === SessionEvent.Task.Updated.type) {
       if (event.data.change.type === "question_asked") {
-        let root = event.data.sessionID
-        for (let depth = 0; depth < 64; depth++) {
-          const row = yield* db.select({ parent: SessionTable.parent_id }).from(SessionTable).where(eq(SessionTable.id, root)).get().pipe(Effect.orDie)
-          if (row?.parent === null || row?.parent === undefined) break
-          root = row.parent
-        }
+        const root = yield* rootOf(event.data.sessionID)
         const scope = yield* coordination.memberOf(root)
         if (scope !== undefined) {
           yield* handoff(scope, root, yield* receiverOf(scope, root, true), true)
@@ -827,16 +952,16 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     }
     if (event.type === Form.Event.Created.type) {
       const form = event.data.form
-      yield* memberEvent(form.sessionID, "question", form.id, { requestID: form.id, excerpt: clip(form.title) })
+      yield* requestEvent(form.sessionID, "question", form.id, clip(form.title))
       return
     }
     if (event.type === Permission.Event.Asked.type) {
       const data = event.data
-      yield* memberEvent(data.sessionID, "permission", data.id, { requestID: data.id, excerpt: clip([data.action, ...data.resources].join(" ")) })
+      yield* requestEvent(data.sessionID, "permission", data.id, clip([data.action, ...data.resources].join(" ")))
       return
     }
     const data = event.data
-    yield* memberEvent(data.sessionID, "review", data.id, { requestID: data.id, excerpt: clip(`${data.action} ${data.resources.join(" ")}: ${data.reason}`) })
+    yield* requestEvent(data.sessionID, "review", data.id, clip(`${data.action} ${data.resources.join(" ")}: ${data.reason}`))
   })
 
   const recover = Effect.fn("CoordinationRuntime.recover")(function* () {
@@ -913,7 +1038,9 @@ export function make(options: Options): Interface & { readonly handle: (event: H
     inspect: (caller, input) => underOwnership(caller, inspect(caller, input)),
     assign: (caller, input) => underOwnership(caller, assign(caller, input)),
     release: (caller, input) => underOwnership(caller, release(caller, input)),
+    remove: (caller, input) => underOwnership(caller, remove(caller, input)),
     create,
+    member,
     handle: (event) =>
       Effect.gen(function* () {
         if (event.type === Coordination.Event.Changed.type || event.type === Coordination.Event.Deleted.type)
@@ -932,6 +1059,11 @@ export function make(options: Options): Interface & { readonly handle: (event: H
 }
 
 const text = (value: string, limit = 500) => DecisionChoice.redactText(value).slice(0, limit)
+
+function requestOrigin(member: SessionSchema.ID, item: CoordinationDecisions.PendingSnapshot) {
+  const sessionID = item.kind === "question" ? item.form.sessionID : item.request.sessionID
+  return sessionID === member ? {} : { requestSessionID: SessionSchema.ID.make(sessionID) }
+}
 const boundedResources = (resources: ReadonlyArray<string>) => resources.slice(0, 20).map((resource) => text(resource))
 
 function requestDetail(item: CoordinationDecisions.PendingSnapshot): RequestDetail {
@@ -993,6 +1125,7 @@ const layer: Layer.Layer<
   | SessionStore.Service
   | LocationServiceMap.Service
   | Job.Service
+  | SessionStepBoundary.Service
 > = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -1005,6 +1138,7 @@ const layer: Layer.Layer<
     const orchestration = yield* SessionOrchestration.Service
     const store = yield* SessionStore.Service
     const locations = yield* LocationServiceMap.Service
+    const boundary = yield* SessionStepBoundary.Service
     const validateModel = Effect.fn("CoordinationRuntime.validateModel")(function* (sessionID: SessionSchema.ID, model: Model.Ref) {
       const session = yield* store.get(sessionID)
       if (session === undefined) return yield* refuse(`Session ${sessionID} does not exist`)
@@ -1022,14 +1156,52 @@ const layer: Layer.Layer<
     })
     const jobs = yield* Job.Service
     const runtime = make({ db: database.db, events, coordination, decisions, execution, sessions, orchestration, validateModel, jobs })
+    const setModel: Interface["setModel"] = (caller, input) => boundary.withSelection(input.sessionID,
+      execution.withTransition(input.sessionID, Effect.gen(function* () {
+        const switchable = Effect.gen(function* () {
+          const scope = yield* authorizeMember(coordination, caller, input.sessionID)
+          const source = yield* sessions.get(caller)
+          const session = yield* sessions.get(input.sessionID)
+          if (source.time.archived !== undefined || session.time.archived !== undefined) return yield* refuse("Archived Sessions cannot change a member model")
+          if (yield* CoordinationModel.override(database.db, session.id)) return yield* refuse("The member has an active coordination model override")
+          const task = yield* database.db.select().from(SessionTaskTable).where(eq(SessionTaskTable.session_id, session.id)).get().pipe(Effect.orDie)
+          if (task !== undefined) return yield* refuse("A managed child cannot be a Project member")
+          return { scope, session }
+        })
+        const { session } = yield* switchable
+        const binding = (yield* database.db.select({ value: SessionTable.profile_binding }).from(SessionTable).where(eq(SessionTable.id, session.id)).get().pipe(Effect.orDie))?.value
+        const models = yield* SessionRunnerModel.Service.pipe(Effect.provide(locations.get(session.location, [LocationServiceMap.full])))
+        const resolved = yield* models.resolve({ ...session, model: input.model }, { rebind: true, refresh: false })
+        return yield* boundary.atBoundary(session.id, Effect.gen(function* () {
+          const current = yield* switchable
+          yield* coordination.withOwnership(current.scope.groupID, Effect.gen(function* () {
+            yield* switchable
+            const selected = yield* sessions.selectModelAtBoundary({ sessionID: session.id, expectedModel: input.expectedModel,
+              model: input.model, connectionIdentityDigest: resolved.connectionIdentityDigest,
+              targetBinding: resolved.profileBinding, expectedBinding: binding,
+              guard: switchable.pipe(Effect.as(true), Effect.catch(() => Effect.succeed(false))),
+            })
+            if (selected.status === "conflict") return yield* refuse("The member or expected model changed before selection; read the member and retry")
+            if (selected.status === "blocked") return yield* refuse(`Target model is blocked: ${selected.reason}`)
+            return undefined
+          }))
+          return yield* runtime.member(caller, input)
+        }))
+      }))).pipe(Effect.mapError(error => refuse(error.message)))
     yield* events.subscribe(handledEvents).pipe(Stream.runForEach(runtime.handle), Effect.forkScoped({ startImmediately: true }))
-    yield* runtime.recover()
-    return Service.of(runtime)
+    yield* runtime.recover().pipe(
+      Effect.catchTags({
+        "Session.ScopeUnavailableError": (error) => Effect.logError("Coordination recovery could not wake Session", { error }),
+        "SessionOrchestration.ServiceUnavailableError": (error) => Effect.logError("Coordination recovery could not access managed task ownership", { error }),
+        "EventRuntime.TaskOwnerUnavailable": (error) => Effect.logError("Coordination recovery has no managed task owner", { error }),
+      }),
+    )
+    return Service.of({ ...runtime, setModel })
   }),
 )
 
 export const node: Node.GlobalNode<Service> = makeGlobalNode({
   service: Service,
   layer,
-  deps: [CoordinationService.node, CoordinationDecisionRuntime.node, Database.node, EventRuntime.node, SessionExecution.node, Session.node, SessionOrchestration.node, SessionStore.node, LocationServiceMap.node, Job.node],
+  deps: [CoordinationService.node, CoordinationDecisionRuntime.node, Database.node, EventRuntime.node, SessionExecution.node, Session.node, SessionOrchestration.node, SessionStore.node, LocationServiceMap.node, Job.node, SessionStepBoundary.node],
 })

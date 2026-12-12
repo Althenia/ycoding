@@ -35,6 +35,7 @@ export async function installLocalBuild(input: {
       committed.push(item)
       await rename(item.candidate, item.target)
     }
+    await rm(path.join(input.destination, "ycoding-chrome-extension.crx"), { force: true })
   } catch (error) {
     for (const item of committed.toReversed()) {
       await rm(item.target, { recursive: true, force: true })

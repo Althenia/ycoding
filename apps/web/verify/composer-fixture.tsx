@@ -3,7 +3,8 @@ import { createSignal, For, Show } from "solid-js"
 import { useStore } from "@tanstack/solid-store"
 import { RemoteProvider } from "../src/remote/context"
 import { Composer } from "../src/remote/ui/composer"
-import { MessageRow } from "../src/remote/ui/conversation"
+import { SessionStatusDetails } from "../src/remote/ui/status-bar"
+import { MessageRow, TranscriptActivityRow } from "../src/remote/ui/conversation"
 import { NewSessionComposer } from "../src/remote/ui/new-session"
 import { ToastLayer } from "../src/remote/ui/notifications"
 import { catalogKey, type CatalogView } from "../src/remote/catalog"
@@ -121,7 +122,7 @@ const store: RemoteStore = {
   connect: () => {}, disconnect: () => {}, selectSession: async () => {}, loadOlderMessages: async () => {}, loadOversizedMessage: async () => {}, watchTeam: () => {}, watchFamilyActivity: () => {}, loadMoreTeam: async () => {}, loadTeamControls: async () => {}, loadSelectedSubagentEconomics: async () => {}, loadMoreSideChats: async () => {},
   cancelSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), answerSubagent: async () => ({ status: "failed", message: "Team is not available in this fixture." }), killTeamShell: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
   teamShellOutput: async () => { throw new Error("Team is not available in this fixture.") }, createSideChat: async () => ({ status: "failed", message: "Team is not available in this fixture." }),
-  selectWorkspace: () => {}, searchSessions: () => {}, nextSessionsPage: async () => {}, previousSessionsPage: async () => {},
+  selectWorkspace: () => {}, refreshSessions: () => {}, searchSessions: () => {}, nextSessionsPage: async () => {}, previousSessionsPage: async () => {},
   reloadMessages: async () => {}, loadImageSource: async () => { throw new Error("Composer fixture does not load images") }, loadShellOutputPage: async () => {}, switchModel: async () => true, switchAgent: async () => true, retryMutation: async (id) => { requests.push({ operation: "retry", input: { id } }) }, dismissMutation: (id) => update({ ...state(), mutations: state().mutations.filter((item) => item.id !== id) }), dismissMutationToast: (id) => update({ ...state(), mutationToasts: state().mutationToasts?.filter((item) => item.id !== id) }), readNotification: async () => {}, readAllNotifications: async () => {}, loadMoreNotifications: async () => {}, reloadNotifications: async () => {},
   replyPermission: async () => {}, replyGuardrail: async () => {}, replyForm: async () => {}, cancelForm: async () => {},
   setAutonomous: async (change) => { requests.push({ operation: "session.autonomy.set", input: change }); setModes(change); return true },
@@ -181,8 +182,9 @@ function Fixture() {
     <main class="composer-fixture" style={{ "max-width": "900px", margin: "auto", padding: "16px" }}>
       <button type="button" onClick={() => setRunning(!running())}>Toggle running</button>
       <Composer sessionID={current().activeSessionID} running={running()} canSend={predictionEnabled()} />
+      <aside id="session-companion-panel" aria-label="Session companion"><SessionStatusDetails /></aside>
       <ToastLayer sessionID="ses_fixture" onOpenSession={() => {}} />
-      <div class="transcript" aria-label="Fixture transcript"><For each={current().view?.messages ?? []}>{(message) => <MessageRow message={() => message} />}</For></div>
+      <div class="transcript" aria-label="Fixture transcript"><For each={current().view?.messages ?? []}>{(message) => <MessageRow message={() => message} />}</For><TranscriptActivityRow /></div>
       <NewSessionComposer onCreated={setCreated} />
       <Show when={created()}><output>Created {created()}</output></Show>
     </main>

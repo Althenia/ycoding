@@ -16,7 +16,7 @@ const BREAKPOINTS = [360, 480, 640, 768, 1024, 1280, 1600] as const
 const PHONE_LAYOUT_QUERY = "@media (max-width: 767px), (max-height: 599px) and (pointer: coarse)"
 const COARSE_LANDSCAPE_QUERY = "@media (max-height: 599px) and (pointer: coarse) and (orientation: landscape)"
 
-const SURFACE_FILES = ["base.css", "site.css", "docs.css", "remote.css"] as const
+const SURFACE_FILES = ["base.css", "../ui/button.css", "../ui/modal.css", "site.css", "docs.css", "remote.css"] as const
 
 const STYLESHEETS = [...SURFACE_FILES, "tokens.css"] as const
 
@@ -27,7 +27,7 @@ describe("responsive contract", () => {
       "border-radius": "var(--yc-radius-pill)",
       "border-block-end": "0",
     })
-    expect(base(sheet, ".nav__link:hover").background).toBe("var(--yc-surface)")
+    expect(hover(sheet, ".nav__link:hover").background).toBe("var(--yc-surface)")
     expect(base(sheet, ".nav__link--active")).toMatchObject({
       background: "var(--yc-green-soft)",
       color: "var(--yc-green-strong)",
@@ -84,7 +84,7 @@ describe("responsive contract", () => {
     expect(base(docs, ".inline-code").border).toBeUndefined()
     expect(base(docs, ".docs-nav__link")["border-radius"]).toBe("var(--yc-radius-pill)")
     expect(base(docs, ".card-grid > .card").background).toBe("var(--yc-surface)")
-    expect(base(docs, ".card-grid > .card:hover").background).toBe("var(--yc-surface-sunken)")
+    expect(hover(docs, ".card-grid > .card:hover").background).toBe("var(--yc-surface-sunken)")
   })
 
   test("makes the public header translucent at 92% with opaque fallbacks", async () => {
@@ -106,12 +106,17 @@ describe("responsive contract", () => {
           // A keyframes prelude is not a condition on width; only media queries carry
           // a breakpoint that must be declared.
           if (!condition.startsWith("@media")) continue
+          if (condition === "@media (max-width: 1180px)" || condition === "@media (min-width: 1181px)") {
+            expect(name).toBe("remote.css")
+            expect(rule.header.startsWith(condition.includes("max-width") ? ".team-control__panel" : ".app--team-open")).toBe(true)
+            continue
+          }
           if (condition === PHONE_LAYOUT_QUERY || condition === COARSE_LANDSCAPE_QUERY || condition === "@media (max-width: 767px) and (max-height: 480px)" || condition === "@media (max-height: 599px)") {
             expect(name).toBe("remote.css")
             continue
           }
           for (const feature of condition.replace(/^@media\s+/, "").split(" and ")) {
-            if (feature.startsWith("(pointer:") || feature.startsWith("(prefers-") || feature.startsWith("(forced-colors:")) continue
+            if (feature.startsWith("(pointer:") || feature.startsWith("(hover:") || feature.startsWith("(prefers-") || feature.startsWith("(forced-colors:")) continue
             const width = feature.match(/^\((min|max)-width: (\d+)px\)$/)
             expect({ name, condition, unrecognized: width === null ? feature : undefined }).toEqual({
               name,
@@ -197,7 +202,7 @@ describe("responsive contract", () => {
     expect(columnSteps(remote, ".defs__row")).toEqual([{ min: 1024, tracks: 2 }])
   })
 
-  test("widens the Sessions, Usage, Settings, and Session detail columns at 1600 while assistant prose fills the column", async () => {
+  test("widens the Sessions and Usage columns at 1600, keeps Settings a fixed open column, and lets assistant prose fill the column", async () => {
     const remote = await readStylesheet("remote.css")
     const listed = (selector: string, min?: number) =>
       declarationsWhere(remote, (rule) =>
@@ -211,10 +216,13 @@ describe("responsive contract", () => {
       expect(listed(`.app--${screen} .workspace__scroll > .route-panel`, 1600)["max-inline-size"]).toBe("var(--yc-content-max-wide)")
     }
     for (const block of [".app--settings .page-head", ".app--settings .pane"]) {
-      expect(listed(block)["inline-size"]).toBe("min(100%, var(--yc-content-max))")
-      expect(listed(block, 1600)["inline-size"]).toBe("min(100%, var(--yc-content-max-wide))")
+      expect(listed(block)["inline-size"]).toBe("min(100%, 760px)")
+      expect(listed(block)["margin-inline"]).toBe("auto")
+      expect(listed(block, 1600)).toEqual({})
     }
-    expect(listed(".app--conversation.app--selected")["--remote-column"]).toBe("var(--yc-measure-wide)")
+    expect(listed(".app--settings .workspace__scroll", 1024).padding).toBe("var(--yc-space-12) var(--yc-space-16)")
+    expect(listed(".app")["--remote-column"]).toBe("720px")
+    expect(listed(".app--conversation.app--selected")["--remote-column"]).toBeUndefined()
     expect(listed(".app--conversation.app--selected", 1600)).toEqual({})
     const transcript = await readStylesheet("../remote/ui/transcript.css")
     expect(transcript.rules.filter((rule) => rule.header.includes(".transcript-md") && rule.declarations["max-inline-size"]?.includes("--yc-measure"))).toEqual([])
@@ -253,11 +261,12 @@ describe("responsive contract", () => {
     expect(label).toMatchObject({ position: "absolute", "clip-path": "inset(50%)" })
   })
 
-  test("floats the jump controls in a zero-height slot at every width", async () => {
+  test("reserves phone space for jump controls and floats them on wider screens", async () => {
     const remote = await readStylesheet("remote.css")
     const nav = await readStylesheet("../remote/ui/transcript-nav.css")
     const slot = declarationsWhere(remote, (rule) => rule.header.includes(".conversation-jump-slot") && rule.header.includes(":not(") && rule.conditions.length === 0)
     expect(slot).toMatchObject({ position: "relative", display: "block", "block-size": "0" })
+    expect(remote.rules.some((rule) => rule.header.includes(".conversation-jump-slot") && rule.conditions.some((condition) => condition.includes("max-width: 767px")) && rule.declarations["block-size"] === "var(--yc-space-16)")).toBe(true)
     expect(base(nav, ".transcript-navigation__controls")).toMatchObject({ position: "absolute" })
     expect(nav.rules.some((rule) => rule.header.includes("transcript-navigation__controls") && rule.declarations.display === "none")).toBe(false)
     expect(nav.rules.some((rule) => rule.header.includes("desktop-controls") || rule.header.includes("mobile-controls"))).toBe(false)
@@ -336,12 +345,12 @@ describe("responsive contract", () => {
     }
     expect(base(remote, ".remote-nav__link")["font-family"]).toBe("var(--yc-font-sans)")
     expect(base(remote, ".app .pane__title")["text-transform"]).toBe("uppercase")
-    expect(base(remote, ".session-row--active")).toMatchObject({ background: "var(--yc-green-soft)", "border-radius": "var(--yc-radius-lg)" })
+    expect(base(remote, ".session-row--active")).toMatchObject({ background: "var(--yc-green-soft)", "border-radius": "var(--yc-radius-sm)" })
   })
 })
 
 describe("motion contract", () => {
-  test("collapses animation and transition in one reduced-motion equivalent", async () => {
+  test("collapses animation and transition in one reduced-motion equivalent that exempts the token-governed primitives", async () => {
     const reduceBlocks = (
       await Promise.all(
         SURFACE_FILES.map(async (name) => {
@@ -352,15 +361,53 @@ describe("motion contract", () => {
         }),
       )
     ).flat()
-    expect(reduceBlocks.map((entry) => entry.file)).toEqual(["base.css"])
+    const stateAlternatives = reduceBlocks.filter((entry) => entry.file !== "base.css")
+    for (const { file, rule } of stateAlternatives) {
+      const motion = Object.keys(rule.declarations).filter((property) => /^(animation|transition)/.test(property))
+      expect({ file, header: rule.header, motion }).toEqual({ file, header: rule.header, motion: [] })
+    }
+    expect(reduceBlocks.filter((entry) => entry.file === "base.css").map((entry) => entry.file)).toEqual(["base.css"])
     // The equivalent is declared on the universal selector, so it is the *lowest*
     // specificity rule in the cascade; without `!important` a class rule's
     // `transition: …` shorthand wins and a visible control keeps its duration.
-    expect(reduceBlocks[0]!.rule.declarations).toEqual({
+    expect(reduceBlocks.find((entry) => entry.file === "base.css")!.rule.declarations).toEqual({
       "animation-name": "none !important",
       "animation-duration": "0s !important",
       "transition-duration": "0s !important",
     })
+    const exempt = ":not(.collapsible, .motion-enter)"
+    expect(reduceBlocks.find((entry) => entry.file === "base.css")!.rule.header.replace(/\s+/g, " ")).toBe(`*${exempt}, *${exempt}::before, *${exempt}::after`)
+  })
+
+  test("builds the shared disclosure and entrance primitives from the motion tokens only", async () => {
+    const base = await readStylesheet("base.css")
+    expect(declarationsWhere(base, (rule) => rule.header === ".collapsible")).toEqual({
+      display: "grid",
+      "grid-template-rows": "0fr",
+      opacity: "0",
+      transition:
+        "grid-template-rows var(--yc-motion-spatial-dur) var(--yc-motion-ease), opacity var(--yc-motion-effect-dur) var(--yc-motion-ease)",
+    })
+    expect(declarationsWhere(base, (rule) => rule.header === ".collapsible[data-open]")).toEqual({
+      "grid-template-rows": "1fr",
+      opacity: "1",
+    })
+    const inner = declarationsWhere(base, (rule) => rule.header === ".collapsible__inner")
+    expect(inner).toMatchObject({ "min-block-size": "0", overflow: "clip" })
+    expect(inner["overflow-clip-margin"]).toBeDefined()
+    const enter = declarationsWhere(base, (rule) => rule.header === ".motion-enter")
+    expect(enter["animation"]).toBe(
+      "yc-motion-fade var(--yc-motion-effect-dur) var(--yc-motion-ease) both, yc-motion-rise var(--yc-motion-spatial-dur) var(--yc-motion-ease) both",
+    )
+    const rise = base.rules.find((rule) => rule.header === "from" && rule.conditions.includes("@keyframes yc-motion-rise"))
+    expect(rise?.declarations).toEqual({ translate: "0 var(--yc-space-2)" })
+    const fade = base.rules.find((rule) => rule.header === "from" && rule.conditions.includes("@keyframes yc-motion-fade"))
+    expect(fade?.declarations).toEqual({ opacity: "0" })
+    const consumers = base.rules.filter((rule) => rule.header === ".collapsible" || rule.header === ".motion-enter")
+    for (const rule of consumers) {
+      expect({ header: rule.header, conditions: rule.conditions }).toEqual({ header: rule.header, conditions: [] })
+      expect(Object.values(rule.declarations).join(" ")).not.toMatch(/\d+m?s\b(?!\))/)
+    }
   })
 
   test("runs the content entrance only with the JS motion gate and accepted preference", async () => {
@@ -409,6 +456,8 @@ describe("motion contract", () => {
             rule.declarations["opacity"] === "0" &&
             !rule.conditions.some((condition) => overlayFades.includes(condition)) &&
             !rule.conditions.includes("@keyframes yc-enter") &&
+            rule.header !== ".collapsible" &&
+            !rule.conditions.includes("@keyframes yc-motion-fade") &&
             !rule.header.includes(':root[data-motion="on"]') &&
             rule.header !== ".docs-toc__list::before",
         )
@@ -494,6 +543,10 @@ function base(sheet: Stylesheet, selector: string) {
   return declarationsWhere(sheet, (rule) => rule.header === selector && rule.conditions.length === 0)
 }
 
+function hover(sheet: Stylesheet, selector: string) {
+  return declarationsWhere(sheet, (rule) => rule.header === selector && rule.conditions.length === 1 && rule.conditions[0] === "@media (hover: hover)")
+}
+
 function stepped(sheet: Stylesheet, selector: string, min: number) {
   return declarationsWhere(
     sheet,
@@ -501,3 +554,62 @@ function stepped(sheet: Stylesheet, selector: string, min: number) {
       rule.header === selector && rule.conditions.some((condition) => widthThreshold(condition)?.min === min),
   )
 }
+
+describe("modal primitive stylesheet ownership", () => {
+  const read = (path: string) => Bun.file(new URL(path, import.meta.url)).text()
+  const EXTRACTED_KEYFRAMES = ["yc-fade-in", "yc-sheet-in", "yc-sheet-out", "yc-fade-out", "yc-slide-in", "yc-slide-out", "yc-dialog-in", "yc-dialog-out"]
+
+  test("the modal primitive imports its stylesheets and the web base entry delivers them", async () => {
+    const modal = await read("../ui/modal.tsx")
+    expect(modal).toContain('import "./button.css"')
+    expect(modal).toContain('import "./modal.css"')
+    const base = await read("base.css")
+    expect(base).toContain('@import "../ui/button.css";')
+    expect(base).toContain('@import "../ui/modal.css";')
+  })
+
+  test("the button family and overlay primitive live once in their primitive stylesheets", async () => {
+    const base = await readStylesheet("base.css")
+    const leftover = base.rules.filter(
+      (rule) =>
+        /^\.(button|overlay)/.test(rule.header) ||
+        rule.conditions.some((condition) => EXTRACTED_KEYFRAMES.some((name) => condition === `@keyframes ${name}`)) ||
+        (rule.header.startsWith(".overlay") && rule.conditions.length > 0),
+    )
+    expect(leftover.map((rule) => rule.header)).toEqual([])
+    const button = await readStylesheet("../ui/button.css")
+    const solid = (selector: string) => declarationsWhere(button, (rule) => rule.header === selector && rule.conditions.length === 0)
+    expect(solid(".button")).toMatchObject({ display: "inline-flex", "min-block-size": "var(--yc-control-h)", background: "var(--button-bg)" })
+    expect(solid(".button--primary")).toBeDefined()
+    expect(solid(".button--secondary")["--button-bg"]).toBe("var(--yc-surface-raised)")
+    expect(solid(".button--ghost")).toMatchObject({ "--button-bg": "transparent", "--button-border": "transparent" })
+    expect(solid(".button--icon")).toMatchObject({ "inline-size": "var(--yc-control-h)", padding: "0" })
+    expect(Number(solid(".button[disabled]").opacity)).toBeLessThan(1)
+  })
+
+  test("the overlay stylesheet owns the reset, surface, sheet geometry, and gated motion", async () => {
+    const modal = await readStylesheet("../ui/modal.css")
+    const base = (selector: string) => declarationsWhere(modal, (rule) => rule.header === selector && rule.conditions.length === 0)
+    expect(base(".overlay")).toMatchObject({ border: "0", padding: "0", background: "transparent" })
+    expect(base(".overlay::backdrop").background).toBe("var(--yc-scrim)")
+    expect(base(".overlay__surface")).toMatchObject({ position: "fixed", background: "var(--yc-surface-raised)" })
+    expect(base(".overlay--sheet .overlay__surface")).toMatchObject({ "inset-inline": "0", "inset-block-end": "0", "inline-size": "100%" })
+    for (const part of [".overlay__head", ".overlay__title", ".overlay__close", ".overlay__body"]) expect(Object.keys(base(part)).length).toBeGreaterThan(0)
+    const keyframes = new Set(modal.rules.flatMap((rule) => rule.conditions.filter((condition) => condition.startsWith("@keyframes "))))
+    for (const name of EXTRACTED_KEYFRAMES) expect(keyframes.has(`@keyframes ${name}`)).toBe(true)
+    const animated = modal.rules.filter((rule) => rule.declarations["animation"] !== undefined || rule.declarations["animation-name"] !== undefined)
+    expect(animated.length).toBeGreaterThan(0)
+    for (const rule of animated) expect({ header: rule.header, gated: rule.conditions.includes("@media (prefers-reduced-motion: no-preference)") }).toEqual({ header: rule.header, gated: true })
+  })
+
+  test("every modal and picker class resolves to an owned rule", async () => {
+    const owned = [...(await readStylesheet("../ui/button.css")).rules, ...(await readStylesheet("../ui/modal.css")).rules].map((rule) => rule.header).join(" ")
+    const modal = await read("../ui/modal.tsx")
+    const select = await read("../ui/custom-select.tsx")
+    for (const name of ["overlay", "overlay__surface", "overlay__head", "overlay__title", "overlay__close", "overlay__body", "overlay--sheet"]) {
+      expect(modal + select).toContain(name)
+      expect(owned).toContain(`.${name}`)
+    }
+    for (const name of ["button", "button--ghost", "button--icon", "button--secondary"]) expect(owned).toContain(`.${name}`)
+  })
+})

@@ -3,11 +3,12 @@ import { REMOTE_SCENARIOS, remoteScenario } from "./remote-scenarios"
 
 describe("remote product-state scenarios", () => {
   test("defines product states on the handoff viewport matrix with unique IDs", () => {
-    expect(REMOTE_SCENARIOS).toHaveLength(30)
-    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(30)
+    expect(REMOTE_SCENARIOS).toHaveLength(33)
+    expect(new Set(REMOTE_SCENARIOS.map((scenario) => scenario.id)).size).toBe(33)
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-workspace")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-landing")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("session-list")
+    expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("workspace-directory")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("conversation-tool-terminal-output")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("permission-guardrail-hard-review-form-requests")
     expect(REMOTE_SCENARIOS.map((scenario) => scenario.name)).toContain("empty-backend")
@@ -38,7 +39,7 @@ describe("remote product-state scenarios", () => {
     expect(remoteScenario(new URLSearchParams("scenario=conversation-landing-390"))).toMatchObject({
       view: "chat",
       noSelection: true,
-      expectedText: ["New session", "Default agent"],
+      expectedText: ["Start with a conversation.", "Default agent"],
     })
     expect(remoteScenario(new URLSearchParams("scenario=empty-backend-1440"))).toMatchObject({ account: "ok", connection: "open", emptyBackend: true, noSelection: true })
     expect(remoteScenario(new URLSearchParams("scenario=selected-machine-offline-768"))).toMatchObject({ account: "ok", connection: "offline", noSelection: true })

@@ -6,6 +6,7 @@ import type { ModelRefView } from "../projection"
 import { modelEffortNotice } from "../view-model"
 import { containTab, createSheetFrame } from "./composer-sheet"
 import { effortLabel, effortLevel, modelSelection, modelSpeeds, orderedModelOptions, orderedVariants, profileForModel, switchModelSpeed, variantsForModel, type ModelSpeed } from "./composer-logic"
+import { SharedEffortControl } from "./shared-workspace"
 
 const sparkles = [
   { x: 6, y: 34, delay: 0, size: 2 }, { x: 13, y: 66, delay: 0.7, size: 1.5 }, { x: 21, y: 28, delay: 1.3, size: 2.5 },
@@ -13,6 +14,18 @@ const sparkles = [
   { x: 52, y: 30, delay: 0.2, size: 2.5 }, { x: 60, y: 62, delay: 1.6, size: 2 }, { x: 68, y: 44, delay: 0.9, size: 1.5 },
   { x: 76, y: 26, delay: 1.4, size: 2 }, { x: 83, y: 64, delay: 0.5, size: 2.5 }, { x: 91, y: 38, delay: 1.8, size: 1.5 },
 ] as const
+
+export function ReasoningEffort(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly disabled?: boolean; readonly onChange: (model: ModelRefView) => void }) {
+  const option = () => props.models.find((item) => item.providerID === props.selected?.providerID && item.id === props.selected?.id)
+  const stops = () => orderedVariants(variantsForModel(option(), props.selected?.profile), option())
+  const stale = () => props.selected?.variant !== undefined && !stops().includes(props.selected.variant)
+  const choose = (variant?: string) => {
+    const current = props.selected
+    if (!current) return
+    props.onChange({ providerID: current.providerID, id: current.id, ...(current.profile === undefined ? {} : { profile: current.profile }), ...(variant === undefined ? {} : { variant }) })
+  }
+  return <SharedEffortControl variants={stops().map((value) => ({ value, label: effortLabel(value, option()) }))} current={props.selected?.variant} currentLabel={props.selected?.variant === undefined ? "Model default" : effortLabel(props.selected.variant, option())} available={option() !== undefined} stale={stale()} selected={props.selected !== undefined} disabled={props.disabled} onSelect={choose} />
+}
 
 export function ModelControl(props: { readonly models: readonly ModelOption[]; readonly selected?: ModelRefView; readonly selectionKey?: string; readonly recent?: readonly ModelRefView[]; readonly disabled?: boolean; readonly pending?: boolean; readonly rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined; readonly onChange: (model: ModelRefView) => void }) {
   const [open, setOpen] = createSignal(false)
@@ -152,7 +165,7 @@ export function ModelControl(props: { readonly models: readonly ModelOption[]; r
     })
   })
   return <div class="model-control">
-    <button ref={trigger} type="button" class="model-control__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} aria-label="Model" aria-description={props.pending ? "applies with your next send" : undefined} aria-expanded={open()} aria-haspopup="dialog" disabled={props.disabled} onClick={() => { if (open()) close(); else { setListing(false); setOpen(true) } }}>
+    <button ref={trigger} type="button" class="model-control__trigger" classList={{ "mini-picker__trigger--pending": props.pending }} aria-label="Model" aria-description={`${displayOption()?.name ?? props.selected?.id ?? "Model"}${props.pending ? "; applies with your next send" : ""}`} aria-expanded={open()} aria-haspopup="dialog" disabled={props.disabled} onClick={() => { if (open()) close(); else { setListing(false); setOpen(true) } }}>
       <span class="model-control__name">{displayOption()?.name ?? props.selected?.id ?? "Model"}</span><Show when={selected()?.profile}><span class="model-control__effort">{selected()?.profile}</span></Show><Show when={stops().length}><span class="model-control__effort">{effort()}</span></Show><Icon name="chevron-down" />
     </button>
     <Show when={open()}><Portal>

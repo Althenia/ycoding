@@ -223,7 +223,7 @@ describe("native coordinator Form reconsideration", () => {
       })
     })
 
-  it.effect("Manual answers settle a coordinator's explicit answer, including on an explicit-decision Form, and require one to settle", () =>
+  it.effect("Manual answers accept ordinary coordinator answers and preserve explicit human Form gates", () =>
     Effect.gen(function* () {
       yield* setup
       const autonomy = yield* SessionAutonomy.Service
@@ -250,14 +250,16 @@ describe("native coordinator Form reconsideration", () => {
       expect(yield* service.state(recommended.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
       const explicit = { ...recommended, id: Form.ID.create("frm_coord_manual_explicit"), metadata: { requireExplicitDecision: true } } satisfies Form.CreateInput
       yield* service.create(explicit)
-      expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "escalated", settled: false, reason: "answer-required" })
-      expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "allowed", settled: true, via: "coordination" })
+      expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
+      expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
+      expect(yield* service.state(explicit.id)).toEqual({ status: "pending" })
+      yield* service.reply({ id: explicit.id, answer: { branch: "safe" } })
       expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
       expect((yield* autonomy.snapshot(sessionID)).state.answers).toBe("manual")
     }),
   )
 
-  for (const mode of ["auto", "yolo"] as const) it.effect(`${mode} answers settle a coordinator answer to a canonical explicit-decision Form and refuse it without an answer`, () =>
+  for (const mode of ["auto", "yolo"] as const) it.effect(`${mode} answers preserve explicit human Form gates without trusting textual lookalikes`, () =>
     Effect.gen(function* () {
       yield* setup
       const autonomy = yield* SessionAutonomy.Service
@@ -271,8 +273,12 @@ describe("native coordinator Form reconsideration", () => {
         } satisfies Form.CreateInput
         yield* service.create(explicit)
         if (flag === true) {
-          expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "escalated", settled: false, reason: "answer-required" })
+          expect(yield* reconsiderForm(explicit.id)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
+          expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
           expect(yield* service.state(explicit.id)).toEqual({ status: "pending" })
+          yield* service.reply({ id: explicit.id, answer: { branch: "safe" } })
+          expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
+          continue
         }
         expect(yield* reconsiderForm(explicit.id, { branch: "safe" })).toMatchObject({ outcome: "allowed", settled: true })
         expect(yield* service.state(explicit.id)).toEqual({ status: "answered", answer: { branch: "safe" } })
@@ -385,7 +391,7 @@ const matchConfirmed = Schema.decodeUnknownSync(Decision.Output)({
   },
 })
 
-function nativeHarness(scores: ReadonlyArray<Record<string, number>>) {
+function nativeHarness(scores: ReadonlyArray<Record<string, number>>, customReview = false) {
   const choices: Decision.Input[] = []
   const filesystem = Layer.effect(
     FSUtil.Service,
@@ -393,8 +399,8 @@ function nativeHarness(scores: ReadonlyArray<Record<string, number>>) {
       const fs = yield* FSUtil.Service
       return FSUtil.Service.of({
         ...fs,
-        scan: () => Effect.succeed([] as string[]),
-        readFileStringSafe: () => Effect.succeed(undefined),
+        scan: (_pattern, options) => Effect.succeed(customReview && options?.cwd === "/global/guardrails" ? ["/global/guardrails/review.md"] : []),
+        readFileStringSafe: (file) => Effect.succeed(customReview && file === "/global/guardrails/review.md" ? "---\nid: custom-review\ndecision: ask\nactions: [file_mutation]\nresources: [\"*\"]\nreason: Human review required\npriority: 0\n---\n" : undefined),
       })
     }),
   ).pipe(Layer.provide(FSUtil.layer), Layer.provide(NodeFileSystem.layer))
@@ -1359,23 +1365,23 @@ describe("native owner settlement of every delegation class through Coordination
       groupID: Coordination.GroupID.make("cgrp_one"), coordinatorSessionID: driverSource.coordinatorSessionID, targetSessionID: nativeSessionID,
       kind, requestID, fingerprint, rationale: "Owner-approved within the assignment.", decision: "approve",
     })
-  const pendingPermission = (input: { readonly action: string; readonly resources: ReadonlyArray<string>; readonly requireExplicitDecision?: true }) => Effect.gen(function* () {
+  const pendingPermission = (input: { readonly action: string; readonly resources: ReadonlyArray<string>; readonly requireExplicitDecision?: true }, sessionID = nativeSessionID) => Effect.gen(function* () {
     const service = yield* Permission.Service
-    const running = yield* service.assert({ sessionID: nativeSessionID, ...input, resources: [...input.resources] }).pipe(Effect.exit, Effect.forkScoped)
-    for (let attempt = 0; attempt < 200 && (yield* service.forSession(nativeSessionID)).length === 0; attempt++)
+    const running = yield* service.assert({ sessionID, ...input, resources: [...input.resources] }).pipe(Effect.exit, Effect.forkScoped)
+    for (let attempt = 0; attempt < 200 && (yield* service.forSession(sessionID)).length === 0; attempt++)
       yield* Effect.yieldNow
-    const pending = yield* service.forSession(nativeSessionID)
+    const pending = yield* service.forSession(sessionID)
     expect(pending).toHaveLength(1)
     return { running, request: pending[0], fingerprint: (yield* service.snapshot(pending[0].id))!.fingerprint }
   })
-  const pendingReview = (action: string, resources: ReadonlyArray<string>, metadata: Guardrail.Request["metadata"]) => Effect.gen(function* () {
+  const pendingReview = (action: string, resources: ReadonlyArray<string>, metadata: Guardrail.Request["metadata"], sessionID = nativeSessionID) => Effect.gen(function* () {
     const service = yield* SessionGuardrail.Service
-    const running = yield* service.assert({ sessionID: nativeSessionID, action, resources: [...resources], metadata }).pipe(Effect.exit, Effect.forkScoped)
-    for (let attempt = 0; attempt < 200 && (yield* service.forSession(nativeSessionID)).length === 0; attempt++)
+    const running = yield* service.assert({ sessionID, action, resources: [...resources], metadata }).pipe(Effect.exit, Effect.forkScoped)
+    for (let attempt = 0; attempt < 200 && (yield* service.forSession(sessionID)).length === 0; attempt++)
       yield* Effect.yieldNow
-    const pending = yield* service.forSession(nativeSessionID)
+    const pending = yield* service.forSession(sessionID)
     expect(pending).toHaveLength(1)
-    return { running, request: pending[0], fingerprint: (yield* service.requestSnapshot(nativeSessionID, pending[0].id))!.fingerprint }
+    return { running, request: pending[0], fingerprint: (yield* service.requestSnapshot(sessionID, pending[0].id))!.fingerprint }
   })
 
   const permissions = nativeHarness([{ deny: 0.99 }])
@@ -1388,7 +1394,6 @@ describe("native owner settlement of every delegation class through Coordination
       const asks = [
         { action: "shell", resources: ["git push origin main"] },
         { action: "external_directory", resources: ["/outside/report/*"] },
-        { action: "read", resources: ["src/notes.txt"], requireExplicitDecision: true as const },
         { action: "mcp_database_update", resources: ["src/a"] },
       ]
       for (const ask of asks) {
@@ -1399,6 +1404,32 @@ describe("native owner settlement of every delegation class through Coordination
       }
       expect(permissions.choices).toHaveLength(0)
       expect(captured.permissionReplied.map((event) => event.reply)).toEqual(asks.map(() => "once"))
+    }),
+  )
+
+  const explicitPermission = nativeHarness([{ allow: 0.99 }])
+  explicitPermission.it.effect("explicit human permission gates reject owner approval in every mode and retain native human settlement", () =>
+    Effect.gen(function* () {
+      yield* nativeSetup
+      const decisions = yield* ownerDecisions()
+      const service = yield* Permission.Service
+      const autonomy = yield* SessionAutonomy.Service
+      const captured = yield* captureNativeEvents()
+      for (const mode of ["manual", "auto", "yolo"] as const) {
+        yield* autonomy.set({ sessionID: nativeSessionID, permissions: mode })
+        const pending = yield* pendingPermission({ action: "read", resources: ["src/notes.txt"], requireExplicitDecision: true })
+        const before = captured.permissionReplied.length
+        expect(yield* approve(decisions, "permission", pending.request.id, pending.fingerprint)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
+        expect(yield* service.reconsider({ requestID: pending.request.id, fingerprint: pending.fingerprint, actor: "coordinator", source: driverSource, decision: "approve", validate: () => Effect.succeed(true) })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:request" })
+        expect(yield* service.forSession(nativeSessionID)).toHaveLength(1)
+        expect(captured.permissionReplied).toHaveLength(before)
+        yield* service.reply({ requestID: pending.request.id, reply: "once" })
+        expect(Exit.isSuccess(yield* Fiber.join(pending.running))).toBe(true)
+        expect(yield* service.forSession(nativeSessionID)).toEqual([])
+        expect((yield* autonomy.snapshot(nativeSessionID)).state.permissions).toBe(mode)
+      }
+      expect(explicitPermission.choices).toHaveLength(0)
+      expect(captured.assessed.filter((event) => event.via === "coordination")).toEqual([])
     }),
   )
 
@@ -1425,7 +1456,7 @@ describe("native owner settlement of every delegation class through Coordination
   )
 
   const reviews = nativeHarness([{ allow: 0.99 }])
-  reviews.it.effect("an owner approval under Manual guardrails allows an outside-repository review and a hard review once without a helper call", () =>
+  reviews.it.effect("an owner approval allows an ordinary outside-repository review but preserves a hard human gate", () =>
     Effect.gen(function* () {
       yield* nativeSetup
       const decisions = yield* ownerDecisions()
@@ -1438,6 +1469,18 @@ describe("native owner settlement of every delegation class through Coordination
       ] as const) {
         const pending = yield* pendingReview(action, resources, metadata)
         expect(pending.request).toMatchObject(expected)
+        if (pending.request.hardReview) {
+          const before = captured.guardrailDecided.length
+          expect(yield* approve(decisions, "review", pending.request.id, pending.fingerprint)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:hard-review" })
+          expect(yield* service.reconsider({ sessionID: nativeSessionID, requestID: pending.request.id, fingerprint: pending.fingerprint, actor: "coordinator", source: driverSource, decision: "approve", validate: () => Effect.succeed(true) })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:hard-review" })
+          expect(yield* service.forSession(nativeSessionID)).toHaveLength(1)
+          expect(captured.guardrailDecided).toHaveLength(before)
+          yield* service.reply({ sessionID: nativeSessionID, requestID: pending.request.id, reply: "once" })
+          const exit = yield* Fiber.join(pending.running)
+          expect(Exit.isSuccess(exit)).toBe(true)
+          if (Exit.isSuccess(exit)) yield* exit.value.release
+          continue
+        }
         expect(yield* approve(decisions, "review", pending.request.id, pending.fingerprint), action).toMatchObject({ outcome: "allowed", settled: true, via: "coordination" })
         const exit = yield* Fiber.join(pending.running)
         expect(Exit.isSuccess(exit)).toBe(true)
@@ -1445,9 +1488,41 @@ describe("native owner settlement of every delegation class through Coordination
         expect(yield* service.forSession(nativeSessionID)).toEqual([])
       }
       expect(reviews.choices).toHaveLength(choicesBefore)
-      expect(captured.guardrailDecided).toEqual([0, 1].map(() => expect.objectContaining({
+      expect(captured.guardrailDecided).toEqual([expect.objectContaining({
         reply: "once", actor: "coordinator", coordinatorSessionID: driverSource.coordinatorSessionID, rationale: "Owner-approved within the assignment.",
-      })))
+      })])
+    }),
+  )
+
+  const custom = nativeHarness([{ allow: 0.99 }], true)
+  custom.it.effect("custom reviews reject owner approval at the native boundary while allowing decline or a human reply", () =>
+    Effect.gen(function* () {
+      yield* nativeSetup
+      const decisions = yield* ownerDecisions()
+      const service = yield* SessionGuardrail.Service
+      const captured = yield* captureNativeEvents()
+      for (const reply of ["decline", "human"] as const) {
+        const pending = yield* pendingReview("file_mutation", ["src/notes.txt"], { operation: "write" })
+        expect(pending.request).toMatchObject({ standard: false, ruleIDs: ["custom-review"] })
+        expect(pending.request.hardReview ?? false).toBe(false)
+        const before = captured.guardrailDecided.length
+        expect(yield* approve(decisions, "review", pending.request.id, pending.fingerprint)).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:custom-review" })
+        expect(yield* service.reconsider({ sessionID: nativeSessionID, requestID: pending.request.id, fingerprint: pending.fingerprint, actor: "coordinator", source: driverSource, decision: "approve", validate: () => Effect.succeed(true) })).toMatchObject({ outcome: "escalated", settled: false, reason: "explicit-decision:custom-review" })
+        expect(yield* service.forSession(nativeSessionID)).toHaveLength(1)
+        expect(captured.guardrailDecided).toHaveLength(before)
+        if (reply === "decline") {
+          expect(yield* decisions.evaluate({ groupID: Coordination.GroupID.make("cgrp_one"), coordinatorSessionID: driverSource.coordinatorSessionID, targetSessionID: nativeSessionID, kind: "review", requestID: pending.request.id, fingerprint: pending.fingerprint, rationale: "Do not perform this action.", decision: "decline" })).toMatchObject({ outcome: "denied", settled: true })
+          expect(Exit.isFailure(yield* Fiber.join(pending.running))).toBe(true)
+          expect(yield* service.forSession(nativeSessionID)).toEqual([])
+          continue
+        }
+        yield* service.reply({ sessionID: nativeSessionID, requestID: pending.request.id, reply: "once" })
+        const exit = yield* Fiber.join(pending.running)
+        expect(Exit.isSuccess(exit)).toBe(true)
+        if (Exit.isSuccess(exit)) yield* exit.value.release
+        expect(yield* service.forSession(nativeSessionID)).toEqual([])
+      }
+      expect(custom.choices).toHaveLength(0)
     }),
   )
 
@@ -1514,6 +1589,98 @@ describe("native owner settlement of every delegation class through Coordination
       expect(yield* permission.forSession(nativeSessionID)).toHaveLength(1)
       yield* permission.reply({ requestID: ask.request.id, reply: "once" })
       expect(Exit.isSuccess(yield* Fiber.join(ask.running))).toBe(true)
+    }),
+  )
+
+  const childSessionID = SessionSchema.ID.make("ses_coord_native_child")
+  const strangerSessionID = SessionSchema.ID.make("ses_coord_native_stranger")
+  const familySetup = Effect.gen(function* () {
+    yield* nativeSetup
+    const database = yield* Database.Service
+    yield* database.db
+      .insert(SessionTable)
+      .values([
+        { id: childSessionID, project_id: Project.ID.global, parent_id: nativeSessionID, directory: nativeProject, title: "Member subagent", agent: "test" },
+        { id: strangerSessionID, project_id: Project.ID.global, directory: nativeProject, title: "Outside the member family", agent: "test" },
+      ])
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+  })
+  const settleFamily = (decisions: CoordinationDecisions.Interface, kind: "permission" | "review", requestID: string, fingerprint: string, decision: CoordinationDecisions.Decision) =>
+    decisions.evaluate({
+      groupID: Coordination.GroupID.make("cgrp_one"), coordinatorSessionID: driverSource.coordinatorSessionID, targetSessionID: nativeSessionID,
+      descendantSessionIDs: [childSessionID], kind, requestID, fingerprint, rationale: "Owner-approved within the assignment.", decision,
+    })
+  const escalateFamily = (decisions: CoordinationDecisions.Interface, kind: "permission" | "review", requestID: string, fingerprint: string) =>
+    decisions.escalate({
+      groupID: Coordination.GroupID.make("cgrp_one"), coordinatorSessionID: masterSource.coordinatorSessionID, targetSessionID: nativeSessionID,
+      descendantSessionIDs: [childSessionID], kind, requestID, fingerprint, reason: masterSource.rationale,
+    })
+
+  const descendant = nativeHarness([{ allow: 0.99 }])
+  descendant.it.effect("an owner settles a member subagent's permission ask and outside-repository review through the member: approve allows once and decline rejects", () =>
+    Effect.gen(function* () {
+      yield* familySetup
+      const decisions = yield* ownerDecisions()
+      const captured = yield* captureNativeEvents()
+      const permission = yield* Permission.Service
+      const guardrail = yield* SessionGuardrail.Service
+      const choicesBefore = descendant.choices.length
+      const approved = yield* pendingPermission({ action: "shell", resources: ["git push origin main"] }, childSessionID)
+      expect(yield* settleFamily(decisions, "permission", approved.request.id, approved.fingerprint, "approve")).toMatchObject({ outcome: "allowed", settled: true, via: "coordination" })
+      expect(Exit.isSuccess(yield* Fiber.join(approved.running))).toBe(true)
+      const declined = yield* pendingPermission({ action: "shell", resources: ["git push origin main"] }, childSessionID)
+      expect(yield* settleFamily(decisions, "permission", declined.request.id, declined.fingerprint, "decline")).toMatchObject({ outcome: "denied", settled: true, via: "coordination" })
+      expect(Exit.isFailure(yield* Fiber.join(declined.running))).toBe(true)
+      expect(yield* permission.forSession(childSessionID)).toEqual([])
+      expect(captured.permissionReplied.map((event) => [event.sessionID, event.reply])).toEqual([[childSessionID, "once"], [childSessionID, "reject"]])
+      const review = yield* pendingReview("file_mutation", ["/outside/notes/today.md"], { operation: "write" }, childSessionID)
+      expect(review.request).toMatchObject({ sessionID: childSessionID, ruleIDs: ["standard.review.outside-repo"] })
+      expect(yield* settleFamily(decisions, "review", review.request.id, review.fingerprint, "decline")).toMatchObject({ outcome: "denied", settled: true, via: "coordination" })
+      expect(Exit.isFailure(yield* Fiber.join(review.running))).toBe(true)
+      const reviewed = yield* pendingReview("file_mutation", ["/outside/notes/today.md"], { operation: "write" }, childSessionID)
+      expect(yield* settleFamily(decisions, "review", reviewed.request.id, reviewed.fingerprint, "approve")).toMatchObject({ outcome: "allowed", settled: true, via: "coordination" })
+      const exit = yield* Fiber.join(reviewed.running)
+      expect(Exit.isSuccess(exit)).toBe(true)
+      if (Exit.isSuccess(exit)) yield* exit.value.release
+      expect(yield* guardrail.forSession(childSessionID)).toEqual([])
+      expect(captured.guardrailDecided.map((event) => [event.reply, event.actor])).toEqual([["reject", "coordinator"], ["once", "coordinator"]])
+      expect(descendant.choices).toHaveLength(choicesBefore)
+    }),
+  )
+
+  const scoped = nativeHarness([{ allow: 0.99 }])
+  scoped.it.effect("pending through the member lists its subagent's request, and a request outside the member's family stays out of reach", () =>
+    Effect.gen(function* () {
+      yield* familySetup
+      const decisions = yield* ownerDecisions()
+      const permission = yield* Permission.Service
+      const child = yield* pendingPermission({ action: "shell", resources: ["git push origin main"] }, childSessionID)
+      const stranger = yield* pendingPermission({ action: "shell", resources: ["git push origin main"] }, strangerSessionID)
+      const listed = yield* decisions.pending({
+        groupID: Coordination.GroupID.make("cgrp_one"), coordinatorSessionID: driverSource.coordinatorSessionID, targetSessionID: nativeSessionID, descendantSessionIDs: [childSessionID],
+      })
+      expect(listed.map((item) => item.kind === "question" ? [item.form.id, item.form.sessionID] : [item.request.id, item.request.sessionID])).toEqual([[child.request.id, childSessionID]])
+      expect(yield* settleFamily(decisions, "permission", stranger.request.id, stranger.fingerprint, "approve")).toMatchObject({ outcome: "stale", settled: false })
+      expect(yield* escalateFamily(decisions, "permission", stranger.request.id, stranger.fingerprint)).toMatchObject({ outcome: "stale" })
+      expect(yield* permission.forSession(strangerSessionID)).toEqual([expect.objectContaining({ id: stranger.request.id })])
+      expect((yield* permission.forSession(strangerSessionID))[0]!.coordinationEscalation).toBeUndefined()
+    }),
+  )
+
+  const handedOff = nativeHarness([{ allow: 0.99 }])
+  handedOff.it.effect("a Master escalation of a member subagent's hard review reaches the human, who settles it", () =>
+    Effect.gen(function* () {
+      yield* familySetup
+      const decisions = yield* ownerDecisions()
+      const service = yield* SessionGuardrail.Service
+      const pending = yield* pendingReview("shell", ["git push --force origin main"], { workdir: nativeProject }, childSessionID)
+      expect(yield* escalateFamily(decisions, "review", pending.request.id, pending.fingerprint))
+        .toMatchObject({ outcome: "escalated", to: "client", coordinationEscalation: { reasons: [fullChain.reasons[1]] } })
+      expect(yield* service.forSession(childSessionID)).toEqual([expect.objectContaining({ id: pending.request.id, coordinationEscalation: { reasons: [fullChain.reasons[1]] } })])
+      yield* service.reply({ sessionID: childSessionID, requestID: pending.request.id, reply: "reject" })
+      expect(Exit.isFailure(yield* Fiber.join(pending.running))).toBe(true)
     }),
   )
 })

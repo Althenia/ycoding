@@ -51,7 +51,7 @@ export type CcaDurableCapturedMethod = (typeof ccaDurableCapturedRequestMethods)
 export type CcaDurableCredential = { readonly access: string; readonly accountID: string }
 export type CcaDurableReply =
   | { readonly kind: "result"; readonly result: unknown }
-  | { readonly kind: "error"; readonly code?: number; readonly message: string }
+  | { readonly kind: "error"; readonly code?: number; readonly message: string; readonly errorCode?: string; readonly errorType?: string }
   | { readonly kind: "not-sent" }
   | { readonly kind: "unknown" }
 export type CcaDurableServerRequest = {
@@ -77,7 +77,7 @@ export type CcaDurableConnector = (url: string, protocols: readonly string[], he
 export interface CcaDurableClient {
   readonly connected: () => boolean
   readonly request: (method: string, params: unknown, timeoutMs?: number) => Promise<CcaDurableReply>
-  readonly watch: (threadID: string) => void
+  readonly watch: (threadID: string, options?: { readonly force?: boolean }) => Promise<CcaDurableReply>
   readonly pending: (threadID: string) => readonly CcaDurableServerRequest[]
   readonly answer: (threadID: string, requestID: string, result: unknown) => Promise<"sent" | "stale" | "unknown">
   readonly close: () => Promise<void>
@@ -99,7 +99,7 @@ type Connection = {
   initialized: boolean
   readonly calls: Map<string, (reply: CcaDurableReply) => void>
   readonly requests: Map<string, CcaDurableServerRequest>
-  readonly subscribed: Set<string>
+  readonly subscribed: Map<string, Promise<CcaDurableReply>>
 }
 type DialOutcome = "dropped" | "failed" | "unauthorized" | "closed"
 
@@ -130,21 +130,31 @@ export function ccaDurableInitializeParams() {
   }
 }
 
-export async function listCcaDurableThreads(client: Pick<CcaDurableClient, "request">): Promise<Record<string, unknown>[] | undefined> {
+export type CcaDurableThreadList =
+  | { readonly kind: "listed"; readonly threads: Record<string, unknown>[]; readonly pages: number }
+  | {
+    readonly kind: "failed"
+    readonly pages: number
+    readonly reply: Exclude<CcaDurableReply, { readonly kind: "result" }> | { readonly kind: "malformed" | "cursor-repeated" | "page-limit" }
+  }
+
+export async function listCcaDurableThreads(client: Pick<CcaDurableClient, "request">): Promise<CcaDurableThreadList> {
   const threads: Record<string, unknown>[] = []
   const cursors = new Set<string>()
   let cursor: string | null = null
   for (let page = 0; page < threadListMaxPages; page++) {
     const reply = await client.request("thread/list", { cursor, limit: threadListPageLimit, archived: false, useStateDbOnly: true })
-    if (reply.kind !== "result" || !isRecord(reply.result) || !Array.isArray(reply.result.data)) return undefined
+    if (reply.kind !== "result") return { kind: "failed", pages: page, reply }
+    if (!isRecord(reply.result) || !Array.isArray(reply.result.data)) return { kind: "failed", pages: page, reply: { kind: "malformed" } }
     for (const item of reply.result.data) if (isRecord(item) && typeof item.id === "string" && item.id) threads.push(item)
     const next = reply.result.nextCursor
-    if (next === null || next === undefined) return threads
-    if (typeof next !== "string" || !next || cursors.has(next)) return undefined
+    if (next === null || next === undefined) return { kind: "listed", threads, pages: page + 1 }
+    if (typeof next !== "string" || !next) return { kind: "failed", pages: page + 1, reply: { kind: "malformed" } }
+    if (cursors.has(next)) return { kind: "failed", pages: page + 1, reply: { kind: "cursor-repeated" } }
     cursors.add(next)
     cursor = next
   }
-  return undefined
+  return { kind: "failed", pages: threadListMaxPages, reply: { kind: "page-limit" } }
 }
 
 export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableClient {
@@ -182,11 +192,14 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
   }
 
   function subscribe(connection: Connection, threadID: string) {
-    if (connection.subscribed.has(threadID)) return
-    connection.subscribed.add(threadID)
-    void send(connection, "thread/resume", { threadId: threadID, excludeTurns: true }, ccaDurableAdmissionTimeoutMs).then((reply) => {
-      if (reply.kind !== "result") connection.subscribed.delete(threadID)
+    const existing = connection.subscribed.get(threadID)
+    if (existing) return existing
+    const subscription: Promise<CcaDurableReply> = send(connection, "thread/resume", { threadId: threadID, excludeTurns: true }, ccaDurableAdmissionTimeoutMs).then((reply) => {
+      if (reply.kind !== "result" && connection.subscribed.get(threadID) === subscription) connection.subscribed.delete(threadID)
+      return reply
     })
+    connection.subscribed.set(threadID, subscription)
+    return subscription
   }
 
   function receive(connection: Connection, data: unknown) {
@@ -204,7 +217,14 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
       if (!settle) return
       if ("error" in message) {
         const error = isRecord(message.error) ? message.error : {}
-        settle({ kind: "error", ...(typeof error.code === "number" ? { code: error.code } : {}), message: typeof error.message === "string" ? error.message.slice(0, 1000) : "" })
+        const data = isRecord(error.data) ? error.data : {}
+        settle({
+          kind: "error",
+          ...(typeof error.code === "number" ? { code: error.code } : {}),
+          message: typeof error.message === "string" ? error.message.slice(0, 1000) : "",
+          ...(typeof data.code === "string" ? { errorCode: data.code.slice(0, 128) } : {}),
+          ...(typeof data.errorType === "string" ? { errorType: data.errorType.slice(0, 128) } : {}),
+        })
         return
       }
       settle({ kind: "result", result: message.result })
@@ -212,6 +232,10 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
     }
     const params = isRecord(message.params) ? message.params : undefined
     if (id === undefined) {
+      if (message.method === "thread/archived" && typeof params?.threadId === "string") {
+        connection.subscribed.delete(params.threadId)
+        return
+      }
       if (message.method !== "serverRequest/resolved" || !params) return
       const requestID = typeof params.requestId === "string" || typeof params.requestId === "number" ? String(params.requestId) : undefined
       if (requestID !== undefined) connection.requests.delete(requestID)
@@ -242,7 +266,7 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
         resolve("failed")
         return
       }
-      const connection: Connection = { socket, initialized: false, calls: new Map(), requests: new Map(), subscribed: new Set() }
+      const connection: Connection = { socket, initialized: false, calls: new Map(), requests: new Map(), subscribed: new Map() }
       let status: number | undefined
       let opened = false
       let settled = false
@@ -308,7 +332,7 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
           connection.initialized = true
           reconnectMs = ccaDurableReconnectInitialMs
           deps.onDiagnostic?.("durable-connected")
-          for (const threadID of watched.keys()) subscribe(connection, threadID)
+          for (const threadID of watched.keys()) void subscribe(connection, threadID)
           deps.onState?.(true)
         })
       })
@@ -352,12 +376,14 @@ export function startCcaDurableClient(deps: CcaDurableClientDeps): CcaDurableCli
       if (!connection?.initialized) return Promise.resolve({ kind: "not-sent" })
       return send(connection, method, params, timeoutMs)
     },
-    watch: (threadID) => {
+    watch: (threadID, options) => {
       watched.delete(threadID)
       watched.set(threadID, true)
       if (watched.size > watchedThreadLimit) watched.delete(watched.keys().next().value!)
       const connection = current
-      if (connection?.initialized) subscribe(connection, threadID)
+      if (!connection?.initialized) return Promise.resolve({ kind: "not-sent" })
+      if (options?.force) connection.subscribed.delete(threadID)
+      return subscribe(connection, threadID)
     },
     pending: (threadID) => [...(current?.requests.values() ?? [])].filter((request) => request.threadID === threadID),
     answer: (threadID, requestID, result) => {

@@ -9,12 +9,13 @@
  */
 import { accountedTask } from "../test/usage-fixture"
 import { render } from "solid-js/web"
-import { onMount } from "solid-js"
+import { Show, onMount } from "solid-js"
 import { ThemeProvider } from "../src/theme/theme-store"
 import { App } from "../src/app"
 import { pwaInstall } from "../src/pwa/install"
 import { readAutonomyMode, type AutonomyMode, type AutonomyModes } from "../src/remote/autonomy"
 import { createRemoteStore, type RemoteStore } from "../src/remote/store"
+import { remoteKeys } from "../src/remote/queries"
 import { createRemoteTransport } from "../src/remote/transport"
 import { OFFICE_PREFERENCES_KEY, WORKSPACE_PRESENTATION_KEY } from "../src/remote/office/storage"
 import type { RemoteHttp, RemoteHttpResult } from "../src/remote/http"
@@ -58,7 +59,15 @@ let devices: readonly RemoteDeviceInfo[] = [
 ]
 
 const accountParams = new URLSearchParams(window.location.search)
+const paletteAcceptance = accountParams.get("paletteAcceptance") === "1"
+const acceptanceReadModes = new Map<string, "held" | "failed" | "unknown">()
+const acceptanceReadWaiters = new Map<string, (() => void)[]>()
+if (paletteAcceptance && accountParams.get("acceptanceWorkspace") === "held") acceptanceReadModes.set("workspace.list", "held")
+if (paletteAcceptance && accountParams.get("acceptanceSession") === "held") acceptanceReadModes.set("session.list", "held")
 const projectCards = accountParams.get("projectCards") === "1"
+const ledger = accountParams.get("ledger") === "1"
+const ledgerTyping = accountParams.get("typing") !== "0"
+const ledgerDirectory = "/Users/alex/ycoding"
 let telemetryConsentEnabled = accountParams.get("telemetryConsent") !== "undecided"
 const requestLatencyMs = Number(accountParams.get("latency") ?? 0)
 const fixtureGrades = [
@@ -90,6 +99,7 @@ const accountMode = remoteScenarioData?.account ?? accountParams.get("account") 
 const accountDelayMs = Number(accountParams.get("accountDelay") ?? 0)
 /** `?connection=offline` selects a signed-in device whose open relay has no local agent. */
 const connectionMode = remoteScenarioData?.connection ?? accountParams.get("connection") ?? "open"
+let sessionInventoryOffline = false
 /** `?form=all` adds every native field kind for browser verification. */
 const formMode = accountParams.get("form") ?? "question"
 /** Delays native Form settlement so the browser can observe disabled duplicate controls. */
@@ -111,6 +121,7 @@ const emptyBackend = remoteScenarioData?.emptyBackend ?? accountParams.get("sess
 const fixtureTheme = accountParams.get("theme") ?? remoteScenarioData?.theme
 if (fixtureTheme !== undefined) localStorage.setItem("ycoding.theme", fixtureTheme)
 if (remoteScenarioData !== undefined) devices = remoteScenarioData.devices
+if (ledger) devices = [{ id: "dev_studio", name: "This Mac", createdAt: 1, lastSeenAt: Date.now(), status: "active", online: true as const }]
 const machineName = accountParams.get("machineName")
 if (machineName !== null) devices = devices.map((device, index) => index === 0 ? { ...device, name: machineName } : device)
 const machineAlias = accountParams.get("machineAlias")
@@ -185,8 +196,11 @@ const syntheticHttp: RemoteHttp = {
   logout: async () => ok(undefined),
 }
 
+const acceptedPreview = accountParams.get("acceptedPreview") === "1"
 const defaultSessions: readonly WireSession[] = [
-  { id: sessionID, title: "Stream remote output safely", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(42), updated: ago(1) }, running: true },
+  { id: sessionID, title: "Stream remote output safely", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(42), updated: ago(1), ...(acceptedPreview ? { pinned: ago(5) } : {}) }, running: !acceptedPreview },
+  ...(acceptedPreview ? [{ id: "ses_running", title: "Verify provider auth fallback", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(15), updated: ago(1), ...(accountParams.has("priorityPins") ? { pinned: ago(5) } : {}) }, running: true }] : []),
+  ...(accountParams.has("priorityPins") ? [{ id: "ses_idle_pinned", title: "Pinned idle", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(20), updated: ago(2), pinned: ago(5) } }] : []),
   { id: "ses_archived", title: "Archived: release notes", time: { created: ago(300), updated: ago(280), archived: ago(280) } },
   { id: "ses_child", title: "Child: fix flaky suite", parentID: sessionID, time: { created: ago(30), updated: ago(4) } },
   ...(accountParams.get("team") === "office-large-family" ? Array.from({ length: 5 }, (_, index) => ({
@@ -195,17 +209,29 @@ const defaultSessions: readonly WireSession[] = [
   ...(accountParams.get("team") === "two" ? [{ id: "ses_second", title: "Child: inspect source", parentID: sessionID, time: { created: ago(20), updated: ago(2) } }] : []),
   ...(accountParams.get("team") === "two" ? [{ id: "ses_btw", title: "Side question", parentID: sessionID, agent: "btw", time: { created: ago(19), updated: ago(2) } }] : []),
 ]
-const sessions: readonly WireSession[] = [...(remoteScenarioData?.sessions ?? defaultSessions), ...(accountParams.get("masterInput") === "1" ? [{ id: "ses_master", title: "Release master", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(50), updated: ago(1) } }] : []), ...(accountParams.has("carouselFamily") ? [{
+const ledgerModel = { providerID: "anthropic", id: "claude-opus-5-5", variant: "high" }
+const ledgerSession = (id: string, title: string, minutes: number, running = false): WireSession => ({ id, title, projectID: "prj_ledger", location: { directory: ledgerDirectory }, agent: "build", model: ledgerModel, time: { created: ago(minutes + 60), updated: ago(minutes), active: ago(minutes) }, running })
+const ledgerSessions: readonly WireSession[] = [
+  ledgerSession(sessionID, "Web transcript polish", 1, ledgerTyping),
+  ledgerSession("ses_ledger_waiting", "Desktop local candidate", 4),
+  ledgerSession("ses_ledger_failed", "Relay rate-limit fix", 9),
+  ledgerSession("ses_ledger_usage", "Usage quota forecast", 12, true),
+  ledgerSession("ses_ledger_awake", "Keep-awake setup", 55),
+  ledgerSession("ses_ledger_settings", "Settings machine row", 130),
+  ledgerSession("ses_ledger_changelog", "Changelog November", 1_500),
+]
+let sessions: readonly WireSession[] = [...(ledger ? ledgerSessions : remoteScenarioData?.sessions ?? defaultSessions), ...(accountParams.get("masterInput") === "1" ? [{ id: "ses_master", title: "Release master", projectID: "prj_remote", location: { directory: "/workspace/ycoding" }, agent: "god", model, time: { created: ago(50), updated: ago(1) } }] : []), ...(accountParams.has("carouselFamily") ? [{
   id: "ses_postgres_child", title: "Inspect Postgres indexes", parentID: "ses_postgres", projectID: "project-auth",
   location: { directory: "/workspace/db-pruner" }, time: { created: ago(15), updated: ago(2) }, running: true,
 }] : [])]
 const inventoryCount = Math.min(15_000, Math.max(0, Number(accountParams.get("inventoryCount") ?? 0) || 0))
+if (paletteAcceptance && accountParams.get("acceptanceLongTitles") === "1") sessions = sessions.map((session, index) => ({ ...session, title: `Synthetic Session ${index + 1}: ${"long-unbroken-title-".repeat(24)}` }))
 const inventoryPageRows = Math.min(400, Math.max(0, Number(accountParams.get("pageRows") ?? 0) || 0))
 const sessionListDelayMs = Number(accountParams.get("sessionListDelay") ?? 0)
 let statusRunning = new Set(inventoryCount > 0 ? ["ses_inventory_14000"] : sessions.filter((session) => session.running).map((session) =>
   "parentID" in session && typeof session.parentID === "string" ? session.parentID : session.id))
-let statusAttention = remoteScenarioData?.attention === undefined ? undefined : new Set(remoteScenarioData.attention)
-let statusFailed = new Set<string>()
+let statusAttention = ledger ? new Set(["ses_ledger_waiting"]) : remoteScenarioData?.attention === undefined ? undefined : new Set(remoteScenarioData.attention)
+let statusFailed = new Set<string>(ledger ? ["ses_ledger_failed"] : [])
 let statusLost = new Set<string>()
 
 const longOutput = Array.from({ length: 60 }, (_, index) => `line ${index + 1}: bun test test/remote-sync.test.ts --filter case-${index}`).join("\n")
@@ -419,7 +445,10 @@ let childQuestionAnswered = false
 let releaseChildAnswer: (() => void) | undefined
 Object.assign(window, { remoteReleaseChildAnswer: () => releaseChildAnswer?.() })
 let probeText = "## Stable heading\n\nParagraph before streaming.\n\n```ts\nconst pending = 1"
-let messages: readonly unknown[] = transcriptProbe ? [...Array.from({ length: 12 }, (_, index) => [
+let messages: readonly unknown[] = acceptedPreview ? [
+  { id: "msg_user", type: "user", text: "Refactor the session sync and run the targeted tests.", time: { created: ago(40), consumed: ago(39) } },
+  { id: "msg_assistant", type: "assistant", agent: "god", model, content: [{ type: "text", text: "Updated the session sync and verified the targeted tests." }], tokens: { input: 24_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }, diagnostics: { contextLimit: 128_000, contextBreakdown: { system: 3_200, tools: 4_800, user: 2_400, assistant: 4_600, reasoning: 3_000, toolCalls: 5_200, other: 800 } }, time: { created: ago(38), completed: ago(5) } },
+] : transcriptProbe ? [...Array.from({ length: 12 }, (_, index) => [
     { id: `probe_prompt_${index}`, type: "user", text: `Investigate part ${index}`, time: { created: index * 2 + 1, consumed: index * 2 + 2 } },
     { id: `probe_reply_${index}`, type: "assistant", agent: "god", model, content: [{ type: "text", text: `## Part ${index}\n\n${"Verified content remains in place. ".repeat(8)}` }], time: { created: index * 2 + 2, completed: index * 2 + 3 } },
   ]).flat(),
@@ -445,8 +474,63 @@ const guardrail = {
   standard: true,
   hardReview: true,
 }
-const permissions = remoteScenarioData?.permissions ?? [permission]
-const guardrails = remoteScenarioData?.guardrails ?? [guardrail]
+const requestMode = accountParams.get("requests")
+const permissions = ledger ? (requestMode === "form" ? [permission] : []) : requestMode === "form" ? [] : remoteScenarioData?.permissions ?? [permission]
+const guardrails = requestMode === "form" || ledger ? [] : remoteScenarioData?.guardrails ?? [guardrail]
+let pendingInputs: readonly unknown[] = accountParams.get("queued") === "1" || ledger && accountParams.get("queued") !== "0"
+  ? [{ id: "msg_queued", sessionID, type: "user", delivery: "queue", timeCreated: Date.now(), data: { text: ledger ? "Also check the light theme at 1800px." : "After that, also run the remote integration suite and report anything flaky." } }]
+  : []
+const imageDigests = ["a", "b", "c"].map((letter) => `${letter}${"0".repeat(63)}`)
+if (accountParams.get("images") === "1") messages = [...messages,
+  { id: "msg_images", type: "user", text: "Compare [Image 1] with [Image 2] and keep the spacing from the second one.", files: imageDigests.slice(0, 2).map((digest, index) => ({ name: `layout-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })), time: { created: ago(1), consumed: ago(1) } },
+  { id: "msg_image_only", type: "user", text: "[Image 1]", files: [{ name: "screenshot.png", mime: "image/png", content: { type: "managed", digest: imageDigests[2], bytes: 2_048 } }, { name: "notes.txt", mime: "text/plain", content: { type: "managed", digest: "d".repeat(64), bytes: 512 } }], time: { created: ago(1), consumed: ago(1) } },
+]
+
+const ledgerTool = (index: number, name: string, input: Record<string, unknown>) => ({
+  type: "tool", id: `call_ledger_${index}`, name, executed: true,
+  state: { status: "completed", input, content: [{ type: "text", text: "ok" }], time: { created: ago(22) + index * 14_000, ran: ago(22) + index * 14_000, completed: ago(22) + index * 14_000 + 9_000 } },
+  time: { created: ago(22) + index * 14_000, ran: ago(22) + index * 14_000, completed: ago(22) + index * 14_000 + 9_000 },
+})
+const ledgerSteps: readonly (readonly [string, Record<string, unknown>])[] = [
+  ["read", { path: "apps/web/src/remote/ui/context-panel.tsx" }], ["grep", { pattern: "companion__context" }], ["read", { path: "apps/web/src/remote/ui/context-panel.css" }],
+  ["read", { path: "apps/web/src/remote/ui/shared-workspace.tsx" }], ["edit", { path: "apps/web/src/remote/ui/context-panel.css" }], ["edit", { path: "apps/web/src/remote/ui/context-panel.tsx" }],
+  ["edit", { path: "apps/web/src/remote/ui/shared-workspace.tsx" }], ["shell", { command: "bun test src/remote/ui/context-panel.test.ts" }], ["shell", { command: "bun run typecheck" }],
+]
+if (ledger) messages = [
+  { id: "msg_ledger_user", type: "user", text: "The Context header wraps and the token columns don't line up. Screenshots attached.", files: [
+    ...imageDigests.slice(0, 2).map((digest, index) => ({ name: `context-header-${index + 1}.png`, mime: "image/png", content: { type: "managed", digest, bytes: 2_048 } })),
+    { name: "context-panel.log", mime: "text/plain", content: { type: "managed", digest: "d".repeat(64), bytes: 4_300 } },
+  ], time: { created: ago(24), consumed: ago(24) } },
+  {
+    id: "msg_ledger_assistant", type: "assistant", agent: "build", model: { id: "claude-opus-5-5", providerID: "anthropic", variant: "high" },
+    content: [
+      ...ledgerSteps.map(([name, input], index) => ledgerTool(index, name, input)),
+      { type: "text", text: "The number and its capacity sit in separate flex rows, so the capacity wraps at 400px. I moved both into one baseline-aligned row and set the token and percent columns to tabular numerals." },
+      { type: "text", text: "Light theme still needs a check at 1800px." },
+    ],
+    tokens: { input: 4_212, output: 1_086, reasoning: 2_340, cache: { read: 172_678, write: 2_084 } },
+    diagnostics: { contextLimit: 500_000, contextBreakdown: { system: 14_820, tools: 22_310, user: 9_640, assistant: 41_200, reasoning: 38_900, toolCalls: 51_730, other: 3_800 } },
+    time: { created: ago(22), completed: ago(20) },
+  },
+]
+
+async function fixtureImage(digest: string) {
+  const canvas = new OffscreenCanvas(640, 400)
+  const context = canvas.getContext("2d")!
+  const hue = { a: 150, b: 210, c: 30 }[digest[0] as "a" | "b" | "c"] ?? 0
+  const gradient = context.createLinearGradient(0, 0, 640, 400)
+  gradient.addColorStop(0, `hsl(${hue} 55% 42%)`)
+  gradient.addColorStop(1, `hsl(${hue + 40} 60% 70%)`)
+  context.fillStyle = gradient
+  context.fillRect(0, 0, 640, 400)
+  context.fillStyle = "rgb(255 255 255 / .85)"
+  context.fillRect(48, 48, 300, 36)
+  context.fillRect(48, 112, 220, 24)
+  const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer())
+  let binary = ""
+  for (let offset = 0; offset < bytes.length; offset += 8_192) binary += String.fromCharCode(...bytes.subarray(offset, offset + 8_192))
+  return Response.json({ mime: "image/png", bytes: bytes.length, data: btoa(binary) })
+}
 const form = {
   id: "frm_fixture",
   sessionID,
@@ -456,9 +540,13 @@ const form = {
     {
       key: "q0",
       type: "string",
-      title: "Scope",
-      description: "Which sessions should the workspace reload after reconnect?",
-      options: [
+      title: ledger ? "Layout" : "Scope",
+      description: ledger ? "Which layout should the Context header use?" : "Which sessions should the workspace reload after reconnect?",
+      options: ledger ? [
+        { value: "Number and capacity on one baseline (Recommended)", label: "Number and capacity on one baseline (Recommended)" },
+        { value: "Stack the capacity under the number", label: "Stack the capacity under the number" },
+        { value: "Keep the current layout", label: "Keep the current layout" },
+      ] : [
         { value: "Active only", label: "Active only", description: "Reload just the session you are watching" },
         { value: "All advertised", label: "All advertised", description: "Reload every session in the advertisement" },
       ],
@@ -514,6 +602,7 @@ const catalog = {
     { id: "reviewer", name: "reviewer", description: "Reviews a diff and reports findings", mode: "subagent", hidden: false },
     { id: "btw", name: "btw", description: "Side question", mode: "subagent", hidden: false },
     { id: "compaction", name: "compaction", mode: "primary", hidden: true },
+    ...(ledger ? [{ id: "build", name: "build", description: "Builds and edits code", mode: "primary", hidden: false }] : []),
   ],
   models: [
     { providerID: "openai", providerName: "OpenAI", id: model.id, name: "Gpt 6", variants: ["low", "medium", "high"] },
@@ -715,14 +804,17 @@ function createFixtureStore(): Fixture {
   type FixtureGroup = { id: string; name: string; active: boolean; pausedReason?: "interrupted" | "restart"; revision: number; settings: Record<string, unknown>; masterSessionID: string; memberSessionIDs: string[]; created: number; updated: number }
   const coordinationMode = accountParams.get("coordination")
   const coordinationDelay = Number(accountParams.get("coordinationDelay") ?? 0)
+  const coordinationTime = accountParams.get("coordinationTime")
+  let coordinationPulse = 0
   let coordinationSeq = 0
   let coordinationGroups: FixtureGroup[] = coordinationMode === "empty" ? [] : [
     { id: "cgrp_release", name: "Release train", active: true, revision: 3, created: ago(60), updated: ago(2), settings: { concurrency: 2 }, masterSessionID: "ses_lead", memberSessionIDs: ["ses_docs", "ses_tests", "ses_api", "ses_audit"] },
     { id: "cgrp_docs", name: "Docs sweep", active: false, pausedReason: "interrupted", revision: 1, created: ago(30), updated: ago(30), settings: { concurrency: null }, masterSessionID: "ses_spare", memberSessionIDs: [] },
+    ...(ledger ? [{ id: "cgrp_ledger", name: "Ledger workspace", active: true, revision: 1, created: ago(90), updated: ago(3), settings: { concurrency: 2 }, masterSessionID: "ses_ledger_settings", memberSessionIDs: ["ses_ledger_awake", "ses_ledger_changelog"] }] : []),
   ]
   const participant = (id: string) => {
     const session = createdSessions.get(id) ?? sessions.find((entry) => entry.id === id)
-    return { sessionID: id, title: session?.title ?? id, location: session?.location ?? { directory: "/workspace/ycoding" }, state: id === "ses_lead" || id === "ses_api" ? "running" : id === "ses_tests" ? "waiting" : id === "ses_audit" ? "failed" : "idle", lastActivity: id === "ses_api" ? Date.now() - 12_000 : ago(4), pending: id === "ses_tests" ? [{ kind: "question", requestID: "q_member", fingerprint: "fp_member", summary: "Which column should checkout read?" }] : [], ...(id === "ses_api" ? { drivenBy: { sessionID: "ses_driver", title: "Migration agent" } } : {}) }
+    return { sessionID: id, title: session?.title ?? id, location: session?.location ?? { directory: "/workspace/ycoding" }, state: id === "ses_lead" || id === "ses_api" ? "running" : id === "ses_tests" ? "waiting" : id === "ses_audit" ? "failed" : "idle", lastActivity: coordinationTime === null ? id === "ses_api" ? Date.now() - 12_000 : ago(4) : Number(coordinationTime) + coordinationPulse, pending: id === "ses_tests" ? [{ kind: "question", requestID: "q_member", fingerprint: "fp_member", summary: "Which column should checkout read?" }] : [], ...(id === "ses_api" ? { drivenBy: { sessionID: "ses_driver", title: "Migration agent" } } : {}) }
   }
   const coordinationInfo = (group: FixtureGroup) => ({ id: group.id, name: group.name, active: group.active, pausedReason: group.pausedReason, revision: group.revision, settings: group.settings, master: participant(group.masterSessionID), members: group.memberSessionIDs.map(participant), time: { created: group.created, updated: group.updated } })
   const coordinationOutcome = (operation: string, input: Readonly<Record<string, unknown>> | undefined): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
@@ -779,11 +871,19 @@ function createFixtureStore(): Fixture {
     if (operation === "coordination.delete") return mutate(() => { coordinationGroups = coordinationGroups.filter((entry) => entry.id !== input?.groupID); return { status: "ok", value: undefined } })
     return { status: "failed", error: { code: "unknown_operation", message: "Unsupported coordination operation" } }
   }
-  Object.assign(window, { coordinationBump: (groupID: string) => { const group = coordinationGroups.find((entry) => entry.id === groupID); if (group) group.revision += 1 } })
+  Object.assign(window, {
+    coordinationBump: (groupID: string) => { const group = coordinationGroups.find((entry) => entry.id === groupID); if (group) group.revision += 1 },
+    coordinationRefresh: async () => {
+      coordinationPulse += 1
+      const state = store.state()
+      if (!state.activeDeviceID) throw new Error("Project refresh requires a fixture device")
+      await store.queryClient.refetchQueries({ queryKey: remoteKeys.coordination({ deviceID: state.activeDeviceID, generation: state.generation }), exact: true })
+    },
+  })
   const readMode = (value: unknown, fallback: AutonomyMode) => readAutonomyMode(value) ?? fallback
   let currentModes: AutonomyModes = {
-    permissions: readMode(remoteScenarioData?.autonomy.permissions, remoteScenarioData === undefined ? "auto" : "manual"),
-    guardrails: readMode(remoteScenarioData?.autonomy.guardrails, remoteScenarioData === undefined ? "auto" : "manual"),
+    permissions: readMode(remoteScenarioData?.autonomy.permissions, remoteScenarioData === undefined && !ledger ? "auto" : "manual"),
+    guardrails: readMode(remoteScenarioData?.autonomy.guardrails, remoteScenarioData === undefined && !ledger ? "auto" : "manual"),
     answers: readMode(remoteScenarioData?.autonomy.answers, readMode(accountParams.get("answers"), "manual")),
   }
   let sleep: Readonly<Record<string, never>> | undefined = accountParams.get("asleep") === "1" ? {} : undefined
@@ -823,10 +923,16 @@ function createFixtureStore(): Fixture {
   const autonomyExtras = () => sleep === undefined ? {} : { sleep }
   const autonomyResponse = (data: Record<string, unknown>, modes: AutonomyModes = currentModes): RemoteRequestOutcome => ({ status: "ok", value: { data: { ...data, ...modes, effective: { ...modes, inherited: {}, asleep: sleep !== undefined, guardrailsEnabled: accountParams.get("guardrails") !== "off" } } } })
   const operationCounts = new Map<string, number>()
-  const workspaces = [
+  const workspaces = ledger ? [
+    { id: "workspace_fixture", projectID: "prj_ledger", directory: ledgerDirectory, name: "ycoding" },
+    { id: "workspace_relay", projectID: "prj_relay", directory: "/Users/alex/relay-agent", name: "relay-agent" },
+    { id: "workspace_docs", projectID: "prj_docs", directory: "/Users/alex/docs-site", name: "docs-site" },
+  ] : [
     { id: "workspace_fixture", projectID: "prj_remote", directory: "/workspace/ycoding", name: "YCoding" },
     { id: "workspace_other", projectID: "prj_other", directory: "/workspace/other", name: "Other repository" },
   ]
+  let workspacesExposed = false
+  Object.assign(window, { remoteExposeWorkspaces: () => { workspacesExposed = true } })
   const createdSessions = new Map<string, {
     id: string
     title: string
@@ -910,6 +1016,14 @@ function createFixtureStore(): Fixture {
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (paletteAcceptance && ["provider.auth.list", "workspace.list", "session.list"].includes(operation)) {
+      const mode = acceptanceReadModes.get(operation)
+      if (mode === "held") return new Promise<void>((resolve) => {
+        acceptanceReadWaiters.set(operation, [...(acceptanceReadWaiters.get(operation) ?? []), resolve])
+      }).then(() => outcome(operation, input, targetSessionID))
+      if (mode === "failed") return { status: "failed", error: { code: "internal_error", message: "Synthetic acceptance read failed" } }
+      if (mode === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic acceptance read unconfirmed" } }
+    }
     if (operation.startsWith("provider.auth.")) return providerAuth.request(operation, input)
     if (inventoryHeld && (operation === "session.list" || operation === "workspace.list" && input?.sessionsOnly === true))
       return new Promise<void>((resolve) => inventoryWaiters.push(resolve)).then(() => outcome(operation, input, targetSessionID))
@@ -950,11 +1064,24 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { accepted: samples.length } }
     }
     if (responseProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: structuredClone(responseCaptured) } }
+    if (ledger && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [
+      { path: "apps/web/src/remote/ui/context-panel.css", additions: 31, deletions: 12 },
+      { path: "apps/web/src/remote/ui/context-panel.tsx", additions: 12, deletions: 5 },
+      { path: "apps/web/src/remote/ui/shared-workspace.tsx", additions: 5, deletions: 2 },
+    ].map((file) => ({ placementMessageID: "msg_ledger_assistant", ...file, status: "modified", files: [{ ...file, status: "modified", diff: `@@ -1 +1,2 @@\n-.companion__context-total { display: block }\n+.companion__context-total { display: flex; align-items: baseline }` }] })) } }
+    if (acceptedPreview && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "msg_assistant", path: "src/remote/store.ts", additions: 2, deletions: 1, status: "modified", files: [{ path: "src/remote/store.ts", diff: "@@ -1 +1,2 @@\n-const old = 1\n+const next = 2\n+export { next }", additions: 2, deletions: 1, status: "modified" }] }] } }
     if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
-    if (connectionMode === "offline") return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
+    if (connectionMode === "offline" || (sessionInventoryOffline && operation === "session.list")) return { status: "failed", error: { code: "agent_unavailable", message: "No local agent is connected" } }
     if (operation.startsWith("coordination.")) return coordinationOutcome(operation, input)
     if (operation === "dots.get" || operation === "dots.set" || operation === "dots.attach") return dotsOutcome(operation, input, "dev_studio")
+    if (operation === "session.pin" || operation === "session.unpin") {
+      if (accountParams.get("pinFailure") === "1") return { status: "failed", error: { code: "forbidden", message: "Pinning denied" } }
+      const item = sessions.find((session) => session.id === targetSessionID)
+      if (!item || item.agent === "btw") return { status: "failed", error: { code: "session_not_allowed", message: "Session is unavailable" } }
+      sessions = sessions.map((session) => session.id !== targetSessionID ? session : { ...session, time: { ...session.time, pinned: operation === "session.pin" ? Date.now() : undefined } })
+      return { status: "ok", value: null }
+    }
     if (operation === "session.delete") {
       mutationRequests.push({ operation, input: { sessionID: targetSessionID } })
       coordinationGroups = coordinationGroups.filter((group) => group.masterSessionID !== targetSessionID).map((group) => ({ ...group, memberSessionIDs: group.memberSessionIDs.filter((id) => id !== targetSessionID), revision: group.revision + 1 }))
@@ -1020,7 +1147,7 @@ function createFixtureStore(): Fixture {
         const group = groupOf(session)
         return [group.id, group] as const
       })).values()] } }
-      return { status: "ok", value: { data: accountParams.get("workspaces") === "empty" ? [] : workspaces } }
+      return { status: "ok", value: { data: accountParams.get("workspaces") === "empty" || accountParams.get("workspaces") === "recoverable" && !workspacesExposed ? [] : workspaces } }
     }
     if (operation === "session.create") {
       const workspace = workspaces.find((item) => item.id === input?.workspace)
@@ -1082,7 +1209,8 @@ function createFixtureStore(): Fixture {
       }
       return { status: "ok", value: { data: [...createdSessions.values(), ...(emptyBackend ? [] : sessions)]
         .filter((session) => input?.workspace === undefined || groupOf(session).id === input.workspace)
-        .filter((session) => input?.parentID !== null || (session as { readonly parentID?: string }).parentID === undefined)
+        .filter((session) => !paletteAcceptance || typeof input?.search !== "string" || `${session.title} ${session.id}`.toLowerCase().includes(input.search.toLowerCase()))
+        .filter((session) => input?.parentID !== null || Reflect.get(session, "parentID") === undefined)
         .filter((session) => {
           const waiting = (statusAttention?.has(session.id) ?? (session.id === sessionID && unreplied(permissions).length + unreplied(guardrails).length > 0)) && !statusFailed.has(session.id) && !statusLost.has(session.id)
           return input?.status === "waiting" ? waiting : input?.status === "running" ? statusRunning.has(session.id) && !waiting
@@ -1186,11 +1314,11 @@ function createFixtureStore(): Fixture {
       if (createdSessions.has(targetSessionID)) return autonomyResponse({ mode: "normal" }, { permissions: "manual", guardrails: "manual", answers: "manual" })
       return autonomyResponse(remoteScenarioData?.autonomy ?? {
             mode: "normal",
-            ...(accountParams.get("goal") === "none" ? {} : { goal: { text: "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 } }),
+            ...(accountParams.get("goal") === "none" ? {} : { goal: { text: ledger ? "Ship the Ledger workspace" : "Ship the remote workspace", status: "active", iteration: 3, noProgress: 0, maxNoProgress: 5 } }),
             ...autonomyExtras(),
           })
     }
-    if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(permissions).map(withChain) : [] } }
+    if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID && (acceptedPreview || accountParams.get("team") !== "two") ? unreplied(permissions).map(withChain) : [] } }
     if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(guardrails).map((item) => withChain(accountParams.get("grades") === "1" ? { ...item, escalation: { choice: "escalate", confidence: 0.61, grades: fixtureGrades } } : item)) : [] } }
     if (operation === "session.guardrail.status") return { status: "ok", value: { data: {
       rootSessionID: sessionID, profile: "default", customRules: 0, approvals: 0, blocked: 0, counters: [], invalidFiles: [],
@@ -1199,6 +1327,7 @@ function createFixtureStore(): Fixture {
         { sessionID, requestID: "grq_legacy", created: ago(29), reply: "reject", choice: "reject", confidence: 0.71 },
       ] : [],
     } } }
+    if (ledger && requestMode !== "form" && operation === "session.form.list") return { status: "ok", value: [] }
     if (operation === "session.form.list" && readingDecision && targetSessionID === sessionID) return { status: "ok", value: [readingForm] }
     if (operation === "session.form.list") return {
       status: "ok",
@@ -1212,6 +1341,9 @@ function createFixtureStore(): Fixture {
       operation === "session.form.reply" ||
       operation === "session.form.cancel"
     ) {
+      if (operation === "session.permission.reply" && accountParams.get("permissionConflict") === "hold") return new Promise<RemoteRequestOutcome>((resolve) => {
+        Object.assign(window, { releasePermissionConflict: () => resolve({ status: "failed", error: { code: "internal_error", message: "already settled from another browser" } }) })
+      })
       const requestID = typeof input?.requestID === "string" ? input.requestID : undefined
       const formID = typeof input?.formID === "string" ? input.formID : undefined
       if (requestID !== undefined) answered.add(requestID)
@@ -1276,10 +1408,12 @@ function createFixtureStore(): Fixture {
       })
     }
     if (operation === "session.goal.stop") return autonomyResponse({ mode: "normal" })
+    if (operation === "session.pending.list" && pendingInputs.length > 0) return { status: "ok", value: { data: pendingInputs } }
     return { status: "ok", value: null }
   }
 
   const emitEvent = (sessionID: string, event: unknown) => handlers?.onEvents?.(sessionID, [event])
+  Object.assign(window, { remoteEmit: (event: unknown) => emitEvent(sessionID, event), remoteSetPendingInputs: (rows: readonly unknown[]) => { pendingInputs = rows; return store.reloadMessages() } })
 
   const laptopSession = { id: "ses_laptop", title: "Laptop release check", projectID: "prj_laptop", location: { directory: "/workspace/laptop" }, agent: "god", model, time: { created: ago(20), updated: ago(2) } }
   const laptopGroup = { id: "workspace_laptop", projectID: "prj_laptop", directory: "/workspace/laptop", name: "Laptop repository" }
@@ -1360,6 +1494,10 @@ function createFixtureStore(): Fixture {
 
   const store = createRemoteStore({
     http: syntheticHttp,
+    ...((accountParams.get("images") === "1" || ledger) ? { fetch: async (input: string) => {
+      const digest = input.split("/attachments/")[1] ?? ""
+      return imageDigests.includes(digest) ? fixtureImage(digest) : new Response(null, { status: 404 })
+    } } : {}),
     ...(accountParams.has("latencyUploadMs") ? { latencyUploadIntervalMs: Number(accountParams.get("latencyUploadMs")) } : {}),
     ...(transcriptProbe || responseProbe ? { now: () => Date.now() + probeClock, schedule: (callback: () => void, ms: number) => {
       const timer = setTimeout(callback, ms >= 1_000 ? 1 : ms)
@@ -1556,12 +1694,36 @@ if (accountParams.get("grades") === "1") messages = [...messages, {
 }]
 
 const fixture = createFixtureStore()
+if (paletteAcceptance) Object.assign(window, { remoteAcceptance: {
+  read: (operation: "provider.auth.list" | "workspace.list" | "session.list", mode: "held" | "failed" | "unknown" | "ready") => {
+    if (mode === "ready") {
+      acceptanceReadModes.delete(operation)
+      acceptanceReadWaiters.get(operation)?.forEach((release) => release())
+      acceptanceReadWaiters.delete(operation)
+    } else acceptanceReadModes.set(operation, mode)
+  },
+  scope: (kind: "session" | "device" | "generation") => fixture.store.container.setState((state) => ({
+    ...state,
+    ...(kind === "session" ? { activeSessionID: "ses_child", selectedSessionInfo: state.selectedSessionInfo ? { ...state.selectedSessionInfo, id: "ses_child", title: "Child: fix flaky suite" } : undefined, view: state.view ? { ...state.view, id: "ses_child" } : undefined } : {}),
+    ...(kind === "device" ? { activeDeviceID: "dev_laptop" } : {}),
+    ...(kind === "generation" ? { generation: state.generation + 1 } : {}),
+  })),
+} })
+Object.assign(window, { remoteComposerState: (mode: "prediction" | "upload" | "catalog-error" | "fallback" | "queued") => fixture.store.container.setState((state) => ({
+  ...state,
+  ...(mode === "queued" ? { drafts: { ...state.drafts, [sessionID]: "Follow up after current step" }, queuedPromptDrafts: { ...state.queuedPromptDrafts, [sessionID]: "Follow up after current step" } } : {}),
+  ...(mode === "upload" ? { upload: { sessionID, name: "capture.png", percent: 25 } } : {}),
+  ...(mode === "catalog-error" ? { catalogs: Object.fromEntries(Object.entries(state.catalogs).map(([key, value]) => [key, { ...value, status: "error", message: "Catalog could not be loaded" }])) } : {}),
+  ...(mode === "fallback" && state.selectedSessionInfo ? { selectedSessionInfo: { ...state.selectedSessionInfo, model: { providerID: "openrouter", id: "perceptron/perceptron-mk1.5" } } } : {}),
+  ...(mode === "prediction" && state.view ? { view: { ...state.view, status: "idle", messages: [{ kind: "assistant", id: "msg_keyboard_prediction", created: 1, completed: 2, parts: [{ kind: "text", ordinal: 0, text: "The build is fixed." }] }], prediction: { sessionID, sourceMessageID: "msg_keyboard_prediction", text: "Run the focused tests" } } } : {}),
+})) })
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status })
 Object.assign(window, { remoteReadingTail: fixture.readingTail })
 Object.assign(window, { remoteQuestionAssessment: fixture.assessQuestion })
 Object.assign(window, { providerAuthState: () => fixture.store.state() })
 Object.assign(window, { remoteQuotaNotice: (frame: RemoteNoticeFrame) => fixture.noticeFrame(frame) })
 Object.assign(window, { remoteReloadMessages: fixture.store.reloadMessages })
+Object.assign(window, { remoteOfflineInventory: () => { sessionInventoryOffline = true; fixture.invalidateSessions() } })
 Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.inventoryRequests(), rows: fixture.store.state().sessions.length,
   groups: fixture.store.state().sessionGroups.length, next: fixture.store.state().sessionHasNext,
   first: fixture.store.state().sessions[0]?.id, last: fixture.store.state().sessions.at(-1)?.id, inputs: fixture.inventoryInputs(),
@@ -1735,6 +1897,7 @@ function FixturePage() {
   })
   return (
     <div class="fixture">
+      <Show when={!acceptedPreview}>
       <p class="fixture__banner" role="status">
         {relayAddress === undefined
           ? "Synthetic fixture build — transport and account calls are local stubs. Not a real session, account, or relay."
@@ -1754,6 +1917,7 @@ function FixturePage() {
           Simulate status change
         </button>
       </div>
+      </Show>
       <App createRemoteStore={() => fixture.store} />
     </div>
   )

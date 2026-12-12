@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdtemp } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import { launchBrowser } from "./cdp"
@@ -17,9 +17,43 @@ beforeAll(async () => {
   for (let index = 0; index < 60 && !(await ready()); index++) await Bun.sleep(100)
   if (!(await ready())) throw new Error("Vite did not start")
   browser = await launchBrowser(browserPath, 1440, 900)
-  captures = await mkdtemp(join(tmpdir(), "ycoding-composer-speed-"))
+  const directory = process.env.YCODING_WEB_CAPTURE_DIR ?? tmpdir()
+  captures = await mkdtemp(join(directory, "composer-verify-"))
 })
-afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited; if (captures) await rm(captures, { recursive: true }) })
+afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
+
+test("companion-open desktop keeps composer controls on one row", async () => {
+  for (const width of [1280, 1440]) for (const theme of ["light", "dark"]) {
+    const page = await browser!.openPage()
+    try {
+      await page.setViewport(width, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?ledger=1&view=chat&theme=${theme}`)
+      await wait(page, `document.querySelector('.companion-context-trigger') && document.querySelector('.composer__controls .session-status__goal-trigger')`)
+      await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+      await wait(page, `document.querySelector('#companion-context:not([hidden])') !== null`)
+      const result = await page.evaluate<{ row: boolean; contained: boolean; separate: boolean; description: string; model: string; geometry: unknown }>(`(() => { const controls=document.querySelector('.composer__controls'), selectors=['.composer__attach','.mini-picker__trigger','.model-control__trigger','.composer__effort','.composer__context-trigger','.session-status__autonomous-trigger','.session-status__goal-trigger','.composer__delivery-toggle','.mini-composer__interrupt','.mini-composer__send'], elements=selectors.map(selector=>controls.querySelector(selector)), rects=elements.map(element=>element.getBoundingClientRect()), bounds=controls.getBoundingClientRect(), model=controls.querySelector('.model-control__trigger'); return { row:Math.max(...rects.map(rect=>rect.top)) < Math.min(...rects.map(rect=>rect.bottom)), contained:rects.every(rect=>rect.width>=24 && rect.height>=24 && rect.left>=bounds.left-1 && rect.right<=bounds.right+1), separate:rects.every((rect,index)=>rects.slice(index+1).every(other=>rect.right<=other.left+1 || other.right<=rect.left+1)), description:model.getAttribute('aria-description') ?? '', model:model.querySelector('.model-control__name').textContent.trim(), geometry:{bounds:[bounds.left,bounds.right],rects:rects.map(rect=>[rect.left,rect.right])} }; })()`)
+      expect(result.row).toBe(true)
+      expect(result).toMatchObject({ contained: true })
+      expect(result.separate).toBe(true)
+      expect(result.model.length).toBeGreaterThan(0)
+      expect(result.description).toContain(result.model)
+    } finally { await page.close() }
+  }
+}, 60_000)
+
+test("composer is one 20px card whose draft field has no inner outline and whose border shows draft focus", async () => {
+  const page = await browser!.openPage()
+  try {
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+    await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__input-wrap') !== null`)
+    const read = () => page.evaluate<{ card: string; field: string; fieldBorder: string; border: string; visibleDisclosure: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), row=getComputedStyle(mount.querySelector('.composer__row')), wrap=getComputedStyle(mount.querySelector('.mini-composer__input-wrap')), disclosure=mount.querySelector('.composer__attachment-disclosure').getBoundingClientRect(); return { card:row.borderTopLeftRadius, field:wrap.borderTopLeftRadius, fieldBorder:wrap.borderTopWidth, border:row.borderTopColor, visibleDisclosure:disclosure.width>1 && disclosure.height>1 } })()`)
+    const rest = await read()
+    expect(rest).toMatchObject({ card: "20px", field: "0px", fieldBorder: "0px", visibleDisclosure: false })
+    await page.evaluate(`document.querySelector('.mini-composer__mount .composer__input').focus()`)
+    const focused = await read()
+    expect(focused.border).not.toBe(rest.border)
+  } finally { await page.close() }
+})
 
 test("CDP media choices survive changes to independent media features", async () => {
   const page = await browser!.openPage()
@@ -60,8 +94,8 @@ test("CDP pages default to normal motion without overriding native mobile touch 
   } finally { await page.close(); await first.close() }
 })
 
-test("selected Session speed and context share one stable composer row and accessible details", async () => {
-  for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+  test(`selected Session speed and context share one stable composer row and accessible details at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -72,7 +106,7 @@ test("selected Session speed and context share one stable composer row and acces
       const baseline = await page.evaluate<{ row: number; controls: number; mobile: number }>(`(() => { const mount=document.querySelector('.mini-composer__mount'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:mount.querySelector('.composer__controls').getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0 }; })()`)
       await page.evaluate(`window.composerSetDiagnostics('known')`)
       await wait(page, `document.querySelector('.mini-composer__mount .composer__speed')?.textContent?.includes('6,000 tok/s') === true`)
-      const layout = await page.evaluate<{ row: number; controls: number; mobile: number; speed: string; ring: boolean; ringBeforeModel: boolean; inFooter: boolean; mobileRing: boolean; tapHeight: number; overflow: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), ring=mount.querySelector('.composer__context-trigger'), mobile=mount.querySelector('.composer__mobile-trigger'), model=mount.querySelector('.model-control__trigger'), speed=mount.querySelector('.composer__speed'), controls=mount.querySelector('.composer__controls'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:controls.getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0, speed:speed?.textContent ?? '', ring:!!ring, ringBeforeModel:!!ring && !!model && ring.getBoundingClientRect().right<=model.getBoundingClientRect().left+1, inFooter:!!speed && controls.contains(speed) && speed.getBoundingClientRect().right<=controls.getBoundingClientRect().right+1, mobileRing:!!mobile?.querySelector('.composer__mobile-context-ring'), tapHeight:mobile?.getBoundingClientRect().height ?? 0, overflow:document.documentElement.scrollWidth>innerWidth }; })()`)
+      const layout = await page.evaluate<{ row: number; controls: number; mobile: number; speed: string; ring: boolean; ringAfterModel: boolean; inFooter: boolean; mobileRing: boolean; tapHeight: number; overflow: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), ring=mount.querySelector('.composer__context-trigger'), mobile=mount.querySelector('.composer__mobile-trigger'), model=mount.querySelector('.model-control__trigger'), speed=mount.querySelector('.composer__speed'), controls=mount.querySelector('.composer__controls'); return { row:mount.querySelector('.composer__row').getBoundingClientRect().height, controls:controls.getBoundingClientRect().height, mobile:mount.querySelector('.composer__mobile-trigger')?.getBoundingClientRect().height ?? 0, speed:speed?.textContent ?? '', ring:!!ring, ringAfterModel:!!ring && !!model && ring.getBoundingClientRect().left>=model.getBoundingClientRect().right-1, inFooter:!!speed && controls.contains(speed) && speed.getBoundingClientRect().right<=controls.getBoundingClientRect().right+1, mobileRing:!!mobile?.querySelector('.composer__mobile-context-ring'), tapHeight:mobile?.getBoundingClientRect().height ?? 0, overflow:document.documentElement.scrollWidth>innerWidth }; })()`)
       expect(layout.speed).toContain("6,000 tok/s")
       expect(layout.row).toBe(baseline.row)
       expect(layout.controls).toBe(baseline.controls)
@@ -95,7 +129,7 @@ test("selected Session speed and context share one stable composer row and acces
         expect(sheet.nestedButton).toBe(false)
       } else {
         expect(layout.ring).toBe(true)
-        expect(layout.ringBeforeModel).toBe(true)
+        expect(layout.ringAfterModel).toBe(true)
         expect(layout.inFooter).toBe(true)
         expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .composer__speed-trend')?.textContent ?? ''`)).toContain("▄█")
         await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))`)
@@ -113,18 +147,20 @@ test("selected Session speed and context share one stable composer row and acces
         await page.pressEscape()
         await wait(page, `document.querySelector('.composer__context-popover') === null`)
         await page.evaluate(`document.querySelector('.composer__context-trigger')?.click()`)
+        expect(await page.evaluate<boolean>(`document.querySelector('.composer__context-popover') === null`)).toBe(true)
+        await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))`)
         await wait(page, `document.querySelector('.composer__context-popover') !== null`)
         expect(await page.evaluate<string>(`getComputedStyle(document.querySelector('.composer__context-popover')).animationDuration`)).toBe("0.14s")
-        await page.evaluate(`document.querySelector('.composer__context-trigger')?.click()`)
+        await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }))`)
         await wait(page, `document.querySelector('.composer__context-popover') === null`)
         await page.setReducedMotion(true)
-        await page.evaluate(`document.querySelector('.composer__context-trigger')?.click()`)
+        await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))`)
         await wait(page, `document.querySelector('.composer__context-popover') !== null`)
         expect(await page.evaluate<string>(`getComputedStyle(document.querySelector('.composer__context-popover')).animationDuration`)).toBe("0s")
-        await page.evaluate(`document.querySelector('.composer__context-trigger')?.click()`)
-        expect(await page.evaluate<boolean>(`document.querySelector('.composer__context-popover') === null`)).toBe(true)
+        await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }))`)
+        await wait(page, `document.querySelector('.composer__context-popover') === null`)
         await page.setReducedMotion(false)
-        await page.evaluate(`document.querySelector('.composer__context-trigger')?.click()`)
+        await page.evaluate(`document.querySelector('.composer__context-trigger')?.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }))`)
         await wait(page, `document.querySelector('.composer__context-popover') !== null`)
         await page.evaluate(`Promise.all([...document.querySelector('.composer__context-popover').getAnimations()].map(animation => animation.finished.catch(() => {})))`)
       }
@@ -143,8 +179,8 @@ test("selected Session speed and context share one stable composer row and acces
       await page.evaluate(`window.composerSetDiagnostics('unknown')`)
       expect(await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount .composer__speed') !== null`)).toBe(false)
     } finally { await page.evaluate(`localStorage.removeItem('ycoding.remote.composer-collapsed')`).catch(() => {}); await page.close() }
-  }
-}, 60_000)
+  }, 60_000)
+}
 
 test("Session composer dock collapses accessibly, persists, releases transcript height, and expands for decisions and palette drafts", async () => {
   const page = await browser!.openPage()
@@ -155,23 +191,27 @@ test("Session composer dock collapses accessibly, persists, releases transcript 
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=conversation-workspace-1440`)
     await wait(page, `document.querySelector('.composer__dock-toggle') !== null`)
     await page.evaluate(`if (document.querySelector('.composer__dock-toggle').getAttribute('aria-expanded') !== 'true') document.querySelector('.composer__dock-toggle').click()`)
-    const before = await page.evaluate<{ height: number; scroll: number }>(`(() => ({ height:document.querySelector('.workspace__scroll').getBoundingClientRect().height, scroll:document.querySelector('.workspace__scroll').scrollHeight }))()`)
+    const reserve = `parseFloat(getComputedStyle(document.querySelector('.workspace__main')).getPropertyValue('--yc-composer-reserve')) || 0`
+    const before = await page.evaluate<{ height: number; scroll: number; reserve: number; composer: number }>(`(() => ({ height:document.querySelector('.workspace__scroll').getBoundingClientRect().height, scroll:document.querySelector('.workspace__scroll').scrollHeight, reserve:${reserve}, composer:document.querySelector('.composer').getBoundingClientRect().height }))()`)
     expect(await page.evaluate<number>(`document.querySelector('.composer__dock-toggle').tabIndex`)).toBe(0)
     await page.evaluate(`document.querySelector('.composer__input').focus(); document.querySelector('.composer__dock-toggle').click()`)
     await wait(page, `document.querySelector('.composer--collapsed') !== null`)
     // The dock's grid-row transition runs for --yc-dur-base; measure the settled geometry.
     await wait(page, `document.querySelector('.composer__body').getBoundingClientRect().height === 0`)
     expect(await page.evaluate<boolean>(`document.activeElement === document.querySelector('.composer__dock-toggle')`)).toBe(true)
-    const collapsed = await page.evaluate<{ height: number; scroll: number; toggle: number; status: boolean; hidden: boolean; inert: boolean; handle: number; overflow: boolean }>(`(() => { const dock=document.querySelector('.composer'), body=dock.querySelector('.composer__body'), toggle=dock.querySelector('.composer__dock-toggle'), handle=dock.querySelector('.composer__dock'), slot=dock.querySelector('.composer__dock .session-status__slot'); return { height:document.querySelector('.workspace__scroll').getBoundingClientRect().height, scroll:document.querySelector('.workspace__scroll').scrollHeight, toggle:toggle.getBoundingClientRect().height, status:!!slot, hidden:body.getAttribute('aria-hidden')==='true', inert:body.inert, handle:handle.getBoundingClientRect().height, overflow:document.documentElement.scrollWidth>innerWidth }; })()`)
+    const collapsed = await page.evaluate<{ height: number; scroll: number; reserve: number; composer: number; toggle: number; status: boolean; hidden: boolean; inert: boolean; handle: number; overflow: boolean }>(`(() => { const dock=document.querySelector('.composer'), body=dock.querySelector('.composer__body'), toggle=dock.querySelector('.composer__dock-toggle'), handle=dock.querySelector('.composer__dock'), slot=dock.querySelector('.composer__dock .session-status__announce[role="status"]'); return { height:document.querySelector('.workspace__scroll').getBoundingClientRect().height, scroll:document.querySelector('.workspace__scroll').scrollHeight, reserve:${reserve}, composer:dock.getBoundingClientRect().height, toggle:toggle.getBoundingClientRect().height, status:!!slot, hidden:body.getAttribute('aria-hidden')==='true', inert:body.inert, handle:handle.getBoundingClientRect().height, overflow:document.documentElement.scrollWidth>innerWidth }; })()`)
     expect(collapsed.toggle).toBeGreaterThanOrEqual(44)
     expect(collapsed.status).toBe(true)
     expect(collapsed.hidden).toBe(true)
     expect(collapsed.inert).toBe(true)
     expect(collapsed.handle).toBeLessThanOrEqual(52)
-    expect(collapsed.height).toBeGreaterThan(before.height)
+    expect(before.reserve).toBeGreaterThan(0)
+    expect(collapsed.reserve).toBeLessThanOrEqual(before.reserve)
+    expect(collapsed.composer).toBeLessThan(before.composer)
+    expect(collapsed.height).toBeGreaterThanOrEqual(before.height)
     // Content height does not change on collapse: the scroller grows into the freed dock space, so
     // its scrollHeight is at least the previous scrollable extent and never below its own height.
-    expect(collapsed.scroll).toBeGreaterThanOrEqual(Math.max(before.scroll, collapsed.height))
+    expect(collapsed.scroll - collapsed.reserve).toBeGreaterThanOrEqual(Math.max(before.scroll - before.reserve, collapsed.height - collapsed.reserve) - 1)
     expect(collapsed.overflow).toBe(false)
     await page.pressEscape()
     expect(await page.evaluate<boolean>(`document.querySelector('.composer--collapsed') !== null`)).toBe(true)
@@ -219,8 +259,8 @@ test("Session composer dock collapses accessibly, persists, releases transcript 
   } finally { await palettePage.evaluate(`localStorage.removeItem('ycoding.remote.composer-collapsed')`).catch(() => {}); await palettePage.close() }
 }, 90_000)
 
-test("pending prompts, mutation toasts, and the active goal remain accessible on phone and desktop", async () => {
-  for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+  test(`pending prompts, mutation toasts, and the active goal remain accessible at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -230,12 +270,12 @@ test("pending prompts, mutation toasts, and the active goal remain accessible on
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetPending('steer'); window.composerSetGoalStatus('active')`)
       await wait(page, `document.querySelector('.transcript-message__receipt')?.textContent?.includes('Processing') === true`)
       expect(await page.evaluate<string>(`document.querySelector('.transcript-message__receipt')?.getAttribute('aria-label')`)).toBe("Processing prompt")
-      expect(await page.evaluate<string>(`document.querySelector('.session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
+      expect(await page.evaluate<string>(`document.querySelector('#session-companion-panel .session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
       await page.evaluate(`window.composerSetGoalStatus(null); window.composerSetGoalPending(true)`)
       expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .session-status__announce[role="status"]')?.textContent?.trim()`)).toBe("Setting goal…")
-      expect(await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(width === 390 ? ".session-status__goal-trigger .session-status__goal-progress .transcript-dot-trail" : ".session-status__goal-setting .transcript-dot-trail")}) !== null && document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-busy') === 'true'`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector(${JSON.stringify(".session-status__goal-trigger .session-status__goal-progress .transcript-dot-trail")}) !== null && document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-busy') === 'true'`)).toBe(true)
       await page.evaluate(`window.composerSetGoalPending(false)`)
-      expect(await page.evaluate<boolean>(`document.querySelector('.session-status__goal-setting') === null`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('.session-status__goal-progress') === null && document.querySelector('.session-status__goal-trigger')?.getAttribute('aria-busy') === null`)).toBe(true)
       expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .session-status__announce[role="status"]')?.textContent ?? 'missing'`)).toBe("")
       await page.evaluate(`window.composerSetPending('queue'); window.composerSetMutation('sending')`)
       expect(await page.evaluate<string>(`document.querySelector('.transcript-message__receipt')?.textContent?.trim()`)).toContain("Sending")
@@ -256,55 +296,50 @@ test("pending prompts, mutation toasts, and the active goal remain accessible on
         await wait(page, `document.querySelector('.mutation-toast') === null`)
       }
     } finally { await page.close() }
-  }
-}, 30_000)
+  }, 30_000)
+}
 
-test("retry status yields to progress and terminal state at phone and desktop widths", async () => {
+const activityState = `(() => document.querySelector('.transcript-activity')?.textContent.trim() ?? '')()`
+
+test("transcript activity names progress and disappears at idle without entering the composer", async () => {
   for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetRetryPhase('countdown')`)
-      expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim()`)).toMatch(/1 failed · retry 2 · in [1-5]s/)
-      await page.evaluate(`window.composerSetRetryPhase('retrying')`)
-      await wait(page, `document.querySelector('.session-status__label')?.textContent?.trim() === 'retrying · attempt 2'`)
-      expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim()`)).toBe("retrying · attempt 2")
-      for (const [phase, expected] of [["progress", "Running"], ["next", "Running"], ["idle", ""], ["failed", "provider error"]] as const) {
+      for (const [phase, expected] of [["countdown", "Thinking"], ["retrying", "Thinking"], ["progress", "Writing"], ["next", "Thinking"], ["idle", ""], ["failed", "Provider error"]] as const) {
         await page.evaluate(`window.composerSetRetryPhase(${JSON.stringify(phase)})`)
-        await wait(page, phase === "idle" ? `document.querySelector('.session-status__slot')?.classList.contains('session-status__slot--empty') === true`
-          : `document.querySelector('.session-status__label')?.textContent?.includes(${JSON.stringify(expected)}) === true`)
-        expect(await page.evaluate<string>(`document.querySelector('.session-status__label')?.textContent?.trim() ?? ''`)).toContain(expected)
+        const matches = phase === "failed" ? `${activityState}.startsWith(${JSON.stringify(expected)})` : `${activityState} === ${JSON.stringify(expected)}`
+        await wait(page, matches)
+        expect(await page.evaluate<boolean>(matches)).toBe(true)
+        expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .session-status__slot, .mini-composer__mount .composer [role="status"]:not(.session-status__announce)').length`)).toBe(0)
         expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       }
     } finally { await page.close() }
   }
 }, 30_000)
 
-test("phone tool-running status shows its full words inside its pill and footer, off the identity line", async () => {
-  for (const theme of ["light", "dark"]) {
+test("phone tool-running and waiting states keep the composer summary on the identity line and put status in the transcript", async () => {
+  for (const theme of ["light", "dark"]) for (const [status, expected] of [["tool", "Running Shell"], ["waiting", "Waiting for your decision"]] as const) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
       await page.setCoarsePointer(true)
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-      await wait(page, `document.querySelector('.mini-composer__mount .session-status__slot') !== null`)
-      await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetStatus('tool')`)
+      await wait(page, `document.querySelector('.mini-composer__mount .composer__mobile-trigger') !== null`)
+      await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetStatus(${JSON.stringify(status)})`)
       await settled(page)
-      const bounds = await page.evaluate<{ visible: boolean; text: string; fits: boolean; inside: boolean; footerInside: boolean; belowIdentity: boolean }>(`(() => { const slot=document.querySelector('.mini-composer__mount .session-status__slot'), label=slot.querySelector('.session-status__label'), identity=document.querySelector('.mini-composer__mount .composer__mobile-trigger'), row=document.querySelector('.mini-composer__mount .composer__row'), sr=slot.getBoundingClientRect(), range=document.createRange(), rr=row.getBoundingClientRect(); range.selectNodeContents(label); return { visible:sr.width > 0 && sr.height >= 28, text:label.textContent, fits:getComputedStyle(label).position !== 'absolute' && label.scrollWidth <= label.clientWidth + 1 && slot.scrollWidth <= slot.clientWidth + 1, inside:range.getBoundingClientRect().right <= sr.right, footerInside:sr.right <= rr.right + 1, belowIdentity:sr.top >= identity.getBoundingClientRect().bottom - 1 }; })()`)
-      expect(bounds.visible).toBe(true)
-      expect(bounds.text).toBe("tool running")
-      expect(bounds.fits).toBe(true)
-      expect(bounds.inside).toBe(true)
-      expect(bounds.footerInside).toBe(true)
-      expect(bounds.belowIdentity).toBe(true)
-      await Bun.write(new URL(`../../../.cache/tmp/composer-tool-390-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      const bounds = await page.evaluate<{ slots: number; composerStatuses: number; summaryLine: boolean; inside: boolean; activityOutside: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), identity=mount.querySelector('.composer__mobile-trigger').getBoundingClientRect(), auto=mount.querySelector('.session-status__autonomous-trigger').getBoundingClientRect(), goal=mount.querySelector('.session-status__goal-trigger').getBoundingClientRect(), row=mount.querySelector('.composer__row').getBoundingClientRect(), activity=document.querySelector('.transcript .transcript-activity'); return { slots:mount.querySelectorAll('.session-status__slot').length, composerStatuses:mount.querySelectorAll('.composer [role="status"]:not(.session-status__announce)').length, summaryLine:Math.abs(identity.top-auto.top)<=1 && Math.abs(identity.top-goal.top)<=1, inside:goal.right<=row.right+1 && identity.left>=row.left-1, activityOutside:!!activity && !mount.contains(activity) }})()`)
+      expect(bounds).toEqual({ slots: 0, composerStatuses: 0, summaryLine: true, inside: true, activityOutside: true })
+      expect(await page.evaluate<string>(activityState)).toBe(expected)
+      await Bun.write(join(captures, `composer-tool-390-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
 }, 30_000)
 
-test("phone status shows the Session state, never the autonomy level shown beside it", async () => {
-  for (const [status, expected] of [["tool-auto", "tool running"], ["family-auto", "Running"]] as const) {
+test("phone activity shows the Session state in the transcript, never the autonomy level shown beside it", async () => {
+  for (const [status, expected] of [["tool-auto", "Running Shell"], ["family-auto", "Thinking"]] as const) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(390, 844)
@@ -312,16 +347,16 @@ test("phone status shows the Session state, never the autonomy level shown besid
       await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
       await wait(page, `document.querySelector('.mini-composer__mount .session-status__autonomous-trigger') !== null`)
       await page.evaluate(`window.composerSetStatus(${JSON.stringify(status)})`)
-      await wait(page, `document.querySelector('.mini-composer__mount .session-status__mobile') !== null`)
-      const shown = await page.evaluate<{ mobile: string; trigger: string }>(`(() => ({ mobile: document.querySelector('.mini-composer__mount .session-status__mobile')?.textContent ?? '', trigger: document.querySelector('.mini-composer__mount .session-status__autonomous-trigger .session-status__autonomous-full')?.textContent ?? '' }))()`)
+      await wait(page, `${activityState} === ${JSON.stringify(expected)}`)
+      const shown = await page.evaluate<{ composerText: string; trigger: string }>(`(() => ({ composerText: document.querySelector('.mini-composer__mount .composer__summary')?.textContent ?? '', trigger: document.querySelector('.mini-composer__mount .session-status__autonomous-trigger .session-status__autonomous-full')?.textContent ?? '' }))()`)
       expect(shown.trigger).toBe("Autonomous")
-      expect(shown.mobile).toBe(expected)
+      expect(shown.composerText).not.toMatch(/tool running|Running|working/i)
     } finally { await page.close() }
   }
 }, 30_000)
 
-test("phone agent and model summary, autonomy and goal share one line above the draft while primary actions sit below it", async () => {
-  for (const [width, height] of [[360, 780], [390, 844], [430, 932], [820, 1180]]) for (const theme of ["light", "dark"]) {
+for (const [width, height] of [[360, 780], [390, 844], [430, 932], [820, 1180]]) for (const theme of ["light", "dark"]) {
+  test(`phone agent and model summary, autonomy and goal share one line above the draft at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -330,7 +365,7 @@ test("phone agent and model summary, autonomy and goal share one line above the 
       await wait(page, `document.querySelector('.mini-composer__mount .composer__row') !== null`)
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}; window.composerSetStatus('tool')`)
       await Bun.sleep(600)
-      const layout = await page.evaluate<{ present: boolean; label: string; pillVisible: boolean; summaryLine: boolean; summaryAboveDraft: boolean; actionsBelowDraft: boolean; inside: boolean; ellipsis: boolean; overflow: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), button=mount.querySelector('.composer__summary .composer__mobile-trigger'), auto=mount.querySelector('.session-status__autonomous-trigger'), goal=mount.querySelector('.session-status__goal-trigger'), controls=mount.querySelector('.composer__controls'), card=mount.querySelector('.composer__row').getBoundingClientRect(), input=mount.querySelector('textarea').getBoundingClientRect(), actions=[...mount.querySelectorAll('.composer__attach,.composer__delivery-toggle,.mini-composer__send')].map(item=>item.getBoundingClientRect()), summary=[button,auto,goal].map(item=>item?.getBoundingClientRect()); const present=!!button; return { present, label:button?.textContent ?? '', pillVisible:[...controls.querySelectorAll('.mini-picker,.model-control')].some(item=>getComputedStyle(item).display!=='none'), summaryLine:present && summary.every(rect=>rect && Math.abs(rect.top-summary[0].top)<=1), summaryAboveDraft:present && summary.every(rect=>rect.bottom<=input.top+1), actionsBelowDraft:actions.length===3 && actions.every(rect=>rect.top>=input.bottom-1 && Math.abs(rect.top-actions[0].top)<=1), inside:present && summary[0].left>=card.left && summary[2].right<=card.right, ellipsis:present && getComputedStyle(button.querySelector('.composer__mobile-label')).textOverflow==='ellipsis', overflow:document.documentElement.scrollWidth>innerWidth } })()`)
+      const layout = await page.evaluate<{ present: boolean; label: string; pillVisible: boolean; summaryLine: boolean; summaryAboveDraft: boolean; actionsBelowDraft: boolean; inside: boolean; ellipsis: boolean; overflow: boolean }>(`(() => { const mount=document.querySelector('.mini-composer__mount'), button=mount.querySelector('.composer__summary .composer__mobile-trigger'), auto=mount.querySelector('.session-status__autonomous-trigger'), goal=mount.querySelector('.session-status__goal-trigger'), controls=mount.querySelector('.composer__controls'), card=mount.querySelector('.composer__row').getBoundingClientRect(), input=mount.querySelector('textarea').getBoundingClientRect(), attach=mount.querySelector('.composer__attach').getBoundingClientRect(), delivery=mount.querySelector('.composer__delivery-toggle').getBoundingClientRect(), send=mount.querySelector('.mini-composer__send').getBoundingClientRect(), summary=[button,auto,goal].map(item=>item?.getBoundingClientRect()); const present=!!button; return { present, label:button?.textContent ?? '', pillVisible:[...controls.querySelectorAll('.mini-picker,.model-control')].some(item=>getComputedStyle(item).display!=='none'), summaryLine:present && summary.every(rect=>rect && Math.abs(rect.top-summary[0].top)<=1), summaryAboveDraft:present && summary.every(rect=>rect.bottom<=input.top+1), actionsBelowDraft:[attach,delivery,send].every(rect=>rect.top>=input.bottom-1 && Math.abs(rect.top-attach.top)<=1), inside:present && summary[0].left>=card.left && summary[2].right<=card.right, ellipsis:present && getComputedStyle(button.querySelector('.composer__mobile-label')).textOverflow==='ellipsis', overflow:document.documentElement.scrollWidth>innerWidth } })()`)
       if (width! <= 430) {
         expect(layout.present).toBe(true)
         expect(layout.label).toContain("GSD")
@@ -347,7 +382,7 @@ test("phone agent and model summary, autonomy and goal share one line above the 
         expect(layout.pillVisible).toBe(true)
       }
       expect(layout.overflow).toBe(false)
-      await Bun.write(new URL(`../../../.cache/tmp/composer-selection-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await Bun.write(join(captures, `composer-selection-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       if (width! <= 430) {
         await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
         await wait(page, `document.querySelector('.composer__selection-sheet') !== null`)
@@ -356,15 +391,15 @@ test("phone agent and model summary, autonomy and goal share one line above the 
         expect(sheet.modal).toBe("true")
         expect(sheet.targetHeight).toBeGreaterThanOrEqual(44)
         expect(sheet.focused).toBe("Agent")
-        await Bun.write(new URL(`../../../.cache/tmp/composer-selection-sheet-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        await Bun.write(join(captures, `composer-selection-sheet-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
         await page.pressEscape()
         expect(await page.evaluate<string>(`document.activeElement?.className`)).toBe("composer__mobile-trigger")
       }
     } finally { await page.close() }
-  }
-}, 90_000)
+  }, 90_000)
+}
 
-test("status stays inside a fixed-height composer and pending picks survive unrelated updates", async () => {
+test("status stays out of a fixed-height composer and pending picks survive unrelated updates", async () => {
   const page = await browser!.openPage()
   try {
     await page.setViewport(390, 620)
@@ -379,12 +414,12 @@ test("status stays inside a fixed-height composer and pending picks survive unre
     await page.pressKey("Home", "Home", 36)
     await page.evaluate(`document.querySelector('button[aria-label="Close model picker"]')?.click()`)
     const idle = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
-    expect(idle).toBeLessThanOrEqual(160)
+    expect(idle).toBeLessThanOrEqual(200)
     for (const status of ["running", "waiting", "goal", "goal-auto", "auto", "idle"]) {
       await page.evaluate(`window.composerSetStatus(${JSON.stringify(status)})`)
       const height = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
       if (status === "idle") expect(height).toBe(idle)
-      else expect(height).toBeLessThanOrEqual(idle + 64)
+      else expect(height).toBeLessThanOrEqual(idle + 1)
       expect(height).toBeGreaterThanOrEqual(idle)
       expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount button[aria-label="Agent"]')?.textContent`)).toContain("architect")
       expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.textContent`)).toContain("Low")
@@ -424,7 +459,7 @@ test("the Autonomous dialog cycles one category, sets all three, contains focus,
       await page.evaluate(`${trigger}.focus(); ${trigger}.click()`)
       await wait(page, `document.querySelector('dialog.overlay--autonomous[open]') !== null`)
       await page.evaluate(`Promise.all(document.querySelector('dialog.overlay--autonomous').getAnimations({ subtree: true }).map(animation => animation.finished))`)
-      await Bun.write(new URL(`../../../.cache/tmp/composer-autonomous-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await Bun.write(join(captures, `composer-autonomous-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
       expect(await page.evaluate<string>(`document.querySelector('dialog.overlay--autonomous').getAttribute('aria-label')`)).toBe("Autonomous")
       expect(await page.evaluate<string>(`document.activeElement?.getAttribute('aria-label')`)).toBe("Autonomous settings")
       expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.autonomous__row .autonomous__title')].map(item => item.textContent)`)).toEqual(["Permissions", "Guardrails", "Answers"])
@@ -451,7 +486,7 @@ test("the Autonomous dialog cycles one category, sets all three, contains focus,
       expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "manual" } })
       expect(await page.evaluate<number>(`window.composerRequests().length`)).toBe(4)
       expect(await page.evaluate<string>(`${trigger}.getAttribute('aria-label')`)).toBe("Autonomous: Permissions Manual, Guardrails Auto, Answers YOLO")
-      expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.mini-composer__mount .session-status__mode')].map(chip => chip.title)`)).toEqual(["Guardrails Auto", "Answers YOLO"])
+      expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .session-status__mode').length`)).toBe(0)
 
       await press(page, keys.three)
       expect(await lastRequest()).toEqual({ operation: "session.autonomy.set", input: { permissions: "auto", guardrails: "auto", answers: "auto" } })
@@ -562,8 +597,8 @@ test("the Autonomous dialog closes when the Session changes", async () => {
   } finally { await page.close() }
 }, 30_000)
 
-test("Goal is visibly off after completion and other terminal states while its control remains reachable", async () => {
-  for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const theme of ["light", "dark"]) {
+  test(`Goal is visibly off after completion and other terminal states at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -575,31 +610,31 @@ test("Goal is visibly off after completion and other terminal states while its c
       const measure = async () => { await settle(); return page.evaluate<{ name: string | null; color: string; background: string; autonomousBackground: string; count: boolean; asymmetry: number; height: number; left: number }>(`(() => { const button=document.querySelector('.mini-composer__mount .session-status__goal-trigger'), autonomous=document.querySelector('.mini-composer__mount .session-status__autonomous-trigger'), style=getComputedStyle(button), rect=button.getBoundingClientRect(), walker=document.createTreeWalker(button, NodeFilter.SHOW_TEXT), glyphs=[]; for (let node=walker.nextNode(); node; node=walker.nextNode()) { if (!node.textContent.trim() || getComputedStyle(node.parentElement).visibility === 'hidden') continue; const range=document.createRange(); range.selectNodeContents(node); glyphs.push(range.getBoundingClientRect()) } const left=Math.min(...glyphs.map(box => box.left)), right=Math.max(...glyphs.map(box => box.right)); return { name:button.getAttribute('aria-label'), color:style.color, background:style.backgroundColor, autonomousBackground:getComputedStyle(autonomous).backgroundColor, count:button.querySelector('.session-status__goal-count') !== null, asymmetry:Math.abs((left - rect.left) - (rect.right - right)), height:rect.height, left:rect.left } })()`) }
       const active = await measure()
       expect(active.name).toBe("Goal active")
-      expect(await page.evaluate<string>(`document.querySelector('.session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
+      expect(await page.evaluate<string>(`document.querySelector('#session-companion-panel .session-status__active-goal')?.textContent?.trim()`)).toBe("Goal active · Finish task")
       expect(active.count).toBe(true)
       expect(active.asymmetry).toBeLessThanOrEqual(1)
       expect(active.background).toBe(active.autonomousBackground)
-      await Bun.write(new URL(`../../../.cache/tmp/composer-goal-active-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await Bun.write(join(captures, `composer-goal-active-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       for (const status of ["completed", "stopped", "exhausted", null] as const) {
         await page.evaluate(`window.composerSetGoalStatus(${JSON.stringify(status)})`)
         const off = await measure()
         expect(off.name).toBe("Goal off")
-        expect(await page.evaluate<boolean>(`document.querySelector('.session-status__active-goal') === null`)).toBe(true)
-        expect(off.background).not.toBe(off.autonomousBackground)
+        expect(await page.evaluate<boolean>(`document.querySelector('#session-companion-panel .session-status__active-goal') === null`)).toBe(true)
+        expect(off.background).toBe(off.autonomousBackground)
         expect(off.color).not.toBe(active.color)
         expect(off.count).toBe(false)
         expect(off.asymmetry).toBeLessThanOrEqual(1)
         expect(Math.abs(off.height - active.height)).toBeLessThanOrEqual(1)
         expect(Math.abs(off.left - active.left)).toBeLessThanOrEqual(1)
         if (status !== "completed") continue
-        await Bun.write(new URL(`../../../.cache/tmp/composer-goal-off-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        await Bun.write(join(captures, `composer-goal-off-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
         await page.evaluate(`document.querySelector('.mini-composer__mount .session-status__goal-trigger')?.click()`)
         expect(await page.evaluate<boolean>(`document.querySelector('${goalPanel(width!)} input[aria-label="Goal"]') !== null`)).toBe(true)
         await page.pressEscape()
       }
     } finally { await page.close() }
-  }
-}, 30_000)
+  }, 30_000)
+}
 
 test("managed subagents keep a read-only context bar without autonomy actions", async () => {
   const page = await browser!.openPage()
@@ -634,8 +669,8 @@ test("unreported Session autonomy offers no Autonomous selection", async () => {
   } finally { await page.close() }
 }, 30_000)
 
-test("sleep, wake, and keep-awake commands run their operations and show autonomy chips without sending prompts", async () => {
-  for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
+for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
+  test(`sleep, wake, and keep-awake commands show companion autonomy without sending prompts at ${width} in ${theme}`, async () => {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width, 844)
@@ -643,11 +678,15 @@ test("sleep, wake, and keep-awake commands run their operations and show autonom
       await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       const composer = ".workspace__main .mini-composer__mount"
       await wait(page, `document.querySelector('${composer} .session-status__autonomous-trigger')?.getAttribute('aria-label') === 'Autonomous: Permissions Auto, Guardrails Auto, Answers Manual'`)
-      expect(await page.evaluate<number>(`document.querySelectorAll('${composer} .session-status__mode[data-mode="sleep"]').length`)).toBe(0)
-      expect(await page.evaluate<string[]>(`[...document.querySelectorAll('${composer} .session-status__mode')].map(chip => chip.dataset.mode)`)).toEqual(["permissions", "guardrails"])
+      const openCompanion = async () => { await page.evaluate(`document.querySelector('.companion-context-trigger').click()`); await wait(page, `document.querySelector('#session-companion-panel .session-status__modes') !== null`) }
+      const closeCompanion = async () => { await page.evaluate(`document.querySelector(${JSON.stringify(width === 390 ? ".companion__back" : '[aria-label="Close Session companion"]')}).click()`); await wait(page, `document.querySelector('#session-companion-panel') === null || document.querySelector('#session-companion-panel').getAttribute('aria-hidden') === 'true'`) }
+      await openCompanion()
+      expect(await page.evaluate<number>(`document.querySelectorAll('#session-companion-panel .session-status__mode[data-mode="sleep"]').length`)).toBe(0)
+      expect(await page.evaluate<string[]>(`[...document.querySelectorAll('#session-companion-panel .session-status__mode')].map(chip => chip.dataset.mode)`)).toEqual(["permissions", "guardrails"])
+      await closeCompanion()
       await type(page, `${composer} textarea`, "/sle")
       await wait(page, `[...document.querySelectorAll('${composer} [role="option"]')].some(option => option.textContent.includes('/sleep'))`)
-      const modes = () => page.evaluate<{ label: string; tone: string }[]>(`[...document.querySelectorAll('${composer} .session-status__mode[data-mode="sleep"]')].map(chip => ({ label: chip.title, tone: [...chip.classList].find(name => name.startsWith('session-status__mode--')) ?? '' }))`)
+      const modes = () => page.evaluate<{ label: string; tone: string }[]>(`[...document.querySelectorAll('#session-companion-panel .session-status__mode[data-mode="sleep"]')].map(chip => ({ label: chip.title, tone: [...chip.classList].find(name => name.startsWith('session-status__mode--')) ?? '' }))`)
       const run = async (command: string, operation: string, input: Record<string, unknown>) => {
         const before = await page.evaluate<number>(`window.remoteMutationReport().length`)
         await type(page, `${composer} textarea`, command)
@@ -657,21 +696,19 @@ test("sleep, wake, and keep-awake commands run their operations and show autonom
         await wait(page, `document.querySelector('${composer} textarea')?.value === ''`)
       }
       await run("/sleep", "session.autonomy.set", { sleep: true })
-      await wait(page, `document.querySelectorAll('${composer} .session-status__mode[data-mode="sleep"]').length === 1`)
+      await openCompanion()
+      await wait(page, `document.querySelectorAll('#session-companion-panel .session-status__mode[data-mode="sleep"]').length === 1`)
       expect(await modes()).toEqual([{ label: "asleep", tone: "session-status__mode--on" }])
-      expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('${composer} .session-status__mode')].every(chip => chip.getBoundingClientRect().right <= innerWidth)`)).toBe(true)
-      expect(await page.evaluate<string[]>(`(() => { const status = document.querySelector('${composer} .session-status'); const boxes = (selector, inside) => [...document.querySelectorAll(selector)].filter(el => status.contains(el) === inside && el.getClientRects().length > 0).map(el => [el, el.getBoundingClientRect()]); const others = boxes('${composer} :is(button,textarea,[role="slider"])', false); return boxes('${composer} :is(.session-status__mode,.session-status__autonomous-trigger,.session-status__goal-trigger)', true).flatMap(([chip, a]) => others.filter(([, b]) => a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1).map(([other]) => (chip.title || chip.className) + ' overlaps ' + (other.getAttribute('aria-label') || other.className))) })()`)).toEqual([])
-      expect(await page.evaluate<string[]>(`[...document.querySelectorAll('${composer} .session-status__mode')].map(chip => getComputedStyle(chip.querySelector('.session-status__mode-full')).display === 'none' ? '' : chip.querySelector('.session-status__mode-full').textContent)`)).toEqual(["Permissions Auto", "Guardrails Auto", "asleep"])
-      await Bun.write(new URL(`../../../.cache/tmp/composer-asleep-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-      await wait(page, `document.querySelectorAll('${composer} .session-status__mode').length === 3`)
-      if (width === 390) {
-        const metadata = await page.evaluate<{ modes: string[]; words: string[]; readable: boolean; contained: boolean }>(`(() => { const root = document.querySelector('${composer}'), cluster = root.querySelector('.session-status__modes'), box = cluster.getBoundingClientRect(), goal = root.querySelector('.session-status__goal-trigger').getBoundingClientRect(), card = root.querySelector('.composer__row').getBoundingClientRect(), draft = root.querySelector('textarea').getBoundingClientRect(), chips = [...cluster.querySelectorAll('.session-status__mode')]; return { modes: chips.map(chip => chip.dataset.mode), words: chips.map(chip => chip.textContent.trim()), readable: chips.every(chip => { const range = document.createRange(); range.selectNodeContents(chip.querySelector('.session-status__mode-full')); const text = range.getBoundingClientRect(), bounds = chip.getBoundingClientRect(); return text.width > 0 && text.left >= bounds.left - 0.5 && text.right <= bounds.right + 0.5 }), contained: box.left >= card.left && box.right <= card.right && box.top >= goal.bottom - 1 && box.bottom <= draft.top + 1 }; })()`)
-        expect(metadata).toEqual({ modes: ["permissions", "guardrails", "sleep"], words: ["Permissions Auto", "Guardrails Auto", "asleep"], readable: true, contained: true })
-      }
+      const metadata = await page.evaluate<{ modes: string[]; words: string[]; readable: boolean; contained: boolean; outside: boolean }>(`(() => { const panel=document.querySelector('#session-companion-panel'), bounds=panel.getBoundingClientRect(), chips=[...panel.querySelectorAll('.session-status__mode')]; return { modes: chips.map(chip => chip.dataset.mode), words: chips.map(chip => chip.textContent.trim()), readable: chips.every(chip => { const range=document.createRange(); range.selectNodeContents(chip.querySelector('.session-status__mode-full')); const text=range.getBoundingClientRect(), box=chip.getBoundingClientRect(); return text.width>0 && text.left>=box.left-0.5 && text.right<=box.right+0.5 }), contained: chips.every(chip => { const box=chip.getBoundingClientRect(); return box.left>=bounds.left && box.right<=bounds.right }), outside: !!document.querySelector('${composer} .session-status__mode') || document.documentElement.scrollWidth>innerWidth }; })()`)
+      expect(metadata).toEqual({ modes: ["permissions", "guardrails", "sleep"], words: ["Permissions Auto", "Guardrails Auto", "asleep"], readable: true, contained: true, outside: false })
+      await Bun.write(join(captures, `composer-asleep-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
+      await closeCompanion()
       await run("/keep-awake", "machine.keepAwake.set", { enabled: true })
       await run("/wake", "session.autonomy.set", { sleep: false })
-      await wait(page, `document.querySelectorAll('${composer} .session-status__mode[data-mode="sleep"]').length === 0`)
+      await openCompanion()
+      await wait(page, `document.querySelectorAll('#session-companion-panel .session-status__mode[data-mode="sleep"]').length === 0`)
       expect(await modes()).toEqual([])
+      await closeCompanion()
       await type(page, `${composer} textarea`, "/sleep now")
       await page.evaluate(`document.querySelector('${composer} button[aria-label="Send prompt"]')?.click()`)
       await wait(page, `document.querySelector('${composer}')?.textContent?.includes('Use /sleep without arguments.') === true`)
@@ -684,14 +721,16 @@ test("sleep, wake, and keep-awake commands run their operations and show autonom
       expect(await page.evaluate<unknown>(`window.remoteMutationReport().filter(item => item.operation === 'session.autonomy.set').at(-1)`)).toEqual({ operation: "session.autonomy.set", input: { permissions: "yolo", guardrails: "yolo", answers: "yolo" } })
       expect(await page.evaluate<boolean>(`window.remoteMutationReport().every(item => item.operation !== 'session.prompt')`)).toBe(true)
     } finally { await page.close() }
-  }
-
+  }, 120_000)
+}
+test("the companion reports when a sleeping machine may sleep", async () => {
   const held = await browser!.openPage()
   try {
     await held.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&asleep=1&sleepHold=failed`)
-    const composer = ".workspace__main .mini-composer__mount"
-    await wait(held, `document.querySelector('${composer} .session-status__mode[data-mode="sleep"]')?.title === 'asleep · machine may sleep'`)
-    expect(await held.evaluate<string>(`document.querySelector('${composer} .session-status__mode[data-mode="sleep"]')?.className`)).toContain("session-status__mode--attention")
+    await wait(held, `document.querySelector('.companion-context-trigger') !== null`)
+    await held.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+    await wait(held, `document.querySelector('#session-companion-panel .session-status__mode[data-mode="sleep"]')?.title === 'asleep · machine may sleep'`)
+    expect(await held.evaluate<string>(`document.querySelector('#session-companion-panel .session-status__mode[data-mode="sleep"]')?.className`)).toContain("session-status__mode--attention")
     expect(await held.evaluate<number>(`window.remoteOperationReport().operations['machine.keepAwake.get'] ?? 0`)).toBeGreaterThanOrEqual(1)
   } finally { await held.close() }
 }, 120_000)
@@ -736,13 +775,14 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
   }
 }, 45_000)
 
-test("brand and repository actions replace the visible new-session heading", async () => {
+test("brand, new-session heading and repository actions remain visible", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
     await wait(page, `document.querySelector('.new-session-composer__brand') !== null`)
     expect(await page.evaluate<string>(`document.querySelector('.new-session-composer__brand')?.textContent`)).toContain("YCoding")
-    expect(await page.evaluate<boolean>(`getComputedStyle(document.querySelector('.new-session-composer h2')).position === 'absolute'`)).toBe(true)
+    expect(await page.evaluate<string>(`document.querySelector('.new-session-composer h2').innerText`)).toBe("Start with a conversation.")
+    expect(await page.evaluate<boolean>(`document.querySelector('.new-session-composer h2').getBoundingClientRect().height > 0`)).toBe(true)
     expect(await page.evaluate<boolean>(`document.querySelector('.new-session-composer button[aria-label="Refresh repositories"] svg') !== null`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
@@ -803,7 +843,7 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     expect(on.color).not.toBe(off.color)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
     expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.textContent`)).toContain("GPT-6 Sol")
-    await Bun.write(new URL("../../../.cache/tmp/composer-fast-desktop.png", import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    await Bun.write(join(captures, "composer-fast-desktop.png"), Buffer.from(await page.screenshot(), "base64"))
     expect(await page.evaluate<number>(`window.composerRequests().length`)).toBe(0)
     await type(page, ".mini-composer__mount textarea", "Use fast model")
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
@@ -832,7 +872,7 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     expect(unavailable.reason).toContain("No alternate model speed")
     expect(unavailable.rect).toBe(44)
     expect(unavailable.offset).toBe(lightningOffset)
-    await Bun.write(new URL("../../../.cache/tmp/composer-fast-unavailable.png", import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    await Bun.write(join(captures, "composer-fast-unavailable.png"), Buffer.from(await page.screenshot(), "base64"))
     await type(page, ".mini-composer__mount textarea", "Use Lite")
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
     expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ model: { providerID: "openai", id: "gpt-6-lite" } })
@@ -858,7 +898,7 @@ test("a Session already using a paired fast model displays its base and an activ
     await wait(page, `document.querySelector('button[aria-label="Model speed"]') !== null`)
     const geometry = await page.evaluate<{ target: boolean; contained: boolean; overflow: boolean; label: string; pressed: string | null }>(`(() => { const button=document.querySelector('button[aria-label="Model speed"]'), surface=document.querySelector('.model-control__surface'), control=button.getBoundingClientRect(), box=surface.getBoundingClientRect(); return { target:control.width>=44 && control.height>=44, contained:control.left>=box.left && control.right<=box.right, overflow:document.documentElement.scrollWidth>innerWidth, label:document.querySelector('.model-control__switch span')?.textContent ?? '', pressed:button.getAttribute('aria-pressed') } })()`)
     expect(geometry).toEqual({ target: true, contained: true, overflow: false, label: "GPT-6 Sol", pressed: "true" })
-    await Bun.write(new URL("../../../.cache/tmp/composer-fast-phone.png", import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    await Bun.write(join(captures, "composer-fast-phone.png"), Buffer.from(await page.screenshot(), "base64"))
     await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.textContent==='Standard').click()`)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
     expect(await page.evaluate<string>(`document.querySelector('button[aria-label="Model speed"]')?.getAttribute('aria-pressed')`)).toBe("false")
@@ -1022,7 +1062,7 @@ test("paste, picker and drop add removable file chips and send exact file inputs
     await wait(page, `document.querySelectorAll('.mini-composer__mount .composer__attachment').length === 3`)
     expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .composer__attachment')?.textContent`)).toContain("capture.png")
     expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
-    await Bun.write(new URL(`../../../.cache/tmp/composer-attached-390-light.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+    await Bun.write(join(captures, "composer-attached-390-light.png"), Buffer.from(await page.screenshot(), "base64"))
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Remove notes.txt"]')?.click()`)
     expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .composer__attachment').length`)).toBe(2)
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
@@ -1085,23 +1125,23 @@ test("composer states and effort surface retain layout at four sizes in both the
       const idle = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
       for (const state of ["idle", "running", "waiting", "goal"]) {
       await page.evaluate(`window.composerSetStatus(${JSON.stringify(state)})`)
-      if (state === "waiting") expect(await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount .session-status__slot')?.classList.contains('session-status__slot--attention')`)).toBe(true)
+      if (state === "waiting") expect(await page.evaluate<boolean>(`document.querySelector('.transcript .transcript-activity__status--attention') !== null`)).toBe(true)
       const rowHeight = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
       if (state !== "idle" && width! < 768) expect(rowHeight).toBeGreaterThanOrEqual(idle)
       else expect(rowHeight).toBe(idle)
       if (state !== "idle" && width! < 768) expect(rowHeight).toBeLessThanOrEqual(idle + 64)
       expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)).toBe(true)
-      expect(await page.evaluate<boolean>(`(() => { const row = document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect(); return [...document.querySelectorAll('.mini-composer__mount .composer__controls button, .mini-composer__mount .session-status__slot')].filter(item => item.getBoundingClientRect().width > 0 && getComputedStyle(item).visibility !== 'hidden').every(item => { const rect = item.getBoundingClientRect(); return rect.left >= row.left - 1 && rect.right <= row.right + 1 }) })()`)).toBe(true)
-      const overlaps = await page.evaluate<string[]>(`(() => { const controls = [...document.querySelectorAll('.mini-composer__mount .composer__controls button, .mini-composer__mount .session-status__slot')].filter(item => item.getBoundingClientRect().width > 0 && getComputedStyle(item).visibility !== 'hidden'); return controls.flatMap((a, index) => controls.slice(index + 1).flatMap(b => { const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); return x.right <= y.left || y.right <= x.left || x.bottom <= y.top || y.bottom <= x.top ? [] : [a.className + ' / ' + b.className] })) })()`)
+      expect(await page.evaluate<boolean>(`(() => { const row = document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect(); return [...document.querySelectorAll('.mini-composer__mount .composer__controls button')].filter(item => item.getBoundingClientRect().width > 0 && getComputedStyle(item).visibility !== 'hidden').every(item => { const rect = item.getBoundingClientRect(); return rect.left >= row.left - 1 && rect.right <= row.right + 1 }) })()`)).toBe(true)
+      const overlaps = await page.evaluate<string[]>(`(() => { const controls = [...document.querySelectorAll('.mini-composer__mount .composer__controls button')].filter(item => item.getBoundingClientRect().width > 0 && getComputedStyle(item).visibility !== 'hidden'); return controls.flatMap((a, index) => controls.slice(index + 1).flatMap(b => { const x = a.getBoundingClientRect(), y = b.getBoundingClientRect(); return x.right <= y.left || y.right <= x.left || x.bottom <= y.top || y.bottom <= x.top ? [] : [a.className + ' / ' + b.className] })) })()`)
       expect(overlaps).toEqual([])
       await Bun.sleep(240)
-      await Bun.write(new URL(`../../../.cache/tmp/composer-${state}-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await Bun.write(join(captures, `composer-${state}-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       }
       if (width! < 768) await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
       await page.evaluate(`document.querySelector(${JSON.stringify(width! < 768 ? '.composer__selection-sheet button[aria-label="Model"]' : '.mini-composer__mount .composer__controls button[aria-label="Model"]')})?.click()`)
       await wait(page, `document.querySelector('.model-control__surface') !== null`)
       expect(await page.evaluate<string>(`getComputedStyle(document.querySelector('.model-control__surface')).animationName`)).toBe("none")
-      await Bun.write(new URL(`../../../.cache/tmp/composer-effort-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      await Bun.write(join(captures, `composer-effort-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
     } finally { await page.close() }
   }
 }, 90_000)
@@ -1222,7 +1262,8 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         await type(page, input, "/plan now")
         await page.evaluate(`document.querySelector('.mini-composer__mount .composer__delivery-toggle')?.click()`)
         await page.pressKey("Enter", "Enter", 13)
-        expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)`)).toMatchObject({ operation: "session.command", input: { command: "plan", arguments: "now", delivery: "queue", agent: "architect", model: { variant: "max" } } })
+        expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)`)).toMatchObject({ operation: "session.command", input: { command: "plan", arguments: "now", delivery: "queue", model: { variant: "max" } } })
+        expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input.agent`)).toBeUndefined()
         await page.evaluate(`document.querySelector('main > button')?.click()`)
         await wait(page, `document.querySelector('.mini-composer__mount button[aria-label="Interrupt the running step"]') !== null`)
         await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Interrupt the running step"]')?.click()`)
@@ -1233,14 +1274,14 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         await type(page, ".new-session-composer textarea", "Use @apps/web")
         await wait(page, `document.querySelector('.new-session-composer [role="listbox"][aria-label="Suggestions"]')?.textContent?.includes('composer.tsx') === true`)
         await page.evaluate(`document.querySelector('.new-session-composer [role="option"]')?.click()`)
-        await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Create session"]')?.click()`)
+        await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]')?.click()`)
         await wait(page, `document.querySelector('output')?.textContent?.includes('ses_created') === true`)
         expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ workspaceID: "work_two", model: { providerID: "anthropic", id: "claude-opus-5-5", variant: "max" }, prompt: { text: "Use @apps/web/src/remote/ui/composer.tsx", files: [{ uri: "file:///workspace/ycoding/apps/web/src/remote/ui/composer.tsx", mention: { start: 4, text: "@apps/web/src/remote/ui/composer.tsx" } }] } })
         const layout = await page.evaluate<{ overflow: boolean; controlsInside: boolean; touchTargets: boolean }>(`(() => { const rows = [...document.querySelectorAll('.composer__row')]; const controls = [...document.querySelectorAll('.composer__controls button')].filter(button=>button.getBoundingClientRect().width>0); return { overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth, controlsInside: rows.every(row => [...row.querySelectorAll('.composer__controls button')].every(button => button.getBoundingClientRect().right <= row.getBoundingClientRect().right + 1)), touchTargets: controls.every(button => button.getBoundingClientRect().width >= 44 && button.getBoundingClientRect().height >= 44) }; })()`)
         expect(layout.overflow).toBe(false)
         expect(layout.controlsInside).toBe(true)
         if (width! < 768) expect(layout.touchTargets).toBe(true)
-        await Bun.write(new URL(`../../../.cache/tmp/composer-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+        await Bun.write(join(captures, `composer-${width}-${theme}.png`), Buffer.from(await page.screenshot(), "base64"))
       } finally { await page.close() }
     }
   }
@@ -1327,17 +1368,20 @@ test("selected slash, dollar, at and hash suggestions dispatch their TUI-equival
 
     await type(page, ".new-session-composer textarea", "/go")
     expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.new-session-composer [role="option"]')].map((option) => option.textContent ?? '')`)).not.toContainEqual(expect.stringContaining("/goal"))
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Repository"]')?.click()`)
+    await wait(page, `document.querySelector('.mini-picker__surface [role="option"]') !== null`)
+    await page.evaluate(`[...document.querySelectorAll('.mini-picker__surface [role="option"]')].find(item => item.textContent.includes('Other repository'))?.click()`)
     await type(page, ".new-session-composer textarea", "/goal new objective")
-    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="Create session"]')?.click()`)
+    await page.evaluate(`document.querySelector('.new-session-composer button[aria-label="New chat"]')?.click()`)
     expect(await page.evaluate<string>(`document.querySelector('.new-session-composer [role="alert"]')?.textContent ?? ''`)).toContain("Open a session")
     expect((await operations()).filter((item) => item.operation === "session.create")).toHaveLength(0)
   } finally { await page.close() }
 }, 30_000)
 
-test("setting a goal from the composer never blocks it and shows one stable, announced in-flight indicator", async () => {
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
+  test(`setting a goal keeps one stable announced indicator at ${width} reduced ${reduced}`, async () => {
   const mount = ".workspace__main .mini-composer__mount"
   const stable = [".composer", ".composer__input", ".mini-composer__send", ".composer__attach", ".composer__delivery-toggle", ".session-status__autonomous-trigger", ".session-status__goal-trigger"]
-  for (const [width, height] of [[390, 844], [1440, 900]]) for (const reduced of [false, true]) {
     const page = await browser!.openPage()
     try {
       await page.setViewport(width!, height!)
@@ -1347,30 +1391,39 @@ test("setting a goal from the composer never blocks it and shows one stable, ann
       await wait(page, `document.querySelector('${mount} textarea') !== null && document.querySelector('${mount} .session-status__goal-trigger') !== null`)
       await page.evaluate(`(() => { document.querySelector('.fixture__banner')?.remove(); document.querySelector('.fixture__controls')?.remove(); const fixture = document.querySelector('.fixture'); fixture.style.height = '100dvh'; fixture.style.minHeight = '0'; fixture.style.overflow = 'hidden'; })()`)
       const geometry = () => page.evaluate<readonly (readonly number[] | null)[]>(`${JSON.stringify(stable)}.map(selector => { const element = document.querySelector('${mount} ' + selector); if (!element) return null; const box = element.getBoundingClientRect(); return [box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10) })`)
-      const chipSelector = width === 390 ? ".session-status__goal-trigger .session-status__goal-progress" : ".session-status__goal-setting"
-      const modeBoxes = `[...document.querySelectorAll('${mount} .session-status__mode')].map(chip => { const box = chip.getBoundingClientRect(), span = chip.querySelector('.session-status__mode-full'), range = document.createRange(); range.selectNodeContents(span); const text = range.getBoundingClientRect(); return { mode: chip.dataset.mode, readable: text.width > 0 && box.width >= 20 && text.left >= box.left - 0.5 && text.right <= box.right + 0.5 } })`
+      const chipSelector = `${mount} .session-status__goal-trigger .session-status__goal-progress`
+      const modeBoxes = `[...document.querySelectorAll('#session-companion-panel .session-status__mode')].map(chip => { const box = chip.getBoundingClientRect(), span = chip.querySelector('.session-status__mode-full'), range = document.createRange(); range.selectNodeContents(span); const text = range.getBoundingClientRect(); return { mode: chip.dataset.mode, readable: text.width > 0 && box.width >= 20 && text.left >= box.left - 0.5 && text.right <= box.right + 0.5 } })`
+      const inspectModes = async () => {
+        await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+        await wait(page, `document.querySelectorAll('#session-companion-panel .session-status__mode').length === 2`)
+        const result = await page.evaluate<unknown>(modeBoxes)
+        await page.evaluate(`document.querySelector(${JSON.stringify(width === 390 ? ".companion__back" : '[aria-label="Close Session companion"]')}).click()`)
+        await wait(page, `document.querySelector('#session-companion-panel') === null || document.querySelector('#session-companion-panel').getAttribute('aria-hidden') === 'true'`)
+        await wait(page, `document.querySelector('.app--team-open') === null`)
+        return result
+      }
       const idle = await geometry()
       expect(idle.every((box) => box !== null)).toBe(true)
-      expect(await page.evaluate<unknown>(modeBoxes)).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
+      expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
       const send = `document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`
       await type(page, `${mount} textarea`, "/goal ship it safely")
       await page.evaluate(send)
       await wait(page, `window.remoteMutationReport().some(item => item.operation === 'session.goal.set')`)
-      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') !== null`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') !== null`)
 
-      expect(await page.evaluate<unknown>(modeBoxes)).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
-      const indicatorBounds = await page.evaluate<{ insideComposer: boolean; insideGoalTrigger: boolean; overlaps: string[] }>(`(() => { const chip = document.querySelector('${mount} ${chipSelector}'), composer = document.querySelector('${mount} .composer'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', '.mini-composer__send', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
-      expect(indicatorBounds).toEqual({ insideComposer: true, insideGoalTrigger: width === 390, overlaps: [] })
+      expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
+      const indicatorBounds = await page.evaluate<{ insideComposer: boolean; insideGoalTrigger: boolean; overlaps: string[] }>(`(() => { const chip = document.querySelector('${chipSelector}'), composer = document.querySelector('${mount} .composer'), goal = document.querySelector('${mount} .session-status__goal-trigger'), chipBox = chip.getBoundingClientRect(), composerBox = composer.getBoundingClientRect(), goalBox = goal.getBoundingClientRect(), controls = ['.composer__attach', '.composer__delivery-toggle', '.mini-composer__send', '.session-status__autonomous-trigger', '.session-status__goal-trigger']; return { insideComposer: chipBox.left >= composerBox.left && chipBox.right <= composerBox.right && chipBox.top >= composerBox.top && chipBox.bottom <= composerBox.bottom, insideGoalTrigger: goal.contains(chip) && chipBox.left >= goalBox.left && chipBox.right <= goalBox.right && chipBox.top >= goalBox.top && chipBox.bottom <= goalBox.bottom, overlaps: controls.filter(selector => { const control = document.querySelector('${mount} ' + selector); if (control.contains(chip)) return false; const box = control.getBoundingClientRect(); return chipBox.left < box.right && chipBox.right > box.left && chipBox.top < box.bottom && chipBox.bottom > box.top }) } })()`)
+      expect(indicatorBounds).toEqual({ insideComposer: true, insideGoalTrigger: true, overlaps: [] })
 
-      const pending = await page.evaluate<{ enabled: boolean; draft: string; busy: string | null; name: string | null; chip: string; chipHidden: string | null; dots: number; announced: string; dotAnimation: string; chipAnimation: string }>(`(() => { const chip = document.querySelector('${mount} ${chipSelector}'), trigger = document.querySelector('${mount} .session-status__goal-trigger'), field = document.querySelector('${mount} textarea'); return { enabled: !field.disabled, draft: field.value, busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), chip: chip.innerText.trim(), chipHidden: chip.getAttribute('aria-hidden'), dots: chip.querySelectorAll('.transcript-dot-trail').length, announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? '', dotAnimation: chip.querySelector('.transcript-dot-trail span') ? getComputedStyle(chip.querySelector('.transcript-dot-trail span')).animationName : 'missing', chipAnimation: getComputedStyle(chip).animationName } })()`)
-      expect(pending).toMatchObject({ enabled: true, draft: "", busy: "true", name: "Setting goal", chip: width === 390 ? "Goal…" : "Setting goal…", chipHidden: "true", dots: 1, announced: "Setting goal…" })
+      const pending = await page.evaluate<{ enabled: boolean; draft: string; busy: string | null; name: string | null; chip: string; chipHidden: string | null; dots: number; announced: string; dotAnimation: string; chipAnimation: string }>(`(() => { const chip = document.querySelector('${chipSelector}'), trigger = document.querySelector('${mount} .session-status__goal-trigger'), field = document.querySelector('${mount} textarea'); return { enabled: !field.disabled, draft: field.value, busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), chip: chip.innerText.trim(), chipHidden: chip.getAttribute('aria-hidden'), dots: chip.querySelectorAll('.transcript-dot-trail').length, announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? '', dotAnimation: chip.querySelector('.transcript-dot-trail span') ? getComputedStyle(chip.querySelector('.transcript-dot-trail span')).animationName : 'missing', chipAnimation: getComputedStyle(chip).animationName } })()`)
+      expect(pending).toMatchObject({ enabled: true, draft: "", busy: "true", name: "Setting goal", chip: "Goal…", chipHidden: "true", dots: 1, announced: "Setting goal…" })
       expect(pending.dotAnimation === "none").toBe(reduced)
       expect(pending.chipAnimation === "none").toBe(reduced)
       expect(await geometry()).toEqual(idle)
-      expect(await page.evaluate<unknown>(modeBoxes)).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
+      expect(await inspectModes()).toEqual([{ mode: "permissions", readable: true }, { mode: "guardrails", readable: true }])
       expect(await page.evaluate<boolean>(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
       if (!reduced) await Bun.sleep(300)
-      if (!reduced) await Bun.write(new URL(`../../../.cache/tmp/composer-goal-setting-${width}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
+      if (!reduced) await Bun.write(join(captures, `composer-goal-setting-${width}.png`), Buffer.from(await page.screenshot(), "base64"))
 
       await type(page, `${mount} textarea`, "keep working meanwhile")
       expect(await page.evaluate<boolean>(`document.querySelector('${mount} button[aria-label="Send prompt"]').disabled`)).toBe(false)
@@ -1392,12 +1445,14 @@ test("setting a goal from the composer never blocks it and shows one stable, ann
       await page.pressEscape()
 
       await page.evaluate(`window.remoteReleaseGoal('ok')`)
-      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') === null`)
-      const settled = await page.evaluate<{ busy: string | null; name: string | null; announced: string; goal: string }>(`(() => { const trigger = document.querySelector('${mount} .session-status__goal-trigger'); return { busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? 'missing', goal: document.querySelector('${mount} .session-status__active-goal')?.textContent?.trim() ?? '' } })()`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') === null`)
+      await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
+      await wait(page, `document.querySelector('#session-companion-panel .session-status__active-goal') !== null`)
+      const settled = await page.evaluate<{ busy: string | null; name: string | null; announced: string; goal: string }>(`(() => { const trigger = document.querySelector('${mount} .session-status__goal-trigger'); return { busy: trigger.getAttribute('aria-busy'), name: trigger.getAttribute('aria-label'), announced: document.querySelector('${mount} .session-status__announce[role="status"]')?.textContent?.trim() ?? 'missing', goal: document.querySelector('#session-companion-panel .session-status__active-goal')?.textContent?.trim() ?? '' } })()`)
       expect(settled).toEqual({ busy: null, name: "Goal active", announced: "", goal: "Goal active · ship it safely" })
     } finally { await page.close() }
-  }
-}, 90_000)
+  }, 90_000)
+}
 
 test("a failed or uncertain composer goal returns to the empty draft with its outcome toast", async () => {
   const mount = ".workspace__main .mini-composer__mount"
@@ -1408,12 +1463,12 @@ test("a failed or uncertain composer goal returns to the empty draft with its ou
       await wait(page, `document.querySelector('${mount} textarea') !== null`)
       await type(page, `${mount} textarea`, "/goal ship it safely")
       await page.evaluate(`document.querySelector('${mount} button[aria-label="Send prompt"]')?.click()`)
-      await wait(page, `document.querySelector('${mount} .session-status__goal-setting') !== null`)
+      await wait(page, `document.querySelector('${mount} .session-status__goal-trigger .session-status__goal-progress') !== null`)
       await page.evaluate(`window.remoteReleaseGoal(${JSON.stringify(result)})`)
       await wait(page, `document.querySelector('.mutation-toast--${toast}') !== null`)
       expect(await page.evaluate<string>(`document.querySelector('.mutation-toast')?.textContent ?? ''`)).toContain("Set goal")
       expect(await page.evaluate<string>(`document.querySelector('${mount} textarea').value`)).toBe("/goal ship it safely")
-      expect(await page.evaluate<boolean>(`document.querySelector('${mount} .session-status__goal-setting') === null && document.querySelector('${mount} .session-status__goal-trigger').getAttribute('aria-busy') === null`)).toBe(true)
+      expect(await page.evaluate<boolean>(`document.querySelector('${mount} .session-status__goal-progress') === null && document.querySelector('${mount} .session-status__goal-trigger').getAttribute('aria-busy') === null`)).toBe(true)
       expect(await page.evaluate<number>(`window.remoteMutationReport().filter(item => item.operation === 'session.goal.set').length`)).toBe(1)
     } finally { await page.close() }
   }
@@ -1477,10 +1532,10 @@ test("a failed file search leaves no stuck panel: Escape and Close dismiss it an
     const panel = () => page.evaluate<{ open: boolean; options: number; status: string; value: string; focused: boolean }>(`(() => { const p = document.querySelector('.mini-composer__mount .mini-composer__suggestions'), f = document.querySelector(${JSON.stringify(field)}); return { open: p !== null, options: p?.querySelectorAll('[role="option"]').length ?? 0, status: p?.querySelector('[role="status"]')?.textContent ?? '', value: f.value, focused: document.activeElement === f } })()`)
     for (const dismiss of ["escape", "close"] as const) {
       await type(page, field, "@fai")
-      await Bun.sleep(320)
-      expect((await panel()).open).toBe(false)
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions [role="status"]')?.textContent === 'No matching files in this workspace.'`)
+      expect(await panel()).toMatchObject({ open: true, options: 0, status: "No matching files in this workspace.", value: "@fai" })
       await type(page, field, "@fail")
-      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions [role="status"]') !== null`)
+      await wait(page, `document.querySelector('.mini-composer__mount .mini-composer__suggestions [role="status"]')?.textContent === 'File search is unavailable'`)
       expect(await panel()).toMatchObject({ open: true, options: 0, status: "File search is unavailable", value: "@fail" })
       if (dismiss === "escape") await page.pressEscape()
       else await page.evaluate(`document.querySelector('.mini-composer__suggestions-head button').click()`)

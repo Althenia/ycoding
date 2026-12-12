@@ -139,10 +139,13 @@ describe("CLI frontend import boundaries", () => {
             file !== "packages/cli/src/commands/handlers/decision/family.ts" &&
             file !== "packages/cli/src/commands/handlers/decision/follow.ts" &&
             file !== "packages/cli/src/commands/handlers/decision/follow-state.ts" &&
+            file !== "packages/cli/src/commands/handlers/decision/follow-delivery.ts" &&
+            file !== "packages/cli/src/commands/handlers/decision/decision-text.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/attach.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/detach.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/remove.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/request.ts" &&
+            file !== "packages/cli/src/commands/handlers/dots/rejection.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/threads.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/tasks.ts" &&
             file !== "packages/cli/src/commands/handlers/dots/read.ts" &&
@@ -200,6 +203,22 @@ describe("CLI frontend import boundaries", () => {
       )
     },
     coldBundleTimeout,
+  )
+
+  test(
+    "keeps CLI startup modules free of the TUI renderer",
+    async () => {
+      const leaves = ["packages/tui/src/config/keybind.ts", "packages/tui/src/config/schema.ts"]
+      const main = await bundleInputs("packages/cli/src/main.ts")
+      const commands = await bundleInputs("packages/cli/src/commands/commands.ts")
+      for (const graph of [main, commands]) {
+        expect(graph.filter((file) => file.startsWith("packages/tui/") && !leaves.includes(file))).toEqual([])
+        expect(graph.filter((file) => file.includes("@opentui/") || file.includes("@opentui+"))).toEqual([])
+      }
+      expect(main).toContain("packages/tui/src/config/schema.ts")
+      expect(commands).toContain("packages/cli/src/commands/commands.ts")
+    },
+    coldBundleTimeout * 2,
   )
 })
 

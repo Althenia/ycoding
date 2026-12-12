@@ -13,8 +13,11 @@ import { Slug } from "../util/slug"
 import { EventRuntime } from "../event"
 import { Database } from "../database/database"
 import { Location } from "../location"
+import { LocationServiceMap } from "../location-service-map"
 import { Event } from "@ycoding-ai/schema/project-directories"
 import { ProjectCopy } from "@ycoding-ai/schema/project-copy"
+import { eq } from "drizzle-orm"
+import { ProjectTable } from "./sql"
 
 export const StrategyID = ProjectCopy.StrategyID
 export type StrategyID = typeof StrategyID.Type
@@ -136,6 +139,7 @@ const layer = Layer.effect(
     const directories = yield* ProjectDirectories.Service
     const db = (yield* Database.Service).db
     const events = yield* EventRuntime.Service
+    const locations = yield* LocationServiceMap.Service
 
     const changed = Effect.fnUntraced(function* (projectID: Project.ID, update: boolean) {
       if (update) yield* events.publish(Event.Updated, { projectID })
@@ -159,11 +163,25 @@ const layer = Layer.effect(
 
     const strategies = () => Array.from(registry.values())
 
+    const worktreeSource = Effect.fnUntraced(function* (projectID: Project.ID) {
+      const project = yield* db
+        .select({ worktree: ProjectTable.worktree })
+        .from(ProjectTable)
+        .where(eq(ProjectTable.id, projectID))
+        .get()
+        .pipe(Effect.orDie)
+      if (!project) return undefined
+      const directory = AbsolutePath.make(yield* fs.resolve(project.worktree))
+      if (!(yield* fs.isDir(directory))) return undefined
+      yield* changed(projectID, yield* directories.create({ projectID, directory, behavior: "ignore" }))
+      return directory
+    })
+
     const source = Effect.fnUntraced(function* (input: AbsolutePath, projectID: Project.ID) {
       const sourceDirectory = yield* canonical(input)
-      if (!(yield* directories.contains({ projectID, directory: sourceDirectory })))
-        return yield* new SourceDirectoryNotFoundError({ directory: sourceDirectory })
-      return sourceDirectory
+      if (yield* directories.contains({ projectID, directory: sourceDirectory })) return sourceDirectory
+      if ((yield* worktreeSource(projectID)) === sourceDirectory) return sourceDirectory
+      return yield* new SourceDirectoryNotFoundError({ directory: sourceDirectory })
     })
 
     const getStrategy = Effect.fnUntraced(function* (id: StrategyID) {
@@ -212,6 +230,7 @@ const layer = Layer.effect(
         directory: copyDirectory,
         force: input.force,
       })
+      yield* LocationServiceMap.invalidateDirectory(locations, copyDirectory)
       yield* changed(
         input.projectID,
         yield* directories.remove({ projectID: input.projectID, directory: copyDirectory }),
@@ -219,6 +238,7 @@ const layer = Layer.effect(
     })
 
     const refresh = Effect.fn("ProjectCopy.refresh")(function* (input: RefreshInput) {
+      yield* worktreeSource(input.projectID)
       const stored = yield* directories.list(input.projectID)
       const checked = yield* Effect.forEach(
         stored,
@@ -271,6 +291,7 @@ const layer = Layer.effect(
         updated: discovered.filter((_, index) => result.updated[index]).map((item) => item.directory),
         removed: removed.filter((_, index) => result.removed[index]),
       }
+      yield* Effect.forEach(changes.removed, (directory) => LocationServiceMap.invalidateDirectory(locations, directory), { discard: true })
       yield* changed(input.projectID, changes.updated.length > 0 || changes.removed.length > 0)
       return changes
     })
@@ -287,7 +308,7 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer: layer,
-  deps: [FSUtil.node, Git.node, ProjectDirectories.node, EventRuntime.node, Database.node],
+  deps: [FSUtil.node, Git.node, ProjectDirectories.node, EventRuntime.node, Database.node, LocationServiceMap.node],
 })
 
 export const refreshNode = makeLocationNode({

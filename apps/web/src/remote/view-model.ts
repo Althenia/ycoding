@@ -8,13 +8,14 @@
  */
 
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
+import { toolDisplayName } from "../../../../packages/client/src/tool-display"
 import { autonomySummary, autonomyTone, type AutonomyMode } from "./autonomy"
 import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
 import type { PendingMutation } from "./store"
-import type { FormAnswerView, FormFieldView, FormView, SessionView, ShellOutputFetch, ShellOutputView } from "./projection"
+import { formatPartDuration, transcriptPartVisible, type FormAnswerView, type FormFieldView, type FormView, type MessageAttachment, type RemoteMessageView, type SessionView, type ShellOutputFetch, type ShellOutputView } from "./projection"
 
 export type FormDraft = Readonly<Record<string, FormAnswerView[string] | undefined>>
 
@@ -22,6 +23,10 @@ export function familyTaskActivity(tasks: readonly { readonly state: string }[])
   const waiting = tasks.filter((task) => task.state === "waiting").length
   const running = tasks.some((task) => ["starting", "running", "cancelling"].includes(task.state))
   return { running, waiting, supervising: !running && waiting === 0 && tasks.some((task) => task.state === "supervising") }
+}
+
+export function boundPlacement(info: "bound" | "standalone" | undefined, view: "bound" | "standalone" | undefined) {
+  return info !== "standalone" && view !== "standalone" && (info === "bound" || view === "bound")
 }
 
 export function modelEffortNotice(input: { readonly known: boolean; readonly blocked: boolean; readonly variants: number }) {
@@ -126,6 +131,8 @@ export function acceptNextMessagePrediction(view: SessionView | undefined, draft
 }
 
 export function workspaceDestination(path: string) {
+  if (path === "/remote/projects") return "/remote/projects"
+  if (path === "/remote/workspaces") return "/remote/workspaces"
   if (path === "/remote/usage") return "/remote/usage"
   if (path === "/remote/settings") return "/remote/settings"
   return "/remote/sessions"
@@ -246,6 +253,8 @@ export type RemoteSessionSummary = {
   readonly title: string
   readonly status: RemoteSessionStatus
   readonly pinned?: boolean
+  readonly projectRole?: "master" | "member"
+  readonly projectName?: string
   readonly agent?: string
   readonly model?: string
   readonly autonomy?: "normal"
@@ -462,6 +471,7 @@ export function sessionStateChips(session: RemoteSessionSummary): readonly Sessi
   if (session.status === "archived") chips.push({ label: "Archived", tone: "neutral" })
   if (session.status === "failed") chips.push({ label: "Failed", tone: "neutral" })
   if (session.pinned) chips.push({ label: "Pinned", tone: "neutral" })
+  if (session.projectRole !== undefined && session.projectName !== undefined) chips.push({ label: `${session.projectRole === "master" ? "Master" : "Member"} · ${session.projectName}`, tone: "neutral" })
 
   if (session.autonomy !== undefined) {
     if (session.permissions !== undefined && session.guardrails !== undefined && session.answers !== undefined) {
@@ -745,6 +755,7 @@ export type SessionAvailabilityView = {
   /** What the signed-in owner can reach on this machine. */
   readonly note?: string
   readonly loading: boolean
+  readonly retryable?: boolean
 }
 
 /** Distinguishes an in-progress list read from a connected machine that returned no Sessions. */
@@ -752,21 +763,24 @@ export function sessionAvailabilityView(
   connection: RemoteConnectionState,
   sessionCount: number,
   listStatus: "idle" | "loading" | "ready" | "error" = "ready",
+  context: { readonly filtered?: boolean; readonly inventoryFailed?: boolean } = {},
 ): SessionAvailabilityView | undefined {
   if (sessionCount > 0) return undefined
-  if (connection.kind === "loading" || connection.kind === "connecting" || listStatus === "idle" || listStatus === "loading") {
+  const status = context.inventoryFailed ? "error" : listStatus
+  if (connection.kind === "loading" || connection.kind === "connecting" || status === "idle" || status === "loading") {
     return {
       title: "Loading sessions",
       body: "Connecting to the selected machine and loading its sessions.",
       loading: true,
     }
   }
-  if (listStatus === "error") return {
+  if (status === "error") return {
     title: "Session list unavailable",
     body: connection.kind === "error" ? connection.message : "The selected machine could not answer the Session list.",
     loading: false,
+    retryable: true,
   }
-  if (connection.kind === "connected" && listStatus === "ready") {
+  if (connection.kind === "connected" && status === "ready" && !context.filtered) {
     return {
       title: "No sessions",
       body: "Start YCoding in your project folder on this machine.",
@@ -862,4 +876,57 @@ export function devicePickerNote(devices: DeviceAvailabilityContext["devices"]):
 export function cachedSessionsView(connection: RemoteConnectionState, sessionCount: number): { readonly note: string } | undefined {
   if (connection.kind !== "offline" || sessionCount === 0) return undefined
   return { note: `Last session list from ${connection.deviceName}. Sessions are read-only until it reconnects.` }
+}
+
+export type TranscriptActivity = { readonly kind: "typing"; readonly label: string } | { readonly kind: "status"; readonly tone: "attention" | "danger"; readonly label: string }
+
+export function transcriptActivity(input: {
+  readonly status: SessionView["status"] | undefined
+  readonly connection: RemoteConnectionState["kind"]
+  readonly transport: RemoteTransportStatus["kind"]
+  readonly messages: readonly RemoteMessageView[]
+  readonly requests: number
+  readonly sending: boolean
+  readonly lastError?: string
+}): TranscriptActivity | undefined {
+  const turn = input.messages.filter((message) => message.kind === "user" || message.kind === "assistant")
+  const last = turn.findLast((message) => message.kind !== "user" || message.state !== "pending")
+  const accepted = input.sending
+  if (input.status !== "running" && !accepted) {
+    if (input.status !== "failed") return undefined
+    const reply = last?.kind === "assistant" ? last : undefined
+    if (reply?.error) return undefined
+    return { kind: "status", tone: "danger", label: input.lastError ? `Provider error · ${input.lastError}` : "Provider error" }
+  }
+  if (input.connection === "offline" || input.connection === "error" || input.transport === "closed")
+    return { kind: "status", tone: "attention", label: "Disconnected · Sending resumes when the machine is connected." }
+  if (input.connection !== "connected" || input.transport !== "open")
+    return { kind: "status", tone: "attention", label: "Reconnecting · Sending resumes when the machine is connected." }
+  if (input.requests > 0) return { kind: "status", tone: "attention", label: "Waiting for your decision" }
+  if (last?.kind !== "assistant" || last.completed !== undefined) return { kind: "typing", label: input.sending ? "Sending" : "Thinking" }
+  const visible = last.parts.filter(transcriptPartVisible)
+  const tool = visible.findLast((part) => part.kind === "tool" && (part.status === "running" || part.status === "streaming"))
+  if (tool?.kind === "tool") return { kind: "typing", label: `Running ${toolDisplayName(tool.name)}` }
+  return { kind: "typing", label: visible.at(-1)?.kind === "text" ? "Writing" : "Thinking" }
+}
+
+const inlineImageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+export function userMessageDisplay(message: { readonly text: string; readonly attachments?: readonly MessageAttachment[] }) {
+  const attachments = message.attachments ?? []
+  const images = attachments.filter((attachment) => inlineImageMimes.has(attachment.mime))
+  const files = attachments.filter((attachment) => !inlineImageMimes.has(attachment.mime))
+  const text = images.length === 0 ? message.text : message.text.replace(/([ \t]*)\[Image (\d+)\]([ \t]*)/g, (match: string, _before: string, index: string, _after: string, offset: number, whole: string) => {
+    const position = Number(index)
+    if (position < 1 || position > images.length) return match
+    const start = offset === 0 || whole[offset - 1] === "\n"
+    const end = offset + match.length === whole.length || whole[offset + match.length] === "\n"
+    return start || end ? "" : " "
+  })
+  return { text: text.trim() === "" ? "" : text, images, files }
+}
+
+export function reasoningSummary(input: { readonly started?: number; readonly completed?: number; readonly open: boolean }) {
+  const done = input.started !== undefined && input.completed !== undefined
+  return { label: done ? `Thought · ${formatPartDuration(input.completed - input.started)}` : "Thinking", hint: input.open ? "Hide details" : "Show details", done }
 }

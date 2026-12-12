@@ -9,6 +9,7 @@ import { makeGlobalNode } from "../effect/app-node"
 import { KeyedMutex } from "../effect/keyed-mutex"
 import { EventRuntime } from "../event"
 import { KV } from "../kv"
+import { SessionAutonomy } from "../session/autonomy"
 import { SessionTable } from "../session/sql"
 import { CoordinationGroupTable, CoordinationMemberTable } from "./sql"
 
@@ -67,6 +68,10 @@ export interface Interface {
     groupID: Coordination.GroupID,
     input: { readonly sessionID: Session.ID; readonly ownerSessionID?: Session.ID },
   ) => Effect.Effect<Group, NotFoundError | IneligibleSessionError>
+  readonly removeMember: (
+    groupID: Coordination.GroupID,
+    input: { readonly sessionID: Session.ID },
+  ) => Effect.Effect<Group, NotFoundError>
   readonly activate: (groupID: Coordination.GroupID) => Effect.Effect<void>
   readonly pause: (groupID: Coordination.GroupID) => Effect.Effect<void>
 }
@@ -104,7 +109,9 @@ export const layer = Layer.effect(
     const events = yield* EventRuntime.Service
     const lock = KeyedMutex.makeUnsafe<string>()
     const ownershipLock = KeyedMutex.makeUnsafe<Coordination.GroupID>()
+    const ownershipOwners = new Map<Coordination.GroupID, number>()
     const kv = yield* KV.Service
+    const autonomy = yield* SessionAutonomy.Service
     const pauseKey = (groupID: Coordination.GroupID) => `coordination.paused.${groupID}`
     const active = new Set<Coordination.GroupID>()
     const pausedReasons = new Map<Coordination.GroupID, Coordination.PausedReason>()
@@ -203,6 +210,19 @@ export const layer = Layer.effect(
     const updated = (groupID: Coordination.GroupID, revision: number) =>
       events.publish(Coordination.Event.Updated, { groupID, revision: Coordination.Revision.make(revision) }).pipe(Effect.asVoid)
 
+    const inheritMasterAutonomy = Effect.fnUntraced(function* (masterSessionID: Session.ID, sessionIDs: ReadonlyArray<Session.ID>) {
+      if (sessionIDs.length === 0) return
+      const modes = yield* autonomy.effectiveDecisions(masterSessionID).pipe(Effect.orDie)
+      yield* Effect.forEach(
+        sessionIDs,
+        (sessionID) =>
+          autonomy
+            .set({ sessionID, permissions: modes.permissions, guardrails: modes.guardrails, answers: modes.answers })
+            .pipe(Effect.orDie),
+        { discard: true },
+      )
+    })
+
     const insertMembers = (
       groupID: Coordination.GroupID,
       sessionIDs: ReadonlyArray<Session.ID>,
@@ -240,7 +260,17 @@ export const layer = Layer.effect(
     })
 
     const service: Interface = {
-      withOwnership: (groupID, effect) => ownershipLock.withLock(groupID)(effect),
+      withOwnership: (groupID, effect) =>
+        Effect.withFiber((fiber) =>
+          ownershipOwners.get(groupID) === fiber.id
+            ? effect
+            : ownershipLock.withLock(groupID)(
+                Effect.sync(() => ownershipOwners.set(groupID, fiber.id)).pipe(
+                  Effect.andThen(effect),
+                  Effect.ensuring(Effect.sync(() => ownershipOwners.delete(groupID))),
+                ),
+              ),
+        ),
       create: Effect.fn("Coordination.create")((value) =>
         lock.withLock("projects")(
           Effect.gen(function* () {
@@ -280,6 +310,7 @@ export const layer = Layer.effect(
                   }),
               },
             )
+            yield* inheritMasterAutonomy(input.masterSessionID, input.memberSessionIDs)
             yield* updated(groupID, 0)
             return yield* groupOf(yield* row(groupID))
           }),
@@ -310,7 +341,8 @@ export const layer = Layer.effect(
               return yield* new ConflictError({ message: `Project ${groupID} revision is ${current.revision}, expected ${input.revision}` })
             const name = input.name ?? current.name
             const masterSessionID = input.masterSessionID ?? current.master_session_id
-            const memberSessionIDs = input.memberSessionIDs ?? (yield* memberIDs(groupID))
+            const previousMemberIDs = yield* memberIDs(groupID)
+            const memberSessionIDs = input.memberSessionIDs ?? previousMemberIDs
             const settings = input.settings ?? settingsOf(current)
             yield* validateSessions(groupID, masterSessionID, memberSessionIDs)
             const at = yield* now
@@ -340,6 +372,7 @@ export const layer = Layer.effect(
                   }),
               },
             )
+            yield* inheritMasterAutonomy(masterSessionID, memberSessionIDs.filter((id) => !previousMemberIDs.includes(id)))
             if (masterSessionID !== current.master_session_id) {
               active.delete(groupID)
               pausedReasons.delete(groupID)
@@ -482,6 +515,37 @@ export const layer = Layer.effect(
                 ? []
                 : [{ definition: Coordination.Event.OwnerChanged, data: { groupID, revision, sessionID: input.sessionID, ownerSessionID: input.ownerSessionID } }]),
             ])
+            yield* inheritMasterAutonomy(current.master_session_id, [input.sessionID])
+            yield* updated(groupID, revision)
+            return yield* groupOf(yield* row(groupID))
+          }),
+        ),
+      ),
+
+      removeMember: Effect.fn("Coordination.removeMember")((groupID, input) =>
+        lock.withLock("projects")(
+          Effect.gen(function* () {
+            const current = yield* row(groupID)
+            const previousMemberIDs = yield* memberIDs(groupID)
+            if (!previousMemberIDs.includes(input.sessionID))
+              return yield* new NotFoundError({ message: `Session ${input.sessionID} is not a member of this Project` })
+            const memberSessionIDs = previousMemberIDs.filter((id) => id !== input.sessionID)
+            const at = yield* now
+            const revision = Coordination.Revision.make(current.revision + 1)
+            yield* events.publish(
+              Coordination.Event.Changed,
+              { groupID, revision, name: current.name, masterSessionID: current.master_session_id, memberSessionIDs, settings: settingsOf(current) },
+              {
+                commit: () =>
+                  Effect.gen(function* () {
+                    yield* db.update(CoordinationGroupTable).set({ revision, time_updated: at })
+                      .where(eq(CoordinationGroupTable.id, groupID)).run().pipe(Effect.orDie)
+                    yield* db.delete(CoordinationMemberTable)
+                      .where(and(eq(CoordinationMemberTable.group_id, groupID), eq(CoordinationMemberTable.session_id, input.sessionID)))
+                      .run().pipe(Effect.orDie)
+                  }),
+              },
+            )
             yield* updated(groupID, revision)
             return yield* groupOf(yield* row(groupID))
           }),
@@ -518,8 +582,9 @@ export const layer = Layer.effect(
       ...service,
       update: (groupID, input) => service.withOwnership(groupID, service.update(groupID, input)),
       delete: (groupID) => service.withOwnership(groupID, service.delete(groupID)),
+      removeMember: (groupID, input) => service.withOwnership(groupID, service.removeMember(groupID, input)),
     })
   }),
 )
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, EventRuntime.node, KV.node] })
+export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, EventRuntime.node, KV.node, SessionAutonomy.node] })

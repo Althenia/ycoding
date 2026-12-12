@@ -50,6 +50,13 @@ test("family task activity separates running, waiting and supervising ownership"
   expect(familyTaskActivity([{ state: "completed" }])).toEqual({ running: false, waiting: 0, supervising: false })
 })
 
+test("project chips follow the pin and precede autonomy", () => {
+  const base = { id: "ses_a", title: "A", status: "idle" as const, pinned: true, autonomy: "normal" as const, permissions: "manual" as const, guardrails: "manual" as const, answers: "manual" as const }
+  expect(sessionStateChips({ ...base, projectRole: "master", projectName: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Autonomous Manual"])
+  expect(sessionStateChips({ ...base, projectRole: "member", projectName: "Atlas" })).toContainEqual({ label: "Member · Atlas", tone: "neutral" })
+  expect(sessionStateChips(base).map((chip) => chip.label)).toEqual(["Pinned", "Autonomous Manual"])
+})
+
 test("only known available models without offered effort explain their settings", () => {
   expect(modelEffortNotice({ known: true, blocked: false, variants: 0 })).toBe("This model has no adjustable effort; it uses its own settings.")
   expect(modelEffortNotice({ known: true, blocked: false, variants: 1 })).toBeUndefined()
@@ -182,6 +189,8 @@ test("keep-awake chrome is absent until settled or off and distinguishes active,
 
 test("Focus navigation groups Session creation and detail under Sessions", () => {
   for (const path of ["/remote", "/remote/session", "/remote/sessions"]) expect(workspaceDestination(path)).toBe("/remote/sessions")
+  expect(workspaceDestination("/remote/projects")).toBe("/remote/projects")
+  expect(workspaceDestination("/remote/workspaces")).toBe("/remote/workspaces")
   expect(workspaceDestination("/remote/usage")).toBe("/remote/usage")
   expect(workspaceDestination("/remote/settings")).toBe("/remote/settings")
 })
@@ -760,6 +769,13 @@ describe("deviceAvailabilityView", () => {
 })
 
 describe("sessionAvailabilityView", () => {
+  test("keeps failed empty inventory retryable and filtered no-match distinct from an empty backend", () => {
+    const connection = { kind: "connected", deviceName: "Studio Mac" } as const
+    expect(sessionAvailabilityView(connection, 0, "ready", { inventoryFailed: true })).toMatchObject({ title: "Session list unavailable", loading: false, retryable: true })
+    expect(sessionAvailabilityView(connection, 0, "ready", { filtered: true })).toBeUndefined()
+    expect(sessionAvailabilityView(connection, 0, "loading", { filtered: true })?.title).toBe("Loading sessions")
+    expect(sessionAvailabilityView(connection, 1, "ready", { inventoryFailed: true, filtered: true })).toBeUndefined()
+  })
   test("keeps a connected empty-looking inventory pending until its first page settles", () => {
     expect(sessionAvailabilityView({ kind: "connected", deviceName: "Studio Mac" }, 0, "loading")?.title).toBe("Loading sessions")
     expect(sessionAvailabilityView({ kind: "error", message: "Session list failed" }, 0, "error")?.title).toBe("Session list unavailable")

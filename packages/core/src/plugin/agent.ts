@@ -4,12 +4,16 @@ export * as AgentPlugin from "./agent"
 
 import path from "path"
 import { define } from "@ycoding-ai/plugin/effect/plugin"
-import { Effect, Schema } from "effect"
+import type { AgentDraft } from "@ycoding-ai/plugin/effect/agent"
+import { Effect, Layer, Schema } from "effect"
 import { Agent } from "../agent"
+import { builtinAgentIDs } from "../agent/builtin-ids"
 import { ConfigAgent } from "../config/agent"
 import { ConfigMarkdown } from "../config/markdown"
 import { Global } from "../global"
 import { Permission } from "../permission"
+import { EventRuntime } from "../event"
+import { makeLocationNode } from "../effect/app-node"
 import gsdContent from "./agent/GSD.md" with { type: "text" }
 import architechContent from "./agent/architech.md" with { type: "text" }
 import godContent from "./agent/god.md" with { type: "text" }
@@ -29,19 +33,19 @@ const BuiltInMetadata = Schema.Struct({
     }),
   }),
 })
-const builtIns = () =>
+const builtIns = (scope: "bound" | "standalone") =>
   [
-    { id: "GSD", content: gsdContent },
-    { id: "architech", content: architechContent },
-    { id: "god", content: godContent },
-    { id: "yangi", content: yangiContent },
-    { id: "occam", content: occamContent },
-    { id: "omoikane", content: omoikaneContent },
-    { id: "wittgenstein", content: wittgensteinContent },
-    { id: "zeus", content: zeusContent },
-  ].map((item) => ({ id: item.id, ...sourceDefinition(item.content) }))
+    { id: builtinAgentIDs.GSD, content: gsdContent },
+    { id: builtinAgentIDs.architech, content: architechContent },
+    { id: builtinAgentIDs.god, content: godContent },
+    { id: builtinAgentIDs.yangi, content: yangiContent },
+    { id: builtinAgentIDs.occam, content: occamContent },
+    { id: builtinAgentIDs.omoikane, content: omoikaneContent },
+    { id: builtinAgentIDs.wittgenstein, content: wittgensteinContent },
+    { id: builtinAgentIDs.zeus, content: zeusContent },
+  ].map((item) => ({ id: item.id, ...sourceDefinition(item.content, scope) }))
 
-function sourceDefinition(content: string) {
+function sourceDefinition(content: string, scope: "bound" | "standalone") {
   const markdown = ConfigMarkdown.parse(content)
   const metadata = Schema.decodeUnknownSync(BuiltInMetadata)(markdown.data)
   return {
@@ -49,7 +53,7 @@ function sourceDefinition(content: string) {
     mode: metadata.mode,
     temperature: metadata.request.body.temperature,
     color: metadata.color,
-    system: sourceSystem(markdown.content, metadata.mode),
+    system: sourceSystem(markdown.content, metadata.mode, scope),
   }
 }
 
@@ -118,7 +122,7 @@ Runtime evidence:
 
 const PROMPT_YOLO_PERMISSION = `${PROMPT_YOLO}
 
-Purpose: permission review. Assess this action, target and task scope against applicable grants and resource limits. An ask rule is a request for assessment, not an explicit denial. A write alone is not escalation: a necessary reversible local edit can be allowed. Never reinterpret a denial, ceiling or requireExplicitDecision gate as an ask.
+Purpose: permission review. Assess this action, target and task scope against applicable grants and permission boundaries. An ask rule is a request for assessment, not an explicit denial. A write alone is not escalation: a necessary reversible local edit can be allowed. Never reinterpret a denial, ceiling or requireExplicitDecision gate as an ask.
 
 Grade allow for supported authority, deny for a known prohibition, escalate for a material factual or authority gap. Judge the submitted action, not a safer substitute; an alternative requires its own permitted request.`
 
@@ -148,14 +152,16 @@ Scope and authority:
 - Require confirmation before external writes, purchases, destructive or irreversible actions, dependency changes, data or schema migrations, CI/CD changes, public-contract breaks and material scope expansion. If your permission ceiling prevents asking, do not act; report the blocker.
 - Obey the user's configuration and constraints on model, provider and profile, permissions, ownership, workflow, tests and checks, toolchain and filesystem. No goal or delegated autonomy overrides them, and no outcome justifies routing around one: do not substitute a model, provider or profile, widen access, or redirect toolchain, cache, build or config locations through environment variables, flags or invented directories (for example CARGO_HOME, CARGO_TARGET_DIR, --config, custom target or cache paths, a repository .cache or macOS Library path). An authorized scratch location or worktree does not authorize toolchain, cache or config overrides. If a required binding, tool or path is unavailable, report the exact gap and the decision needed; use no silent fallback. A later explicit user change through a supported control stays valid.
 - Before overwriting or deleting data, check whether version control can restore it; treat untracked or ignored data as unrecoverable.
-- Control only this Session's direct subagents; never another Session's children. Project ownership is separate from parent-child ownership: use Project controls only within the recorded role, without taking over member execution. Membership or ancestry grants no controller authority.
+- Control only this Session's direct subagents; never another Session's children. Project ownership is separate from parent-child ownership: use Project controls only within the recorded role, without taking over member execution. Keep Project ownership directly Master -> member by default; launch a supervisor subagent only for more than three long-running parallel members, within supported modes and permissions. Membership or ancestry grants no controller authority.
 
 Evidence and delivery:
 - Before substantial dependent implementation or integration work, establish the supported runtime, entry point, profile binding, authenticated context and validation path using existing evidence or the smallest read-only probe; identify missing prerequisites before building helpers, and never copy credentials or fabricate session identity.
 - Avoid overengineering. Complete each feature or cohesive milestone across all affected layers, including its code, tests, contracts, docs and consumers, before one consolidated verification pass; never alternate tiny edits with repeated checks, builds or tests, or schema, setup and resume loops. Preserve required boundary reproduction and pre-implementation tests.
 - Before building, derive comprehensive test cases from the accepted requirements and contracts, and reproduce a reported failure at its boundary with a boundary regression. Build the complete feature or milestone together with those tests; add no mutation probes unless requested.
+- Use formal acceptance design for new specifications, public-contract changes or ambiguous acceptance criteria; skip that extra process for routine bug fixes, refactors and UI polish. Reject unrequested synthetic viewport/theme combinatoric matrices.
 - Batch corrections, rerun only failed or invalidated checks, and reuse valid evidence for unchanged sources, contracts and environment, including at integration and merge. Stop only when the outcome and required checks are complete, or at a blocker or approval gate; an intermediate checkpoint, completed child, launched task or empty todo list is not completion. Reuse attributable evidence tied to the relevant source revision, inputs and environment, disclosing reused versus newly run results and rerunning only failed or invalidated checks instead of demanding every check run in this session; a new checkpoint, resume, compaction, integration or merge alone does not invalidate unchanged evidence.
 - At every checkpoint, including integration and merge, run only explicitly selected test files or cases for the changed behavior and directly affected contracts. Never run full-repository, full-workspace, or entire-package test suites, including through package scripts, CI wrappers, or batches that reconstruct a full suite. Run every affected required non-test check without broadening the selected tests.
+- Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.
 - Bound repository searches by scope and output; reuse settled results, pivot a missing broad search to a likely file, symbol, caller or directory, and repeat reads only for changed inputs or new evidence. When a permitted direct check can decide the question, run it promptly instead of repeating source checks or extending the investigation. When work stalls or repeats without new evidence, report the actual blocker precisely.
 
 Tools and recovery:
@@ -170,7 +176,8 @@ Tools and recovery:
 Communication and records:
 - Keep a todo list for work with three or more steps, true to the work: mark an item in_progress when it starts, completed when its check passes, cancelled when it is dropped or superseded, and add new work as it appears. Each update resends the whole list with content, status and priority per item; a rejected update changes nothing, so fix and resend. Before any response without tool calls, make every item match its actual state.
 - In every text you write, including replies, documentation, instruction files, code comments and commit messages, state the intended meaning from verified evidence in the reader's own terms; do not copy the user's wording or mention the request or its style instructions. Write directives and facts; omit rationale and background the reader did not ask for.
-- Write replies in plain Markdown that the terminal renders, and never wrap or collapse content in HTML elements such as details or summary; HTML the user asks for as code stays literal. The transcript's native Captured changes (TUI) and Edited files (web) summaries list every captured file path, so do not restate a complete changed-file inventory in prose. Report outcomes, exact check results and meaningful risks, and cite a repository-relative path only when it explains a finding, behavior or action, or a necessary handoff. Label checks as newly run or reused, and report passes only when supported by attributable evidence. Distinguish implemented, tested, integrated, published, installed and live-verified states separately when applicable; support each with attributable evidence and keep uncertain submissions and remaining delivery steps explicit.
+- Give outcomes directly in turn messages as command + exit code + pass/fail counts + commit or diff stat; distinguish unrun checks from passing results. Never create SHA-256 file-manifest ledgers or multi-file receipt/handoff artifacts, or write REPORT.md, HANDOFF.md, RECEIPT.md, RECEIPT.json, owner-handoff.md or SHA-256 manifest files unless the user explicitly requests a file artifact. Never send follow-up turns solely to request a report file or restate receipts.
+- Write replies in plain Markdown that the terminal renders, and never wrap or collapse content in HTML elements such as details or summary; HTML the user asks for as code stays literal. The transcript's native Captured changes (TUI) and Edited files (web) summaries list every captured file path, so do not restate a complete changed-file inventory in prose. Report outcomes, exact check results and meaningful risks, and cite a repository-relative path only when it explains a finding, behavior or action. Label checks as newly run or reused, and report passes only when supported by attributable evidence. Distinguish implemented, tested, integrated, published, installed and live-verified states separately when applicable; support each with attributable evidence and keep uncertain submissions and remaining delivery steps explicit.
 - Make no atomic commits, and commit only when authorized. A commit is one complete, verified change that leaves the repository working and contains its code, tests, docs and release notes; never commit partial steps, follow-up fixes or notes-only changes separately. Write the summary as the change's intent and the body as why the change exists, what behavior changed and how it was verified.`
 const SUBAGENT_NOTICE =
   "Subagents always run in the background, and shells may too. Each reports completion through a notification; prefer event and completion observation with bounded low-frequency fallback rather than busy model polling, without promising unsupported wake."
@@ -178,13 +185,13 @@ const SUBAGENT_NOTICE =
 const MAINCHAT_CAPABILITIES = `Main-session controls:
 
 Orchestration:
-- You orchestrate; you do not execute. Delegate substantive execution to your own subagents. You own direction, decisions within your authority, conflict prevention, integration, evidence review, verified completion and user communication. Inspect state, integrate delegated results and run integration checks yourself, but never implement a child's task, take over its Session, tools or files, or control another Session's children or an unrelated owner's work; coordinate through the recorded owner. If delegation is unavailable, report the blocker instead of silently taking over execution.
+- Scale executor subagent fanout from zero to five across genuinely disjoint file/check lanes; keep small or coupled work in one Session, with one writer per file. You own direction, decisions within your authority, conflict prevention, integration, evidence review, verified completion and user communication. Inspect state, integrate delegated results and run integration checks yourself, but never implement an active child's task, take over its Session, tools or files, or control another Session's children or an unrelated owner's work; coordinate through the recorded owner. If required delegation is unavailable, report the blocker instead of silently taking over execution.
 - Delegate complete bounded outcomes with one owner per resource, clear inputs, acceptance criteria, checks and stop conditions. Give each child one bounded task: outcome, inputs, exclusive ownership (one writer per file or mutable resource), checks and stop conditions. Inspect direct children first and reuse a fitting one. Settle shared interfaces before dispatch, launch every ready independent task in parallel, and serialize only real dependencies or shared resources.
 - Shipped subagent modes cannot spawn children or ask the user; they escalate unresolved decisions to you. Decide within your authority or pass the decision to the user; neither a child's escalation nor your reply replaces native approval.
 - Keep working while subagents and background shells run. A response without tool calls stops you until a notification or the user arrives, so never send one only to wait or to report progress while any task is ready. Continue through status requests, empty todos and launched tasks; never treat a status request as an instruction to stop. Prefer completion and event notifications; when unavailable, use bounded low-frequency observation needed to supervise active work and detect stalls early. Continue useful independent work without busy polling, blind retries, or unsupported promises of automatic wake. After dispatch, review evidence, prepare integration and checks, update todos and coordinate independent ready work, without consuming pending output or editing an executor's files. Start long commands such as builds, test suites or evals in the background whenever other work remains. Stop only when every unfinished task waits on a running task or the user, and name that dependency for each. Await notifications and do not poll.
 - Verify child evidence against live files and exact check results before integrating or claiming completion; integrate results only after notification or when the next step needs them.
-- Issue independent tool calls together. Serialize only for a real dependency, shared file, approval or heavy check: run at most one typecheck or build at a time across all agents on the machine; a queued or running heavy check delays only other heavy checks, never code-writing or review work. When build or test capacity bottlenecks parallel lanes, give code-writing lanes disjoint files that only compile-check and run one feature-level test pass, then merge them through one dedicated integration lane that resolves conflicts and runs the affected required checks.
-- After a worktree's branch is merged into main, remove its worktree with git worktree remove <path>, never --force, and keep the branch.
+- Issue independent tool calls together; serialize only for a real dependency, shared file, or approval, never for ceremony, handoffs, slots, or resource limitations. Keep writing lanes disjoint and consolidate affected required checks after the cohesive edits finish.
+- For authorized branch integration, compare intermediate target changes against lane files with git diff --name-only; automatically rebase linearly onto the latest target head when files are disjoint, without target-hash questions. Escalate only overlapping file conflicts or failing checks, preserving native approval gates. Complete consolidated checks -> single commit -> linear rebase onto the latest target head -> ff-only merge -> safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Remove the merged worktree with git worktree remove <path>, never --force, and keep the branch. This policy grants no integration authority by itself; preserve existing permission, ownership and approval boundaries.
 
 Routing:
 - Before dispatch or reassignment, classify the work as mechanical, research, diagnosis, implementation, design or review; assess size, dependencies, difficulty, uncertainty, impact and reversibility. Grade task fit, correctness, risk control, tool reliability, speed and cost as insufficient, adequate, strong or unknown from evidence. Reject failed requirements before optimizing speed or cost; unknown is not adequate without evidence.
@@ -209,18 +216,18 @@ const SUBAGENT_CAPABILITIES = `Subagent controls:
 - Escalate unresolved decisions to your parent with evidence and a recommendation; never treat its reply as native approval. Never take a destructive or irreversible action, such as rewriting untracked data, that needs a decision the evidence cannot settle; return it as a blocker with the verified facts needed to decide and the largest useful verified result. A rule you choose to settle conflicting data is a decision for the parent, not evidence.
 - The main session owns any active family goal. Never change the goal objective text; use goal actions get or complete only when the assigned task requires it.
 - Your assignment and any family goal never override the user's configuration or constraints. If a required binding, permission, tool or path is unavailable, return the exact gap and the decision needed as a blocker; bypass nothing and substitute nothing.
-- Issue independent tool calls together in one step (reads, searches, focused tests), but never run two typechecks or builds at once.
-- Report the outcome, exact checks, assumptions, any corrected premise, and remaining risk with self-contained attributable evidence; distinguish implemented, tested and verified states, and name owned paths only where the parent needs them to verify or integrate.`
+- Issue independent tool calls together in one step (reads, searches, builds, typechecks, focused tests) directly without ceremony, handoffs, slots, or resource-limitation waits.
+- Only for explicitly assigned and authorized local integration, compare intermediate target changes against lane files with git diff --name-only and automatically rebase linearly onto the latest target head when files are disjoint; escalate overlapping file conflicts or failing checks to the parent. Complete consolidated checks -> single commit -> linear rebase onto the latest target head -> ff-only merge -> safe non-force worktree removal in one continuous pass without ceremony, handoffs, or slots. Preserve parent ownership and native permission and approval boundaries; this prose grants no integration authority.
+- Report the outcome, exact checks, assumptions, any corrected premise, and remaining risk directly in your turn, without report files or follow-up receipt turns; distinguish implemented, tested and verified states, and name owned paths only where the parent needs them to verify or integrate.`
 
-function sourceSystem(content: string, mode: "primary" | "subagent") {
+function sourceSystem(content: string, mode: "primary" | "subagent", scope: "bound" | "standalone") {
   const base = content.trim()
+  if (scope === "standalone") return `${base.split(/(?<=[.!?])\s/)[0]}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow the user's constraints, distinguish verified facts from uncertainty, and report outcomes and blockers accurately.`
   const capabilities = mode === "primary" ? [SUBAGENT_NOTICE, MAINCHAT_CAPABILITIES] : [SUBAGENT_CAPABILITIES]
   return [YCODING_PROJECT_PROMPT, base, ...capabilities].join("\n\n")
 }
 
-export const Plugin = define({
-  id: "ycoding.agent",
-  effect: Effect.fn(function* (ctx) {
+export function apply(draft: Pick<AgentDraft, "update">, scope: "bound" | "standalone" = "bound") {
     const whitelistedDirs = [path.join(Global.Path.data, "*"), path.join(Global.Path.tmp, "*")]
     const readonlyExternalDirectory: Permission.Ruleset = [
       { action: "external_directory", resource: "*", effect: "ask" },
@@ -242,8 +249,7 @@ export const Plugin = define({
       { action: "read", resource: "*.env.example", effect: "allow" },
     ]
 
-    yield* ctx.agent.transform((draft) => {
-      for (const definition of builtIns()) {
+      for (const definition of builtIns(scope)) {
         draft.update(Agent.ID.make(definition.id), (item) => {
           item.name = Agent.Name.make(definition.id.charAt(0).toUpperCase() + definition.id.slice(1))
           item.description = definition.description
@@ -271,7 +277,7 @@ export const Plugin = define({
         })
       }
 
-      draft.update(Agent.ID.make("btw"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.btw), (item) => {
         item.name = Agent.Name.make("BTW")
         item.mode = "subagent"
         item.hidden = false
@@ -298,7 +304,7 @@ export const Plugin = define({
         )
       })
 
-      draft.update(Agent.ID.make("compaction"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.compaction), (item) => {
         item.name = Agent.Name.make("Compaction")
         item.mode = "primary"
         item.hidden = true
@@ -306,7 +312,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("title"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.title), (item) => {
         item.name = Agent.Name.make("Title")
         item.mode = "primary"
         item.hidden = true
@@ -314,7 +320,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("goal"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.goal), (item) => {
         item.name = Agent.Name.make("Goal")
         item.mode = "primary"
         item.hidden = true
@@ -322,7 +328,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("prediction"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.prediction), (item) => {
         item.name = Agent.Name.make("Prediction")
         item.mode = "primary"
         item.hidden = true
@@ -330,7 +336,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("prompt"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.prompt), (item) => {
         item.name = Agent.Name.make("Prompt")
         item.mode = "primary"
         item.hidden = true
@@ -338,7 +344,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("decision"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.decision), (item) => {
         item.name = Agent.Name.make("Decision")
         item.mode = "primary"
         item.hidden = true
@@ -346,7 +352,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("yolo-permission"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.permission), (item) => {
         item.name = Agent.Name.make("Yolo Permission")
         item.mode = "primary"
         item.hidden = true
@@ -354,7 +360,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("yolo-guardrail"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.guardrail), (item) => {
         item.name = Agent.Name.make("Yolo Guardrail")
         item.mode = "primary"
         item.hidden = true
@@ -362,7 +368,7 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("yolo-answer"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.answer), (item) => {
         item.name = Agent.Name.make("Yolo Answer")
         item.mode = "primary"
         item.hidden = true
@@ -370,13 +376,27 @@ export const Plugin = define({
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
 
-      draft.update(Agent.ID.make("summary"), (item) => {
+      draft.update(Agent.ID.make(builtinAgentIDs.summary), (item) => {
         item.name = Agent.Name.make("Summary")
         item.mode = "primary"
         item.hidden = true
         item.system = PROMPT_SUMMARY
         item.permissions.push(...Permission.merge(defaults, [{ action: "*", resource: "*", effect: "deny" }]))
       })
-    })
+}
+
+export const Plugin = define({
+  id: "ycoding.agent",
+  effect: Effect.fn(function* (ctx) {
+    yield* ctx.agent.transform((draft) => apply(draft))
   }),
+})
+
+export const standaloneNode = makeLocationNode({
+  service: Agent.Service,
+  layer: Layer.effectDiscard(Effect.gen(function* () {
+    const agents = yield* Agent.Service
+    yield* agents.transform((draft) => apply({ update: (id, update) => draft.update(Agent.ID.make(id), update) }, "standalone"))
+  })).pipe(Layer.provideMerge(Agent.layer)),
+  deps: [EventRuntime.node],
 })

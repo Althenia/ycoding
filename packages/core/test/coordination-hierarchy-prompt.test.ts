@@ -251,6 +251,7 @@ const execution = Layer.effect(
         sessionRunner.drain({ sessionID, force }).pipe(SessionCompactionExecution.bind(compaction)),
     })
     return SessionExecution.Service.of({
+      prepareTask: () => Effect.void,
       active: coordinator.active,
       resume: coordinator.run,
       wake: coordinator.wake,
@@ -375,16 +376,23 @@ const hierarchy = [
   "The Project hierarchy is Master → recorded owner → executor",
   "As Master, coordinate assignments, decide escalations, review integration evidence, and keep advancing independent work",
   "As Master, decompose the user's work into independent scopes without waiting to be asked",
+  "Default to direct Master → member ownership",
+  "launch a supervisor subagent only when coordinating more than three long-running parallel members",
   "As a supervisor, stay responsible for every Session you control until its work is verified complete",
   "keep supervising after each turn settles",
   "As a supervisor, resolve your members' routine issues and judgment calls yourself within your existing authority",
   "Never send a member a message only to acknowledge a report or notification",
 ]
 const unimplemented = ["owner_session_id", "enforce"]
+const sharedExecution = [
+  "Scale executor subagent fanout from 0..5 across genuinely disjoint file and check lanes",
+  "Keep small or coupled work in one Session",
+  "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel",
+]
 const operating = [
   "Accept a member's work as complete only from verified evidence, not from a settled turn or a status claim",
-  "Start the highest-priority ready work as soon as its inputs are final and its resource is free",
-  "While a resource-limited check runs, keep coordinating other ready work and reviewing evidence",
+  "Start ready work immediately as soon as its inputs are final, without slots, handoffs, ceremony, or resource-limitation waits",
+  "never hold members on ceremony, handoffs, slots, or resource-limitation waits",
   "Give each assignment a bounded scope with standing authority for its routine continuation",
   "do not require an acknowledgment for each command",
   "name that writer in the assignment",
@@ -393,9 +401,8 @@ const operating = [
   "After a dispatch error, verify that the requested agent is registered and read the Session's actual state before acting again",
   "Require each assignment to complete its feature or cohesive milestone across all affected layers, including code, tests, contracts, docs and consumers, before one consolidated verification pass, never alternating tiny edits with repeated checks, builds or tests, and to preserve required boundary reproduction and pre-implementation tests.",
   "Require batched corrections, reruns of only failed or invalidated checks, and reuse of valid evidence for unchanged sources, contracts and environment, including at integration and merge.",
-  "A missing prior measurement is not a reason to wait: run within the agreed bounded limit and record actual usage afterward",
   "Report progress by delivery milestones, not by mixed administrative counts",
-  "As Master, use `create` to start a member Session in its own managed worktree under you or an owner subagent you launched",
+  "As Master, use `create` with the chosen existing Project's `projectID` to start a member Session in its canonical directory",
   "`assign` to give an existing member Session to an owner subagent you launched",
   "only the Master uses `release` after verification or transfers ownership with `assign`",
   "Supervisors cannot release themselves",
@@ -404,6 +411,8 @@ const operating = [
   "Idle, failure, or a settled turn never ends ownership",
 ]
 const gates = [
+  "Safety and platform human gates, requests marked `requireExplicitDecision: true`, and hard or custom-rule guardrail approvals require an explicit human decision through their native controls.",
+  "Decline an unsafe request when the native control permits it; never approve or answer a mandatory human gate.",
   "Never override denies or permission ceilings.",
   "Deny rules and permission ceilings still hold: approving something a deny rule or the permission ceiling covers leaves it denied.",
   "Leave inactive-Project refusals, deferred review items, and human-only controls to their native gates",
@@ -464,6 +473,7 @@ describe("Master hierarchy prompt assembly", () => {
       yield* setupProject
       const system = systemText(yield* requestFor(otherSessionID, "Coordinate the team"))
       for (const text of operating) expect(system).toContain(text)
+      for (const text of sharedExecution) expect(system).toContain(text)
       for (const text of gates) expect(system).toContain(text)
     }),
   )
@@ -482,6 +492,10 @@ describe("Master hierarchy prompt assembly", () => {
       for (const text of operating) {
         expect(ordinary).not.toContain(text)
         expect(child).not.toContain(text)
+      }
+      for (const text of sharedExecution) {
+        expect(ordinary).not.toContain(text)
+        expect(child).toContain(text)
       }
     }),
   )
@@ -512,11 +526,14 @@ describe("Master hierarchy prompt assembly", () => {
       yield* setupProject
       const system = systemText(yield* requestFor(otherSessionID, "Coordinate the team"))
       expect(system).toContain("Directly manage Sessions owned by the Master")
+      expect(system).not.toContain("launch an owner subagent for each")
+      expect(system).not.toContain("require five subagents")
       expect(system).toContain("for supervisor-owned Sessions, route everything through their recorded supervisor rather than relaying their routine events, and handle only their escalations and integration")
       expect(system).not.toContain("Main")
       expect(system).toContain("Do not execute a member's task, take over its tools, or control its subagents.")
       expect(system).toContain("Verify assignments and completion evidence against the user's current direction.")
-      expect(system).toContain("Settle every member request yourself through `project answer` in every autonomy mode, Manual included")
+      expect(system).toContain("Settle routine member requests through `project answer` within recorded authority in every autonomy mode, Manual included.")
+      expect(system).not.toContain("Settle every member request yourself")
       expect(system).toContain("Deny rules and permission ceilings still hold")
       expect(system).not.toContain("Only safety items reach the human")
       expect(system).not.toContain("Manual-mode")
@@ -559,6 +576,28 @@ describe("Master hierarchy prompt assembly", () => {
       const released = JSON.stringify(yield* requestFor(supervisor, "After release"))
       expect(released).toContain("The Project coordination role above no longer applies to this Session. Disregard it.")
       expect(released).toContain("Project role: Master's subagent. You make no Project changes")
+    }),
+  )
+
+  it.effect("Master and supervisor prompts preserve canonical placement and bounded recovery without history deletion", () =>
+    Effect.gen(function* () {
+      const { coordination, group } = yield* setupProject
+      const supervisor = Session.ID.make("ses_coord_recovery_supervisor")
+      yield* insertSession(supervisor, otherSessionID)
+      yield* coordination.setOwner(group.id, { sessionID, ownerSessionID: supervisor })
+      for (const id of [otherSessionID, supervisor]) {
+        const system = systemText(yield* requestFor(id, "Review member state"))
+        for (const text of [
+          "Select the existing Project for the work, then pass its `projectID` to `project create`; use that Project's canonical directory, AGENTS.md, skills, commands and config.",
+          "Create a managed worktree with `repository` and `name` only when the user explicitly requests a worktree.",
+          "Detect stuck, hung or looping work from reported state and evidence; reconcile current state before one bounded recovery attempt through existing native controls.",
+          "If recovery fails or its outcome is uncertain, report the blocker with evidence and continue independent authorized work; never poll, repeatedly wake, or replay an uncertain action.",
+          "Release only settled ownership after verification; use existing non-destructive controls and never delete Session or Project history as cleanup.",
+          ...gates,
+        ]) expect(system).toContain(text)
+        expect(system).not.toContain("start a member Session in its own managed worktree")
+        expect(system).not.toContain("it never limits `answer`")
+      }
     }),
   )
 })

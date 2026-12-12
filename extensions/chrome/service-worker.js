@@ -19,8 +19,8 @@ import {
   safePage,
   tabID,
 } from "./protocol.js"
-import { geistSans } from "./fonts.js"
-import { LABELS, markerScript, timing, tokens } from "./indicator.js"
+import { markerScript, timing, tokens } from "./indicator.js"
+import { createGroupMarkers } from "./group-marker.js"
 
 const PROTOCOL_VERSION = "1.3"
 const STORAGE_KEY = "browserPairing"
@@ -29,8 +29,7 @@ const RECONNECT_ALARM = "browser-reconnect"
 const RECOVERY_ALARM = "browser-recovery"
 const MAX_CAPTURE_INSPECTION_DEPTH = 32
 const MAX_CAPTURE_INSPECTION_NODES = 10_000
-const CURSOR_WORLD = "ycoding-agent-cursor"
-const CURSOR_COMMAND_TIMEOUT_MS = 600
+const MARKER_WORLD = "ycoding-agent-marker"
 const INPUT_COMMAND_TIMEOUT_MS = 2000
 const MARKER_FAILED = "YCoding could not show its control marker on this page"
 const CONTROL_WORLD = "ycoding-control"
@@ -230,6 +229,25 @@ const chromeTabs = new Map()
 const groups = new Map()
 const deniedTabs = new Set()
 const navigatedAway = new Map()
+const groupMarkers = createGroupMarkers(chrome)
+
+async function stopGroupControl(ids) {
+  for (const [groupID, members] of groups) if (members.some((id) => ids.includes(id))) groups.delete(groupID)
+  for (const id of ids) {
+    const tab = tabs.get(chromeTabs.get(id))
+    if (tab) await revokeTab(tab, "access_revoked")
+  }
+}
+
+async function validateGroupControl() {
+  await stopGroupControl(await groupMarkers.validate())
+}
+
+chrome.tabGroups.onUpdated.addListener(validateGroupControl)
+chrome.tabGroups.onRemoved.addListener(validateGroupControl)
+chrome.tabGroups.onMoved.addListener(validateGroupControl)
+chrome.tabs.onMoved.addListener(validateGroupControl)
+chrome.tabs.onDetached.addListener(validateGroupControl)
 
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
   handlePopup(message).then(respond, async (error) =>
@@ -270,6 +288,7 @@ chrome.tabs.onActivated.addListener(({ tabId: activeTabID, windowId }) => {
 })
 
 chrome.tabs.onAttached.addListener((chromeTabID, info) => {
+  void validateGroupControl()
   const tab = tabs.get(chromeTabs.get(chromeTabID))
   if (!tab) return
   tab.windowID = info.newWindowId
@@ -281,6 +300,7 @@ chrome.tabs.onCreated.addListener((tab) => {
 })
 
 chrome.tabs.onUpdated.addListener((chromeTabID, change, info) => {
+  void validateGroupControl()
   if (!pairing?.enabled) return
   const current = tabs.get(chromeTabs.get(chromeTabID))
   if (current && info.windowId !== undefined) current.windowID = info.windowId
@@ -288,23 +308,27 @@ chrome.tabs.onUpdated.addListener((chromeTabID, change, info) => {
     void revokeTab(current, "navigated").then(() => registerProfileTab(info))
     return
   }
-  if (current?.profile && change.url) {
-    current.url = change.url
-    current.documentGeneration++
-    current.revision = 0
-    current.refs.clear()
+  if (current?.profile && (change.url || change.groupId !== undefined)) {
+    if (change.url) {
+      current.url = change.url
+      current.documentGeneration++
+      current.revision = 0
+      current.refs.clear()
+    }
     send({
       type: "updated",
       tabID: current.id,
       title: info.title ?? "",
       url: current.url,
       documentGeneration: current.documentGeneration,
+      ...(info.groupId >= 0 ? { groupID: info.groupId } : {}),
     })
   }
   if (!current) registerProfileTab(info)
 })
 
 chrome.tabs.onRemoved.addListener((chromeTabID) => {
+  void validateGroupControl()
   deniedTabs.delete(chromeTabID)
   navigatedAway.delete(chromeTabID)
   void persistDeniedTabs()
@@ -312,12 +336,13 @@ chrome.tabs.onRemoved.addListener((chromeTabID) => {
   if (tab) void revokeTab(tab, "closed")
 })
 
-chrome.debugger.onDetach.addListener((source, reason) => {
+chrome.debugger.onDetach.addListener(async (source, reason) => {
   if (source.tabId === undefined) return
   const id = chromeTabs.get(source.tabId)
   if (!id) return
   const tab = tabs.get(id)
   if (tab?.profile && !tab.attached) return
+  await stopGroupControl(await groupMarkers.release(source.tabId))
   if (tab && !tab.owned) {
     deniedTabs.add(tab.chromeTabID)
     void persistDeniedTabs()
@@ -418,6 +443,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
         title: info.title ?? "",
         url: tab.url,
         documentGeneration: tab.documentGeneration,
+        ...(info.groupId >= 0 ? { groupID: info.groupId } : {}),
       })
     },
     () => {},
@@ -642,6 +668,7 @@ function registerProfileTab(info) {
     documentGeneration: 1,
     active: !!info.active,
     ...(replaces ? { replaces } : {}),
+    ...(info.groupId >= 0 ? { groupID: info.groupId } : {}),
   })
 }
 
@@ -666,6 +693,7 @@ function persistDeniedTabs() {
 
 async function revokeTab(tab, reason) {
   if (!tab || tabs.get(tab.id) !== tab) return
+  await stopGroupControl(await groupMarkers.release(tab.chromeTabID))
   chromeTabs.delete(tab.chromeTabID)
   tabs.delete(tab.id)
   clearBadge(tab.chromeTabID)
@@ -720,6 +748,18 @@ async function receive(raw, current = socket) {
     }
     requestedPause = message.action === "pause"
     return
+  }
+  if (message.type === "observe" || message.type === "action") {
+    if (typeof message.controlSessionID !== "string" || !Array.isArray(message.controlTabIDs)) {
+      fail(message, "Tab control grants are missing")
+      return
+    }
+    const granted = message.controlTabIDs.map((id) => tabs.get(id)).filter((tab) => tab?.profile)
+    for (const tab of tabs.values()) {
+      if (tab.controlOwner === message.controlSessionID) tab.controlOwner = undefined
+    }
+    for (const tab of granted) tab.controlOwner = message.controlSessionID
+    await stopGroupControl(await groupMarkers.setGrants(message.controlSessionID, granted.map((tab) => tab.chromeTabID)))
   }
   if (message.type === "observe") await observe(message)
   if (message.type === "action") await act(message)
@@ -1054,6 +1094,36 @@ async function closeTab(message) {
   }
 }
 
+async function controlGroup(message) {
+  let dispatched = false
+  try {
+    requireConnection()
+    const ids = message.action.tabIDs
+    if (!pairing?.enabled || requestedPause || !Array.isArray(ids) || ids.length < 1 || ids.length > MAX_SHARED_TABS ||
+      new Set(ids).size !== ids.length || !ids.includes(message.tabID)) throw new Error("Invalid group control grant")
+    const selected = ids.map((id) => tabs.get(id))
+    if (selected.some((tab) => !tab?.profile || tab.controlOwner !== message.controlSessionID))
+      throw new Error("Every group member needs the same Session control grant")
+    const info = await Promise.all(selected.map((tab) => chrome.tabs.get(tab.chromeTabID)))
+    const groupID = info[0].groupId ?? -1
+    const members = groupID === -1 ? [info[0]] : await chrome.tabs.query({ groupId: groupID })
+    if (members.length !== info.length || members.some((member) => !info.some((tab) => tab.id === member.id)) ||
+      info.some((tab, index) => tab.active || tab.pinned || (tab.groupId ?? -1) !== groupID || tab.windowId !== info[0].windowId ||
+        !isAllowedPage(selected[index], tab.url) || !message.allowedOrigins.includes(new URL(tab.url).origin)))
+      throw new Error("Group membership or grant changed; only inactive unpinned members may be granted")
+    dispatched = true
+    await groupMarkers.ensure(info[0].id, message.controlSessionID, true, info.map((tab) => tab.id))
+    await controlTabs(selected)
+    const anchor = tabs.get(message.tabID)
+    send({ type: "result", callID: message.callID, tabID: anchor.id, generation,
+      documentGeneration: anchor.documentGeneration, observationRevision: anchor.revision,
+      status: "completed", title: (await tabInfo(anchor)).title ?? "", url: anchor.url,
+      groupID: (await chrome.tabs.get(anchor.chromeTabID)).groupId })
+  } catch (error) {
+    fail(message, safeError(error), dispatched)
+  }
+}
+
 async function groupTabs(message) {
   let dispatched = false
   try {
@@ -1075,7 +1145,7 @@ async function groupTabs(message) {
     const selected = request.tabIDs.map((id) => tabs.get(id))
     if (selected.some((tab) => !tab?.profile)) throw new Error("Only granted profile tabs can be grouped")
     const info = await Promise.all(selected.map((tab) => chrome.tabs.get(tab.chromeTabID)))
-    if (info.some((tab) => tab.active || tab.groupId !== -1 || tab.windowId !== info[0].windowId))
+    if (info.some((tab) => tab.active || tab.pinned || tab.windowId !== info[0].windowId))
       throw new Error("Only inactive ungrouped tabs in one window can be grouped")
     if (
       selected.some(
@@ -1087,7 +1157,13 @@ async function groupTabs(message) {
       !pairing?.enabled
     )
       throw new Error("Profile tab grant changed")
-    await controlTabs(selected)
+    await groupMarkers.prepareGroup(selected.map((tab) => tab.chromeTabID))
+    await controlTabs(selected, false)
+    for (const tab of selected) {
+      const current = await chrome.tabs.get(tab.chromeTabID)
+      if (current.active || current.pinned || current.groupId !== -1)
+        throw new Error("The tab changed before grouping")
+    }
     dispatched = true
     const groupID = await chrome.tabs.group({ tabIds: info.map((tab) => tab.id) })
     groups.set(
@@ -1095,6 +1171,7 @@ async function groupTabs(message) {
       selected.map((tab) => tab.chromeTabID),
     )
     await chrome.tabGroups.update(groupID, { title: request.title })
+    await groupMarkers.ensure(selected[0].chromeTabID, message.controlSessionID, true, selected.map((tab) => tab.chromeTabID))
     const anchor = tabs.get(message.tabID)
     send({
       type: "result",
@@ -1139,7 +1216,8 @@ async function ungroupTabs(message) {
       ids.some((id) => !tabs.get(chromeTabs.get(id))?.profile)
     )
       throw new Error("Group tabs changed or are controlled by the user")
-    await controlTabs(ids.map((id) => tabs.get(chromeTabs.get(id))))
+    await controlTabs(ids.map((id) => tabs.get(chromeTabs.get(id))), false)
+    await groupMarkers.prepareUngroup(ids)
     dispatched = true
     await chrome.tabs.ungroup(ids)
     groups.delete(request.groupID)
@@ -1413,6 +1491,7 @@ async function act(message) {
       return fail(message, "The shared tab observation is stale")
     if (message.action.type === "group") return groupTabs(message)
     if (message.action.type === "ungroup") return ungroupTabs(message)
+    if (message.action.type === "group_control") return controlGroup(message)
     if (!ACTION_TYPES.has(message.action.type)) throw new Error("Unsupported browser action")
     fresh = tab.profile && !tab.attached ? tab : undefined
     if (message.action.type === "dialog" && message.action.accept !== undefined && tab.dialog) {
@@ -1722,10 +1801,10 @@ async function settle(read, done) {
 }
 
 async function click(tab, ref, markDispatched) {
-  await clickTarget(tab, requireRef(tab, ref), markDispatched, LABELS.click)
+  await clickTarget(tab, requireRef(tab, ref), markDispatched)
 }
 
-async function clickTarget(tab, target, markDispatched, label) {
+async function clickTarget(tab, target, markDispatched) {
   const documentGeneration = tab.documentGeneration
   const described = await describeTarget(tab, target)
   const attributes = attrs(described.node.attributes)
@@ -1741,7 +1820,6 @@ async function clickTarget(tab, target, markDispatched, label) {
   rejectProtectedInput(described.node)
   const { x, y } = await elementPoint(tab, target)
   assertCurrent(tab, documentGeneration)
-  await moveCursor(tab, x, y, label, true)
   markDispatched()
   for (const type of ["mousePressed", "mouseReleased"])
     await inputCommand(tab, { type, x, y, button: "left", clickCount: 1 })
@@ -1755,9 +1833,8 @@ async function fill(tab, ref, text, markDispatched) {
   rejectSensitiveField(described.node, target.name)
   const planned = await controlCall(tab, target, F_FILL, [text, false])
   if (!planned?.kind) throw new Error(planned?.error ?? "Element cannot be filled")
-  const { x, y } = await elementPoint(tab, target)
+  await elementPoint(tab, target)
   assertCurrent(tab, documentGeneration)
-  await moveCursor(tab, x, y, LABELS.type)
   markDispatched()
   const applied = await controlCall(tab, target, F_FILL, [text, true])
   if (!applied?.kind) throw new Error(applied?.error ?? "Element cannot be filled")
@@ -1787,9 +1864,8 @@ async function selectOptions(tab, action, markDispatched) {
   if (String(described.node.nodeName).toLowerCase() !== "select") return selectListOption(tab, target, criteria, markDispatched)
   const checked = await controlCall(tab, target, F_SELECT, [criteria, false])
   if (!checked?.ok) throw new Error(checked?.error ?? "Select failed")
-  const { x, y } = await elementPoint(tab, target)
+  await elementPoint(tab, target)
   assertCurrent(tab, documentGeneration)
-  await moveCursor(tab, x, y, LABELS.select)
   markDispatched()
   const applied = await controlCall(tab, target, F_SELECT, [criteria, true])
   if (!applied?.ok) throw new Error(applied?.error ?? "Select failed")
@@ -1824,7 +1900,7 @@ async function selectListOption(tab, target, criteria, markDispatched) {
   const chosen = { label: normalizeText(option.name?.value).slice(0, 1024), index }
   if (booleanState(axProperty(option, "selected")) === true) return { control: { selected: [chosen] } }
   const optionTarget = { ...target, backendNodeId: option.backendDOMNodeId }
-  await clickTarget(tab, optionTarget, markDispatched, LABELS.select)
+  await clickTarget(tab, optionTarget, markDispatched)
   const selected = await settle(
     async () => booleanState(axProperty(await axNode(tab, optionTarget).catch(() => undefined), "selected")) === true,
     (value) => value,
@@ -1844,7 +1920,7 @@ async function setChecked(tab, action, markDispatched) {
   if (state === action.checked) return { control: { checked: state } }
   if (!action.checked && (role === "radio" || role === "menuitemradio"))
     throw new Error("A radio option cannot be unchecked; check another option instead")
-  await clickTarget(tab, target, markDispatched, LABELS.click)
+  await clickTarget(tab, target, markDispatched)
   const observed = await settle(
     async () => tristate(axProperty(await axNode(tab, target).catch(() => undefined), "checked")),
     (value) => value === action.checked,
@@ -1926,7 +2002,6 @@ async function hover(tab, ref, markDispatched) {
   await describeTarget(tab, target)
   const { x, y } = await elementPoint(tab, target)
   assertCurrent(tab, documentGeneration)
-  await moveCursor(tab, x, y, LABELS.hover)
   markDispatched()
   await inputCommand(tab, { type: "mouseMoved", x, y })
 }
@@ -2102,14 +2177,12 @@ async function scroll(tab, deltaY, markDispatched) {
   const { layoutViewport } = await command(tab.chromeTabID, "Page.getLayoutMetrics")
   const x = (layoutViewport?.clientWidth ?? 0) / 2
   const y = (layoutViewport?.clientHeight ?? 0) / 2
-  await moveCursor(tab, x, y, LABELS.scroll)
   markDispatched()
   await inputCommand(tab, { type: "mouseWheel", x, y, deltaX: 0, deltaY })
 }
 
 function forgetDocument(tab) {
   tab.world = undefined
-  tab.fontInstalled = false
   tab.controlWorlds = undefined
 }
 
@@ -2125,7 +2198,7 @@ async function createWorld(tab) {
   const { frameTree } = await command(tab.chromeTabID, "Page.getFrameTree")
   const { executionContextId } = await command(tab.chromeTabID, "Page.createIsolatedWorld", {
     frameId: frameTree.frame.id,
-    worldName: CURSOR_WORLD,
+    worldName: MARKER_WORLD,
   })
   return executionContextId
 }
@@ -2329,15 +2402,10 @@ async function typeText(tab, ref, text, markDispatched) {
   const described = await describeTarget(tab, target)
   rejectSensitiveField(described.node, target.name)
   assertCurrent(tab, documentGeneration)
-  const { x, y } = await elementPoint(tab, target)
-  await moveCursor(tab, x, y, LABELS.type)
+  await elementPoint(tab, target)
   markDispatched()
   await command(tab.chromeTabID, "DOM.focus", { backendNodeId: target.backendNodeId }, target.sessionId)
   await command(tab.chromeTabID, "Input.insertText", { text }, target.sessionId)
-}
-
-async function moveCursor(tab, x, y, label, click = false) {
-  await bounded(mark(tab, { x, y, label, click }), CURSOR_COMMAND_TIMEOUT_MS, "Cursor placement timed out").catch(() => {})
 }
 
 function serialize(tab, work) {
@@ -2346,22 +2414,17 @@ function serialize(tab, work) {
   return run
 }
 
-async function mark(tab, cursor) {
+async function mark(tab) {
   const epoch = tab.controlEpoch
   const controlled = () => tab.controlEpoch === epoch && tab.attached && tabs.get(tab.id) === tab
   const ok = await serialize(tab, async () => {
     if (!controlled()) return false
-    const documentGeneration = tab.documentGeneration
-    const font = cursor && !tab.fontInstalled ? geistSans : undefined
     const applied = await bounded(
-      pageEvaluate(tab, markerScript("mark", cursor, font), { awaitPromise: true }),
+      pageEvaluate(tab, markerScript("mark"), { awaitPromise: true }),
       timing.mark,
       "Control marker timed out",
     ).then(
-      ({ result }) => {
-        if (cursor && result?.value?.font === true && tab.documentGeneration === documentGeneration) tab.fontInstalled = true
-        return result?.value?.ok === true
-      },
+      ({ result }) => result?.value?.ok === true,
       () => false,
     )
     return applied && controlled()
@@ -2384,17 +2447,18 @@ async function clearMarker(tab) {
   forgetDocument(tab)
 }
 
-async function ensureControlled(tab) {
+async function ensureControlled(tab, nativeMarker = true) {
   const info = await chrome.tabs.get(tab.chromeTabID)
   if (info.pinned) throw new Error("Pinned tabs cannot show the YCoding control marker; unpin the tab first")
+  if (nativeMarker && tab.profile) await groupMarkers.ensure(tab.chromeTabID, tab.controlOwner)
   await attachProfile(tab)
   if (!(await mark(tab))) throw new Error(MARKER_FAILED)
 }
 
-async function controlTabs(list) {
+async function controlTabs(list, nativeMarker = true) {
   const fresh = list.filter((tab) => tab.profile && !tab.attached)
   try {
-    for (const tab of list) await ensureControlled(tab)
+    for (const tab of list) await ensureControlled(tab, nativeMarker)
   } catch (error) {
     await Promise.all(fresh.filter((tab) => tabs.get(tab.id) === tab).map(releaseControl))
     throw error
@@ -2402,6 +2466,7 @@ async function controlTabs(list) {
 }
 
 async function releaseControl(tab) {
+  await stopGroupControl(await groupMarkers.release(tab.chromeTabID))
   await clearMarker(tab)
   tab.attached = false
   await chrome.debugger.detach({ tabId: tab.chromeTabID }).catch(() => {})
@@ -2436,7 +2501,8 @@ function syncRefreshTimer() {
 }
 
 function refreshMarkers() {
-  return Promise.all([...tabs.values()].filter((tab) => tab.marked && tab.attached).map((tab) => mark(tab)))
+  return validateGroupControl().then(() =>
+    Promise.all([...tabs.values()].filter((tab) => tab.marked && tab.attached).map((tab) => mark(tab))))
 }
 
 async function assertPageCaptureSafe(tab) {
@@ -2662,6 +2728,7 @@ function paused(message, tab) {
 async function stop(disconnected) {
   clearInterval(heartbeatTimer)
   const attached = [...tabs.values()]
+  for (const tab of attached) await groupMarkers.release(tab.chromeTabID)
   tabs.clear()
   chromeTabs.clear()
   syncRefreshTimer()

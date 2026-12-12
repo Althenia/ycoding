@@ -9,7 +9,8 @@
 import { ToolInvocation } from "../../../../packages/schema/src/tool-invocation"
 import type { Form } from "../../../../packages/schema/src/form"
 import { escapeDisplayText, toolDisplayName } from "../../../../packages/client/src/tool-display"
-import { RemoteLimits, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
+import { isInternalTranscriptEnvelope } from "../../../../packages/client/src/transcript-visibility"
+import { RemoteLimits, isSessionID, isWellFormedBase64, type RemoteCapturedChangesPage, type RemoteCompactionHistory } from "@ycoding-ai/remote"
 import { autonomyCategories, autonomyLabels, readAutonomyMode, type AutonomyCategory, type AutonomyModes, type EffectiveAutonomyView } from "./autonomy"
 import { parseUnifiedPatch } from "./file-change-diff"
 import { readProjectEscalation, readProjectEscalationEvent, type ProjectEscalationView } from "./project-escalation"
@@ -57,7 +58,28 @@ type GenerationSpeedHistoryView = {
   readonly recent: readonly GenerationSpeedSampleView[]
 }
 
-type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number }
+export type ContextBreakdownView = {
+  readonly system: number
+  readonly tools: number
+  readonly user: number
+  readonly assistant: number
+  readonly reasoning: number
+  readonly toolCalls: number
+  readonly other: number
+}
+
+export const contextBreakdownCategories = [
+  ["system", "System"],
+  ["tools", "Tools"],
+  ["user", "User"],
+  ["assistant", "Assistant"],
+  ["reasoning", "Reasoning"],
+  ["toolCalls", "Tool calls"],
+  ["other", "Other"],
+] as const
+
+export type StepDiagnosticsView = { readonly uncachedInput: number; readonly output: number; readonly reasoning: number; readonly cacheRead: number; readonly cacheWrite: number; readonly hitRatio?: number }
+type ContextWindowView = { readonly model: ModelRefView; readonly used: number; readonly limit: number; readonly breakdown?: ContextBreakdownView; readonly stepDiagnostics?: StepDiagnosticsView }
 
 const positiveInteger = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined
 
@@ -91,21 +113,43 @@ function readGenerationSpeed(value: unknown): GenerationSpeedHistoryView | undef
     ...(unreportedReason ? { unreportedReason } : {}) }
 }
 
-function readContextWindow(model: unknown, used: unknown, limit: unknown): ContextWindowView | undefined {
+export function readContextBreakdown(value: unknown): ContextBreakdownView | undefined {
+  if (!isRecord(value)) return undefined
+  const system = value.system
+  const tools = value.tools
+  const user = value.user
+  const assistant = value.assistant
+  const reasoning = value.reasoning
+  const toolCalls = value.toolCalls
+  const other = value.other
+  if (!nonNegativeInteger(system) || !nonNegativeInteger(tools) || !nonNegativeInteger(user) || !nonNegativeInteger(assistant) || !nonNegativeInteger(reasoning) || !nonNegativeInteger(toolCalls) || !nonNegativeInteger(other)) return undefined
+  return { system, tools, user, assistant, reasoning, toolCalls, other }
+}
+
+function readContextWindow(model: unknown, used: unknown, limit: unknown, breakdown?: unknown): ContextWindowView | undefined {
   const selected = readModelRef(model)
   const total = positiveInteger(used)
   const cap = positiveInteger(limit)
   if (!selected || total === undefined || cap === undefined) return undefined
-  return { model: selected, used: total, limit: cap }
+  const parsed = readContextBreakdown(breakdown)
+  return { model: selected, used: total, limit: cap, ...(parsed === undefined ? {} : { breakdown: parsed }) }
 }
 
 function readAssistantContext(value: unknown): ContextWindowView | undefined {
   if (!isRecord(value) || !isRecord(value.tokens) || !isRecord(value.tokens.cache)) return undefined
-  const counts = [value.tokens.input, value.tokens.output, value.tokens.reasoning,
-    value.tokens.cache.read, value.tokens.cache.write]
-  if (!counts.every((count): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0)) return undefined
-  return readContextWindow(value.model, counts.reduce((sum, count) => sum + count, 0),
-    isRecord(value.diagnostics) ? value.diagnostics.contextLimit : undefined)
+  const isCount = (count: unknown): count is number => typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+  const uncachedInput = value.tokens.input
+  const output = value.tokens.output
+  const reasoning = value.tokens.reasoning
+  const cacheRead = value.tokens.cache.read
+  const cacheWrite = value.tokens.cache.write
+  if (!isCount(uncachedInput) || !isCount(output) || !isCount(reasoning) || !isCount(cacheRead) || !isCount(cacheWrite)) return undefined
+  const window = readContextWindow(value.model, uncachedInput + output + reasoning + cacheRead + cacheWrite,
+    isRecord(value.diagnostics) ? value.diagnostics.contextLimit : undefined,
+    isRecord(value.diagnostics) ? value.diagnostics.contextBreakdown : undefined)
+  if (!window) return undefined
+  const promptTokens = uncachedInput + cacheRead + cacheWrite
+  return { ...window, stepDiagnostics: { uncachedInput, output, reasoning, cacheRead, cacheWrite, ...(promptTokens > 0 ? { hitRatio: cacheRead / promptTokens } : {}) } }
 }
 
 const sameModel = (left: ModelRefView | undefined, right: ModelRefView | undefined) =>
@@ -140,6 +184,8 @@ export function contextWindowDisplay(view: SessionView | undefined, selected: Mo
     usedPercent,
     leftPercent: Math.max(0, 100 - usedPercent),
     fraction: context.used / context.limit,
+    usedTokens: compactTokens.format(context.used),
+    capacityTokens: compactTokens.format(context.limit),
     tokens: `${compactTokens.format(context.used)} / ${compactTokens.format(context.limit)} tokens`,
   }
 }
@@ -244,7 +290,7 @@ export type RemoteMessageView =
       readonly error?: string
       readonly retry?: { readonly attempt: number; readonly at: number; readonly code: string }
     }
-  | { readonly kind: "system"; readonly id: string; readonly text: string; readonly source?: string; readonly created: number; readonly guardrail?: DecisionProvenanceView }
+  | { readonly kind: "system"; readonly id: string; readonly text: string; readonly source?: string; readonly metadata?: Readonly<Record<string, unknown>>; readonly created: number; readonly guardrail?: DecisionProvenanceView }
   | {
       readonly kind: "synthetic"
       readonly id: string
@@ -381,6 +427,7 @@ export function autonomyModeParts(autonomy: Pick<SessionAutonomyView, "permissio
 }
 
 export type SessionView = {
+  readonly scope?: "bound" | "standalone"
   readonly prediction?: { readonly sessionID: string; readonly sourceMessageID: string; readonly text: string }
   readonly id: string
   readonly title?: string
@@ -565,7 +612,7 @@ export function transcriptPartVisible(part: AssistantPart): boolean {
 }
 
 export function transcriptMessageVisible(message: RemoteMessageView): boolean {
-  if ((message.kind === "system" || message.kind === "synthetic") && (message.source === "session-state" || message.source === "team-view")) return false
+  if ((message.kind === "system" || message.kind === "synthetic") && isInternalTranscriptEnvelope({ type: message.kind, text: message.text, metadata: { ...message.metadata, ...(message.source ? { contextSource: message.source } : {}) } })) return false
   if (isCheckpointSummary(message)) return false
   if (message.kind === "synthetic") return Boolean(message.description?.trim())
   if (message.kind === "compaction") return message.status === "running" || message.status === "completed" || message.status === "failed" && (message.failureCode === "cancelled" || message.failureCode === "superseded" || message.jobID === undefined && message.failureCode === "aborted")
@@ -969,6 +1016,7 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       const created = readModelRef(data.model)
       return {
         ...view,
+        ...(data.scope === undefined ? { scope: "bound" as const } : data.scope === "bound" || data.scope === "standalone" ? { scope: data.scope } : {}),
         title: stringField(data.title) ?? view.title,
         agent: stringField(data.agent) ?? view.agent,
         model: created ?? view.model,
@@ -985,13 +1033,15 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return { ...view, agent: stringField(data.agent) ?? view.agent, updatedAt: now }
     case "session.model.selected": {
       const selected = readModelRef(data.model)
-      return { ...view, model: selected ?? view.model, updatedAt: now }
+      const measured = view.contextWindow?.model
+      const stale = selected !== undefined && measured !== undefined && (selected.providerID !== measured.providerID || selected.id !== measured.id)
+      return { ...view, model: selected ?? view.model, ...(stale ? { contextWindow: undefined } : {}), updatedAt: now }
     }
     case "session.diagnostics.updated": {
       if (stringField(data.sessionID) !== view.id || !isRecord(data.diagnostics)) return view
       const context = isRecord(data.diagnostics.context) ? data.diagnostics.context : undefined
       return { ...view, generationSpeed: readGenerationSpeed(data.diagnostics.generationSpeed),
-        contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit), updatedAt: now }
+        contextWindow: readContextWindow(data.diagnostics.model, context?.total, context?.limit, data.diagnostics.contextBreakdown), updatedAt: now }
     }
     case "session.execution.started":
       return { ...clearAssistantRetry(view), status: "running", executionStarted: now, updatedAt: now }
@@ -1039,14 +1089,19 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
         retry: undefined,
       }))
     case "session.step.ended":
-      return { ...withAssistant(view, data, now, (message) => ({ ...message, completed: now, retry: undefined })), activeAt }
-    case "session.step.failed":
-      return { ...withAssistant(view, data, now, (message) => ({
+    case "session.step.failed": {
+      const next = withAssistant(view, data, now, (message) => ({
         ...message,
         completed: now,
         retry: undefined,
-        error: readError(data.error)?.message ?? "The step failed",
-      })), activeAt }
+        ...(event.type === "session.step.failed" ? { error: readError(data.error)?.message ?? "The step failed" } : {}),
+      }))
+      const id = stringField(data.assistantMessageID)
+      const assistant = next.messages.find((item) => item.id === id && item.kind === "assistant")
+      const model = (assistant?.kind === "assistant" ? assistant.model : undefined) ?? next.model
+      const contextWindow = readAssistantContext({ model, tokens: data.tokens, diagnostics: { contextLimit: data.contextLimit, contextBreakdown: data.contextBreakdown } })
+      return { ...next, ...(contextWindow === undefined ? {} : { contextWindow }), activeAt }
+    }
     case "session.text.started":
       return withTextPart(view, data, now, (part) => part)
     case "session.text.delta":
@@ -1903,7 +1958,7 @@ export function readProjectedMessage(value: unknown): RemoteMessageView | undefi
   }
   if (type === "system") {
     const metadata = recordField(value.metadata)
-    return { kind: "system", id, text: stringField(value.text) ?? "", ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}), created }
+    return { kind: "system", id, text: stringField(value.text) ?? "", ...(metadata ? { metadata } : {}), ...(metadata && stringField(metadata.contextSource) ? { source: stringField(metadata.contextSource) } : {}), created }
   }
   if (type === "synthetic") {
     const description = stringField(value.description)
@@ -2024,6 +2079,9 @@ function stringList(value: unknown): readonly string[] {
 /* -------------------------------------------------------------------------- */
 
 export type SessionSnapshot = {
+  readonly sessionID?: string
+  readonly watermarkSessionID?: string
+  readonly scope?: "bound" | "standalone"
   readonly messages: readonly RemoteMessageView[]
   readonly generationSpeed?: GenerationSpeedHistoryView
   readonly contextWindow?: ContextWindowView
@@ -2048,7 +2106,19 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   if (!isRecord(payload) || !Array.isArray(payload.messages)) return undefined
   if (payload.before !== undefined && (typeof payload.before !== "string" || payload.before.length === 0 || payload.before.length > 256)) return undefined
   const session = isRecord(payload.session) ? payload.session : {}
+  if (session.id !== undefined && !isSessionID(session.id)) return undefined
+  if (session.scope !== undefined && session.scope !== "bound" && session.scope !== "standalone") return undefined
+  const tokens = isRecord(session.tokens) ? session.tokens : {}
+  const cache = isRecord(tokens.cache) ? tokens.cache : {}
+  const time = isRecord(session.time) ? session.time : {}
+  const location = isRecord(session.location) ? session.location : {}
+  const validSession = isSessionID(session.id) && typeof session.projectID === "string" && session.projectID.length > 0 &&
+    typeof session.title === "string" && typeof location.directory === "string" && location.directory.length > 0 &&
+    [session.cost, tokens.input, tokens.output, tokens.reasoning, cache.read, cache.write, time.created, time.updated].every((value) => typeof value === "number" && Number.isFinite(value)) &&
+    (session.scope === undefined || session.scope === "bound" || session.scope === "standalone")
   const watermark = isRecord(payload.watermark) ? numberField(payload.watermark.seq) : undefined
+  if (isRecord(payload.watermark) && payload.watermark.aggregateID !== undefined && !isSessionID(payload.watermark.aggregateID)) return undefined
+  const watermarkSessionID = isRecord(payload.watermark) ? stringField(payload.watermark.aggregateID) : undefined
   const sourceEpoch = stringField(payload.sourceEpoch)
   const archived = isRecord(session.time) && numberField(session.time.archived) !== undefined
   const model = readModelRef(session.model)
@@ -2065,6 +2135,9 @@ export function readSnapshot(payload: unknown): SessionSnapshot | undefined {
   const visibleIDs = new Set(messages.map((message) => message.id))
   return {
     messages,
+    ...(isSessionID(session.id) ? { sessionID: session.id } : {}),
+    ...(validSession ? { scope: session.scope === "standalone" ? "standalone" as const : "bound" as const } : {}),
+    ...(watermarkSessionID === undefined ? {} : { watermarkSessionID }),
     ...(payload.before === undefined ? {} : { before: payload.before }),
     coveredAssistantIDs: allMessages.flatMap((message) => message.kind === "assistant" && !visibleIDs.has(message.id) ? [message.id] : []),
     ...(stringField(session.title) === undefined ? {} : { title: stringField(session.title) }),

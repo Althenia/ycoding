@@ -8,6 +8,7 @@ import { TransportAttempt } from "./attempt"
 import * as ProviderShared from "../../protocols/shared"
 import { mergeJsonRecords, type LLMRequest } from "../../schema"
 import { RequestExecutor } from "../executor"
+import { inspectProviderError } from "../../provider-error"
 
 export type JsonRequestInput<Body> = TransportPrepareInput<Body>
 
@@ -140,7 +141,8 @@ export const httpJson = <Body, Frame>(input: HttpJsonInput<Body, Frame>): HttpJs
       })),
     ),
   frames: (prepared, request, runtime) => {
-    const execute = runtime.http.execute(prepared.request).pipe(
+    const execute = (runtime.beforeDispatch ?? Effect.void).pipe(
+      Effect.flatMap(() => runtime.http.execute(prepared.request)),
       Effect.flatMap((response) =>
         input.onResponseHeaders === undefined
           ? Effect.succeed(response)
@@ -150,11 +152,10 @@ export const httpJson = <Body, Frame>(input: HttpJsonInput<Body, Frame>): HttpJs
         status: response.status,
         stream: prepared.framing.frame(
           response.stream.pipe(
-            Stream.mapError((error) =>
-              ProviderShared.streamReadError(
-                `${request.model.provider}/${request.model.route.id}`,
-                error,
-              ),
+            Stream.catch((error) =>
+              inspectProviderError(error).cancelled
+                ? Stream.fromEffect(Effect.interrupt)
+                : Stream.fail(ProviderShared.streamReadError(`${request.model.provider}/${request.model.route.id}`, error)),
             ),
           ),
         ),

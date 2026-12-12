@@ -6,20 +6,21 @@ import "./file-change-card.css"
 
 type CapturedFile = RemoteCapturedChangesPage["data"][number]
 
-export function FileChangeCard(props: { readonly files: () => readonly CapturedFile[] }): JSX.Element {
-  const [open, setOpen] = createSignal(false)
+export function FileChangeCard(props: { readonly files: () => readonly CapturedFile[]; readonly inCompanion?: boolean; readonly onOpenChanges?: (path?: string) => void }): JSX.Element {
+  const [open, setOpen] = createSignal(props.inCompanion === true)
   const filesID = createUniqueId()
   const totals = createMemo(() => summarizeFileChanges(props.files()))
   return (
-    <section class="file-change-card" aria-label="Captured file changes">
+    <section class="file-change-card" classList={{ "file-change-card--transcript": !props.inCompanion }} data-open={open() ? "true" : undefined} aria-label="Captured file changes">
       <button type="button" class="file-change-card__summary" aria-expanded={open()} aria-controls={filesID} onClick={() => setOpen(!open())}>
         <span class="file-change-card__icon" aria-hidden="true"><Icon name="file" size={16} /></span>
-        <strong class="file-change-card__title">Edited {totals().files} {totals().files === 1 ? "file" : "files"}</strong>
+        <strong class="file-change-card__title">{totals().files} {totals().files === 1 ? "file" : "files"} changed</strong>
         <span class="file-change-card__totals" aria-label={`${totals().additions} additions, ${totals().deletions} deletions`}>
           <span class="file-change-card__added">+{totals().additions}</span>{" "}<span class="file-change-card__removed">−{totals().deletions}</span>
         </span>
         <span class="file-change-card__chevron" aria-hidden="true"><Icon name="chevron-down" size={14} /></span>
       </button>
+      <Show when={!props.inCompanion}><button type="button" class="file-change-card__view" onClick={() => props.onOpenChanges ? props.onOpenChanges(props.files()[0]?.path) : window.dispatchEvent(new CustomEvent("ycoding:open-companion", { detail: "changes" }))}>View changes</button></Show>
       <ul class="file-change-card__files" id={filesID} hidden={!open()}><For each={props.files().map((file) => file.path)}>{(path) => <FileChangeRow file={() => props.files().find((file) => file.path === path)!} />}</For></ul>
     </section>
   )
@@ -76,7 +77,7 @@ function DiffCellView(props: { readonly cell?: DiffCell }): JSX.Element {
 function UnifiedLine(props: { readonly line: Exclude<DiffLine, { readonly kind: "hunk" }> }): JSX.Element {
   return (
     <div class={`file-change-card__line file-change-card__line--${props.line.kind}`}>
-      <span class="file-change-card__number">{props.line.oldNumber ?? props.line.newNumber}</span>
+      <span class="file-change-card__number">{props.line.oldNumber ?? ""}</span><span class="file-change-card__number">{props.line.newNumber ?? ""}</span>
       <span class="file-change-card__prefix" aria-hidden="true">{props.line.kind === "added" ? "+" : props.line.kind === "removed" ? "−" : " "}</span>
       <span class="file-change-card__code">{props.line.text}</span>
     </div>

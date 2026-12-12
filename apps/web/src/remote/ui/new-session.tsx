@@ -8,13 +8,14 @@ import { BrandMark } from "../../ui/site"
 import { Icon } from "../../ui/icon"
 import { Link } from "../../ui/link"
 import { LoadingPlaceholder } from "./loading"
+import type { PaletteModelBinding } from "./command-palette-model"
 
-export function NewSessionButton(props: { readonly disabled: boolean; readonly onClick: () => void; readonly labeled?: boolean; readonly workspace?: string }): JSX.Element {
-  const label = () => props.workspace ? `New session in ${props.workspace}` : "New session"
-  return <button type="button" class={`button button--primary button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} title={label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={18} /><Show when={props.labeled}><span>New session</span></Show></button>
+export function NewSessionButton(props: { readonly disabled: boolean; readonly onClick: () => void; readonly labeled?: boolean; readonly newChat?: boolean; readonly workspace?: string }): JSX.Element {
+  const label = () => props.workspace ? `New chat in ${props.workspace}` : "New chat"
+  return <button type="button" class={`button button--primary button--small new-session__trigger${props.labeled ? " new-session__trigger--labeled" : ""}`} aria-label={label()} title={label()} disabled={props.disabled} onClick={() => props.onClick()}><Icon name="plus" size={18} /><Show when={props.labeled}><span>{label()}</span><Show when={props.newChat}><kbd>⌘ N</kbd></Show></Show></button>
 }
 
-export function NewSessionComposer(props: { readonly workspaceID?: string; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void }): JSX.Element {
+export function NewSessionComposer(props: { readonly workspaceID?: string; readonly onCreated: (sessionID: string) => void; readonly onWorkspaceChange?: (workspaceID: string | undefined) => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void }): JSX.Element {
   const remote = useRemote()
   const [workspaceID, setWorkspaceID] = createSignal("")
   const [text, setText] = createSignal("")
@@ -35,7 +36,7 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
 
   createEffect(() => {
     if (props.workspaceID !== undefined) { setWorkspaceID(props.workspaceID); return }
-    if (!workspaces().some((item) => item.id === workspaceID())) setWorkspaceID(workspaces()[0]?.id ?? "")
+    if (workspaceID() && !workspaces().some((item) => item.id === workspaceID())) setWorkspaceID("")
   })
   const create = async (submission: ComposerSubmission) => {
     if (disabled()) return false
@@ -65,12 +66,13 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
     const sessionID = await remote.store.retrySessionCreation()
     if (mounted && sessionID) props.onCreated(sessionID)
   }
-  return <section class="new-session-composer" aria-label="New session">
-    <div class="new-session-composer__header"><h2 class="visually-hidden">New session</h2><div class="new-session-composer__brand"><BrandMark /></div></div>
+  return <section class="new-session-composer" aria-label="New chat">
+    <div class="new-session-composer__header"><div class="new-session-composer__brand"><BrandMark /></div><p>A LITTLE CONTEXT. A CLEAR NEXT STEP.</p><h2>Start with a conversation.</h2><p>Start a standalone draft, or add a repository for context.</p></div>
     <Show when={!connected()}><p role="status">Connect to an online machine to create a session.</p></Show>
     <Show when={workspaceStatus() === "error"}><p role="alert">{listed().error?.message ?? "Repositories could not be loaded."}</p></Show>
-    <Show when={workspaceStatus() === "ready" && !workspaces().length}><p role="status">No previously opened repositories are available. Open a repository locally once, then refresh.</p></Show>
+    <Show when={connected() && workspaceStatus() === "ready" && !workspace()}><p role="status">{workspaces().length ? "Choose an available repository before sending; your draft stays here until a repository is chosen." : "No previously opened repositories are available. Open a repository locally once, then refresh; your draft stays here until a repository is chosen."}</p></Show>
     <Show when={props.workspaceID !== undefined && workspaceStatus() === "ready" && !workspace()}><p role="alert">The originating repository is unavailable on this machine. <Link to="/remote" class="text-link">Choose another repository</Link>.</p></Show>
+    <p class="field__hint new-session-composer__scope-note">This standalone draft is editable before selection. Sending to this machine currently requires selecting a repository. Coordination Projects stay optional and are never inherited.</p>
     <div class="new-session-composer__repository"><Show when={workspaceStatus() === "loading"} fallback={<ComposerPicker label="Repository" icon="folder" placeholder="Choose repository" value={workspaceID()} options={workspaces().map((item) => ({ value: item.id, label: labels().get(item.id) ?? item.name ?? "Repository" }))} disabled={!connected() || props.workspaceID !== undefined} onChange={setWorkspaceID} />}><LoadingPlaceholder kind="repository" label="Loading previously opened repositories…" /></Show>
       <button type="button" class="new-session-composer__refresh" aria-label="Refresh repositories" title="Refresh repositories" disabled={!connected() || workspaceStatus() === "loading"} onClick={() => void listed().refetch()}><Icon name="refresh" /></button>
     </div>
@@ -81,6 +83,6 @@ export function NewSessionComposer(props: { readonly workspaceID?: string; reado
       <button class="button button--primary" type="button" disabled={!connected()} onClick={() => void retry()}>Retry</button>
       <button class="button button--secondary" type="button" onClick={() => remote.store.dismissSessionCreation()}>{creation()?.status === "unknown" ? "Dismiss" : "Choose another repository"}</button>
     </div></Show>
-    <MiniComposer target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={disabled()} allowEmpty onSubmit={create} />
+    <MiniComposer registerPaletteModel={props.registerPaletteModel} target={workspace() ? { workspaceID: workspaceID() } : undefined} text={text()} onText={setText} disabled={!!creation()} sendDisabled={disabled()} allowEmpty onSubmit={create} />
   </section>
 }

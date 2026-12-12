@@ -48,7 +48,7 @@ test("a background Session refresh preserves the sidebar scroll range, rows, and
           const state = window.providerAuthState()
           return { height: root.clientHeight, scrollHeight: root.scrollHeight, top: root.scrollTop, width: list.clientWidth,
             listHeight: list.getBoundingClientRect().height, rows: state.sessions.map(row => row.id), workspace: state.selectedWorkspaceID,
-            heading: root.querySelector('.session-panel__workspace').textContent, footer: [...root.querySelectorAll('.panel__note')].map(note => note.textContent),
+            heading: (root.querySelector('.session-panel__workspace, .session-panel__group-head')?.textContent ?? ''), footer: [...root.querySelectorAll('.panel__note')].map(note => note.textContent),
             active: state.activeSessionID, focused: document.activeElement === window.sidebarRows[1], retained: window.sidebarRows.every(row => row.isConnected) }
         }
       })()`)
@@ -198,7 +198,7 @@ test("the conversation column and composer keep shared edges beside a visible sc
       const size = await scrollbarSize(page)
       expect((await scrollerBox(page, ".app--conversation .workspace__scroll")).thickness).toBe(size)
       const edges = await page.evaluate<{ column: readonly [number, number]; composer: readonly [number, number]; band: number; window: number }>(`(() => {
-        const column = document.querySelector('.workspace__heading').getBoundingClientRect()
+        const column = document.querySelector('.conversation-pane').getBoundingClientRect()
         const composer = document.querySelector('.composer .composer__row').getBoundingClientRect()
         return { column: [column.left, column.right], composer: [composer.left, composer.right], band: document.querySelector('.workspace__topbar').getBoundingClientRect().right, window: innerWidth }
       })()`)

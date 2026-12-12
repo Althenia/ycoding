@@ -80,6 +80,16 @@ const paths = Effect.gen(function* () {
   }
 })
 
+export const discoveryOptions = Effect.fnUntraced(function* () {
+  const { file } = yield* paths
+  return { file, version: InstallationVersion }
+})
+
+export const registrationFiles = Effect.fnUntraced(function* () {
+  const { file, legacyFile } = yield* paths
+  return file === legacyFile ? [file] : [file, legacyFile]
+})
+
 export const options = Effect.fnUntraced(function* () {
   const { file, legacyFile } = yield* paths
   yield* migrateRegistration(legacyFile, file)

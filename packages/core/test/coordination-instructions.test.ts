@@ -21,8 +21,63 @@ const removed = [
   "batched with evidence and a recommendation",
   "Delegate implementation to executor Sessions.",
   "a settled turn's final text notifies no one",
+  "its resource is free",
+  "resource-limited check",
+  "A missing prior measurement",
+  "resource wait",
+  "resource or check slot",
 ]
 const once = (value: string, text: string) => expect([text, value.split(text).length]).toEqual([text, 2])
+
+test("member assignments and executor guidance scale disjoint subagent lanes to the work", async () => {
+  const executor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor"))))[0]?.value)
+  for (const value of [CoordinationInstructions.content, executor]) {
+    once(value, "Scale executor subagent fanout from 0..5 across genuinely disjoint file and check lanes")
+    once(value, "Keep small or coupled work in one Session")
+    once(value, "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.")
+    expect(value).toContain("one writer per file")
+    expect(value).not.toContain("require five subagents")
+    expect(value).not.toContain("run five subagents")
+  }
+})
+
+test("Master, supervisor and executor instructions honor explicit main-agent versus subagent model and profile splits", async () => {
+  const split = "Honor explicit main-agent versus subagent provider, model, variant, and profile splits: keep the main Session on its designated model and profile, switch active direct children and launch subagents on their designated subagent model and profile, and substitute no other profile."
+  for (const role of ["master", "supervisor", "executor"] as const) {
+    const value = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)
+    once(value, split)
+    expect(value).toContain("Scale executor subagent fanout from 0..5 across genuinely disjoint file and check lanes")
+  }
+  const subagent = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor", true))))[0]?.value)
+  expect(subagent).not.toContain("provider, model, variant, and profile splits")
+})
+
+test("coordination and executor policies keep evidence in messages and bound verification work", async () => {
+  const executor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor"))))[0]?.value)
+  for (const value of [CoordinationInstructions.content, executor]) {
+    for (const text of [
+      "evidence directly as command + exit code + pass/fail counts + commit or diff stat.",
+      "Never create REPORT.md, HANDOFF.md, RECEIPT.md, RECEIPT.json, owner-handoff.md or SHA-256 manifest artifacts unless the user explicitly requests a file artifact.",
+      "Never follow up solely to request a report file or restate receipts.",
+      "Reject unrequested synthetic viewport/theme combinatoric matrices.",
+      "new specifications, public-contract changes or ambiguous acceptance criteria",
+      "keep routine fixes, refactors and UI polish proportional to the affected behavior.",
+      "consolidated selected checks → single commit → linear rebase onto the latest target head → ff-only merge → safe non-force worktree removal, without ceremony, handoffs, or slots.",
+      "git diff --name-only",
+      "automatically rebase disjoint target advances without target-hash questions, and escalate overlapping file conflicts or failing checks.",
+      "These instructions authorize no integration action by themselves",
+    ]) expect(value).toContain(text)
+    for (const text of ["Serialize heavy builds", "within bounded memory", "intermediate handoff approvals"]) expect(value).not.toContain(text)
+    expect(value).not.toMatch(/\bgarm\b/i)
+  }
+})
+
+test("controllers start ready work immediately and hold no member on ceremony, handoffs, slots or resource limitations", () => {
+  for (const instruction of [
+    "Start ready work immediately as soon as its inputs are final, without slots, handoffs, ceremony, or resource-limitation waits.",
+    "Never attribute a one-lane pause or your own scheduling to the human, and never hold members on ceremony, handoffs, slots, or resource-limitation waits.",
+  ]) once(CoordinationInstructions.content, instruction)
+})
 
 test("Master instructions require supervision, evidence review and reasoned escalation", () => {
   for (const instruction of [
@@ -35,13 +90,18 @@ test("Master instructions require supervision, evidence review and reasoned esca
   for (const text of removed) expect([text, CoordinationInstructions.content.includes(text)]).toEqual([text, false])
 })
 
-test("the Master decomposes work into owner-supervised member Sessions with their own worktrees", () => {
+test("the Master owns members directly by default and adds a supervisor only for sustained parallel work", () => {
   for (const instruction of [
-    "As Master, decompose the user's work into independent scopes without waiting to be asked, launch an owner subagent for each",
-    "use `create` to start a member Session in its own managed worktree under you or an owner subagent you launched",
+    "As Master, decompose the user's work into independent scopes without waiting to be asked",
+    "Default to direct Master → member ownership",
+    "launch a supervisor subagent only when coordinating more than three long-running parallel members",
+    "The Project hierarchy is Master → recorded owner → executor",
+    "Directly manage Sessions owned by the Master",
+    "use `create` with the chosen existing Project's `projectID` to start a member Session in its canonical directory",
     "for supervisor-owned Sessions, route everything through their recorded supervisor rather than relaying their routine events, and handle only their escalations and integration",
     "keep advancing independent work",
   ]) expect(CoordinationInstructions.content).toContain(instruction)
+  expect(CoordinationInstructions.content).not.toContain("launch an owner subagent for each")
   expect(CoordinationInstructions.content).not.toContain("Main")
 })
 
@@ -62,15 +122,18 @@ test("supervisors stay responsible for controlled Sessions until verified comple
   ].join(" "))
 })
 
-test("coordinators settle every member request through answer in every autonomy mode and reach the human only by escalation", () => {
+test("coordinators settle authorized requests and preserve mandatory human gates in every autonomy mode", () => {
   expect(CoordinationInstructions.content).not.toContain("Manual-mode")
   expect(CoordinationInstructions.content).not.toContain("decisions outside the user's recorded direction")
   for (const text of [
     "As Master, coordinate assignments, decide escalations, review integration evidence, and keep advancing independent work.",
     "As Master, resolve supervisor escalations and coordination across members yourself.",
-    "Settle every member request yourself through `project answer` in every autonomy mode, Manual included, from the user's recorded direction and existing evidence, choosing the simplest safe, reversible option: routine, decline-only and every explicit-decision class, hard and custom-rule guardrail reviews, outside-repository reviews, permissions, and questions and forms.",
+    "Settle routine member requests through `project answer` within recorded authority in every autonomy mode, Manual included.",
+    "Safety and platform human gates, requests marked `requireExplicitDecision: true`, and hard or custom-rule guardrail approvals require an explicit human decision through their native controls.",
+    "Decline an unsafe request when the native control permits it; never approve or answer a mandatory human gate.",
     "`approve` allows once, `decline` rejects with your rationale as the member's feedback, and `answer` settles a question or form.",
-    "`inspect` reports the delegation class (routine, decline-only, explicit-decision:<reason>) as risk information for your decision; it never limits `answer`.",
+    "A request raised by a member's subagent or deeper descendant is that member's request: it appears with `requestSessionID`, and you `inspect`, `answer` or `escalate` it with the member's `sessionID`.",
+    "`inspect` reports the delegation class (routine, decline-only, explicit-decision:<reason>); inspect the native gate and recorded authority before deciding.",
     "Deny rules and permission ceilings still hold: approving something a deny rule or the permission ceiling covers leaves it denied.",
     "A guardrail review raised by an invalid guardrail configuration cannot be approved because its deny rules are unreadable: `answer` returns `escalated` with reason `configuration-invalid`, and a decline settles it.",
     "Reach the human only by `escalate`, when you judge a request needs their decision or when `answer` refuses, errors or is uncertain and returns escalated with a reason.",
@@ -78,7 +141,7 @@ test("coordinators settle every member request through answer in every autonomy 
     "Never override denies or permission ceilings.",
     "Leave inactive-Project refusals, deferred review items, and human-only controls to their native gates; never route around them with other tools or message text.",
   ]) once(CoordinationInstructions.content, text)
-  for (const text of ["Only safety items reach the human", "Settle routine questions", "hard reviews, or human-only controls"])
+  for (const text of ["Only safety items reach the human", "Settle every member request yourself", "it never limits `answer`", "routine, decline-only and every explicit-decision class"])
     expect([text, CoordinationInstructions.content.includes(text)]).toEqual([text, false])
 })
 
@@ -103,7 +166,8 @@ test("controller guidance separates orchestration from member execution and nati
     ].join(" "))
     expect(entries[0]?.value).toContain("Verify assignments and completion evidence against the user's current direction.")
     expect(entries[0]?.value).toContain("Decide escalations only within recorded authority and the native decision policy.")
-    expect(entries[0]?.value).toContain("Settle every member request yourself through `project answer` in every autonomy mode, Manual included")
+    expect(entries[0]?.value).toContain("Settle routine member requests through `project answer` within recorded authority in every autonomy mode, Manual included.")
+    expect(entries[0]?.value).toContain("never approve or answer a mandatory human gate")
     expect(entries[0]?.value).toContain("Deny rules and permission ceilings still hold")
     expect(entries[0]?.value).not.toContain("Only safety items reach the human")
     expect(entries[0]?.value).not.toContain("keep authoring and reviewing on separate files")
@@ -155,4 +219,52 @@ test("controller and executor guidance share one consolidated-verification pract
     for (const role of ["master", "supervisor"] as const)
       expect(Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)).not.toContain(stale)
   }
+})
+
+test("the Master uses the existing canonical Project and creates a worktree only when explicitly requested", () => {
+  for (const instruction of [
+    "Select the existing Project for the work, then pass its `projectID` to `project create`; use that Project's canonical directory, AGENTS.md, skills, commands and config.",
+    "Create a managed worktree with `repository` and `name` only when the user explicitly requests a worktree.",
+    "Never create a project work Session under the Master Session as a child or descendant; member Sessions are standalone root Sessions, and only lightweight supervisor subagents live under the Master.",
+  ]) once(CoordinationInstructions.content, instruction)
+  expect(CoordinationInstructions.content).not.toContain("start a member Session in its own managed worktree")
+})
+
+test("controller recovery reconciles uncertain work once without polling or replay loops", () => {
+  for (const instruction of [
+    "Detect stuck, hung or looping work from reported state and evidence; reconcile current state before one bounded recovery attempt through existing native controls.",
+    "If recovery fails or its outcome is uncertain, report the blocker with evidence and continue independent authorized work; never poll, repeatedly wake, or replay an uncertain action.",
+    "Release only settled ownership after verification; use existing non-destructive controls and never delete Session or Project history as cleanup.",
+    "Reconcile an uncertain action before repeating it: re-read state with `list` or `inspect` and never replay a create, send, or decision whose outcome is unknown.",
+  ]) once(CoordinationInstructions.content, instruction)
+})
+
+test("the Master removes settled completed members while keeping histories and refusing unfinished work", async () => {
+  const content = CoordinationInstructions.content
+  for (const text of [
+    "Only the Master removes a Project member",
+    "supervisors cannot remove members",
+    "preserves its Session and Project histories",
+    "A completed child or `task_complete` is not whole delivery completion",
+    "Keep `release` as parking ownership while the member stays on the roster",
+    "Refuse removal while the member has unfinished work or any request is pending anywhere in its family",
+  ]) once(content, text)
+  const supervisor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("supervisor"))))[0]?.value)
+  expect(supervisor).toContain("supervisors cannot remove members")
+  const executor = Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make("executor"))))[0]?.value)
+  expect(executor).not.toContain("removes a Project member")
+})
+
+test("the Master role line directs removal of settled members and the supervisor line does not", async () => {
+  const read = async (role: "master" | "supervisor") =>
+    Schema.decodeUnknownSync(Schema.String)((await Effect.runPromise(Instructions.read(CoordinationInstructions.make(role))))[0]?.value)
+  const prefix = (value: string) => value.slice(0, value.indexOf("Coordinate and supervise only"))
+  const master = prefix(await read("master"))
+  expect(master).toContain("Project role: Master.")
+  expect(master).toContain("remove")
+  expect(master).toContain("verified-complete")
+  expect(master).toContain("integrated or finished")
+  expect(master).toContain("ending recorded ownership")
+  expect(master).toContain("preserving Session and Project histories")
+  expect(prefix(await read("supervisor"))).not.toContain("remove")
 })

@@ -42,6 +42,7 @@ const projects = Layer.succeed(Project.Service, Project.Service.of({
 const executing = Session.ID.make("ses_executing")
 const location = { directory: AbsolutePath.make(process.env.YCODING_TEST_XDG_ROOT!) }
 const execution = Layer.succeed(SessionExecution.Service, SessionExecution.Service.of({
+  prepareTask: () => Effect.void,
   active: Effect.succeed(new Set([executing])),
   resume: () => Effect.void,
   wake: () => Effect.void,
@@ -77,6 +78,8 @@ it.effect("derives outstanding Sessions from pending input, active goal, tasks, 
     const parent = Session.ID.make("ses_parent")
     const child = Session.ID.make("ses_child")
     const shell = Session.ID.make("ses_shell")
+    const owner = yield* ShellLedger.identify(yield* AppProcess.Service, process.pid)
+    expect(owner).toBeDefined()
     for (const id of [pending, goal, parent, shell, executing]) yield* sessions.create({ id, location })
     yield* sessions.create({ id: child, parentID: parent })
     yield* sessions.synthetic({ sessionID: pending, text: "queued", resume: false })
@@ -87,8 +90,8 @@ it.effect("derives outstanding Sessions from pending input, active goal, tasks, 
       parentAssistantMessageID: SessionMessage.ID.make("msg_parent"), toolCallID: "call_1",
       inputID: SessionMessage.ID.make("msg_child"), description: "child", agent: Agent.ID.make("build"),
       model: CatalogModel.Ref.make({ providerID: Provider.ID.make("test"), id: CatalogModel.ID.make("model") }), promptDigest: "digest", background: true,
-      delivery: "steer" } })
-    yield* events.publish(SessionEvent.Task.Updated, { sessionID: child, change: { type: "started" } })
+      delivery: "steer" } }).pipe(Effect.provideService(EventRuntime.TaskOwner, owner))
+    yield* events.publish(SessionEvent.Task.Updated, { sessionID: child, change: { type: "started" } }).pipe(Effect.provideService(EventRuntime.TaskOwner, owner))
     const release = yield* Deferred.make<void>()
     const job = yield* jobs.start({ type: "shell", metadata: { sessionID: shell }, run: Deferred.await(release).pipe(Effect.as("done")) })
     yield* jobs.background(job.id)
@@ -105,6 +108,84 @@ it.effect("derives outstanding Sessions from pending input, active goal, tasks, 
     yield* db.update(SessionTaskNotificationTable).set({ delivered: true }).run()
     yield* jobs.noticeAdmitted(job.id)
     expect([...(yield* sessions.outstanding()).sessions].toSorted()).toEqual([executing, goal, parent, pending].toSorted())
+  }),
+)
+
+it.effect("outstanding lineage allocation excludes unrelated idle families", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const locations = yield* LocationServiceMap.Service
+    const db = (yield* Database.Service).db
+    const root = Session.ID.make("ses_lineage_root")
+    const child = Session.ID.make("ses_lineage_child")
+    for (const id of [executing, root]) yield* sessions.create({ id, location })
+    yield* sessions.create({ id: child, parentID: root })
+    yield* sessions.synthetic({ sessionID: child, text: "Synthetic pending work", resume: false })
+    const expected = [executing, root, child].toSorted()
+    const loaded = yield* locations.loaded()
+    const measurements: { idleSessions: number; rows: number; bytes: number; unrelated: string[] }[] = []
+
+    for (const batch of [0, 1, 2]) {
+      if (batch > 0) {
+        for (let index = 0; index < 16; index++) {
+          const id = Session.ID.make(`ses_idle_${batch}_${index}`)
+          yield* sessions.create({ id, location })
+          yield* sessions.create({ id: Session.ID.make(`${id}_child`), parentID: id })
+        }
+      }
+      queries.length = 0
+      const outstanding = yield* sessions.outstanding()
+      expect([...outstanding.sessions].toSorted()).toEqual(expected)
+      expect([...outstanding.running]).toEqual([executing])
+      expect([...outstanding.failed]).toEqual([])
+      expect([...outstanding.lost]).toEqual([])
+      const reads = queries.filter((query) => query.sql.includes('"parent_id"') && query.sql.includes('"session"'))
+      const rows = yield* Effect.forEach(reads, (query) => db.$client.unsafe<{ id: string }>(query.sql, query.params))
+      measurements.push({
+        idleSessions: batch * 32,
+        rows: rows.reduce((total, page) => total + page.length, 0),
+        bytes: rows.reduce((total, page) => total + Buffer.byteLength(JSON.stringify(page)), 0),
+        unrelated: rows.flatMap((page) => page.map((row) => row.id).filter((id) => !expected.includes(Session.ID.make(id)))),
+      })
+      expect(queries.some((query) => query.sql.includes('"session_message"'))).toBe(false)
+      expect(yield* locations.loaded()).toEqual(loaded)
+    }
+
+    console.info("outstanding lineage allocation", measurements.map(({ idleSessions, rows, bytes }) => ({ idleSessions, rows, bytes })))
+    expect(measurements.map((sample) => sample.rows), JSON.stringify(measurements)).toEqual([3, 3, 3])
+    expect(measurements.map((sample) => sample.bytes)).toEqual(Array(3).fill(measurements[0].bytes))
+    expect(measurements.flatMap((sample) => sample.unrelated)).toEqual([])
+  }),
+)
+
+it.effect("outstanding ancestry terminates cycles and preserves missing ancestors and active IDs", () =>
+  Effect.gen(function* () {
+    const sessions = yield* Session.Service
+    const events = yield* EventRuntime.Service
+    const locations = yield* LocationServiceMap.Service
+    const db = (yield* Database.Service).db
+    const first = Session.ID.make("ses_cycle_first")
+    const second = Session.ID.make("ses_cycle_second")
+    const orphan = Session.ID.make("ses_orphan_child")
+    const missing = Session.ID.make("ses_missing_parent")
+    for (const id of [first, orphan]) yield* sessions.create({ id, location })
+    yield* sessions.create({ id: second, parentID: first })
+    for (const sessionID of [second, orphan]) {
+      yield* sessions.synthetic({ sessionID, text: "Synthetic pending work", resume: false })
+      yield* events.publish(SessionEvent.Execution.Failed, { sessionID, error: { type: "unknown", message: "failed" } })
+    }
+    yield* db.update(SessionTable).set({ parent_id: second }).where(eq(SessionTable.id, first)).run()
+    yield* db.update(SessionTable).set({ parent_id: missing }).where(eq(SessionTable.id, orphan)).run()
+    const loaded = yield* locations.loaded()
+    for (const includeFailures of [false, true]) {
+      const work = yield* sessions.outstanding(includeFailures)
+      expect([...work.sessions].toSorted()).toEqual([executing, first, second, orphan, missing].toSorted())
+      expect([...work.running]).toEqual([executing])
+      expect([...work.failed]).toEqual([])
+      expect([...work.lost]).toEqual([])
+      expect([...(yield* sessions.active)]).toEqual([executing])
+      expect(yield* locations.loaded()).toEqual(loaded)
+    }
   }),
 )
 

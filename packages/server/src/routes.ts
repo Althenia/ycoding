@@ -10,6 +10,8 @@ import { EventRuntime } from "@ycoding-ai/core/event"
 import { EventLogger } from "@ycoding-ai/core/event-logger"
 import { FileSystemSearch } from "@ycoding-ai/core/filesystem/search"
 import { Observability } from "@ycoding-ai/core/observability"
+import { MemoryTelemetry } from "@ycoding-ai/core/observability/memory-telemetry"
+import { locationServices } from "@ycoding-ai/core/location-services"
 import { KeepAwake } from "@ycoding-ai/core/keep-awake"
 import { Credential } from "@ycoding-ai/core/credential"
 import { Config } from "@ycoding-ai/core/config"
@@ -60,6 +62,7 @@ import { schemaErrorLayer } from "./middleware/schema-error"
 import { PtyEnvironment } from "./pty-environment"
 import { catalogLayer, layer } from "./location"
 import { formLocationLayer } from "./middleware/form-location"
+import { permissionLocationLayer } from "./middleware/permission-location"
 import { sessionLocationLayer } from "./middleware/session-location"
 import { ServerInfo } from "./server-info"
 import type { ServerOptions } from "./options"
@@ -104,6 +107,7 @@ const applicationServices = LayerNode.group([
   WellKnown.node,
   PtyEnvironment.node,
   LocationServiceMap.node,
+  MemoryTelemetry.node(locationServices.dependencies.map((node) => node.name)),
   UsageViewStart.node,
   UsageDashboardRead.node,
   SessionRestart.node,
@@ -204,19 +208,19 @@ function makeRoutes<AuthError, AuthServices>(
       return HttpApiBuilder.layer(Api, { openapiPath: "/openapi.json" }).pipe(
         Layer.provide(Layer.merge(handlers, DecisionHandler).pipe(Layer.provide(services), Layer.provide(processIdentityLayer(sourceEpoch)), Layer.provide(Layer.succeed(RemoteConnection.Service, remote)))),
         Layer.provide(formLocationLayer),
+        Layer.provide(permissionLocationLayer),
         Layer.provide(sessionLocationLayer),
         Layer.provide(layer),
         Layer.provide(catalogLayer),
         Layer.provide(authorizationLayer),
         Layer.provide(schemaErrorLayer),
         Layer.provide(auth),
-        Layer.provide(Observability.layer({ ...options.observability, client: options.client })),
         HttpRouter.provideRequest(requestServices),
         Layer.provideMerge(services),
         Layer.provideMerge(HttpRouter.layer),
       )
     }),
-  )
+  ).pipe(Layer.provide(Observability.layer({ ...options.observability, client: options.client })))
 }
 
 export const webHandler = () => HttpRouter.toWebHandler(createRoutes().pipe(Layer.provide(HttpServer.layerServices)))

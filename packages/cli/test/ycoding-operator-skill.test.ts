@@ -9,6 +9,8 @@ import { OpenApi } from "effect/unstable/httpapi"
 import { Config } from "@ycoding-ai/core/config"
 import { ConfigSkillPlugin } from "@ycoding-ai/core/config/plugin/skill"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
+import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { Global } from "@ycoding-ai/core/global"
 import { Location } from "@ycoding-ai/core/location"
 import { MCP } from "@ycoding-ai/core/mcp/index"
@@ -54,7 +56,57 @@ test("operator watch instructions never treat a settled execution as finished wo
   for (const text of [
     "work.state", "completed only when a current accepted completion receipt", "Every other state is unfinished",
     "Watch the next transition", "never answers, approves, resumes or retries", "descendants' work and decisions",
-    "cannot wake an idle Dots conversation",
+  ]) expect(ycodingOperatorSkill).toContain(text)
+})
+
+test("operator watch instructions describe push delivery to the Dot thread without approval authority", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  for (const text of [
+    "ycoding decision watch <root-session-id> --family --follow --state <private-dir>/state.json --deliver dot",
+    "`dot` resolves to the Dot's current root thread on every delivery pass", "A pushed message approves nothing",
+    "Without a running follow watch nothing is pushed",
+  ]) expect(ycodingOperatorSkill).toContain(text)
+  expect(ycodingOperatorSkill).not.toContain("cannot wake an idle Dots conversation")
+})
+
+test("operator guidance specifies parallel member lanes and durable two-target watch delivery", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  for (const text of [
+    "When prompting member or agent Sessions for substantive multi-part work, require five subagents in parallel across disjoint file and check lanes, one writer per file, and at most one heavy build or typecheck at a time.",
+    "--deliver dot --deliver <task-thread-id>",
+    "`dot` resolves to the Dot's current root thread on every delivery pass",
+    "Re-running with the same `--state` and added `--deliver` targets keeps pending deliveries of existing targets and starts new targets with only new events",
+    "removing a target that still has undelivered events is refused",
+    "`dot` sends through the Dot's messaging room, while an auto-archived task thread is unarchived automatically before sending.",
+  ]) expect(ycodingOperatorSkill.split(text)).toHaveLength(2)
+})
+
+test("operator guidance honors explicit main-agent versus subagent provider, model, variant and profile splits", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  const rule = "Honor explicit main-agent versus subagent provider, model, variant and profile splits: keep the main Session on its designated model and profile, switch active children and launch subagents on their designated subagent model and profile, and never substitute another profile."
+  expect(ycodingOperatorSkill.split(rule)).toHaveLength(2)
+  const delegation = ycodingOperatorSkill.indexOf("require five subagents in parallel")
+  expect(delegation).toBeGreaterThan(-1)
+  expect(ycodingOperatorSkill.indexOf(rule)).toBeGreaterThan(delegation)
+  expect(ycodingOperatorSkill.indexOf(rule)).toBeLessThan(ycodingOperatorSkill.indexOf("Launch requires an actual parent assistant-message ID"))
+})
+
+test("operator instructions create a YCoding coordination thread with computer V selected", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  expect(ycodingOperatorSkill).toContain("When creating a YCoding coordination thread, create it with computer V selected.")
+})
+
+test("operator reconciles proceedable idle work and defers only exact human gates without empty nudges", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  for (const text of [
+    "open root todos", "attached Project members and their recorded owners", "progressing children/shells", "latest receipts/messages",
+    "Never interrupt progressing work, duplicate active execution or invent wake mechanisms",
+    'Never send content-free "continue" or "status" nudges',
+    "next specific concrete authorized action", "exact target, evidence and expected deliverable",
+    "Whether the user is present or unavailable", "Defer only genuinely user-dependent steps",
+    "keep the pending request open or in the review box", "exact pending question/review ID, decide command and resume condition",
+    "Never treat silence as approval", "Continue independent authorized work",
+    "completed (task complete), open-questions, recovery-needed and unfinished-idle", "not an exhaustive model",
   ]) expect(ycodingOperatorSkill).toContain(text)
 })
 
@@ -185,7 +237,7 @@ test("Core's configured skill listing excludes the Dots-only data root", async (
   const config = Layer.succeed(Config.Service, Config.Service.of({
     diagnostics: () => Effect.succeed([]), reload: () => Effect.void, entries: () => Effect.succeed(entries),
   }))
-  const services = AppNodeBuilder.build(Skill.node, [
+  const services = AppNodeBuilder.build(LayerNode.group([Skill.node, EventRuntime.node]), [
     [Config.node, config], [MCP.node, emptyMcpLayer],
     [SkillDiscovery.node, Layer.succeed(SkillDiscovery.Service, SkillDiscovery.Service.of({ pull: () => Effect.die("unexpected network skill") }))],
   ])
@@ -219,4 +271,10 @@ test("Core's configured skill listing excludes the Dots-only data root", async (
   )
   const awaitableSkillFile = await readFile(path.join(data, "dots", "skills", "ycoding-operator", "SKILL.md"), "utf8")
   expect(awaitableSkillFile).toContain("name: ycoding-operator")
+})
+
+test("operator instructions create project Sessions in the target project's path and never under the Master", async () => {
+  const { ycodingOperatorSkill } = await import("../src/remote-control/ycoding-operator-skill")
+  expect(ycodingOperatorSkill).toContain("Create a project work Session in the target project's own directory or worktree, never the Master's or the task's path.")
+  expect(ycodingOperatorSkill).toContain("Never create a project work Session under the Master Session; it is a standalone root Session.")
 })
