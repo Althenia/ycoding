@@ -1,11 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import { BrowserAdmission } from "@ycoding-ai/core/browser/admission"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { IsolatedBrowserExecutor } from "@ycoding-ai/core/browser/isolated-executor"
 import { IsolatedBrowser } from "@ycoding-ai/core/isolated-browser"
 import { Location } from "@ycoding-ai/core/location"
 import { Money } from "@ycoding-ai/schema/money"
-import { ProjectV2 } from "@ycoding-ai/core/project"
+import { Project } from "@ycoding-ai/core/project"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { SessionSchema } from "@ycoding-ai/core/session/schema"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
@@ -16,12 +16,12 @@ import { location } from "../fixture/location"
 const directory = AbsolutePath.make("/isolated-browser-fixture")
 const sessionID = SessionSchema.ID.make("ses_isolated_owner")
 const otherSessionID = SessionSchema.ID.make("ses_isolated_other")
-const lifecycleEvents = Effect.runSync(PubSub.unbounded<EventV2.Payload>())
-const eventLayer = Layer.mock(EventV2.Service, { subscribe: () => Stream.fromPubSub(lifecycleEvents) })
+const lifecycleEvents = Effect.runSync(PubSub.unbounded<EventRuntime.Payload>())
+const eventLayer = Layer.mock(EventRuntime.Service, { subscribe: () => Stream.fromPubSub(lifecycleEvents) })
 
 const lifecycleEvent = (definition: typeof SessionEvent.Moved | typeof SessionEvent.Deleted | typeof SessionEvent.Archived) =>
   Schema.decodeUnknownSync(definition)({
-    id: EventV2.ID.create(),
+    id: EventRuntime.ID.create(),
     created: 1,
     type: definition.type,
     durable: {
@@ -35,7 +35,7 @@ const lifecycleEvent = (definition: typeof SessionEvent.Moved | typeof SessionEv
 const session = (id: SessionSchema.ID, archived = false) =>
   SessionSchema.Info.make({
     id,
-    projectID: ProjectV2.ID.global,
+    projectID: Project.ID.global,
     cost: Money.USD.zero,
     tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
     time: {
@@ -548,7 +548,11 @@ describe("isolated browser service", () => {
 
   test("settles and cancels an in-flight mutation before stop destroys the owned runtime", async () => {
     let closed = 0
-    await run(fixtureExecutor(fixtureRuntime({ action: () => Effect.never, close: () => closed++ })),
+    const entered = Promise.withResolvers<void>()
+    await run(fixtureExecutor(fixtureRuntime({
+      action: () => Effect.sync(() => entered.resolve()).pipe(Effect.andThen(Effect.never)),
+      close: () => closed++,
+    })),
       Effect.gen(function* () {
         const isolated = yield* IsolatedBrowser.Service
         const started = yield* isolated.start(sessionID, { url: "https://example.test/form" })
@@ -564,7 +568,7 @@ describe("isolated browser service", () => {
             action: { type: "click", ref: "b1" },
           })
           .pipe(Effect.forkScoped)
-        yield* Effect.sleep("5 millis")
+        yield* Effect.promise(() => entered.promise)
         yield* isolated.stop(sessionID)
         expect(yield* Fiber.join(running)).toMatchObject({ status: "uncertain", callID: "stopped-action" })
       }),
@@ -574,6 +578,7 @@ describe("isolated browser service", () => {
 
   test("settles caller cancellation once and ignores a late executor result", async () => {
     const late = Promise.withResolvers<IsolatedBrowserExecutor.ActionOutput>()
+    const entered = Promise.withResolvers<void>()
     const actions: string[] = []
     let closed = 0
     await run(fixtureExecutor(fixtureRuntime({
@@ -581,6 +586,7 @@ describe("isolated browser service", () => {
       action: (action) =>
         Effect.promise(() => {
           actions.push(action.type)
+          entered.resolve()
           return late.promise
         }),
       close: () => closed++,
@@ -599,7 +605,7 @@ describe("isolated browser service", () => {
           action: { type: "click" as const, ref: "b1" },
         }
         const running = yield* isolated.action(input).pipe(Effect.forkScoped)
-        yield* Effect.sleep("5 millis")
+        yield* Effect.promise(() => entered.promise)
         yield* Fiber.interrupt(running)
         const retry = yield* isolated.action(input)
         expect(retry).toMatchObject({
@@ -625,10 +631,15 @@ describe("isolated browser service", () => {
 
   test("settles pending work and starts cleanup when the runtime closes spontaneously", async () => {
     const lost = Promise.withResolvers<void>()
+    const entered = Promise.withResolvers<void>()
+    const cleanup = Promise.withResolvers<void>()
     let closed = 0
     await run(fixtureExecutor(fixtureRuntime({
-      action: () => Effect.never,
-      close: () => closed++,
+      action: () => Effect.sync(() => entered.resolve()).pipe(Effect.andThen(Effect.never)),
+      close: () => {
+        closed++
+        cleanup.resolve()
+      },
       closed: Effect.promise(() => lost.promise),
     })),
       Effect.gen(function* () {
@@ -646,15 +657,13 @@ describe("isolated browser service", () => {
             action: { type: "click", ref: "b1" },
           })
           .pipe(Effect.forkScoped)
-        yield* Effect.sleep("5 millis")
+        yield* Effect.promise(() => entered.promise)
         lost.resolve()
-        yield* Effect.sleep("10 millis")
-        const settledBeforeStop = running.pollUnsafe() !== undefined
-        const settlement = settledBeforeStop ? yield* Fiber.join(running) : undefined
+        const settlement = yield* Fiber.join(running)
         const status = yield* isolated.status(sessionID)
+        yield* Effect.promise(() => cleanup.promise)
         const cleanupStarted = closed
         yield* isolated.stop(sessionID)
-        expect(settledBeforeStop).toBe(true)
         expect(settlement).toMatchObject({ status: "uncertain", callID: "runtime-lost" })
         expect(status).toMatchObject({ mode: "isolated", state: "unavailable" })
         expect(cleanupStarted).toBeGreaterThanOrEqual(1)

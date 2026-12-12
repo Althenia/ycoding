@@ -4,8 +4,107 @@ import { RELEASES, changeTagCounts } from "./changelog"
 const TAGS = ["Added", "Changed", "Fixed"] as const
 
 describe("release entries", () => {
-  test("includes the latest TUI release at the top of the public changelog", () => {
+  test("lists v0.9.5 model decisions and remote recovery first", () => {
     expect(RELEASES[0]).toEqual({
+      version: "0.9.5",
+      date: "2026-10-08",
+      title: "Model-powered decisions and resilient remote access",
+      tags: ["Added", "Fixed"],
+      changes: [
+        { tag: "Added", text: "Use an existing configured model for classification, fixed-option choices, and rubric scores through the decision tool. Select its helper model with agents.decision.model or efficiency.helper_models.decision; results use validated TOON and estimated confidence, not native probabilities." },
+        { tag: "Added", text: "Opt into model-based guardrail classification, initial agent/model routing, and goal continuation with min_confidence. Native OpenAI Decisions and TypeSafe Jev retain min_probability; deterministic denials, explicit selections, and human-only reviews remain authoritative." },
+        { tag: "Fixed", text: "Keep enabled remote access recovering after startup failures, connector-lock contention, socket outages, and failed credential rotation. Authentication and connection attempts have 30-second deadlines; rejected credentials still require attention. Update the connected machine to apply these recovery changes." },
+        { tag: "Fixed", text: "Turn Remote connection off while connecting, errored, or waiting for enablement. Disabling aborts pending authentication and cancels recovery; late replies cannot turn it back on." },
+        { tag: "Fixed", text: "Read failure messages in expanded generic tool responses while sensitive response details remain redacted." },
+      ],
+    })
+  })
+
+  test("retains v0.9.4 independent Claude profiles and native decisions", () => {
+    expect(RELEASES[1]).toEqual({
+      version: "0.9.4",
+      date: "2026-10-07",
+      title: "Independent Claude accounts and native decisions",
+      tags: ["Added", "Changed"],
+      changes: [
+        { tag: "Added", text: "Connect several Claude accounts as independent named profiles. Model requests, token refresh, and subscription usage stay with the selected account, while the ordinary Claude CLI login remains separate." },
+        { tag: "Added", text: "Use native OpenAI Decisions or TypeSafe Jev for bounded classification and scoring through the decision tool, with native answers, probabilities, and reported usage. These integrations require API keys rather than subscription authentication." },
+        { tag: "Added", text: "Opt into decision policies for guardrail risk classification, initial agent/model routing, and goal continuation. Explicit selections, deterministic denials, and human-only hard reviews remain authoritative; automatic goal stopping records stopped, never completed." },
+        { tag: "Changed", text: "Reconnect existing linked Claude profiles after upgrading to sign in to each account independently; profile names remain available. Claude account sign-in requires the claude executable on PATH." },
+        { tag: "Added", text: "Enter an authorization code in the terminal while a capable browser sign-in attempt keeps polling. Each attempt accepts one manual submission; Escape cancels the pending attempt." },
+      ],
+    })
+  })
+
+  test("retains v0.9.3 remote navigation, attention refresh, transcript recovery, and terminal OAuth layout", () => {
+    expect(RELEASES[2]).toEqual({
+      version: "0.9.3",
+      date: "2026-10-07",
+      title: "Session navigation and attachment fixes",
+      tags: ["Changed", "Fixed"],
+      changes: [
+        { tag: "Changed", text: "Use five remote destinations—Sessions, Conversation for the logo and new-session landing, Session for the selected transcript, Usage, and Settings. Session links use `/remote/session?session_id=<id>&device_id=<id>`; project plus buttons keep their repository and origin in the URL and lock repository choice, while Conversation lets you choose a repository. The Session breadcrumb has no New conversation action; drafts and reader position remain available when moving between routes." },
+        { tag: "Fixed", text: "Keep first-prompt image and command file uploads intact when opening a newly created Session; opening the selected Session does not repeat the selection." },
+        { tag: "Fixed", text: "Open System alerts on the owning active online machine, even without a notice ID; an unknown, revoked, or offline machine is unavailable and never falls back to the currently selected machine. Sign-in redirects retain the Session and device query." },
+        { tag: "Fixed", text: "Match the Running and recent loading skeletons to the Session cards they replace, preserving the carousel's reserved layout." },
+        { tag: "Fixed", text: "Ignore an older Session snapshot without a warning while preserving the live reply; report genuine snapshot read failures." },
+        { tag: "Fixed", text: "Refresh cached connector attention after execution succeeds, fails, or is interrupted so resolved requests do not leave a Session marked Waiting for you; update the connected machine to apply the change." },
+        { tag: "Fixed", text: "Center terminal OAuth authorization details so the authorization URL, instructions or code, waiting status, copy hint, and Escape control remain visible in short, narrow terminals." },
+      ],
+    })
+  })
+
+  test("retains v0.9.2 submitted prompt visibility", () => {
+    expect(RELEASES[3]).toEqual({
+      version: "0.9.2",
+      date: "2026-10-06",
+      title: "Keep submitted prompts visible",
+      tags: ["Fixed"],
+      changes: [
+        { tag: "Fixed", text: "Keep submitted Web prompts and commands visible when an older pending-input refresh arrives after the send acknowledgement. Admission and promotion update the same bubble without duplicating or resending the input, and the composer keeps focus." },
+      ],
+    })
+  })
+
+  test("retains v0.9.1 Cursor models and machine-local Web diagnostics", () => {
+    expect(RELEASES[4]).toEqual({
+      version: "0.9.1",
+      date: "2026-10-05",
+      title: "Cursor models and machine-local Web diagnostics",
+      tags: ["Added", "Changed"],
+      changes: [
+        { tag: "Added", text: "Inspect and copy anonymous Web latency timings in Settings, including local queue time, remote settlement time, and supported browser long tasks. While connected, bounded batches are saved in the selected machine's local SQLite for seven-day readout; the hosted relay does not store them. Update YCoding on the connected machine to enable saved reports; an older machine keeps the tab-local report and shows an unsupported state." },
+        { tag: "Changed", text: "Cursor's request context follows YCoding project and global configuration for rules and available skills, and advertises only permitted subagents. Existing Cursor credentials and model execution remain available." },
+        { tag: "Changed", text: "Choose Cursor context sizes as separate models, including 500k and 1M when offered, with low, medium, high, and xhigh effort choices. A saved variant label that Cursor no longer offers needs a fresh selection." },
+        { tag: "Changed", text: "Choose models on the web from recent valid choices first, then the selected model's provider and remaining providers. Recents stay in this browser and do not change a Session's selected model." },
+        { tag: "Changed", text: "Identify Claude Code subscription requests as CLI version 2.1.289 by default; an explicit version override still applies." },
+      ],
+    })
+  })
+
+  test("retains the v0.9.0 runtime and remote cutover", () => {
+    expect(RELEASES[5]).toEqual({
+      version: "0.9.0",
+      date: "2026-10-04",
+      title: "Reliable shell recovery and remote protocol v4",
+      tags: ["Added", "Changed", "Fixed"],
+      changes: [
+        { tag: "Added", text: "Reconcile verified background shells after a managed server crash and mark an owed completion notice as lost Session attention, without replaying the command. Process listing must be available to verify ownership." },
+        { tag: "Changed", text: "Upgrade the remote connector and managed local server together for WebSocket v4, then refresh open browser tabs after the matching relay and web deployment. Older v3 clients cannot connect; existing device enrollment stays valid." },
+        { tag: "Changed", text: "Update `ycoding api` operation IDs and permission/question event subscribers to the current unprefixed names; regenerate Client integrations. The old names have no aliases." },
+        { tag: "Changed", text: "Use the semantic `theme` surface in custom TUI theme consumers. Built-in palettes retain their values, and selected endpoint actions have readable contrast." },
+        { tag: "Changed", text: "Back up the local database before upgrading: inactive account/share tables are removed and a shell ledger is added. Rollback requires a backup if shell rows still need reconciliation." },
+        { tag: "Changed", text: "`ycoding update --force` restarts the server after a failed outstanding-work read and reports that running work may be interrupted; without force, it leaves the server running." },
+        { tag: "Changed", text: "Remove imports of the unproduced IDE event subpath and the non-resolving CLI daemon export; neither has a replacement alias." },
+        { tag: "Fixed", text: "Describe local tool-result images to text-only models instead of forwarding unsupported image parts." },
+        { tag: "Fixed", text: "Keep a rejected terminal shell command in the editor with explicit Retry and Discard choices, without replaying a second Enter." },
+        { tag: "Fixed", text: "Keep repeated Conversation–Office switches and viewport changes from triggering virtual-row ResizeObserver loop errors." },
+      ],
+    })
+  })
+
+  test("retains the previous TUI release after v0.9.0", () => {
+    expect(RELEASES[6]).toEqual({
       version: "0.8.12",
       date: "2026-10-03",
       title: "Large images and actionable input requests",
@@ -15,7 +114,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Improve agent guidance to request missing information, decisions, and required reviews through actionable questions, so pending requests use the existing attention alerts instead of ending with a text-only request. Permission and guardrail approvals keep their existing rules." },
       ],
     })
-    expect(RELEASES[1]).toEqual({
+    expect(RELEASES[7]).toEqual({
       version: "0.8.11",
       date: "2026-10-02",
       title: "Specific and reliable System alerts",
@@ -35,7 +134,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show \"YCoding — alerts paused\" when the browser drops push alerts for this device and they cannot be renewed." },
       ],
     })
-    expect(RELEASES[2]).toEqual({
+    expect(RELEASES[8]).toEqual({
       version: "0.8.10",
       date: "2026-10-02",
       title: "Keep working while background tasks run",
@@ -45,7 +144,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Always choose a model variant when starting a subagent if that model offers variants. Match the variant to the task, and use a stronger variant only when the task needs it." },
       ],
     })
-    expect(RELEASES[3]).toEqual({
+    expect(RELEASES[9]).toEqual({
       version: "0.8.9",
       date: "2026-10-02",
       title: "Skills follow the prompt that invokes them",
@@ -56,7 +155,7 @@ describe("release entries", () => {
         { tag: "Fixed", text: "Show an invoked skill's Loaded row in the terminal transcript as soon as the skill activates." },
       ],
     })
-    expect(RELEASES[4]).toEqual({
+    expect(RELEASES[10]).toEqual({
       version: "0.8.8",
       date: "2026-10-01",
       title: "Responsive prompts and reliable model selection",
@@ -71,7 +170,7 @@ describe("release entries", () => {
         { tag: "Changed", text: "Allow explicit shell timeouts up to one hour. The default remains ten minutes, and foreground commands still move to the background after five minutes." },
       ],
     })
-    expect(RELEASES[5]).toEqual({
+    expect(RELEASES[11]).toEqual({
       version: "0.8.7",
       date: "2026-10-01",
       title: "Cursor cache reporting",
@@ -83,7 +182,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[6]).toEqual({
+    expect(RELEASES[12]).toEqual({
       version: "0.8.6",
       date: "2026-10-01",
       title: "Quieter attention notifications",
@@ -95,7 +194,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[7]).toEqual({
+    expect(RELEASES[13]).toEqual({
       version: "0.8.5",
       date: "2026-10-01",
       title: "Machine memory and steadier Session status",
@@ -111,7 +210,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[8]).toEqual({
+    expect(RELEASES[14]).toEqual({
       version: "0.8.4",
       date: "2026-10-01",
       title: "Forced update restarts and steadier Session catalogs",
@@ -135,7 +234,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[9]).toEqual({
+    expect(RELEASES[15]).toEqual({
       version: "0.8.3",
       date: "2026-10-01",
       title: "Cursor models and quotas",
@@ -159,7 +258,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[10]).toEqual({
+    expect(RELEASES[16]).toEqual({
       version: "0.8.2",
       date: "2026-10-01",
       title: "Cursor provider",
@@ -179,7 +278,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[11]).toEqual({
+    expect(RELEASES[17]).toEqual({
       version: "0.8.1",
       date: "2026-10-01",
       title: "Instant remote view transitions",
@@ -207,7 +306,7 @@ describe("release entries", () => {
         },
       ],
     })
-    expect(RELEASES[12]).toEqual({
+    expect(RELEASES[18]).toEqual({
       version: "0.8.0",
       date: "2026-10-01",
       title: "Multiplexed remote delivery and windowed transcripts",
@@ -1077,7 +1176,13 @@ describe("release entries", () => {
 
   test("are unique and ordered newest first", () => {
     const versions = RELEASES.map((release) => release.version)
-    expect(versions.slice(0, 19)).toEqual([
+    expect(versions.slice(0, 25)).toEqual([
+      "0.9.5",
+      "0.9.4",
+      "0.9.3",
+      "0.9.2",
+      "0.9.1",
+      "0.9.0",
       "0.8.12",
       "0.8.11",
       "0.8.10",

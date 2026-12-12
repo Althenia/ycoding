@@ -22,7 +22,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "../src/remote/transport"
-import { RemoteLimits, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteNotice, type RemoteNoticeOperation, type RemoteOperation } from "@ycoding-ai/remote"
+import { RemoteLimits, isRemoteLatencySample, noticePageValue, noticeSequence, type RemoteCapturedChangesPage, type RemoteDeviceInfo, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeOperation, type RemoteOperation } from "@ycoding-ai/remote"
 import { remoteScenario } from "./remote-scenarios"
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
@@ -49,6 +49,13 @@ const accountParams = new URLSearchParams(window.location.search)
 const requestLatencyMs = Number(accountParams.get("latency") ?? 0)
 const requestLog: { readonly at: number; readonly operation: string; readonly input?: unknown }[] = []
 Object.assign(window, { requestLog })
+const deviceRequests: { readonly deviceID: string; readonly operation: string; readonly sessionID?: string }[] = []
+Object.assign(window, { remoteDeviceRequests: deviceRequests })
+const attachmentGate = Promise.withResolvers<void>()
+Object.assign(window, { remoteReleaseAttachments: () => attachmentGate.resolve() })
+let inventoryHeld = accountParams.get("inventoryGate") === "1"
+const inventoryWaiters: (() => void)[] = []
+Object.assign(window, { remoteReleaseInventory: () => { inventoryHeld = false; inventoryWaiters.splice(0).forEach((release) => release()) } })
 if (accountParams.get("presentation") !== "keep") {
   window.localStorage.setItem(WORKSPACE_PRESENTATION_KEY, accountParams.get("presentation") === "office" ? "office" : "conversation")
   window.localStorage.removeItem(OFFICE_PREFERENCES_KEY)
@@ -351,6 +358,11 @@ const defaultMessages = [
 ]
 const transcriptProbe = accountParams.get("transcriptProbe") === "1"
 const responseProbe = accountParams.get("responseProbe") === "1"
+const childQuestion = accountParams.get("childQuestion") === "1"
+const questionFlow = accountParams.get("questionFlow") === "1"
+let childQuestionAnswered = false
+let releaseChildAnswer: (() => void) | undefined
+Object.assign(window, { remoteReleaseChildAnswer: () => releaseChildAnswer?.() })
 let probeText = "## Stable heading\n\nParagraph before streaming.\n\n```ts\nconst pending = 1"
 let messages: readonly unknown[] = transcriptProbe ? [...Array.from({ length: 12 }, (_, index) => [
     { id: `probe_prompt_${index}`, type: "user", text: `Investigate part ${index}`, time: { created: index * 2 + 1, consumed: index * 2 + 2 } },
@@ -379,7 +391,7 @@ const form = {
   id: "frm_fixture",
   sessionID,
   title: "Questions",
-  metadata: { kind: "question" },
+  metadata: { kind: "question", ...(questionFlow ? { tool: { messageID: "msg_question_flow", callID: "call_question_flow" } } : {}) },
   fields: [
     {
       key: "q0",
@@ -394,6 +406,7 @@ const form = {
     },
   ],
 }
+if (questionFlow) messages = [{ id: "msg_question_flow", type: "assistant", content: [{ type: "tool", id: "call_question_flow", name: "question", state: { status: "running", input: { questions: [{ header: "Scope", question: "Which sessions should the workspace reload after reconnect?", options: [{ label: "Active only", description: "Reload just the session you are watching" }, { label: "All advertised", description: "Reload every session in the advertisement" }] }] }, content: [] } }], time: { created: ago(1) } }]
 const allForm = {
   id: "frm_all_fixture",
   sessionID,
@@ -533,6 +546,7 @@ type Fixture = {
   readonly operationReport: () => { readonly transports: number; readonly operations: Readonly<Record<string, number>> }
   readonly transcriptDelta: (delta: string) => void
   readonly transcriptRefresh: () => Promise<void>
+  readonly readingTail: (kind: "progress" | "decisions" | "settle" | "epoch") => Promise<void>
   readonly responseSnapshot: (messages: readonly unknown[], captured: RemoteCapturedChangesPage["data"], running: boolean) => Promise<void>
 }
 
@@ -542,9 +556,12 @@ function createFixtureStore(): Fixture {
   let streamed = false
   let nextSeq = 43
   let snapshotWatermark = 42
+  let sourceEpoch = "epoch_fixture"
   let probeStarted = false
   let probeClock = 0
   let probeCaptured = "after"
+  let readingDecision = false
+  const readingForm = { ...form, id: "frm_reading", fields: [{ key: "q0", type: "string", title: "Decision", description: "Keep the reader's position?", options: [] }] }
   let responseCaptured: RemoteCapturedChangesPage["data"] = []
   let teamReported = false
   let teamCancelState: "running" | "cancelling" | "cancelled" = "running"
@@ -625,11 +642,21 @@ function createFixtureStore(): Fixture {
   let previousStatus = { running: new Set(statusRunning), attention: new Set<string>() }
   let noticeSerial = 0
 
+  const storedLatency: { receivedAt: number; sample: RemoteLatencySample }[] = [{ receivedAt: Date.now(), sample: {
+    kind: "request", at: new Date().toISOString(), operation: "session.list", outcome: "ok", queueMs: 0, settlementMs: 8, totalMs: 8,
+  } }]
+  if (accountParams.get("latencyPages") === "1") for (let index = 1; index <= 60; index += 1)
+    storedLatency.push({ receivedAt: Date.now() - index, sample: {
+      kind: "request", at: new Date().toISOString(), operation: "session.list", outcome: "ok", queueMs: index, settlementMs: 8, totalMs: index + 8,
+    } })
+
   const outcome = (
     operation: RemoteOperation | RemoteNoticeOperation,
     input?: Readonly<Record<string, unknown>>,
     targetSessionID = sessionID,
   ): RemoteRequestOutcome | Promise<RemoteRequestOutcome> => {
+    if (inventoryHeld && (operation === "session.list" || operation === "workspace.list" && input?.sessionsOnly === true))
+      return new Promise<void>((resolve) => inventoryWaiters.push(resolve)).then(() => outcome(operation, input, targetSessionID))
     if (operation === "notice.subscribe" || operation === "notice.list") {
       const before = operation === "notice.list" && typeof input?.before === "string" ? noticeSequence(input.before) ?? Infinity : Infinity
       const older = [...fixtureNotices].reverse().filter((notice) => (noticeSequence(notice.id) ?? 0) < before)
@@ -646,6 +673,21 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: null }
     }
     operationCounts.set(operation, (operationCounts.get(operation) ?? 0) + 1)
+    if (operation === "session.attachment.upload") {
+      const uploaded: RemoteRequestOutcome = { status: "ok", value: input?.last ? { uri: `ycoding-upload://${String(input.uploadID)}` } : {} }
+      return accountParams.get("attachmentGate") === "1" ? attachmentGate.promise.then(() => uploaded) : uploaded
+    }
+    if (operation === "machine.latency.list") {
+      const offset = typeof input?.before === "string" ? Number(atob(input.before)) : 0
+      const limit = typeof input?.limit === "number" ? input.limit : 60
+      const next = offset + limit < storedLatency.length ? btoa(String(offset + limit)) : undefined
+      return { status: "ok", value: { data: storedLatency.slice(offset, offset + limit), cursor: next === undefined ? {} : { next } } }
+    }
+    if (operation === "machine.latency.append") {
+      const samples = Array.isArray(input?.samples) ? input.samples.filter(isRemoteLatencySample) : []
+      storedLatency.unshift(...samples.map((sample) => ({ receivedAt: Date.now(), sample })))
+      return { status: "ok", value: { accepted: samples.length } }
+    }
     if (responseProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: structuredClone(responseCaptured) } }
     if (transcriptProbe && operation === "session.todo.list") return { status: "ok", value: { data: [{ content: "Verify stable transcript", status: "in_progress", priority: "high" }] } }
     if (transcriptProbe && operation === "session.capturedChanges.list") return { status: "ok", value: { data: [{ placementMessageID: "probe_reply_4", path: "src/probe.ts", additions: 1, deletions: 1, status: "modified", files: [{ path: "src/probe.ts", diff: `@@ -1 +1 @@\n-before\n+${probeCaptured}`, additions: 1, deletions: 1, status: "modified" }] }] } }
@@ -752,13 +794,23 @@ function createFixtureStore(): Fixture {
       if (accountParams.get("team") === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Unknown operation" } }
       const tasks = targetSessionID === sessionID && accountParams.get("team") !== "none" ? [{
         sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true,
-        state: teamReported ? "completed" : teamCancelState, revision: teamReported ? 2 : teamCancelState === "running" ? 1 : 2,
+        state: childQuestion && !childQuestionAnswered ? "waiting" : teamReported ? "completed" : teamCancelState, revision: teamReported ? 2 : teamCancelState === "running" ? 1 : 2,
+        ...(childQuestion && !childQuestionAnswered ? { question: { id: "qst_fixture", text: "May I update the scoped tests?", time: ago(1) } } : {}),
         time: { created: ago(30), updated: ago(teamReported ? 0 : 4) },
       }, ...(accountParams.get("team") === "two" ? [{ sessionID: "ses_second", parentID: sessionID, description: "Inspect source", agent: "researcher", model, background: true,
         state: "running", revision: 1, time: { created: ago(20), updated: ago(2) } }] : [])] : []
       return { status: "ok", value: { data: tasks, summary: { total: tasks.length }, cursor: {} } }
     }
     if (operation === "session.team.economics") return { status: "ok", value: { data: Array.isArray(input?.sessionIDs) ? input.sessionIDs.map((id) => ({ sessionID: id, cost: 0.25, tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 0 } }, cacheHitRatio: 0.75, contextTotal: 800, contextLimit: 2_000, cacheRead: 3, cacheWrite: 0 })) : [] } }
+    if (operation === "session.subagent.answer" && childQuestion) {
+      if (targetSessionID !== sessionID || input?.childID !== "ses_child" || input.questionID !== "qst_fixture" || childQuestionAnswered)
+        return { status: "failed", error: { code: "forbidden", message: "Question is not pending in this family" } }
+      const answered = (): RemoteRequestOutcome => {
+        childQuestionAnswered = true
+        return { status: "ok", value: { data: { sessionID: "ses_child", parentID: sessionID, description: "Fix flaky suite", agent: "general", model, background: true, state: "running", revision: 3, time: { created: ago(30), updated: ago(0) } } } }
+      }
+      return accountParams.get("childAnswerGate") === "1" ? new Promise<void>((resolve) => { releaseChildAnswer = resolve }).then(answered) : answered()
+    }
     if (operation === "session.subagent.cancel") {
       if (targetSessionID !== sessionID || input?.childID !== "ses_child") return { status: "failed", error: { code: "forbidden", message: "Not a managed child" } }
       teamCancelState = "cancelling"
@@ -791,7 +843,7 @@ function createFixtureStore(): Fixture {
       return {
         status: "ok",
         value: {
-          sourceEpoch: "epoch_fixture",
+          sourceEpoch,
           session: createdSessions.get(targetSessionID) ?? sessions.find((item) => item.id === targetSessionID),
           messages: targetSessionID === sessionID ? structuredClone(messages) : targetSessionID === "ses_child" && accountParams.has("childTranscript") ? structuredClone(defaultMessages) : [],
           watermark: { type: "log.synced", aggregateID: targetSessionID, seq: targetSessionID === sessionID ? snapshotWatermark : 0 },
@@ -813,6 +865,7 @@ function createFixtureStore(): Fixture {
     }
     if (operation === "session.permission.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(permissions) : [] } }
     if (operation === "session.guardrail.request.list") return { status: "ok", value: { data: targetSessionID === sessionID && accountParams.get("team") !== "two" ? unreplied(guardrails) : [] } }
+    if (operation === "session.form.list" && readingDecision && targetSessionID === sessionID) return { status: "ok", value: [readingForm] }
     if (operation === "session.form.list") return {
       status: "ok",
       value: targetSessionID !== sessionID || accountParams.get("team") === "two" ? [] : remoteScenarioData === undefined
@@ -833,6 +886,12 @@ function createFixtureStore(): Fixture {
       }
       if (formID !== undefined && formOutcome === "unknown") return { status: "unknown", error: { code: "outcome_unknown", message: "Synthetic unknown Form outcome" } }
       if (formID !== undefined) answered.add(formID)
+      if (questionFlow && operation === "session.form.reply" && formID === form.id && typeof input?.answer === "object" && input.answer !== null && "q0" in input.answer && typeof input.answer.q0 === "string") {
+        const structured = { answers: [[input.answer.q0]] }
+        emitEvent(sessionID, { type: "session.tool.success", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID: "msg_question_flow", callID: "call_question_flow", structured, content: [] } })
+        messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "msg_question_flow" ? { ...message, content: [{ type: "tool", id: "call_question_flow", name: "question", state: { status: "completed", input: { questions: [{ header: "Scope", question: form.fields[0]!.description, options: [] }] }, structured, content: [] } }] } : message)
+        snapshotWatermark = nextSeq - 1
+      }
       if (formID !== undefined && formDelayMs > 0) return new Promise((resolve) => setTimeout(() => resolve({ status: "ok", value: null }), formDelayMs))
       return { status: "ok", value: null }
     }
@@ -887,11 +946,12 @@ function createFixtureStore(): Fixture {
 
   const store = createRemoteStore({
     http: syntheticHttp,
+    ...(accountParams.has("latencyUploadMs") ? { latencyUploadIntervalMs: Number(accountParams.get("latencyUploadMs")) } : {}),
     ...(transcriptProbe || responseProbe ? { now: () => Date.now() + probeClock, schedule: (callback: () => void, ms: number) => {
       const timer = setTimeout(callback, ms >= 1_000 ? 1 : ms)
       return () => clearTimeout(timer)
     } } : {}),
-    createTransport: (_deviceID, transportHandlers) => {
+    createTransport: (deviceID, transportHandlers) => {
       transportsCreated += 1
       handlers = transportHandlers
       if (relayAddress !== undefined) {
@@ -906,7 +966,10 @@ function createFixtureStore(): Fixture {
           },
         }
       }
-      return transport
+      return { ...transport, request: (operation, request) => {
+        deviceRequests.push({ deviceID, operation, ...(request?.sessionID === undefined ? {} : { sessionID: request.sessionID }) })
+        return transport.request(operation, request)
+      } }
     },
     deviceName: () => "Studio Mac",
   })
@@ -1020,6 +1083,28 @@ function createFixtureStore(): Fixture {
       handlers?.onSessions?.()
       await store.reloadMessages()
     },
+    readingTail: async (kind) => {
+      const data = { sessionID, assistantMessageID: "probe_tail", callID: "call_reading" }
+      if (kind === "progress") {
+        emitEvent(sessionID, { type: "session.tool.input.started", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { ...data, name: "shell" } })
+        emitEvent(sessionID, { type: "session.tool.called", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { ...data, input: { command: "bun test scoped" }, executed: false } })
+        emitEvent(sessionID, { type: "session.tool.progress", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { ...data, structured: {}, content: [{ type: "text", text: "Progress output ".repeat(100) }] } })
+        messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail" ? { ...message, content: [{ type: "text", text: probeText }, { type: "tool", id: "call_reading", name: "shell", state: { status: "running", input: { command: "bun test scoped" }, structured: {}, content: [{ type: "text", text: "Progress output ".repeat(100) }] } }] } : message)
+      }
+      if (kind === "decisions") {
+        readingDecision = true
+        emitEvent(sessionID, { type: "todo.updated", data: { sessionID, todos: Array.from({ length: 4 }, (_, index) => ({ content: `Reading task ${index}`, status: "in_progress", priority: "high" })) } })
+        emitEvent(sessionID, { type: "form.created", data: { form: readingForm } })
+      }
+      if (kind === "settle") {
+        probeClock += 11_000
+        emitEvent(sessionID, { type: "session.tool.success", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { ...data, structured: {}, content: [{ type: "text", text: "Focused checks passed" }] } })
+        emitEvent(sessionID, { type: "session.step.ended", durable: { aggregateID: sessionID, seq: nextSeq++, version: 1 }, data: { sessionID, assistantMessageID: "probe_tail", finish: "stop", cost: 0, tokens: { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } } } })
+        messages = messages.map((message) => typeof message === "object" && message !== null && Reflect.get(message, "id") === "probe_tail" ? { ...message, content: [{ type: "text", text: probeText }, { type: "tool", id: "call_reading", name: "shell", state: { status: "completed", input: { command: "bun test scoped" }, structured: {}, content: [{ type: "text", text: "Focused checks passed" }] } }], time: { created: 30, completed: Date.now() + probeClock } } : message)
+      }
+      snapshotWatermark = nextSeq - 1
+      if (kind === "epoch") { sourceEpoch = "epoch_reading"; await store.reloadMessages() }
+    },
     responseSnapshot: async (projected, captured, running) => {
       messages = projected
       responseCaptured = captured
@@ -1036,6 +1121,8 @@ function createFixtureStore(): Fixture {
 
 const fixture = createFixtureStore()
 Object.assign(window, { transcriptDelta: fixture.transcriptDelta, transcriptRefresh: fixture.transcriptRefresh, responseSnapshot: fixture.responseSnapshot, responseStatus: () => fixture.store.state().view?.status })
+Object.assign(window, { remoteReadingTail: fixture.readingTail })
+Object.assign(window, { remoteReloadMessages: fixture.store.reloadMessages })
 Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.inventoryRequests(), rows: fixture.store.state().sessions.length,
   groups: fixture.store.state().sessionGroups.length, next: fixture.store.state().sessionHasNext,
   first: fixture.store.state().sessions[0]?.id, last: fixture.store.state().sessions.at(-1)?.id, inputs: fixture.inventoryInputs(),
@@ -1046,18 +1133,19 @@ Object.assign(window, { remoteInventoryReport: () => ({ requests: fixture.invent
 /** Picks the device and session a user would pick, so the fixture opens on a live workspace. */
 async function openFixtureWorkspace(store: RemoteStore) {
   await store.load()
-  store.connect("dev_studio")
+  const requestedDevice = accountParams.get("device_id") ?? "dev_studio"
+  if (devices.some((device) => device.id === requestedDevice && device.status === "active" && device.online) && store.state().activeDeviceID !== requestedDevice) store.connect(requestedDevice)
   for (let attempt = 0; attempt < 40 && store.state().sessions.length === 0; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
-  if (!accountParams.has("noSelection") && store.state().activeSessionID === undefined) await store.selectSession(sessionID)
+  if (!accountParams.has("noSelection") && !remoteScenarioData?.noSelection && !accountParams.has("session_id") && store.state().activeSessionID === undefined) await store.selectSession(sessionID)
   if (transcriptProbe) fixture.transcriptDelta("")
 }
 
 /** Selects the fixture device and lets the real store settle its rejected list read. */
 async function openFixtureUnavailableWorkspace(store: RemoteStore) {
   await store.load()
-  store.connect("dev_studio")
+  if (store.state().activeDeviceID !== "dev_studio") store.connect("dev_studio")
 }
 
 /**
@@ -1183,8 +1271,14 @@ function remoteMutationReport() {
 ;(window as typeof window & { remoteMissTerminal?: typeof fixture.missTerminal }).remoteMissTerminal = fixture.missTerminal
 
 const fixtureView = remoteScenarioData?.view ?? new URLSearchParams(window.location.search).get("view") ?? "chat"
-const fixturePath = fixtureView === "chat" ? "/remote" : `/remote/${fixtureView}`
-window.history.replaceState(null, "", `${fixturePath}${window.location.search}`)
+const fixtureSelection = fixtureView === "chat" && !accountParams.has("noSelection") && !remoteScenarioData?.noSelection && !emptyBackend
+const fixturePath = fixtureView === "chat" ? fixtureSelection ? "/remote/session" : "/remote" : `/remote/${fixtureView}`
+const fixtureSearch = new URLSearchParams(window.location.search)
+if (fixtureSelection) {
+  if (!fixtureSearch.has("session_id")) fixtureSearch.set("session_id", sessionID)
+  if (!fixtureSearch.has("device_id")) fixtureSearch.set("device_id", "dev_studio")
+}
+window.history.replaceState(null, "", `${fixturePath}?${fixtureSearch}`)
 
 function FixturePage() {
   onMount(() => {

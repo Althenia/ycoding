@@ -26,9 +26,9 @@ import { makeLocationNode } from "@ycoding-ai/core/effect/app-node"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@ycoding-ai/core/effect/app-node-platform"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { InstallationVersion } from "@ycoding-ai/core/installation/version"
-import { PermissionV2 } from "@ycoding-ai/core/permission"
+import { Permission } from "@ycoding-ai/core/permission"
 import { EventTable } from "@ycoding-ai/core/event/sql"
 import { Project } from "@ycoding-ai/core/project"
 import { ProjectArtifactInstructions } from "@ycoding-ai/core/project-artifact/instructions"
@@ -37,7 +37,7 @@ import { ProjectArtifact } from "@ycoding-ai/schema/project-artifact"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { Form } from "@ycoding-ai/core/form"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
-import { SessionV2 } from "@ycoding-ai/core/session"
+import { Session } from "@ycoding-ai/core/session"
 import { Snapshot } from "@ycoding-ai/core/snapshot"
 import { SessionCompactionExecution } from "@ycoding-ai/core/session/compaction-execution"
 import { SessionCompactionJob } from "@ycoding-ai/core/session/compaction-job"
@@ -74,10 +74,11 @@ import { PluginHooks } from "@ycoding-ai/core/plugin/hooks"
 import { SystemPromptPlugin } from "@ycoding-ai/core/plugin/system-prompt"
 import { QuestionTool } from "@ycoding-ai/core/tool/question"
 import { ToolOutputStore } from "@ycoding-ai/core/tool-output-store"
-import { AgentV2 } from "@ycoding-ai/core/agent"
+import { Agent } from "@ycoding-ai/core/agent"
 import { Config } from "@ycoding-ai/core/config"
 import { ConfigCompaction } from "@ycoding-ai/core/config/compaction"
 import { ConfigEfficiency } from "@ycoding-ai/core/config/efficiency"
+import { ConfigImageAnalyzer } from "@ycoding-ai/core/config/image-analyzer"
 import { Tool } from "@ycoding-ai/core/tool/tool"
 import {
   InstructionStateTable,
@@ -98,12 +99,12 @@ import { Instructions } from "@ycoding-ai/core/instructions"
 import { InstructionBuiltIns } from "@ycoding-ai/core/instructions/builtins"
 import { InstructionDiscovery } from "@ycoding-ai/core/instruction-discovery"
 import { SkillInstructions } from "@ycoding-ai/core/skill/instructions"
-import { SkillV2 } from "@ycoding-ai/core/skill"
+import { Skill } from "@ycoding-ai/core/skill"
 import { ReferenceInstructions } from "@ycoding-ai/core/reference/instructions"
 import { McpInstructions } from "@ycoding-ai/core/mcp/instructions"
-import { ModelV2 } from "@ycoding-ai/core/model"
+import { CatalogModel } from "@ycoding-ai/core/model"
 import { Location } from "@ycoding-ai/core/location"
-import { ProviderV2 } from "@ycoding-ai/core/provider"
+import { Provider } from "@ycoding-ai/core/provider"
 import { Cause, Clock, Context, DateTime, Deferred, Duration, Effect, Exit, Fiber, Layer, LayerMap, Schema, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { and, asc, eq, lte } from "drizzle-orm"
@@ -406,6 +407,7 @@ test("does not apply an ineligible tier without base pricing", () => {
   ).toBe(Money.USD.zero)
 })
 
+const onePixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
 const authorizations: Tool.Context[] = []
 const executions: string[] = []
 const permissionFail = Tool.make({
@@ -415,7 +417,7 @@ const permissionFail = Tool.make({
   execute: () =>
     new ToolFailure({
       message: "Permission denied: edit",
-      error: new PermissionV2.BlockedError({
+      error: new Permission.BlockedError({
         rules: [],
         permission: "edit",
         resources: ["src/index.ts"],
@@ -423,8 +425,8 @@ const permissionFail = Tool.make({
     }),
 })
 const permission = Layer.succeed(
-  PermissionV2.Service,
-  PermissionV2.Service.of({
+  Permission.Service,
+  Permission.Service.of({
     evaluateEffective: () => Effect.sync(() => skillAccess),
     assert: () => Effect.die("unused"),
     ask: () => Effect.die("unused"),
@@ -473,6 +475,16 @@ const echo = Layer.effectDiscard(
           output: Schema.Any,
           execute: () => Effect.succeed({ big: 1n }),
         }),
+        snapshot: Tool.make({
+          description: "Capture a window image",
+          input: Schema.Struct({}),
+          output: Schema.Struct({}),
+          toModelOutput: () => [
+            { type: "text", text: "Captured window" },
+            { type: "file", data: onePixelPng, mime: "image/png", name: "window.png" },
+          ],
+          execute: () => Effect.succeed({}),
+        }),
       },
       { codemode: false },
     ),
@@ -481,7 +493,7 @@ const echo = Layer.effectDiscard(
 const echoNode = makeLocationNode({ name: "test/session-runner-tools", layer: echo, deps: [ToolRegistry.node] })
 let modelResolveHook = Effect.void
 let currentModel = model
-let currentCost: ModelV2.Info["cost"] = []
+let currentCost: CatalogModel.Info["cost"] = []
 const models = SessionRunnerModel.layerWith((session) =>
   modelResolveHook.pipe(
     Effect.as(
@@ -498,13 +510,13 @@ let systemBaseline = "Initial context"
 let systemRemoved = false
 let systemUnavailable = false
 let systemLoadHook = Effect.void
-const skillBaselines = new Map<AgentV2.ID, string>()
+const skillBaselines = new Map<Agent.ID, string>()
 let skillAccess: "allow" | "deny" = "allow"
 const registerExplicitSkill = (id: string, content: string, location = `${runnerDirectory}/${id}.md`) =>
   Effect.gen(function* () {
-    const skills = yield* SkillV2.Service
+    const skills = yield* Skill.Service
     const locations = yield* LocationServiceMap.Service
-    const local = yield* SkillV2.Service.pipe(
+    const local = yield* Skill.Service.pipe(
       Effect.provide(locations.get(Location.Ref.make({ directory: runnerDirectory }))),
     )
     yield* Effect.forEach(
@@ -513,9 +525,9 @@ const registerExplicitSkill = (id: string, content: string, location = `${runner
         service.transform((draft) =>
           draft.source({
             type: "embedded",
-            skill: SkillV2.Info.make({
-              id: SkillV2.ID.make(id),
-              name: SkillV2.Name.make(id),
+            skill: Skill.Info.make({
+              id: Skill.ID.make(id),
+              name: Skill.Name.make(id),
               autoinvoke: false,
               location: AbsolutePath.make(location),
               content,
@@ -572,6 +584,8 @@ const projects = Layer.mock(Project.Service, {
   resolve: (directory) => Effect.succeed({ id: Project.ID.global, directory }),
 })
 let efficiencyConfig: ConfigEfficiency.Info | undefined
+let imageAnalyzerConfig: ConfigImageAnalyzer.Info | undefined
+let catalogModel: CatalogModel.Info | undefined
 let compactionWakeHook = Effect.void
 let compactionSummary = false
 const config = Layer.succeed(
@@ -589,6 +603,7 @@ const config = Layer.succeed(
               reserved_output_tokens: 1_000,
             }),
             ...(efficiencyConfig === undefined ? {} : { efficiency: efficiencyConfig }),
+            ...(imageAnalyzerConfig === undefined ? {} : { image_analyzer: imageAnalyzerConfig }),
           }),
         }),
       ]),
@@ -687,7 +702,7 @@ const compactionExecution = Layer.effect(
               baseContextRevision: job.baseContextRevision,
               coveredThrough: Object.freeze({
                 messageID: job.requestedThrough.messageID,
-                seq: EventV2.Seq.make(job.requestedThrough.seq),
+                seq: EventRuntime.Seq.make(job.requestedThrough.seq),
               }),
               protectedState: Object.freeze(
                 SessionLiveState.toProtectedState({ ...capture.sources, guardrails: guardrail }).map((entry) =>
@@ -702,7 +717,7 @@ const compactionExecution = Layer.effect(
                       text: summary,
                       coveredThrough: Object.freeze({
                         messageID: job.requestedThrough.messageID,
-                        seq: EventV2.Seq.make(job.requestedThrough.seq),
+                        seq: EventRuntime.Seq.make(job.requestedThrough.seq),
                       }),
                       digest: ContextManifest.payloadDigest(boundaryData),
                     }),
@@ -743,7 +758,10 @@ const promptCatalog = Layer.mock(Catalog.Service, {
     available: () => Effect.succeed([]),
   },
   model: {
-    get: () => Effect.succeed(undefined),
+    get: (providerID, modelID) =>
+      Effect.succeed(
+        catalogModel?.providerID === providerID && catalogModel.id === modelID ? catalogModel : undefined,
+      ),
     all: () => Effect.succeed([]),
     available: () => Effect.succeed([]),
     default: () => Effect.succeed(undefined),
@@ -753,13 +771,14 @@ const promptCatalog = Layer.mock(Catalog.Service, {
 const runnerLayer = AppNodeBuilder.build(SessionRunnerLLM.node, [
   [Snapshot.node, Snapshot.noopLayer],
   [LayerNodePlatform.llmClient, client],
+  [Catalog.node, promptCatalog],
   [SessionRunnerModel.node, models],
   [InstructionBuiltIns.node, systemContext],
   [InstructionDiscovery.node, instructionContext],
   [Location.node, Location.boundNode({ directory: runnerDirectory })],
   [SkillInstructions.node, skillInstructions],
   [ReferenceInstructions.node, referenceInstructions],
-  [PermissionV2.node, permission],
+  [Permission.node, permission],
   [Config.node, config],
   [McpInstructions.node, mcpInstructions],
   [ToolOutputStore.node, ToolOutputStore.nodeWithoutConfig],
@@ -774,7 +793,7 @@ const execution = Layer.effect(
   Effect.gen(function* () {
     const sessionRunner = yield* SessionRunner.Service
     const compactionExecution = yield* SessionCompactionExecution.Service
-    const coordinator = yield* SessionRunCoordinator.make<SessionV2.ID, SessionRunner.RunError>({
+    const coordinator = yield* SessionRunCoordinator.make<Session.ID, SessionRunner.RunError>({
       drain: (sessionID, force) =>
         sessionRunner.drain({ sessionID, force }).pipe(SessionCompactionExecution.bind(compactionExecution)),
     })
@@ -793,12 +812,12 @@ const it = testEffect(
     LayerNode.group([
       Database.node,
       Job.node,
-      EventV2.node,
+      EventRuntime.node,
       Form.node,
       SessionProjector.node,
       SessionStore.node,
       SessionProviderRequest.node,
-      AgentV2.node,
+      Agent.node,
       Catalog.node,
       ToolRegistry.node,
       ToolRegistry.toolsNode,
@@ -811,7 +830,7 @@ const it = testEffect(
       InstructionDiscovery.node,
       InstructionEntry.node,
       SkillInstructions.node,
-      SkillV2.node,
+      Skill.node,
       LocationServiceMap.node,
       ReferenceInstructions.node,
       Config.node,
@@ -822,13 +841,13 @@ const it = testEffect(
       SessionGuardrail.node,
       SessionCompactionExecution.node,
       SessionExecution.node,
-      SessionV2.node,
+      Session.node,
       AttachmentStore.node,
     ]),
     [
       [LayerNodePlatform.llmClient, client],
       [Project.node, projects],
-      [PermissionV2.node, permission],
+      [Permission.node, permission],
       [Catalog.node, promptCatalog],
       [SessionRunnerModel.node, models],
       [InstructionBuiltIns.node, systemContext],
@@ -845,11 +864,11 @@ const it = testEffect(
     ],
   ),
 )
-const sessionID = SessionV2.ID.make("ses_runner_test")
-const otherSessionID = SessionV2.ID.make("ses_runner_other")
-const admit = (session: SessionV2.Interface, text: string) => session.prompt({ sessionID, text, resume: false })
+const sessionID = Session.ID.make("ses_runner_test")
+const otherSessionID = Session.ID.make("ses_runner_other")
+const admit = (session: Session.Interface, text: string) => session.prompt({ sessionID, text, resume: false })
 
-const insertSession = (id: SessionV2.ID) =>
+const insertSession = (id: Session.ID) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     yield* db
@@ -868,7 +887,7 @@ const insertSession = (id: SessionV2.ID) =>
 
 const setup = Effect.gen(function* () {
   const { db } = yield* Database.Service
-  const agents = yield* AgentV2.Service
+  const agents = yield* Agent.Service
   const catalog = yield* Catalog.Service
   const hooks = yield* PluginHooks.Service
   const pluginHost = host({
@@ -892,6 +911,8 @@ const setup = Effect.gen(function* () {
   currentModel = model
   currentCost = []
   efficiencyConfig = undefined
+  imageAnalyzerConfig = undefined
+  catalogModel = undefined
   compactionWakeHook = Effect.void
   compactionSummary = false
   skillBaselines.clear()
@@ -909,7 +930,7 @@ const setup = Effect.gen(function* () {
   activeToolExecutions = 0
   maxActiveToolExecutions = 0
   yield* agents.transform((draft) =>
-    draft.update(AgentV2.ID.make("build"), (agent) => {
+    draft.update(Agent.ID.make("build"), (agent) => {
       agent.mode = "primary"
     }),
   )
@@ -920,7 +941,7 @@ const setup = Effect.gen(function* () {
     .run()
     .pipe(Effect.orDie)
   yield* insertSession(sessionID)
-  return yield* SessionV2.Service
+  return yield* Session.Service
 })
 
 const providerUnavailable = () =>
@@ -996,7 +1017,7 @@ const userTexts = (request: LLMRequest) => messageTexts(request, "user")
 const systemTexts = (request: LLMRequest) => messageTexts(request, "system")
 const nonVolatileMessages = (request: LLMRequest) => request.messages.filter((message) => message.volatile !== true)
 
-const recordedEventTypes = (id: SessionV2.ID) =>
+const recordedEventTypes = (id: Session.ID) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     return yield* db
@@ -1011,7 +1032,7 @@ const recordedEventTypes = (id: SessionV2.ID) =>
       )
   })
 
-const recordedStepSettlementEvents = (id: SessionV2.ID, assistantMessageID: SessionMessage.ID) =>
+const recordedStepSettlementEvents = (id: Session.ID, assistantMessageID: SessionMessage.ID) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
     const settlementTypes = new Set([
@@ -1048,10 +1069,10 @@ const sessionStateNotice = {
   text: expect.stringContaining("Authoritative current Session state (JSON):"),
 }
 
-const replaySessionProjection = (id: SessionV2.ID) =>
+const replaySessionProjection = (id: Session.ID) =>
   Effect.gen(function* () {
     const { db } = yield* Database.Service
-    const events = yield* EventV2.Service
+    const events = yield* EventRuntime.Service
     const recorded = yield* db
       .select()
       .from(EventTable)
@@ -1087,7 +1108,7 @@ type FragmentExpectedContent =
     }
 
 type FragmentFixture = {
-  readonly delta: EventV2.Definition
+  readonly delta: EventRuntime.Definition
   readonly completeEvents: LLMEvent[]
   readonly partialEvents: LLMEvent[]
   readonly expectedContent: FragmentExpectedContent
@@ -1162,7 +1183,7 @@ const verifyEphemeralDeltas = (kind: FragmentKind) =>
     const chunks = Array.from({ length: 32 }, (_, index) => `${index},`)
     const fixture = fragmentFixture(kind, fragmentID(kind, "many"), chunks)
     yield* admit(session, prompt)
-    const events = yield* EventV2.Service
+    const events = yield* EventRuntime.Service
     const live = yield* events.subscribe(fixture.delta).pipe(Stream.take(32), Stream.runCollect, Effect.forkScoped)
     yield* Effect.yieldNow
     response =
@@ -1183,7 +1204,7 @@ const verifyEphemeralDeltas = (kind: FragmentKind) =>
     const deltas = yield* db
       .select({ type: EventTable.type })
       .from(EventTable)
-      .where(eq(EventTable.type, EventV2.versionedType(fixture.delta.type, 1)))
+      .where(eq(EventTable.type, EventRuntime.versionedType(fixture.delta.type, 1)))
       .all()
       .pipe(Effect.orDie)
     expect(Array.from(yield* Fiber.join(live))).toHaveLength(32)
@@ -1292,7 +1313,7 @@ describe("SessionRunnerLLM", () => {
       expect(prompt).toContain("Inspect the third boundary.")
       expect(
         (yield* session.context(sessionID)).flatMap((message) => (message.type === "skill" ? [message.skill] : [])),
-      ).toEqual(["first-audit", "second-audit", "third-audit"].map((id) => SkillV2.ID.make(id)))
+      ).toEqual(["first-audit", "second-audit", "third-audit"].map((id) => Skill.ID.make(id)))
     }),
   )
 
@@ -1355,11 +1376,11 @@ describe("SessionRunnerLLM", () => {
     Effect.gen(function* () {
       const session = yield* setup
       yield* registerExplicitSkill("client-audit", "Client audit full instructions")
-      yield* session.skill({ sessionID, skill: SkillV2.ID.make("client-audit"), resume: false })
+      yield* session.skill({ sessionID, skill: Skill.ID.make("client-audit"), resume: false })
       yield* session.prompt({ sessionID, text: "$client-audit", resume: false })
       yield* session.resume(sessionID)
       expect((yield* session.context(sessionID)).filter((message) => message.type === "skill")).toHaveLength(1)
-      yield* session.switchAgent({ sessionID, agent: AgentV2.ID.make("build") })
+      yield* session.switchAgent({ sessionID, agent: Agent.ID.make("build") })
       yield* session.prompt({ sessionID, text: "$client-audit", resume: false })
       yield* session.resume(sessionID)
       const messages = yield* session.context(sessionID)
@@ -1413,7 +1434,7 @@ describe("SessionRunnerLLM", () => {
           .slice(compaction + 1)
           .filter((message) => message.type === "skill")
           .map((message) => message.skill),
-      ).toEqual([SkillV2.ID.make("compacted-audit")])
+      ).toEqual([Skill.ID.make("compacted-audit")])
       expect(JSON.stringify(requests.at(-1)!.messages)).toContain("Compacted audit full instructions")
       expect(JSON.stringify(requests.at(-1)!.messages)).not.toContain("Other audit instructions")
     }),
@@ -1511,7 +1532,7 @@ describe("SessionRunnerLLM", () => {
       const session = yield* setup
       yield* registerToolPlugin(TaskCompleteTool.Plugin)
       const database = yield* Database.Service
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const store = yield* SessionStore.Service
       const autonomy = yield* SessionAutonomy.Service
       const jobs = yield* Job.Service
@@ -1523,7 +1544,7 @@ describe("SessionRunnerLLM", () => {
       )
       const context = yield* Layer.buildWithScope(SessionExecution.layer.pipe(
         Layer.provide(Layer.succeed(Database.Service, database)),
-        Layer.provide(Layer.succeed(EventV2.Service, events)),
+        Layer.provide(Layer.succeed(EventRuntime.Service, events)),
         Layer.provide(Layer.succeed(SessionStore.Service, store)),
         Layer.provide(Layer.succeed(SessionAutonomy.Service, autonomy)),
         Layer.provide(Layer.succeed(Job.Service, jobs)),
@@ -1662,7 +1683,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("retains TeamView lifecycle updates and clears deleted children once", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const db = (yield* Database.Service).db
       const teamMessages = (request: LLMRequest) => request.messages.filter((message) =>
         message.content.some((part) => part.type === "text" && part.text.startsWith("Internal orchestration context (JSON).")),
@@ -1681,8 +1702,8 @@ describe("SessionRunnerLLM", () => {
           toolCallID: "call-team-fixture",
           inputID: SessionMessage.ID.make("msg_team_input"),
           description: "Review fixture",
-          agent: AgentV2.ID.make("build"),
-          model: { id: ModelV2.ID.make("fake-model"), providerID: ProviderV2.ID.make("fake") },
+          agent: Agent.ID.make("build"),
+          model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
           promptDigest: "fixture-digest",
           background: true,
           delivery: "steer",
@@ -1745,7 +1766,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("does not append TeamView observations for repeated progress metadata", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const db = (yield* Database.Service).db
       yield* admit(session, "Start review")
       yield* session.resume(sessionID)
@@ -1759,8 +1780,8 @@ describe("SessionRunnerLLM", () => {
           toolCallID: "call-team-churn",
           inputID: SessionMessage.ID.make("msg_team_churn"),
           description: "Review fixture",
-          agent: AgentV2.ID.make("build"),
-          model: { id: ModelV2.ID.make("fake-model"), providerID: ProviderV2.ID.make("fake") },
+          agent: Agent.ID.make("build"),
+          model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
           promptDigest: "fixture-digest",
           background: true,
           delivery: "steer",
@@ -1901,7 +1922,7 @@ describe("SessionRunnerLLM", () => {
       expect(requests).toHaveLength(1)
       const assistant = requireAssistant(yield* session.context(sessionID))
       expect(assistant.model).toEqual(
-        ModelV2.Ref.make({ providerID: ProviderV2.ID.make("fake"), id: ModelV2.ID.make("fake-model") }),
+        CatalogModel.Ref.make({ providerID: Provider.ID.make("fake"), id: CatalogModel.ID.make("fake-model") }),
       )
       expect(assistant.content).toEqual([{ type: "text", text: "Provider answer" }])
     }),
@@ -1980,7 +2001,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
-      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "storefail"])
+      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "snapshot", "storefail"])
       expect(requests[1]?.tools.map((tool) => tool.name)).toEqual(requests[0]?.tools.map((tool) => tool.name))
     }),
   )
@@ -2004,7 +2025,7 @@ describe("SessionRunnerLLM", () => {
 
       expect(requests).toHaveLength(1)
       expect(requests[0]?.tools.map((tool) => tool.name)).not.toContain("echo")
-      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "storefail"])
+      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "snapshot", "storefail"])
     }),
   )
 
@@ -2034,7 +2055,7 @@ describe("SessionRunnerLLM", () => {
         reply.tool("call-location", "location_context", { query: "hello" }),
         reply.text("Location response", "text-location-response"),
       ]
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const progressFiber = yield* events.subscribe(SessionEvent.Tool.Progress).pipe(
         Stream.filter((event) => event.data.sessionID === sessionID && event.data.callID === "call-location"),
         Stream.take(1),
@@ -2048,7 +2069,7 @@ describe("SessionRunnerLLM", () => {
       expect(contexts).toEqual([
         {
           sessionID,
-          agent: AgentV2.ID.make("build"),
+          agent: Agent.ID.make("build"),
           messageID: expect.stringMatching(/^msg_/),
           callID: "call-location",
           progress: expect.any(Function),
@@ -2188,7 +2209,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("keeps the five-minute Anthropic TTL for every request of an adaptive child Session", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const parentID = SessionV2.ID.make("ses_runner_cache_parent")
+      const parentID = Session.ID.make("ses_runner_cache_parent")
       const { db } = yield* Database.Service
       yield* insertSession(parentID)
       yield* db.update(SessionTable).set({ parent_id: parentID }).where(eq(SessionTable.id, sessionID)).run().pipe(Effect.orDie)
@@ -2471,181 +2492,84 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("falls back once from invalid stored OpenAI response state without creating another logical request", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responseStreams = [
-        Stream.fromIterable(reply.toolWithResponse("call-fallback", "echo", { text: "fallback" }, "resp_first")),
-        Stream.fromIterable([LLMEvent.stepStart({ index: 0 })]).pipe(
-          Stream.concat(Stream.fail(invalidPreviousResponse())),
-        ),
-        Stream.fromIterable(reply.textWithResponse("Recovered", "fallback-recovered", "resp_recovered")),
-      ]
+  const staleStateFailures = [
+    {
+      name: "invalid_previous_response_id",
+      thrown: invalidPreviousResponse,
+      message: "invalid_previous_response_id: Previous response ID is invalid or expired",
+    },
+    { name: "bare invalid_prompt", thrown: bareInvalidPrompt, message: "invalid_prompt: The prompt is invalid." },
+  ]
+  const continuationRecords = Effect.gen(function* () {
+    const providerRequests = yield* SessionProviderRequest.Service
+    return (yield* providerRequests.list(sessionID)).map((record) => ({
+      attempts: record.attempts,
+      continuation: record.continuation,
+    }))
+  })
 
-      yield* admit(session, "Recover stale response state")
-      yield* session.resume(sessionID)
+  for (const failure of staleStateFailures)
+    for (const delivery of ["thrown", "streamed"] as const)
+      it.effect(`falls back once from ${delivery} ${failure.name} without creating another logical request`, () =>
+        Effect.gen(function* () {
+          const session = yield* setup
+          currentModel = storedOpenAIResponsesModel
+          efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
+          responseStreams = [
+            Stream.fromIterable(reply.toolWithResponse("call-fallback", "echo", { text: "fallback" }, "resp_first")),
+            Stream.fromIterable([LLMEvent.stepStart({ index: 0 })]).pipe(
+              Stream.concat(
+                delivery === "thrown"
+                  ? Stream.fail(failure.thrown())
+                  : Stream.make(LLMEvent.providerError({ message: failure.message })),
+              ),
+            ),
+            Stream.fromIterable(reply.textWithResponse("Recovered", "fallback-recovered", "resp_recovered")),
+          ]
 
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toMatchObject({ previousResponseId: "resp_first" })
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      expect(requests[1]?.id).toBe(requests[2]?.id)
-      const assistant = requireAssistant((yield* session.context(sessionID)).slice(-1))
-      expect((yield* recordedStepSettlementEvents(sessionID, assistant.id)).map((event) => event.type)).toEqual([
-        "session.step.started.1",
-        "session.step.ended.1",
-      ])
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
+          yield* admit(session, "Recover stale response state")
+          yield* session.resume(sessionID)
+
+          expect(requests).toHaveLength(3)
+          expect(requests[1]?.providerOptions?.openai).toMatchObject({ previousResponseId: "resp_first" })
+          expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
+          expect(requests[1]?.id).toBe(requests[2]?.id)
+          const assistant = requireAssistant((yield* session.context(sessionID)).slice(-1))
+          expect((yield* recordedStepSettlementEvents(sessionID, assistant.id)).map((event) => event.type)).toEqual([
+            "session.step.started.1",
+            "session.step.ended.1",
+          ])
+          expect(yield* continuationRecords).toEqual([
+            { attempts: 1, continuation: "full" },
+            { attempts: 2, continuation: "fallback" },
+          ])
+        }),
       )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
-      ])
-    }),
-  )
 
-  it.effect("falls back from a streamed invalid stored OpenAI response error", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responses = [
-        reply.toolWithResponse("call-fallback-event", "echo", { text: "fallback" }, "resp_event"),
-        [
-          LLMEvent.stepStart({ index: 0 }),
-          LLMEvent.providerError({
-            message: "invalid_previous_response_id: Previous response ID is invalid or expired",
-          }),
-        ],
-        reply.textWithResponse("Recovered", "fallback-event-recovered", "resp_event_recovered"),
-      ]
+  for (const failure of staleStateFailures)
+    it.effect(`does not retry a second ${failure.name} after the continuation fallback`, () =>
+      Effect.gen(function* () {
+        const session = yield* setup
+        currentModel = storedOpenAIResponsesModel
+        efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
+        responseStreams = [
+          Stream.fromIterable(reply.toolWithResponse("call-fallback-once", "echo", { text: "once" }, "resp_once")),
+          Stream.fail(failure.thrown()),
+          Stream.fail(failure.thrown()),
+        ]
 
-      yield* admit(session, "Recover streamed stale response state")
-      yield* session.resume(sessionID)
+        yield* admit(session, "Fallback only once")
+        expect(yield* session.resume(sessionID).pipe(Effect.flip)).toBeInstanceOf(LLMError)
 
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toMatchObject({ previousResponseId: "resp_event" })
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      expect(requests[1]?.id).toBe(requests[2]?.id)
-      const assistant = requireAssistant((yield* session.context(sessionID)).slice(-1))
-      expect((yield* recordedStepSettlementEvents(sessionID, assistant.id)).map((event) => event.type)).toEqual([
-        "session.step.started.1",
-        "session.step.ended.1",
-      ])
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
-      )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
-      ])
-    }),
-  )
-
-  it.effect("falls back once from a bare invalid_prompt error without creating another logical request", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responseStreams = [
-        Stream.fromIterable(
-          reply.toolWithResponse("call-fallback-bare", "echo", { text: "fallback" }, "resp_bare_first"),
-        ),
-        Stream.fromIterable([LLMEvent.stepStart({ index: 0 })]).pipe(
-          Stream.concat(Stream.fail(bareInvalidPrompt())),
-        ),
-        Stream.fromIterable(reply.textWithResponse("Recovered", "fallback-bare-recovered", "resp_bare_recovered")),
-      ]
-
-      yield* admit(session, "Recover bare invalid prompt state")
-      yield* session.resume(sessionID)
-
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toMatchObject({ previousResponseId: "resp_bare_first" })
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      expect(requests[1]?.id).toBe(requests[2]?.id)
-      const assistant = requireAssistant((yield* session.context(sessionID)).slice(-1))
-      expect((yield* recordedStepSettlementEvents(sessionID, assistant.id)).map((event) => event.type)).toEqual([
-        "session.step.started.1",
-        "session.step.ended.1",
-      ])
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
-      )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
-      ])
-    }),
-  )
-
-  it.effect("falls back from a streamed bare invalid_prompt error", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responses = [
-        reply.toolWithResponse("call-fallback-bare-event", "echo", { text: "fallback" }, "resp_bare_event"),
-        [
-          LLMEvent.stepStart({ index: 0 }),
-          LLMEvent.providerError({
-            message: "invalid_prompt: The prompt is invalid.",
-          }),
-        ],
-        reply.textWithResponse("Recovered", "fallback-bare-event-recovered", "resp_bare_event_recovered"),
-      ]
-
-      yield* admit(session, "Recover streamed bare invalid prompt state")
-      yield* session.resume(sessionID)
-
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toMatchObject({ previousResponseId: "resp_bare_event" })
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      expect(requests[1]?.id).toBe(requests[2]?.id)
-      const assistant = requireAssistant((yield* session.context(sessionID)).slice(-1))
-      expect((yield* recordedStepSettlementEvents(sessionID, assistant.id)).map((event) => event.type)).toEqual([
-        "session.step.started.1",
-        "session.step.ended.1",
-      ])
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
-      )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
-      ])
-    }),
-  )
-
-  it.effect("does not retry a second bare invalid_prompt after the continuation fallback", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responseStreams = [
-        Stream.fromIterable(reply.toolWithResponse("call-fallback-bare-once", "echo", { text: "once" }, "resp_bare_once")),
-        Stream.fail(bareInvalidPrompt()),
-        Stream.fail(bareInvalidPrompt()),
-      ]
-
-      yield* admit(session, "Fallback bare invalid prompt only once")
-      const error = yield* session.resume(sessionID).pipe(Effect.flip)
-
-      expect(error).toBeInstanceOf(LLMError)
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toHaveProperty("previousResponseId", "resp_bare_once")
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
-      )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
-      ])
-    }),
-  )
+        expect(requests).toHaveLength(3)
+        expect(requests[1]?.providerOptions?.openai).toHaveProperty("previousResponseId", "resp_once")
+        expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
+        expect(yield* continuationRecords).toEqual([
+          { attempts: 1, continuation: "full" },
+          { attempts: 2, continuation: "fallback" },
+        ])
+      }),
+    )
 
   it.effect("caps continuation fallback attempts at ten with monotonic retry events", () =>
     Effect.gen(function* () {
@@ -2694,34 +2618,6 @@ describe("SessionRunnerLLM", () => {
       expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
         { attempts: 1, continuation: "full" },
         { attempts: 10, continuation: "fallback" },
-      ])
-    }),
-  )
-
-  it.effect("does not retry a second invalid request after the continuation fallback", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      currentModel = storedOpenAIResponsesModel
-      efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
-      responseStreams = [
-        Stream.fromIterable(reply.toolWithResponse("call-fallback-once", "echo", { text: "once" }, "resp_once")),
-        Stream.fail(invalidPreviousResponse()),
-        Stream.fail(invalidPreviousResponse()),
-      ]
-
-      yield* admit(session, "Fallback only once")
-      const exit = yield* session.resume(sessionID).pipe(Effect.exit)
-
-      expect(Exit.isFailure(exit)).toBe(true)
-      expect(requests).toHaveLength(3)
-      expect(requests[1]?.providerOptions?.openai).toHaveProperty("previousResponseId", "resp_once")
-      expect(requests[2]?.providerOptions?.openai).not.toHaveProperty("previousResponseId")
-      const records = yield* SessionProviderRequest.Service.pipe(
-        Effect.flatMap((providerRequests) => providerRequests.list(sessionID)),
-      )
-      expect(records.map((record) => ({ attempts: record.attempts, continuation: record.continuation }))).toEqual([
-        { attempts: 1, continuation: "full" },
-        { attempts: 2, continuation: "fallback" },
       ])
     }),
   )
@@ -2901,7 +2797,7 @@ describe("SessionRunnerLLM", () => {
       expect(separate?.generationSpeed?.latest).toMatchObject({ tokens: 8, durationNs: 2_000_000_000,
         tokensPerSecond: 4 })
       expect(separate?.generationSpeed?.recent).toHaveLength(2)
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* events.publish(SessionEvent.Compaction.StartedV1, { sessionID, reason: "manual", recent: "" })
       yield* events.publish(SessionEvent.Compaction.EndedV1, {
         sessionID, reason: "manual", text: "summary", recent: "",
@@ -2952,7 +2848,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("publishes live cache diagnostics before settled local tools finish", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       currentModel = Model.make({
         id: "diagnostic-model",
         provider: "openai",
@@ -3065,7 +2961,7 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("streams one request with registry definitions from chronological V2 user history", () =>
+  it.effect("streams one request with registry definitions from chronological user history", () =>
     Effect.gen(function* () {
       const session = yield* setup
       yield* admit(session, "First")
@@ -3075,7 +2971,7 @@ describe("SessionRunnerLLM", () => {
 
       expect(requests).toHaveLength(1)
       expect(requests[0]?.model).toBe(model)
-      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "storefail"])
+      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "snapshot", "storefail"])
       expect(
         nonVolatileMessages(requests[0]).map((message) => ({ role: message.role, content: message.content })),
       ).toEqual([
@@ -3093,7 +2989,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("keeps durable moved-project history but excludes only ended project artifact injections", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const artifact = (scope: "project" | "global", id: string) => ({
         scopeID: ProjectArtifact.ScopeID.make(`pas_${scope}`),
         versionID: ProjectArtifact.VersionID.make(`pav_${id}`),
@@ -3103,15 +2999,15 @@ describe("SessionRunnerLLM", () => {
       })
       yield* events.publish(SessionEvent.Skill.Activated, {
         sessionID,
-        id: SkillV2.ID.make("project-skill"),
-        name: SkillV2.Name.make("PROJECT_SKILL"),
+        id: Skill.ID.make("project-skill"),
+        name: Skill.Name.make("PROJECT_SKILL"),
         text: "PROJECT_SKILL",
         artifact: artifact("project", "project-skill"),
       })
       yield* events.publish(SessionEvent.Skill.Activated, {
         sessionID,
-        id: SkillV2.ID.make("global-skill"),
-        name: SkillV2.Name.make("GLOBAL_SKILL"),
+        id: Skill.ID.make("global-skill"),
+        name: Skill.Name.make("GLOBAL_SKILL"),
         text: "GLOBAL_SKILL",
         artifact: artifact("global", "global-skill"),
       })
@@ -3132,15 +3028,15 @@ describe("SessionRunnerLLM", () => {
       requests.length = 0
       yield* events.publish(SessionEvent.AgentSelected, {
         sessionID,
-        agent: AgentV2.ID.make("project-agent"),
+        agent: Agent.ID.make("project-agent"),
         artifact: { ...artifact("project", "project-agent"), kind: "agent" },
       })
       yield* events.publish(SessionEvent.AgentSelected, {
         sessionID,
-        agent: AgentV2.ID.make("global-agent"),
+        agent: Agent.ID.make("global-agent"),
         artifact: { ...artifact("global", "global-agent"), kind: "agent" },
       })
-      yield* events.publish(SessionEvent.AgentSelected, { sessionID, agent: AgentV2.ID.make("build") })
+      yield* events.publish(SessionEvent.AgentSelected, { sessionID, agent: Agent.ID.make("build") })
       yield* session.synthetic({ sessionID, text: "ORDINARY_HISTORY" })
       yield* events.publish(SessionEvent.ProjectArtifactsEnded, {
         sessionID,
@@ -3171,8 +3067,8 @@ describe("SessionRunnerLLM", () => {
   it.effect("marks the initial instruction sync as baseline metadata", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
-      const instructionEvents: EventV2.Payload[] = []
+      const events = yield* EventRuntime.Service
+      const instructionEvents: EventRuntime.Payload[] = []
       const unsubscribe = yield* events.listen((event) =>
         Effect.sync(() => {
           if (event.type === "session.instructions.updated") instructionEvents.push(event)
@@ -3289,7 +3185,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("interrupts a source Location runner after a Session moves", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const { db } = yield* Database.Service
       yield* admit(session, "First")
       yield* session.resume(sessionID)
@@ -3345,7 +3241,7 @@ describe("SessionRunnerLLM", () => {
       expect(systemTexts(requests.at(-1)!)).toContain("Latest context")
 
       const { db } = yield* Database.Service
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const recorded = yield* db
         .select()
         .from(EventTable)
@@ -3508,9 +3404,9 @@ describe("SessionRunnerLLM", () => {
         provider: "openai",
         route: OpenAIChat.route.with({ limits: testLimits }),
       })
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
       yield* agent.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.system = ""
           agent.mode = "primary"
         }),
@@ -3530,9 +3426,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("includes the effective default agent system before durable context", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
       yield* agent.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.system = "Build agent instructions"
           agent.mode = "primary"
         }),
@@ -3552,17 +3448,17 @@ describe("SessionRunnerLLM", () => {
   it.effect("uses the configured default agent system for omitted-agent sessions", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
       yield* agent.transform((editor) => {
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.system = "Build agent instructions"
           agent.mode = "primary"
         })
-        editor.update(AgentV2.ID.make("reviewer"), (agent) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
           agent.system = "Reviewer instructions"
           agent.mode = "primary"
         })
-        editor.default(AgentV2.ID.make("reviewer"))
+        editor.default(Agent.ID.make("reviewer"))
       })
       yield* admit(session, "First")
 
@@ -3577,48 +3473,26 @@ describe("SessionRunnerLLM", () => {
     }),
   )
 
-  it.effect("uses only the agent prompt and initial instructions as system parts", () =>
-    Effect.gen(function* () {
-      const session = yield* setup
-      const agent = yield* AgentV2.Service
-      yield* agent.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
-          agent.system = "Build agent instructions"
-          agent.mode = "primary"
-        }),
-      )
-      yield* admit(session, "First")
-
-      response = reply.text("Done", "text-no-system")
-      yield* session.resume(sessionID)
-
-      expect(requests.at(-1)?.system.map((part) => part.text)).toEqual([
-        "Build agent instructions",
-        withProjectArtifactGuidance("Initial context"),
-      ])
-    }),
-  )
-
   it.effect("replaces the agent system prompt after switching agents", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) => {
-        editor.update(AgentV2.ID.make("brainstorm"), (agent) => {
+        editor.update(Agent.ID.make("brainstorm"), (agent) => {
           agent.system = "Brainstorm agent instructions"
           agent.mode = "primary"
         })
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.system = "Build agent instructions"
           agent.mode = "primary"
         })
       })
-      yield* session.switchAgent({ sessionID, agent: AgentV2.ID.make("brainstorm") })
+      yield* session.switchAgent({ sessionID, agent: Agent.ID.make("brainstorm") })
       yield* admit(session, "Design")
       response = reply.text("Designed", "text-brainstorm")
       yield* session.resume(sessionID)
 
-      yield* session.switchAgent({ sessionID, agent: AgentV2.ID.make("build") })
+      yield* session.switchAgent({ sessionID, agent: Agent.ID.make("build") })
       yield* admit(session, "Implement")
       response = reply.text("Built", "text-build-after-switch")
       yield* session.resume(sessionID)
@@ -3643,9 +3517,9 @@ describe("SessionRunnerLLM", () => {
     Effect.gen(function* () {
       const session = yield* setup
       const { db } = yield* Database.Service
-      const agent = yield* AgentV2.Service
+      const agent = yield* Agent.Service
       yield* agent.transform((editor) =>
-        editor.update(AgentV2.ID.make("reviewer"), (agent) => {
+        editor.update(Agent.ID.make("reviewer"), (agent) => {
           agent.system = "Reviewer instructions"
           agent.mode = "primary"
         }),
@@ -3679,7 +3553,7 @@ describe("SessionRunnerLLM", () => {
         .where(eq(SessionTable.id, sessionID))
         .run()
         .pipe(Effect.orDie)
-      const session = yield* SessionV2.Service
+      const session = yield* Session.Service
       yield* session.prompt({ sessionID, text: "Inspect files", resume: false })
 
       requests.length = 0
@@ -3700,7 +3574,7 @@ describe("SessionRunnerLLM", () => {
       yield* setup
       const release = yield* Deferred.make<void>()
       pluginFlushHook = Deferred.await(release)
-      const session = yield* SessionV2.Service
+      const session = yield* Session.Service
       yield* session.prompt({ sessionID, text: "Wait for plugins", resume: false })
 
       requests.length = 0
@@ -3720,21 +3594,21 @@ describe("SessionRunnerLLM", () => {
   it.effect("updates selected-agent skill instructions after an agent switch", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
-      const agents = yield* AgentV2.Service
+      const events = yield* EventRuntime.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((draft) =>
-        draft.update(AgentV2.ID.make("reviewer"), (agent) => {
+        draft.update(Agent.ID.make("reviewer"), (agent) => {
           agent.mode = "primary"
         }),
       )
-      skillBaselines.set(AgentV2.ID.make("build"), "Build skills")
+      skillBaselines.set(Agent.ID.make("build"), "Build skills")
       yield* admit(session, "First")
 
       yield* session.resume(sessionID)
-      skillBaselines.set(AgentV2.ID.make("reviewer"), "Reviewer skills")
+      skillBaselines.set(Agent.ID.make("reviewer"), "Reviewer skills")
       yield* events.publish(SessionEvent.AgentSelected, {
         sessionID,
-        agent: AgentV2.ID.make("reviewer"),
+        agent: Agent.ID.make("reviewer"),
       })
       yield* admit(session, "Second")
       yield* session.resume(sessionID)
@@ -3750,9 +3624,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("keeps the sampled agent when selection changes during observation", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
-      skillBaselines.set(AgentV2.ID.make("build"), "Build skills")
-      skillBaselines.set(AgentV2.ID.make("reviewer"), "Reviewer skills")
+      const events = yield* EventRuntime.Service
+      skillBaselines.set(Agent.ID.make("build"), "Build skills")
+      skillBaselines.set(Agent.ID.make("reviewer"), "Reviewer skills")
       let switched = false
       systemLoadHook = Effect.suspend(() => {
         if (switched) return Effect.void
@@ -3760,7 +3634,7 @@ describe("SessionRunnerLLM", () => {
         return events
           .publish(SessionEvent.AgentSelected, {
             sessionID,
-            agent: AgentV2.ID.make("reviewer"),
+            agent: Agent.ID.make("reviewer"),
           })
           .pipe(Effect.asVoid)
       })
@@ -3777,7 +3651,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("keeps the sampled model when selection changes during model resolution", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       let switched = false
       modelResolveHook = Effect.suspend(() => {
         if (switched) return Effect.void
@@ -3785,7 +3659,7 @@ describe("SessionRunnerLLM", () => {
         return events
           .publish(SessionEvent.ModelSelected, {
             sessionID,
-            model: { id: ModelV2.ID.make("replacement"), providerID: ProviderV2.ID.make("fake") },
+            model: { id: CatalogModel.ID.make("replacement"), providerID: Provider.ID.make("fake") },
           })
           .pipe(Effect.asVoid)
       })
@@ -3938,7 +3812,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("keeps initial instructions and chronological updates after a model switch", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "First")
 
       yield* session.resume(sessionID)
@@ -3947,7 +3821,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
       yield* events.publish(SessionEvent.ModelSelected, {
         sessionID,
-        model: { id: ModelV2.ID.make("replacement"), providerID: ProviderV2.ID.make("fake") },
+        model: { id: CatalogModel.ID.make("replacement"), providerID: Provider.ID.make("fake") },
       })
       systemBaseline = "Replacement context"
       yield* admit(session, "Third")
@@ -3986,13 +3860,13 @@ describe("SessionRunnerLLM", () => {
   it.effect("preserves instruction values while a source is temporarily unavailable", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "First")
 
       yield* session.resume(sessionID)
       yield* events.publish(SessionEvent.ModelSelected, {
         sessionID,
-        model: { id: ModelV2.ID.make("replacement"), providerID: ProviderV2.ID.make("fake") },
+        model: { id: CatalogModel.ID.make("replacement"), providerID: Provider.ID.make("fake") },
       })
       systemUnavailable = true
       yield* admit(session, "Second")
@@ -4013,7 +3887,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("moves the epoch at compaction and narrates later changes", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "First")
 
       yield* session.resume(sessionID)
@@ -4047,7 +3921,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("uses epoch values after compaction while a source is unavailable", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "First")
 
       yield* session.resume(sessionID)
@@ -4134,7 +4008,7 @@ describe("SessionRunnerLLM", () => {
       yield* session.resume(sessionID)
 
       expect(requests).toHaveLength(2)
-      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "storefail"])
+      expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["defect", "echo", "snapshot", "storefail"])
       expect((yield* session.context(sessionID)).slice(0, 3)).toMatchObject([
         { type: "user", text: "Use tools" },
         sessionStateNotice,
@@ -4175,6 +4049,81 @@ describe("SessionRunnerLLM", () => {
           ],
         },
       ])
+    }),
+  )
+
+  const fakeCatalogModel = (input: readonly string[]) =>
+    CatalogModel.Info.make({
+      id: CatalogModel.ID.make("fake-model"),
+      modelID: CatalogModel.ID.make("fake-model"),
+      providerID: Provider.ID.make("fake"),
+      name: "Fake model",
+      package: "@ycoding-ai/ai/providers/openai-compatible",
+      settings: {},
+      headers: {},
+      body: {},
+      capabilities: { tools: true, input: [...input], output: ["text"] },
+      variants: [],
+      status: "active",
+      enabled: true,
+      limit: testLimits,
+      cost: [],
+      time: { released: 0 },
+    })
+
+  const snapshotToolContent = Effect.gen(function* () {
+    const session = yield* Session.Service
+    const tool = requireAssistant(yield* session.context(sessionID)).content.find(
+      (item) => item.type === "tool" && item.id === "call-snapshot",
+    )
+    if (tool?.type !== "tool" || tool.state.status !== "completed") throw new Error("Snapshot tool result missing")
+    return tool.state.content
+  })
+
+  it.effect("analyzes local tool-result images through the analyzer for a text-only model on the wire", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      catalogModel = fakeCatalogModel(["text"])
+      imageAnalyzerConfig = new ConfigImageAnalyzer.Info({ model: "openai/gpt-6-luna#high" })
+      yield* admit(session, "Capture the window")
+      responses = [reply.tool("call-snapshot", "snapshot", {}), reply.text("Seen", "text-snapshot")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      const body = (yield* LLMClient.prepare<OpenAIChat.OpenAIChatBody>(requests[1])).body
+      expect(JSON.stringify(body.messages)).not.toContain("image_url")
+      const toolMessage = body.messages.find((message) => message.role === "tool")
+      expect(toolMessage).toMatchObject({ role: "tool", tool_call_id: "call-snapshot" })
+      expect(toolMessage?.content).toContain("Captured window")
+      expect(toolMessage?.content).toContain("[Image Analysis: window.png (image/png) — FAILED]")
+      expect(toolMessage?.content).toContain("Automated vision analysis failed: vision model not configured or unavailable")
+      expect(yield* snapshotToolContent).toEqual([
+        { type: "text", text: "Captured window" },
+        { type: "file", uri: expect.stringMatching(/^data:image\/png;base64,/), mime: "image/png", name: "window.png" },
+      ])
+    }),
+  )
+
+  it.effect("passes local tool-result images natively to a multimodal model on the wire", () =>
+    Effect.gen(function* () {
+      const session = yield* setup
+      catalogModel = fakeCatalogModel(["text", "image"])
+      imageAnalyzerConfig = new ConfigImageAnalyzer.Info({ model: "openai/gpt-6-luna#high" })
+      yield* admit(session, "Capture the window")
+      responses = [reply.tool("call-snapshot", "snapshot", {}), reply.text("Seen", "text-snapshot")]
+
+      yield* session.resume(sessionID)
+
+      expect(requests).toHaveLength(2)
+      const body = (yield* LLMClient.prepare<OpenAIChat.OpenAIChatBody>(requests[1])).body
+      expect(body.messages.find((message) => message.role === "tool")).toEqual({
+        role: "tool",
+        tool_call_id: "call-snapshot",
+        content: "Captured window",
+      })
+      expect(JSON.stringify(body.messages)).toContain("image_url")
+      expect(JSON.stringify(body.messages)).not.toContain("[Image Analysis:")
     }),
   )
 
@@ -4266,7 +4215,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("reloads a model switch before a tool-driven continuation step", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "Echo this")
 
       responses = [reply.tool("call-echo", "echo", { text: "hello" }), reply.text("Fixture response", "text-fixture")]
@@ -4277,7 +4226,7 @@ describe("SessionRunnerLLM", () => {
       yield* Deferred.await(toolExecutionsStarted)
       yield* events.publish(SessionEvent.ModelSelected, {
         sessionID,
-        model: { id: ModelV2.ID.make("replacement"), providerID: ProviderV2.ID.make("fake") },
+        model: { id: CatalogModel.ID.make("replacement"), providerID: Provider.ID.make("fake") },
       })
       systemBaseline = "Replacement context"
       yield* Deferred.succeed(toolExecutionGate, undefined)
@@ -5235,15 +5184,15 @@ describe("SessionRunnerLLM", () => {
   it.effect("durably fails local tools left running by a prior process before continuing", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "Recover interrupted tool")
       yield* SessionPending.promoteSteers((yield* Database.Service).db, events, sessionID)
       const assistantMessageID = SessionMessage.ID.create()
       yield* events.publish(SessionEvent.Step.Started, {
         sessionID,
         assistantMessageID,
-        agent: AgentV2.ID.make("build"),
-        model: { id: ModelV2.ID.make("fake-model"), providerID: ProviderV2.ID.make("fake") },
+        agent: Agent.ID.make("build"),
+        model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
       })
       yield* events.publish(SessionEvent.Tool.Input.Started, {
         sessionID,
@@ -5292,15 +5241,15 @@ describe("SessionRunnerLLM", () => {
   it.effect("durably fails hosted tools left running by a prior process before continuing inline", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "Recover interrupted hosted tool")
       yield* SessionPending.promoteSteers((yield* Database.Service).db, events, sessionID)
       const assistantMessageID = SessionMessage.ID.create()
       yield* events.publish(SessionEvent.Step.Started, {
         sessionID,
         assistantMessageID,
-        agent: AgentV2.ID.make("build"),
-        model: { id: ModelV2.ID.make("fake-model"), providerID: ProviderV2.ID.make("fake") },
+        agent: Agent.ID.make("build"),
+        model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
       })
       yield* events.publish(SessionEvent.Tool.Input.Started, {
         sessionID,
@@ -5343,15 +5292,15 @@ describe("SessionRunnerLLM", () => {
   it.effect("durably fails pending tool input left by a prior process before continuing", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* admit(session, "Recover interrupted tool input")
       yield* SessionPending.promoteSteers((yield* Database.Service).db, events, sessionID)
       const assistantMessageID = SessionMessage.ID.create()
       yield* events.publish(SessionEvent.Step.Started, {
         sessionID,
         assistantMessageID,
-        agent: AgentV2.ID.make("build"),
-        model: { id: ModelV2.ID.make("fake-model"), providerID: ProviderV2.ID.make("fake") },
+        agent: Agent.ID.make("build"),
+        model: { id: CatalogModel.ID.make("fake-model"), providerID: Provider.ID.make("fake") },
       })
       yield* events.publish(SessionEvent.Tool.Input.Started, {
         sessionID,
@@ -5393,7 +5342,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("retries inbox input after prompt projection rolls back", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const defect = new Error("fail after prompt promotion")
       let fail = true
       yield* events.project(SessionEvent.InputPromoted, () => (fail ? Effect.die(defect) : Effect.void))
@@ -5414,7 +5363,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("does not strand a committed promotion when a post-commit listener defects", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       yield* events.listen((event) =>
         event.type === SessionEvent.InputPromoted.type
           ? Effect.die("fail after prompt promotion commits")
@@ -5452,7 +5401,7 @@ describe("SessionRunnerLLM", () => {
       const session = yield* setup
       currentModel = Model.make({
         id: "big-pickle",
-        provider: ProviderV2.ID.opencode,
+        provider: Provider.ID.opencode,
         route: OpenAIChat.route.with({ limits: testLimits }),
       })
       yield* admit(session, "Run provider-scoped request")
@@ -5471,7 +5420,7 @@ describe("SessionRunnerLLM", () => {
   it.effect("adds the parent session header to child model requests", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const parentID = SessionV2.ID.make("ses_runner_parent")
+      const parentID = Session.ID.make("ses_runner_parent")
       const { db } = yield* Database.Service
       yield* insertSession(parentID)
       yield* db
@@ -5563,8 +5512,8 @@ describe("SessionRunnerLLM", () => {
   it.effect("shares a stable cache namespace across long session IDs with Session-scoped wire keys", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const longSessionID = SessionV2.ID.make(`ses_${"a".repeat(64)}`)
-      const otherLongSessionID = SessionV2.ID.make(`ses_${"b".repeat(64)}`)
+      const longSessionID = Session.ID.make(`ses_${"a".repeat(64)}`)
+      const otherLongSessionID = Session.ID.make(`ses_${"b".repeat(64)}`)
       yield* insertSession(longSessionID)
       yield* insertSession(otherLongSessionID)
       yield* session.prompt({
@@ -5707,7 +5656,7 @@ describe("SessionRunnerLLM", () => {
             input: Schema.Struct({}),
             output: Schema.Struct({}),
             execute: () =>
-              Effect.fail(new PermissionV2.BlockedError({ rules: [], permission: "blocked", resources: ["*"] })).pipe(
+              Effect.fail(new Permission.BlockedError({ rules: [], permission: "blocked", resources: ["*"] })).pipe(
                 Effect.mapError(() => new Tool.Failure({ message: "Permission blocked" })),
               ),
           }),
@@ -5745,7 +5694,7 @@ describe("SessionRunnerLLM", () => {
             description: "Fail because the user declined approval",
             input: Schema.Struct({}),
             output: Schema.Struct({}),
-            execute: () => Effect.die(new PermissionV2.DeclinedError()),
+            execute: () => Effect.die(new Permission.DeclinedError()),
           }),
         },
         { codemode: false },
@@ -5787,7 +5736,7 @@ describe("SessionRunnerLLM", () => {
             input: Schema.Struct({}),
             output: Schema.Struct({}),
             execute: () =>
-              Effect.fail(new PermissionV2.CorrectedError({ feedback: "Use another tool" })).pipe(
+              Effect.fail(new Permission.CorrectedError({ feedback: "Use another tool" })).pipe(
                 Effect.mapError(() => new Tool.Failure({ message: "Use another tool" })),
               ),
           }),
@@ -6099,9 +6048,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("forces a text response on an agent's configured final step", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }),
       )
@@ -6144,9 +6093,9 @@ describe("SessionRunnerLLM", () => {
     it.effect(`appends a step-limit reset after new input (${boundary})`, () =>
       Effect.gen(function* () {
         const session = yield* setup
-        const agents = yield* AgentV2.Service
-        const events = yield* EventV2.Service
-        yield* agents.transform((editor) => editor.update(AgentV2.ID.make("build"), (agent) => {
+        const agents = yield* Agent.Service
+        const events = yield* EventRuntime.Service
+        yield* agents.transform((editor) => editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }))
         responses = [reply.tool("call-limit", "echo", { text: "done" }), reply.text("At limit", "text-at-limit")]
@@ -6183,9 +6132,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("resets the configured step allowance when steering input promotes", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }),
       )
@@ -6420,7 +6369,7 @@ describe("SessionRunnerLLM", () => {
     Effect.gen(function* () {
       const session = yield* setup
       const hooks = yield* PluginHooks.Service
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const providerRequests = yield* SessionProviderRequest.Service
       currentModel = storedOpenAIResponsesModel
       efficiencyConfig = new ConfigEfficiency.Info({ openai_responses_continuation: "on" })
@@ -6456,7 +6405,7 @@ describe("SessionRunnerLLM", () => {
       const providerLedgerGate = yield* Deferred.make<void>()
       const stopBlockingProviderLedger = yield* events.listen((event) => {
         if (event.type !== "session.provider.request.recorded") return Effect.void
-        const recorded = event as EventV2.Payload<typeof SessionEvent.ProviderRequestRecorded>
+        const recorded = event as EventRuntime.Payload<typeof SessionEvent.ProviderRequestRecorded>
         if (recorded.data.sessionID !== otherSessionID) return Effect.void
         return Deferred.succeed(providerLedgerBlocked, undefined).pipe(
           Effect.andThen(Deferred.await(providerLedgerGate)),
@@ -6465,8 +6414,8 @@ describe("SessionRunnerLLM", () => {
       const blocker = yield* providerRequests.next({
         sessionID: otherSessionID,
         source: "title",
-        agent: AgentV2.ID.make("build"),
-        model: ModelV2.Ref.make({ id: ModelV2.ID.make("gpt-5.6"), providerID: ProviderV2.ID.make("openai") }),
+        agent: Agent.ID.make("build"),
+        model: CatalogModel.Ref.make({ id: CatalogModel.ID.make("gpt-5.6"), providerID: Provider.ID.make("openai") }),
         routeID: "openai-responses",
         promptCacheKey: "block-provider-ownership",
         systemDigest: "system",
@@ -7288,9 +7237,9 @@ describe("SessionRunnerLLM", () => {
     Effect.gen(function* () {
       const session = yield* setup
       const prompt = "Recover the interrupted Codex tool response"
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 3
         }),
       )
@@ -7399,9 +7348,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("applies the configured step limit to Codex transport recovery", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }),
       )
@@ -7725,9 +7674,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("retries a physical attempt without consuming the logical agent step", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }),
       )
@@ -7860,10 +7809,10 @@ describe("SessionRunnerLLM", () => {
       Effect.gen(function* () {
         const session = yield* setup
         currentModel = recovery
-          ? yield* SessionRunnerModel.fromCatalogModel(ModelV2.Info.make({
-              id: ModelV2.ID.make("deepseek/deepseek-v4.1-flash"),
-              modelID: ModelV2.ID.make("deepseek/deepseek-v4.1-flash"),
-              providerID: ProviderV2.ID.make("openrouter"),
+          ? yield* SessionRunnerModel.fromCatalogModel(CatalogModel.Info.make({
+              id: CatalogModel.ID.make("deepseek/deepseek-v4.1-flash"),
+              modelID: CatalogModel.ID.make("deepseek/deepseek-v4.1-flash"),
+              providerID: Provider.ID.make("openrouter"),
               name: "Reasoning model",
               package: "@ycoding-ai/ai/providers/openrouter",
               settings: { apiKey: "fixture-key", reasoning: { effort: "high" } },
@@ -8605,9 +8554,9 @@ describe("SessionRunnerLLM", () => {
   it.effect("does not continue malformed tool input past the agent step limit", () =>
     Effect.gen(function* () {
       const session = yield* setup
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       yield* agents.transform((editor) =>
-        editor.update(AgentV2.ID.make("build"), (agent) => {
+        editor.update(Agent.ID.make("build"), (agent) => {
           agent.steps = 2
         }),
       )

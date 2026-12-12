@@ -12,9 +12,8 @@ import { ConfigImageAnalyzer } from "../../config/image-analyzer"
 import { Credential } from "../../credential"
 import { Integration } from "../../integration"
 import { IntegrationConnection } from "../../integration/connection"
-import { ModelV2 } from "../../model"
+import { CatalogModel } from "../../model"
 import { SessionRunnerModel } from "./model"
-import type { FileAttachment } from "@ycoding-ai/schema/prompt"
 
 export const IMAGE_ANALYSIS_SCHEMA_VERSION = "1"
 
@@ -95,8 +94,15 @@ export const normalizeToonAnalysis = (raw: string): string => {
   return stripped
 }
 
+export interface Image {
+  readonly mime: string
+  readonly name?: string
+  readonly description?: string
+  readonly content: { readonly digest: string; readonly bytes: number }
+}
+
 export const formatFallbackBlock = (input: {
-  readonly file: FileAttachment
+  readonly file: Image
   readonly analysis: string
   readonly modelLabel?: string
 }): string => {
@@ -118,7 +124,7 @@ export const formatFallbackBlock = (input: {
     .join("\n")
 }
 
-export const failureBlock = (file: FileAttachment, error: string): string =>
+export const failureBlock = (file: Image, error: string): string =>
   [
     `[Image Analysis: ${file.name ?? file.content.digest.slice(0, 12)} (${file.mime}) — FAILED]`,
     `Automated vision analysis failed: ${error}`,
@@ -131,12 +137,12 @@ export const failureBlock = (file: FileAttachment, error: string): string =>
     .join("\n")
 
 export interface AnalyzeInput {
-  readonly file: FileAttachment
+  readonly file: Image
   readonly bytes: Uint8Array
 }
 
 export interface Interface {
-  readonly isMultimodalModel: (model: ModelV2.Info) => boolean
+  readonly isMultimodalModel: (model: CatalogModel.Info) => boolean
   readonly standardPrompt: string
   readonly analyze: (
     inputs: readonly AnalyzeInput[],
@@ -144,7 +150,7 @@ export interface Interface {
   ) => Effect.Effect<ReadonlyMap<string, string>>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/ImageAnalyzer") {}
+export class Service extends Context.Service<Service, Interface>()("@ycoding/ImageAnalyzer") {}
 
 export const createAnalysisMemo = () => {
   const analyses = new Map<string, string>()
@@ -172,35 +178,6 @@ export const createAnalysisMemo = () => {
   }
 }
 
-const resolveVisionModel = Effect.fn("ImageAnalyzer.resolveVisionModel")(function* () {
-  const config = yield* Config.Service
-  const catalog = yield* Catalog.Service
-  const integrations = yield* Integration.Service
-  const entries = yield* config.entries()
-  const info = Config.latest(entries, "image_analyzer")
-  if (!info || info.enabled === false) return undefined
-  const selection = ConfigImageAnalyzer.resolveSelection(info)
-  if (!selection) return undefined
-  const modelInfo = yield* catalog.model.get(selection.providerID, selection.model).pipe(
-    Effect.orElseSucceed(() => undefined as unknown as ModelV2.Info | undefined),
-  )
-  if (!modelInfo) return undefined
-  const provider = yield* catalog.provider.get(modelInfo.providerID).pipe(
-    Effect.orElseSucceed(() => undefined as unknown as import("../../provider").ProviderV2.Info | undefined),
-  )
-  const connection = yield* integrations.connection
-    .active(provider?.integrationID ?? Integration.ID.make(modelInfo.providerID))
-    .pipe(Effect.orElseSucceed(() => undefined as unknown as IntegrationConnection.Info | undefined))
-  const credential = connection
-    ? yield* integrations.connection.resolve(connection).pipe(Effect.orElseSucceed(() => undefined))
-    : undefined
-  const nested = yield* SessionRunnerModel.fromCatalogModel(modelInfo, credential).pipe(
-    Effect.orElseSucceed(() => undefined as unknown as import("@ycoding-ai/ai").Model),
-  )
-  if (!nested) return undefined
-  return { model: nested, ref: selection, info, modelInfo }
-})
-
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -217,11 +194,11 @@ const layer = Layer.effect(
       const selection = ConfigImageAnalyzer.resolveSelection(info)
       if (!selection) return undefined
       const modelInfo = yield* catalog.model.get(selection.providerID, selection.model).pipe(
-        Effect.orElseSucceed(() => undefined as unknown as ModelV2.Info | undefined),
+        Effect.orElseSucceed(() => undefined as unknown as CatalogModel.Info | undefined),
       )
       if (!modelInfo) return undefined
       const provider = yield* catalog.provider.get(modelInfo.providerID).pipe(
-        Effect.orElseSucceed(() => undefined as unknown as import("../../provider").ProviderV2.Info | undefined),
+        Effect.orElseSucceed(() => undefined as unknown as import("../../provider").Provider.Info | undefined),
       )
       const connection = yield* integrations.connection
         .active(provider?.integrationID ?? Integration.ID.make(modelInfo.providerID))
@@ -316,5 +293,3 @@ export const node = makeLocationNode({
   layer,
   deps: [llmClient, Catalog.node, Config.node, Integration.node, Credential.node],
 })
-
-export const detectMultimodal = isMultimodal

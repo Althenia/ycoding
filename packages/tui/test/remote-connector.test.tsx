@@ -27,6 +27,15 @@ function fakeServer() {
   }
 }
 
+async function awaitFrame(app: Awaited<ReturnType<typeof testRender>>, matches: (frame: string) => boolean) {
+  const deadline = Date.now() + 8_000
+  while (Date.now() < deadline) {
+    if (matches(app.captureCharFrame())) return
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  expect(matches(app.captureCharFrame())).toBe(true)
+}
+
 async function renderRemote(server: ReturnType<typeof fakeServer>) {
   let remote!: ReturnType<typeof useRemote>
   let dispatch!: (id: string) => void
@@ -37,7 +46,7 @@ async function renderRemote(server: ReturnType<typeof fakeServer>) {
     const keymap = Keymap.use()
     const dialog = useDialog()
     const theme = useTheme().contextual("elevated")
-    colors = () => ({ active: theme.themeV2.text.feedback.success.default.toInts(), inactive: theme.themeV2.text.subdued.toInts() })
+    colors = () => ({ active: theme.theme.text.feedback.success.default.toInts(), inactive: theme.theme.text.subdued.toInts() })
     commands = Keymap.useCommands()
     Keymap.createLayer(() => ({ mode: "global", commands: [
       { id: "command.palette.show", title: "Show command palette", run: () => dialog.replace(() => <CommandPaletteDialog />) },
@@ -67,20 +76,17 @@ test("the one remote row shows colored server states even when highlighted", asy
     await view.app.waitForFrame((frame) => frame.includes("Remote connection"))
     await view.app.mockInput.typeText("Remote connection")
     const check = async (label: string, color: [number, number, number, number]) => {
-      await view.app.waitForFrame((frame) => frame.includes(`● ${label}`) && !frame.includes("Other command"))
+      await awaitFrame(view.app, (frame) => frame.includes(`● ${label}`) && !frame.includes("Other command"))
       const row = view.app.captureSpans().lines.find((line) => line.spans.some((span) => span.text.includes(`● ${label}`)))
       expect(row?.spans.find((span) => span.text.includes(`● ${label}`))?.fg.toInts()).toEqual(color)
       expect(view.app.captureCharFrame()).not.toContain("elsewhere")
     }
     await check("off", view.colors().inactive)
     server.change({ state: "on" })
-    await Bun.sleep(2_100)
     await check("on", view.colors().active)
     server.change({ state: "connecting" })
-    await Bun.sleep(2_100)
     await check("connecting", view.colors().inactive)
     server.change({ state: "error", message: "Relay rejected the device" })
-    await Bun.sleep(2_100)
     await check("error", view.colors().inactive)
   } finally {
     view.app.renderer.destroy()
@@ -100,11 +106,62 @@ test("palette selection toggles the shared server switch in both directions", as
       await view.app.waitForFrame((frame) => !frame.includes("Commands"))
     }
     await select("off")
+    expect(server.writes).toEqual([true])
     await view.app.waitForFrame((frame) => frame.includes("Remote fixture: on"))
     await select("on")
     await view.app.waitForFrame((frame) => frame.includes("Remote fixture: off"))
     expect(server.writes).toEqual([true, false])
   } finally {
+    view.app.renderer.destroy()
+  }
+})
+
+test.each(["connecting", "error"] as const)("remote toggle disables the enabled connector while %s", async (state) => {
+  const server = fakeServer()
+  const view = await renderRemote(server)
+  try {
+    server.change({ state, ...(state === "error" ? { message: "Connection needs attention" } : {}) })
+    await awaitFrame(view.app, (frame) => frame.includes(`Remote fixture: ${state}`))
+    view.dispatch("remote.toggle")
+    await view.app.waitForFrame((frame) => frame.includes("Remote fixture: off"))
+    expect(server.writes).toEqual([false])
+  } finally {
+    view.app.renderer.destroy()
+  }
+}, 10_000)
+
+test("a second toggle cancels pending enable intent and ignores its late reply", async () => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const settled = Promise.withResolvers<void>()
+  const fixture = fakeServer()
+  const server = {
+    ...fixture,
+    set: async (enabled: boolean): Promise<RemoteStatus> => {
+      fixture.writes.push(enabled)
+      if (!enabled) {
+        fixture.change({ state: "off" })
+        return { state: "off" }
+      }
+      started.resolve()
+      await release.promise
+      settled.resolve()
+      return { state: "connecting" }
+    },
+  }
+  const view = await renderRemote(server)
+  try {
+    view.dispatch("remote.toggle")
+    await started.promise
+    view.dispatch("remote.toggle")
+    await view.app.waitForFrame((frame) => frame.includes("Remote fixture: off"))
+    expect(fixture.writes).toEqual([true, false])
+    release.resolve()
+    await settled.promise
+    await view.app.renderOnce()
+    expect(view.status()).toEqual({ state: "off" })
+  } finally {
+    release.resolve()
     view.app.renderer.destroy()
   }
 })
@@ -131,14 +188,12 @@ test("two TUIs display one server state and reflect the other's switch within a 
     await app.waitForFrame((frame) => frame.includes("first: off") && frame.includes("second: off"))
     controls.first?.()
     await app.waitForFrame((frame) => frame.includes("first: on"))
-    const deadline = Date.now() + 2_500
-    while (Date.now() < deadline && !app.captureCharFrame().includes("second: on")) await Bun.sleep(20)
+    await awaitFrame(app, (frame) => frame.includes("second: on"))
     expect(app.captureCharFrame()).toContain("second: on")
     expect(app.captureCharFrame()).not.toContain("elsewhere")
     controls.second?.()
     await app.waitForFrame((frame) => frame.includes("second: off"))
-    const changed = Date.now() + 2_500
-    while (Date.now() < changed && !app.captureCharFrame().includes("first: off")) await Bun.sleep(20)
+    await awaitFrame(app, (frame) => frame.includes("first: off"))
     expect(app.captureCharFrame()).toContain("first: off")
     expect(server.writes).toEqual([true, false])
   } finally {

@@ -10,13 +10,13 @@ import {
   Location,
   Permission,
   Project,
+  Question,
   Reference,
   Session,
   SessionCompaction,
   Workspace,
 } from "../src/index.js"
 import { EventManifest } from "../src/event-manifest.js"
-import { IdeEvent } from "../src/ide-event.js"
 import { McpEvent } from "../src/mcp-event.js"
 import { Plugin } from "../src/plugin.js"
 import { SessionEvent } from "../src/session-event.js"
@@ -79,13 +79,17 @@ describe("public event manifest", () => {
     expect(FileSystem.Event.Definitions).toEqual([FileSystem.Event.Changed])
     expect(Integration.Event.Definitions).toEqual([Integration.Event.Updated, Integration.Event.ConnectionUpdated])
     expect(Permission.Event.Definitions).toEqual([Permission.Event.Asked, Permission.Event.Replied])
+    expect(EventManifest.Latest.get("permission.asked")).toBe(Permission.Event.Asked)
+    expect(EventManifest.Latest.get("permission.replied")).toBe(Permission.Event.Replied)
+    expect(EventManifest.Latest.get("question.asked")).toBe(Question.Event.Asked)
+    expect(EventManifest.Latest.get("question.replied")).toBe(Question.Event.Replied)
+    expect(EventManifest.Latest.get("question.rejected")).toBe(Question.Event.Rejected)
     expect(Form.Event.Definitions).toEqual([Form.Event.Created, Form.Event.Replied, Form.Event.Cancelled])
     expect(Reference.Event.Definitions).toEqual([Reference.Event.Updated])
     expect(Plugin.Event.Definitions).toEqual([Plugin.Event.Added, Plugin.Event.Updated])
     expect(McpEvent.Definitions).toEqual([McpEvent.ToolsChanged, McpEvent.ResourcesChanged, McpEvent.StatusChanged])
     expect(EventManifest.Latest.has("mcp.browser.open.failed")).toBe(false)
     expect(EventManifest.Latest.has("ide.installed")).toBe(false)
-    expect(IdeEvent.Definitions).toEqual([IdeEvent.Installed])
     expect(EventManifest.Durable.get("session.step.ended.1")).toBe(SessionEvent.Step.Ended)
     expect(EventManifest.Durable.has("session.step.ended.2")).toBe(false)
   })
@@ -144,10 +148,6 @@ describe("public event manifest", () => {
       "message.removed",
       "message.part.updated",
       "message.part.removed",
-      "permission.asked",
-      "permission.replied",
-      "question.asked",
-      "question.replied",
       "session.error",
       "file.edited",
     ]) {

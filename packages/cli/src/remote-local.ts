@@ -7,7 +7,7 @@ import {
   type FormInfo,
   type AgentInfo,
   type ModelInfo,
-  type ProviderV2Info,
+  type ProviderInfo,
   type CommandInfo,
   type SkillInfo,
   type ReferenceInfo,
@@ -26,7 +26,8 @@ import {
 } from "@ycoding-ai/client/promise"
 import { createHash } from "node:crypto"
 import { Service, type Endpoint } from "@ycoding-ai/client/effect/service"
-import { RemoteLimits, type RemoteUsageReportInput } from "@ycoding-ai/remote"
+import { Telemetry } from "@ycoding-ai/schema/telemetry"
+import { RemoteLimits, type RemoteLatencySample, type RemoteUsageReportInput } from "@ycoding-ai/remote"
 
 // The bridge's only view of the local YCoding server: the same Protocol routes
 // the TUI uses, addressed with a Location derived from the backend inventory.
@@ -70,6 +71,8 @@ export type LocalEventStream = {
 }
 
 export type LocalServer = {
+  readonly latencyAppend: (samples: readonly RemoteLatencySample[]) => Promise<{ readonly accepted: number }>
+  readonly latencyList: (input: { readonly limit?: number; readonly before?: string }) => Promise<Telemetry.Page>
   readonly keepAwakeGet: () => Promise<KeepAwakeStatus>
   readonly keepAwakeSet: (enabled: boolean) => Promise<KeepAwakeStatus>
   readonly listPage: (input: { limit: number; cursor?: string }) => Promise<{
@@ -83,7 +86,7 @@ export type LocalServer = {
   readonly getSession: (sessionID: string, location: LocalLocation) => Promise<SessionInfo>
   /** Process-wide running status; the caller filters it to the current inventory. */
   readonly activeSessions: () => Promise<unknown>
-  readonly outstandingSessions: (failures?: boolean) => Promise<{ readonly data: readonly string[]; readonly running: readonly string[]; readonly failed: readonly string[] }>
+  readonly outstandingSessions: (failures?: boolean) => Promise<{ readonly data: readonly string[]; readonly running: readonly string[]; readonly failed: readonly string[]; readonly lost: readonly string[] }>
   readonly completions: (input: { readonly after?: string; readonly limit: number }) => Promise<SessionCompletionsOutput>
   readonly providerUsageList: (refresh?: boolean) => Promise<ProviderUsageListOutput>
   readonly usageSummary: () => Promise<UsageGetOutput>
@@ -91,7 +94,7 @@ export type LocalServer = {
   readonly agentList: (location: LocalLocation) => Promise<readonly AgentInfo[]>
   readonly modelList: (location: LocalLocation) => Promise<readonly ModelInfo[]>
   readonly modelDefault: (location: LocalLocation) => Promise<ModelInfo | null>
-  readonly providerList: (location: LocalLocation) => Promise<readonly ProviderV2Info[]>
+  readonly providerList: (location: LocalLocation) => Promise<readonly ProviderInfo[]>
   readonly commandList: (location: LocalLocation) => Promise<readonly CommandInfo[]>
   readonly skillList: (location: LocalLocation) => Promise<readonly SkillInfo[]>
   readonly referenceList: (location: LocalLocation) => Promise<readonly ReferenceInfo[]>
@@ -181,6 +184,8 @@ export function createLocalServer(endpoint: Endpoint, options: LocalServerOption
   }
 
   return {
+    latencyAppend: (samples) => call(() => client.server.telemetry.append({ samples }, { signal: AbortSignal.timeout(timeoutMs) })),
+    latencyList: (input) => call(() => client.server.telemetry.list(input, { signal: AbortSignal.timeout(timeoutMs) })),
     listPage: (input) =>
       call(async () => {
         const page = await client.session.list(
@@ -491,5 +496,3 @@ function isLoopbackHost(hostname: string) {
   if (octets.length !== 4 || octets.some((octet) => !/^\d{1,3}$/.test(octet))) return false
   return Number(octets[0]) === 127
 }
-
-export const limits = RemoteLimits

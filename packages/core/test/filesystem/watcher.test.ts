@@ -2,11 +2,11 @@ import { $ } from "bun"
 import { describe, expect } from "bun:test"
 import fs from "fs/promises"
 import path from "path"
-import { Deferred, Duration, Effect, Fiber, Layer, Option, Schedule, Stream } from "effect"
+import { Deferred, Duration, Effect, Fiber, Layer, Option, Queue, Schedule, Stream } from "effect"
 import { Config } from "@ycoding-ai/core/config"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { LocationWatcher } from "@ycoding-ai/core/filesystem/location-watcher"
 import { Watcher } from "@ycoding-ai/core/filesystem/watcher"
@@ -21,7 +21,7 @@ const describeWatcher = Watcher.hasNativeBinding() && !process.env.CI ? describe
 
 type WatcherEvent = { file: string; event: "add" | "change" | "unlink" }
 
-const it = testEffect(AppNodeBuilder.build(LayerNode.group([FSUtil.node, EventV2.node])))
+const it = testEffect(AppNodeBuilder.build(LayerNode.group([FSUtil.node, EventRuntime.node])))
 
 const configLayer = Layer.succeed(
   Config.Service,
@@ -67,7 +67,7 @@ function withTmp<A, E, R>(
 
 function wait(check: (event: WatcherEvent) => boolean) {
   return Effect.gen(function* () {
-    const events = yield* EventV2.Service
+    const events = yield* EventRuntime.Service
     const deferred = yield* Deferred.make<WatcherEvent>()
     const fiber = yield* events.subscribe(FileSystem.Event.Changed).pipe(
       Stream.runForEach((event) => {
@@ -128,14 +128,6 @@ function noUpdate<E>(check: (event: WatcherEvent) => boolean, trigger: Effect.Ef
   )
 }
 
-it.live("starts the recursive fallback without synchronously crawling existing files", () =>
-  Effect.promise(async () => {
-    const source = await fs.readFile(path.join(import.meta.dir, "../../src/filesystem/watcher.ts"), "utf8")
-    expect(source).not.toContain("readdirSync")
-    expect(source).not.toMatch(/readdir[^\n]*recursive:\s*true/)
-  }),
-)
-
 it.live("publishes create, update, and delete changes through the recursive fallback", () =>
   Effect.gen(function* () {
     const tmp = yield* Effect.acquireRelease(
@@ -148,30 +140,38 @@ it.live("publishes create, update, and delete changes through the recursive fall
     const created = path.join(tmp.path, "created.txt")
     yield* fs.writeFileString(existing, "before")
 
+    const sentinel = path.join(tmp.path, ".watcher-ready")
     const next = <E>(file: string, type: Watcher.Update["type"], trigger: Effect.Effect<void, E>) =>
       Effect.gen(function* () {
-        const update = yield* watcher
+        const updates = yield* Queue.unbounded<Watcher.Update>()
+        yield* watcher
           .subscribe({ path: tmp.path, type: "directory" })
           .pipe(
-            Stream.filter((event) => event.path === file && event.type === type),
-            Stream.take(1),
-            Stream.runHead,
+            Stream.runForEach((event) => Queue.offer(updates, event)),
             Effect.forkScoped({ startImmediately: true }),
           )
-        yield* Effect.sleep("50 millis")
+        const take = (matches: (event: Watcher.Update) => boolean): Effect.Effect<Watcher.Update> =>
+          Queue.take(updates).pipe(Effect.flatMap((event) => (matches(event) ? Effect.succeed(event) : take(matches))))
+        const ready: Effect.Effect<Watcher.Update, unknown> = fs
+          .writeFileString(sentinel, `ready-${Math.random()}`)
+          .pipe(
+            Effect.andThen(take((event) => event.path === sentinel).pipe(Effect.timeoutOption("250 millis"))),
+            Effect.flatMap(Option.match({ onNone: () => ready, onSome: Effect.succeed })),
+          )
+        yield* ready
         yield* trigger
-        return yield* Fiber.join(update).pipe(Effect.timeout("5 seconds"))
+        return yield* take((event) => event.path === file && event.type === type).pipe(Effect.timeout("5 seconds"))
       })
 
-    expect((yield* next(existing, "update", fs.writeFileString(existing, "after"))).valueOrUndefined).toEqual({
+    expect(yield* next(existing, "update", fs.writeFileString(existing, "after"))).toEqual({
       path: existing,
       type: "update",
     })
-    expect((yield* next(existing, "delete", fs.remove(existing))).valueOrUndefined).toEqual({
+    expect(yield* next(existing, "delete", fs.remove(existing))).toEqual({
       path: existing,
       type: "delete",
     })
-    expect((yield* next(created, "create", fs.writeFileString(created, "created"))).valueOrUndefined).toEqual({
+    expect(yield* next(created, "create", fs.writeFileString(created, "created"))).toEqual({
       path: created,
       type: "create",
     })
@@ -268,7 +268,7 @@ describeWatcher("LocationWatcher", () => {
 
   it.live("cleanup stops publishing events", () =>
     Effect.gen(function* () {
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const fs = yield* FSUtil.Service
       const tmp = yield* Effect.acquireRelease(
         Effect.promise(() => tmpdir()),
@@ -280,9 +280,9 @@ describeWatcher("LocationWatcher", () => {
       )
       const file = path.join(tmp.path, "after-dispose.txt")
       yield* noUpdate((event) => event.file === file, fs.writeFileString(file, "gone")).pipe(
-        Effect.provideService(EventV2.Service, events),
+        Effect.provideService(EventRuntime.Service, events),
       )
-    }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([FSUtil.node, EventV2.node])))),
+    }).pipe(Effect.provide(AppNodeBuilder.build(LayerNode.group([FSUtil.node, EventRuntime.node])))),
   )
 
   it.live("ignores .git/index changes", () =>

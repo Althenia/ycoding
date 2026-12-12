@@ -7,7 +7,11 @@ export type LegacyDisposition = "replace" | "compatibility" | "upstream" | "exte
 const legacyPattern =
   /@opencode-ai|\bOpenCode\b|\bOPENCODE_[A-Z0-9_]+\b|x-opencode-|\.opencode(?:\b|\/)|\bopencode(?:\.jsonc?|\b)/i
 
-const upstreamPaths = [/^patches\//, /^NOTICE$/, /^packages\/core\/src\/cursor\/provider\//]
+const upstreamPaths = [
+  /^patches\//,
+  /^NOTICE$/,
+  /^packages\/core\/src\/cursor\/provider\//,
+]
 
 const compatibilityPaths = [
   /^docs\/ycoding-migration\.md$/,
@@ -36,7 +40,7 @@ const externalLinePattern = new RegExp(
     "OpenCode Zen",
     "OpenCode Go",
     "x-opencode-session",
-    "ProviderV2\\.ID\\.opencode",
+    "Provider\\.ID\\.opencode",
     'Integration\\.ID\\.make\\(\\"opencode\\"\\)',
     "integrationID\\s*[:=].*opencode",
     "providerID\\s*[:=].*opencode",

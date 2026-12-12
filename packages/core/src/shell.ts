@@ -10,11 +10,14 @@ import { makeLocationNode } from "./effect/app-node"
 import { AppProcess } from "./process"
 import { Config } from "./config"
 import { ConfigShell } from "./config/shell"
-import { EventV2 } from "./event"
+import { Database } from "./database/database"
+import { EventRuntime } from "./event"
 import { Location } from "./location"
 import { Global } from "./global"
 import { ShellSandbox } from "./shell-sandbox"
+import { ShellLedger } from "./shell/ledger"
 import { ShellSelect } from "./shell/select"
+import type { SessionSchema } from "./session/schema"
 
 export class NotFoundError extends Schema.TaggedErrorClass<NotFoundError>()("Shell.NotFoundError", {
   id: Shell.ID,
@@ -152,25 +155,29 @@ export interface Interface {
   readonly timeout: (id: Shell.ID, duration: number) => Effect.Effect<Shell.Info, NotFoundError>
   readonly output: (id: Shell.ID, input?: Shell.OutputInput) => Effect.Effect<Shell.Output, NotFoundError>
   readonly remove: (id: Shell.ID) => Effect.Effect<void, NotFoundError>
+  readonly noticeOwed: (id: Shell.ID, sessionID: SessionSchema.ID) => Effect.Effect<void>
+  readonly noticeAdmitted: (id: Shell.ID) => Effect.Effect<void>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/Shell") {}
+export class Service extends Context.Service<Service, Interface>()("@ycoding/Shell") {}
 
 export const layer = (options?: ShellSelect.Options) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const location = yield* Location.Service
       const config = yield* Config.Service
       const global = yield* Global.Service
       const appProcess = yield* AppProcess.Service
       const sandbox = yield* ShellSandbox.Service
+      const database = (yield* Database.Service).db
       const context = yield* Effect.context()
       const runFork = Effect.runForkWith(context)
       const sessions = new Map<string, Active>()
       const preparations = new WeakMap<Prepared, PreparedState>()
       const exitOrder: string[] = []
+      const owner = yield* ShellLedger.identify(appProcess, process.pid)
 
       const outputDir = path.join(global.data, "shell", location.project.id)
       const { mkdir, unlink } = yield* Effect.promise(() => import("fs/promises"))
@@ -202,6 +209,7 @@ export const layer = (options?: ShellSelect.Options) =>
         sessions.delete(id)
         const index = exitOrder.indexOf(id)
         if (index !== -1) exitOrder.splice(index, 1)
+        yield* ShellLedger.release(database, id)
         if (session.timeoutFiber) yield* Fiber.interrupt(session.timeoutFiber)
         if (session.memoryFiber) yield* Fiber.interrupt(session.memoryFiber)
         // Unblock any wait still pending when the command is removed before it terminated.
@@ -222,7 +230,9 @@ export const layer = (options?: ShellSelect.Options) =>
       })
 
       const get = Effect.fn("Shell.get")(function* (id: Shell.ID) {
-        return (yield* require(id)).info
+        const session = yield* require(id)
+        if (session.info.status !== "running") yield* Deferred.await(session.done)
+        return session.info
       })
 
       const wait = Effect.fn("Shell.wait")(function* (id: Shell.ID) {
@@ -416,6 +426,10 @@ export const layer = (options?: ShellSelect.Options) =>
               sessions.set(id, session)
 
               const stream = createWriteStream(file)
+              const opened = new Promise<void>((resolve) => {
+                stream.once("open", () => resolve())
+                stream.once("error", () => resolve())
+              })
               const outputDone = Deferred.makeUnsafe<void>()
               const pump = handle.all.pipe(
                 Stream.runForEach((chunk: Uint8Array) =>
@@ -437,13 +451,23 @@ export const layer = (options?: ShellSelect.Options) =>
                   yield* Deferred.succeed(outputDone, undefined)
                 }).pipe(Effect.catch(() => Deferred.succeed(outputDone, undefined))),
               )
-              yield* Effect.promise(
-                () =>
-                  new Promise<void>((resolve) => {
-                    stream.once("open", () => resolve())
-                    stream.once("error", () => resolve())
-                  }),
-              )
+              yield* Effect.promise(() => opened)
+              if (owner)
+                yield* ShellLedger.record(database, {
+                  id,
+                  pid: Number(handle.pid),
+                  started: (yield* ShellLedger.identify(appProcess, Number(handle.pid)))?.started,
+                  owner,
+                }).pipe(
+                  Effect.onError(() =>
+                    Effect.gen(function* () {
+                      yield* handle.kill({ forceKillAfter: Duration.seconds(3) }).pipe(Effect.catch(() => Effect.void))
+                      stream.destroy()
+                      sessions.delete(id)
+                      yield* Effect.promise(() => unlink(file).catch(() => {}))
+                    }),
+                  ),
+                )
 
               const finish = (status: Info["status"], exit?: number, beforeWait = Effect.void) =>
                 Effect.gen(function* () {
@@ -543,7 +567,11 @@ export const layer = (options?: ShellSelect.Options) =>
         return session.info
       })
 
-      return Service.of({ prepare, create, list, get, wait, timeout, output, remove })
+      return Service.of({
+        prepare, create, list, get, wait, timeout, output, remove,
+        noticeOwed: (id, sessionID) => ShellLedger.noticeOwed(database, id, sessionID),
+        noticeAdmitted: (id) => ShellLedger.noticeAdmitted(database, id),
+      })
     }),
   )
 
@@ -551,7 +579,7 @@ export function configured(options?: ShellSelect.Options) {
   return makeLocationNode({
     service: Service,
     layer: layer(options),
-    deps: [EventV2.node, Location.node, Config.node, Global.node, AppProcess.node, ShellSandbox.node],
+    deps: [EventRuntime.node, Location.node, Config.node, Global.node, AppProcess.node, ShellSandbox.node, Database.node],
   })
 }
 

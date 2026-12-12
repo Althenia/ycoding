@@ -9,7 +9,7 @@ import { Permission } from "@ycoding-ai/schema/permission"
 import { Event } from "@ycoding-ai/schema/config"
 import { Integration } from "@ycoding-ai/schema/integration"
 import { Credential } from "./credential"
-import { EventV2 } from "./event"
+import { EventRuntime } from "./event"
 import { Watcher } from "./filesystem/watcher"
 import { FSUtil } from "./fs-util"
 import { Global } from "./global"
@@ -20,6 +20,7 @@ import { AbsolutePath, PositiveInt } from "./schema"
 import { ConfigAgent } from "./config/agent"
 import { ConfigAttachments } from "./config/attachments"
 import { ConfigCompaction } from "./config/compaction"
+import { ConfigDecisions } from "./config/decisions"
 import { ConfigCommand } from "./config/command"
 import { ConfigEfficiency } from "./config/efficiency"
 import { ConfigExperimental } from "./config/experimental"
@@ -60,6 +61,9 @@ export class Info extends Schema.Class<Info>("Config.Info")({
   }),
   default_agent: Schema.String.pipe(Schema.optional).annotate({
     description: "Default primary agent to use when no session agent is selected",
+  }),
+  decisions: ConfigDecisions.Info.pipe(Schema.optional).annotate({
+    description: "Typed decision providers and opt-in guardrail, routing, and goal policies",
   }),
   autoupdate: Schema.Union([Schema.Boolean, Schema.Literal("notify")])
     .pipe(Schema.optional)
@@ -195,7 +199,7 @@ export const Options = Schema.Struct({
 })
 export type Options = typeof Options.Type
 
-export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/Config") {}
+export class Service extends Context.Service<Service, Interface>()("@ycoding/Config") {}
 
 export const layer = (options?: Options) =>
   Layer.effect(
@@ -206,7 +210,7 @@ export const layer = (options?: Options) =>
       const location = yield* Location.Service
       const policy = yield* Policy.Service
       const watcher = yield* Watcher.Service
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const credentials = yield* Credential.Service
       const wellknown = yield* WellKnown.Service
       const names = ["ycoding.json", "ycoding.jsonc"]
@@ -525,7 +529,7 @@ export function configured(options?: Options) {
     layer: layer(options),
     deps: [
       Watcher.node,
-      EventV2.node,
+      EventRuntime.node,
       FSUtil.node,
       Global.node,
       Location.node,

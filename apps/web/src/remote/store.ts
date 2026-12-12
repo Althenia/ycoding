@@ -1,4 +1,4 @@
-import { RemoteLimits, isWellFormedBase64, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, parseNoticePage, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteOperation, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
+import { RemoteLimits, isRemoteLatencySample, isWellFormedBase64, noticeSequence, type CreateEnrollmentResponse, type RemoteDeviceInfo, type RemoteFamilyActivity, parseNoticePage, type RemoteLatencySample, type RemoteNotice, type RemoteNoticeFrame, type RemoteNoticePage, type RemoteOperation, type RemoteWorkspaceInfo } from "@ycoding-ai/remote"
 import { catalogKey, readCatalog, readFileFind, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileFindResult } from "./catalog"
 import { signInURL, type RemoteHttp, type RemoteHttpResult, type SignInProvider } from "./http"
 import {
@@ -61,6 +61,7 @@ import type {
   RemoteTransportHandlers,
   RemoteTransportStatus,
 } from "./transport"
+import { createLatencyDiagnostics } from "./latency"
 import type { RemoteConnectionState } from "./view-model"
 import type { QueryClient } from "@tanstack/solid-query"
 import { Store, batch } from "@tanstack/solid-store"
@@ -137,7 +138,7 @@ export type TeamTaskView = {
   readonly tokens?: number
 }
 
-export type TeamView = {
+type TeamView = {
   readonly rootID: string
   readonly status: "loading" | "ready" | "unsupported" | "error"
   readonly tasks: readonly TeamTaskView[]
@@ -176,7 +177,7 @@ export type PendingMutation = {
 
 export type MutationToast = { readonly id: string; readonly label: string; readonly state: "failed" | "unknown"; readonly detail?: string; readonly sessionID: string }
 
-export type SessionCreation = {
+type SessionCreation = {
   readonly id: string
   readonly deviceID: string
   readonly workspace: RemoteWorkspaceInfo
@@ -215,12 +216,13 @@ export type RemoteStoreState = {
   readonly sessionCreation?: SessionCreation
   readonly activeSessionID?: string
   readonly view?: SessionView
-  readonly history?: { readonly status: "idle" | "loading" | "error"; readonly before?: string; readonly error?: string }
+  readonly history?: { readonly status: "idle" | "loading" | "error" | "stale"; readonly before?: string; readonly error?: string }
   readonly todos?: readonly TodoView[]
   readonly team?: TeamView
   readonly familyActivity?: { readonly rootID: string; readonly status: "loading" | "ready" | "unsupported" | "error"; readonly members: readonly RemoteFamilyActivity[] }
   readonly teamCues: readonly TeamCue[]
   readonly transport: RemoteTransportStatus
+  readonly latencySync: "idle" | "saving" | "saved" | "waiting" | "unsupported" | "unknown" | "failed"
   readonly lastRelayDrop?: { readonly code: number; readonly reason: string }
   readonly mutations: readonly PendingMutation[]
   readonly mutationToasts?: readonly MutationToast[]
@@ -247,10 +249,12 @@ export type RemoteStoreOptions = {
   readonly createTransport: (deviceID: string, handlers: RemoteTransportHandlers) => RemoteTransport
   readonly schedule?: (callback: () => void, ms: number) => () => void
   readonly now?: () => number
+  readonly monotonicNow?: () => number
   /** Holds the remembered machine; defaults to browser storage. */
   readonly storage?: StorageLike
   /** Coalesces stream deltas into one state notification. */
   readonly batchMs?: number
+  readonly latencyUploadIntervalMs?: number
   readonly createMessageID?: () => string
   readonly createSessionID?: () => string
   readonly deviceName?: (deviceID: string) => string
@@ -262,10 +266,15 @@ export type RemoteStoreOptions = {
 
 export type RemoteStore = {
   readonly container: Store<RemoteStoreState>
+  readonly latency: ReturnType<typeof createLatencyDiagnostics>
   readonly queryClient: QueryClient
   readonly link: RemoteLink
   readonly state: () => RemoteStoreState
   readonly subscribe: (listener: () => void) => () => void
+  readonly readStoredLatency: (before?: string) => Promise<
+    | { readonly status: "ok"; readonly data: readonly { readonly receivedAt: number; readonly sample: RemoteLatencySample }[]; readonly next?: string }
+    | { readonly status: "unavailable" | "unsupported" | "unknown" | "failed" }
+  >
   readonly signInURL: (provider: SignInProvider, redirectAfter?: string) => string
   readonly load: () => Promise<void>
   readonly logout: () => Promise<void>
@@ -368,6 +377,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     return () => clearTimeout(handle)
   })
   const now = options.now ?? (() => Date.now())
+  const monotonicNow = options.monotonicNow ?? (() => performance.now())
+  const latency = createLatencyDiagnostics(now)
   const storage = options.storage ?? browserStorage()
   const batchMs = options.batchMs ?? defaultBatchMs
   const createMessageID = options.createMessageID ?? defaultMessageID
@@ -402,9 +413,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     notifications: [],
     noticeSync: { status: "idle", total: 0, loaded: 0, hidden: 0, loadingMore: false, message: undefined },
     transport: { kind: "idle" },
+    latencySync: "idle",
     unhandledEvents: 0,
   })
   let transport: RemoteTransport | undefined
+  const pendingLatency: RemoteLatencySample[] = []
+  let cancelLatencyUpload: (() => void) | undefined
+  let latencyUpload: { readonly owner: RemoteTransport; readonly deviceID: string } | undefined
+  let latencyUnsupported = false
   let olderMessageIDs = new Set<string>()
   const oversizedReads = new Map<string, AbortController>()
   const imageSources = new Map<string, { readonly mime: string; readonly controller: AbortController; readonly promise: Promise<string> }>()
@@ -420,6 +436,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let selectionReadyToken: number | undefined
   let selectionFailedToken: number | undefined
   let teamWatching = false
+  const childAnswers = new Set<string>()
   let teamWatchToken = 0
   let teamShellRead = 0
   let activityWatching = false
@@ -439,6 +456,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let openRootInfo: SessionInfoView | undefined
   let loadingPageToken: number | undefined
   let statusReadOwner: RemoteTransport | undefined
+  let statusReadPending = false
   let catalogGeneration = 0
   let recoveries = 0
   const recoveryWaiters = new Set<{ readonly scope: QueryScope; readonly settle: (recovered: boolean) => void }>()
@@ -471,7 +489,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   let subscribedSessionID: string | undefined
   let sealed: { readonly sessionID: string; readonly parts: Set<string>; readonly covered: Set<string> } | undefined
   let hydration: HydrationWindow | undefined
-  let pendingRead: { readonly sessionID: string; readonly token: number; readonly promoted: Set<string> } | undefined
+  let pendingRead: { readonly sessionID: string; readonly token: number; readonly promoted: Set<string>; readonly retained: Set<string> } | undefined
   let resyncRead: Promise<void> | undefined
   let resyncTarget: { readonly owner: RemoteTransport; readonly sessionID: string; readonly token: number } | undefined
   let resyncAgain = false
@@ -499,6 +517,76 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (Object.hasOwn(patch, "view") && (patch.view === undefined || patch.view?.id !== container.state.view?.id)) sealed = undefined
     container.setState((previous) => ({ ...previous, ...patch }))
   }
+
+  const clearPendingLatency = () => {
+    cancelLatencyUpload?.()
+    cancelLatencyUpload = undefined
+    pendingLatency.length = 0
+    latencyUpload = undefined
+    latencyUnsupported = false
+    setState({ latencySync: "idle" })
+  }
+
+  const scheduleLatencyUpload = () => {
+    const owner = transport
+    if (owner === undefined || container.state.transport.kind !== "open" || pendingLatency.length === 0 ||
+      cancelLatencyUpload !== undefined || latencyUpload !== undefined || latencyUnsupported) return
+    cancelLatencyUpload = schedule(() => {
+      cancelLatencyUpload = undefined
+      void flushLatency(owner)
+    }, options.latencyUploadIntervalMs ?? 10_000)
+  }
+
+  const flushLatency = async (owner: RemoteTransport) => {
+    if (transport !== owner || container.state.transport.kind !== "open" || latencyUpload !== undefined || pendingLatency.length === 0) return
+    const deviceID = container.state.activeDeviceID
+    if (deviceID === undefined) return
+    const flight = { owner, deviceID }
+    latencyUpload = flight
+    const samples = pendingLatency.splice(0, RemoteLimits.maxLatencyBatch)
+    setState({ latencySync: "saving" })
+    const outcome = await owner.request("machine.latency.append", { input: { samples } })
+    if (latencyUpload !== flight) return
+    latencyUpload = undefined
+    if (transport !== owner || container.state.activeDeviceID !== deviceID) return
+    if (outcome.status === "unavailable") {
+      pendingLatency.unshift(...samples)
+      pendingLatency.splice(60)
+      setState({ latencySync: "waiting" })
+      scheduleLatencyUpload()
+      return
+    }
+    if (outcome.status === "failed") {
+      pendingLatency.unshift(...samples)
+      pendingLatency.splice(60)
+      latencyUnsupported = true
+      setState({ latencySync: outcome.error.code === "unknown_operation" ? "unsupported" : "failed" })
+      return
+    }
+    if (outcome.status === "unknown") {
+      setState({ latencySync: "unknown" })
+      scheduleLatencyUpload()
+      return
+    }
+    const accepted = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "accepted") : undefined
+    setState({ latencySync: accepted === samples.length ? "saved" : "failed" })
+    if (accepted !== samples.length) latencyUnsupported = true
+    scheduleLatencyUpload()
+  }
+
+  latency.subscribe((sample) => {
+    if (sample === undefined) {
+      cancelLatencyUpload?.()
+      cancelLatencyUpload = undefined
+      pendingLatency.length = 0
+      if (latencyUpload === undefined) setState({ latencySync: "idle" })
+      return
+    }
+    if (container.state.activeDeviceID === undefined || !isRemoteLatencySample(sample)) return
+    pendingLatency.push(sample)
+    if (pendingLatency.length > 60) pendingLatency.shift()
+    scheduleLatencyUpload()
+  })
 
   const clearCatalogs = () => {
     catalogGeneration += 1
@@ -819,6 +907,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const eventData = typeof item.event === "object" && item.event !== null ? Reflect.get(item.event, "data") : undefined
       if (type === "session.input.admitted" || type === "session.input.promoted") {
         const inputID = eventData && typeof eventData === "object" ? Reflect.get(eventData, "inputID") : undefined
+        if (type === "session.input.admitted" && typeof inputID === "string" && pendingRead?.sessionID === item.sessionID) pendingRead.retained.add(inputID)
         if (typeof inputID === "string" && confirmSend(inputID))
           setState({ mutations: container.state.mutations.filter((mutation) => mutation.id !== inputID),
             mutationToasts: container.state.mutationToasts?.filter((toast) => toast.id !== inputID) })
@@ -847,7 +936,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         todos = reuseTodos(todos, eventTodoList)
         if (todoRead?.sessionID === item.sessionID) todoRead.live = todos
       }
-      if (type === "permission.v2.asked" || type === "permission.v2.replied" ||
+      if (type === "permission.asked" || type === "permission.replied" ||
         type === "guardrail.asked" || type === "guardrail.replied" ||
         type === "form.created" || type === "form.replied" || type === "form.cancelled") {
         for (const read of requestReads) {
@@ -1163,6 +1252,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       lastStatusReload = -Infinity
       lastCarouselReload = -Infinity
       statusReadOwner = undefined
+      statusReadPending = false
       statusFrameRevision += 1
       statusBaseline = false
       setState({ sessionStatus: undefined, carouselSessions: [], carouselStatus: "loading" })
@@ -1179,6 +1269,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
           shellStatus: "loading", sideChatStatus: "loading", sideChatLoading: false, economicsUnsupported: false } }) })
     }
     if (rejected && status.kind === "closed") {
+      clearPendingLatency()
+      latency.clear()
       goalsInFlight.clear()
       clearImageSources()
       clearCatalogs()
@@ -1219,6 +1311,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     }
     setState({ transport: status, connection: connectionFor(status, container.state.activeDeviceID), notifications: delivery.entries(),
       ...(status.kind === "closed" ? { lastRelayDrop: { code: status.code, reason: status.reason } } : {}) })
+    if (reopened) latencyUnsupported = false
+    if (status.kind === "open") scheduleLatencyUpload()
     if (opened) void loadNotices(owner)
     if (status.kind === "open" && container.state.activeSessionID !== undefined) void readSessionStatus(owner)
     if (reopened) {
@@ -1398,7 +1492,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const loadPendingInputs = async (owner: RemoteTransport, sessionID: string, token: number) => {
-    const read = { sessionID, token, promoted: new Set<string>() }
+    const read = { sessionID, token, promoted: new Set<string>(), retained: new Set(container.state.mutations
+      .filter((mutation) => mutation.sessionID === sessionID && (mutation.kind === "prompt" || mutation.kind === "command"))
+      .map((mutation) => mutation.id)) }
     pendingRead = read
     try {
       const outcome = await owner.request("session.pending.list", { sessionID })
@@ -1411,7 +1507,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       }
       const pending = outcome.status === "ok" ? readPendingInputs(outcome.value, sessionID) : undefined
       if (pending === undefined) return
-      const retained = new Set(container.state.mutations.filter((mutation) => mutation.sessionID === sessionID && (mutation.kind === "prompt" || mutation.kind === "command")).map((mutation) => mutation.id))
+      const retained = new Set([...read.retained, ...container.state.mutations.filter((mutation) => mutation.sessionID === sessionID && (mutation.kind === "prompt" || mutation.kind === "command")).map((mutation) => mutation.id)])
       const confirmed = new Set([...pending.map((entry) => entry.id),
         ...container.state.view.messages.flatMap((message) => message.kind === "user" && message.state !== "pending" || message.kind === "synthetic" && !message.pending ? [message.id] : [])])
       const resolved = container.state.mutations.filter((mutation) => (mutation.kind === "prompt" || mutation.kind === "command") && mutation.sessionID === sessionID && confirmed.has(mutation.id) &&
@@ -1681,7 +1777,6 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return "refused"
       }
       if (applied === "stale") {
-        setState({ notice: "An older session snapshot arrived and was ignored." })
         return "refused"
       }
       sealed = { sessionID, parts: new Set(applied.sealedKeys), covered: new Set(applied.coveredAssistantIDs) }
@@ -1744,11 +1839,22 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const readSessionStatus = async (owner: RemoteTransport) => {
     if (statusReadOwner === owner) return
     statusReadOwner = owner
+    statusReadPending = true
     const revision = statusFrameRevision
-    const outcome = await owner.request("session.status")
-    if (!isCurrentConnection(owner) || revision !== statusFrameRevision ||
-      (statusBaseline && container.state.sessionStatus !== undefined)) return
-    const status = outcome.status === "ok" ? parseSessionStatus(outcome.value) : undefined
+    let outcome: RemoteRequestOutcome | undefined
+    try {
+      outcome = await owner.request("session.status")
+    } catch {
+      console.error("Session status read failed")
+    } finally {
+      if (statusReadOwner === owner) statusReadPending = false
+    }
+    if (!isCurrentConnection(owner)) return
+    if (revision !== statusFrameRevision || (statusBaseline && container.state.sessionStatus !== undefined)) {
+      if (statusReloadLocal || carouselRefreshPending) void reloadStatusFirstPage(owner)
+      return
+    }
+    const status = outcome?.status === "ok" ? parseSessionStatus(outcome.value) : undefined
     if (status !== undefined) {
       statusBaseline = true
       publishSessionStatus(status)
@@ -1784,12 +1890,14 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (!isCurrentConnection(owner) || (!statusReloadLocal && !carouselRefreshPending)) return
     if (container.state.selectedWorkspaceID === undefined && !carouselRefreshPending) return
     if (statusReloading) return
-    const now = performance.now()
+    const now = monotonicNow()
     const loadLocal = statusReloadLocal && container.state.selectedWorkspaceID !== undefined && loadingPageToken !== sessionsToken && now - lastStatusReload >= 5_000
-    const loadCarousel = carouselRefreshPending && now - lastCarouselReload >= 5_000
+    const waitingForStatus = statusReadOwner === owner && statusReadPending && !statusBaseline
+    if (waitingForStatus && !statusReloadLocal) return
+    const loadCarousel = carouselRefreshPending && !waitingForStatus && now - lastCarouselReload >= 5_000
     if (!loadLocal && !loadCarousel) {
       const localDelay = statusReloadLocal ? loadingPageToken === sessionsToken ? 50 : Math.max(1, Math.ceil(5_000 - (now - lastStatusReload))) : Infinity
-      const carouselDelay = carouselRefreshPending ? Math.max(1, Math.ceil(5_000 - (now - lastCarouselReload))) : Infinity
+      const carouselDelay = carouselRefreshPending && !waitingForStatus ? Math.max(1, Math.ceil(5_000 - (now - lastCarouselReload))) : Infinity
       cancelStatusReload?.()
       cancelStatusReload = schedule(() => {
         cancelStatusReload = undefined
@@ -2033,10 +2141,11 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     if (previous !== undefined && previous !== sessionID) releaseSubscription(active, previous)
     const owned: HydrationWindow = { sessionID, events: [], replayed: new Set(), streamed: streamedPartText(container.state.view?.id === sessionID ? container.state.view.messages : []) }
     hydration = owned
-    const continueWithoutHistory = async (notice: string) => {
+    const continueWithoutHistory = async (notice?: string) => {
       if (hydration === owned) hydration = undefined
       selectionReadyToken = token
-      setState({ notice, ...(teamWatching && !sameFamily ? { team: emptyTeam(rootID, "loading") } : {}) })
+      setState({ ...(notice === undefined ? { history: { status: "stale" } as const } : { notice }),
+        ...(teamWatching && !sameFamily ? { team: emptyTeam(rootID, "loading") } : {}) })
       if (teamWatching && !sameFamily) void loadTeam(active, token, rootID)
       if (sameFamily && activityWatching) void loadFamilyActivity(active, rootID)
       void loadCapturedChanges(active, sessionID, token)
@@ -2053,7 +2162,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return await continueWithoutHistory("The session snapshot was not readable, so the current history is kept.")
       }
       if (applied === "stale") {
-        return await continueWithoutHistory("An older session snapshot arrived and was ignored.")
+        return await continueWithoutHistory()
       }
       sealed = { sessionID, parts: new Set(applied.sealedKeys), covered: new Set(applied.coveredAssistantIDs) }
       let view = applied.view
@@ -2134,7 +2243,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         setState({ selectedWorkspaceID: attempt.workspace.id, sessions: [session], advertised: [session.id], sessionListStatus: "ready", sessionHasNext: false, sessionHasPrevious: false,
           selectedSessionInfo: session })
       }
-      await api.selectSession(session.id)
+      await selectSession(session.id, session)
       if (!owns() || container.state.activeSessionID !== session.id) return undefined
       if (attempt.prompt !== undefined) {
         const sent = "command" in attempt.prompt
@@ -2271,6 +2380,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       uploadsReady: input.files === undefined,
     }
     sends.set(mutation.id, progress)
+    if ((mutation.kind === "prompt" || mutation.kind === "command") && pendingRead?.sessionID === mutation.sessionID) pendingRead.retained.add(mutation.id)
     setState({
       mutations: [...container.state.mutations, mutation],
       ...(mutation.kind !== "prompt" && mutation.kind !== "command" ? {} : { view: { ...view, messages: [...view.messages, {
@@ -2284,6 +2394,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   }
 
   const disconnectDevice = (retainMachineOffline = false) => {
+    clearPendingLatency()
+    latency.clear()
     goalsInFlight.clear()
     if (!retainMachineOffline) offlineDeviceID = undefined
     clearImageSources()
@@ -2340,6 +2452,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
 
   const api: RemoteStore = {
     container,
+    latency,
     queryClient,
     link,
     state: () => container.state,
@@ -2351,13 +2464,43 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         subscription.unsubscribe()
       }
     },
+    readStoredLatency: async (before) => {
+      const owner = transport
+      const deviceID = container.state.activeDeviceID
+      const generation = container.state.generation
+      if (owner === undefined || deviceID === undefined || container.state.transport.kind !== "open") return { status: "unavailable" }
+      const outcome = await owner.request("machine.latency.list", before === undefined ? {} : { input: { before } })
+      if (transport !== owner || container.state.activeDeviceID !== deviceID || container.state.generation !== generation) return { status: "unavailable" }
+      if (outcome.status === "unavailable") return { status: "unavailable" }
+      if (outcome.status === "unknown") return { status: "unknown" }
+      if (outcome.status === "failed") return { status: outcome.error.code === "unknown_operation" ? "unsupported" : "failed" }
+      const value = outcome.value
+      if (typeof value !== "object" || value === null || Array.isArray(value)) return { status: "failed" }
+      const data = Reflect.get(value, "data")
+      const cursor = Reflect.get(value, "cursor")
+      if (!Array.isArray(data) || data.length > RemoteLimits.maxLatencyPage || typeof cursor !== "object" || cursor === null || Array.isArray(cursor)) return { status: "failed" }
+      const next = Reflect.get(cursor, "next")
+      if (next !== undefined && (typeof next !== "string" || next.length < 1 || next.length > 256)) return { status: "failed" }
+      const rows = data.flatMap((entry: unknown) => {
+        if (typeof entry !== "object" || entry === null || Array.isArray(entry) || Object.keys(entry).some((key) => key !== "receivedAt" && key !== "sample")) return []
+        const receivedAt = Reflect.get(entry, "receivedAt")
+        const sample = Reflect.get(entry, "sample")
+        return typeof receivedAt === "number" && Number.isSafeInteger(receivedAt) && receivedAt >= 0 && isRemoteLatencySample(sample)
+          ? [{ receivedAt, sample }] : []
+      })
+      if (rows.length !== data.length) return { status: "failed" }
+      return { status: "ok", data: rows, ...(next === undefined ? {} : { next }) }
+    },
     signInURL: (provider, redirectAfter = "/remote/") => signInURL(provider, redirectAfter),
     load: async () => {
       const token = ++accountToken
+      const startedAt = monotonicNow()
       const me = await options.http.me()
       // A read that settles after sign-out, a rejected credential, a deliberate
       // disconnect, or a newer read describes an account this store no longer shows.
       if (token !== accountToken) return
+      const elapsed = Math.max(0, Math.round(monotonicNow() - startedAt))
+      latency.recordRequest({ operation: "account.read", outcome: me.ok ? "ok" : "failed", queueMs: 0, settlementMs: elapsed, totalMs: elapsed })
       if (!me.ok) {
         if (me.status === 401 || me.status === 403) {
           // The account answer is authoritative: the browser session is gone, so the
@@ -2480,6 +2623,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       capturedRead = undefined
       lastCapturedRead = -Infinity
       const switching = container.state.activeDeviceID !== deviceID
+      if (switching && container.state.activeDeviceID !== undefined) {
+        clearPendingLatency()
+        latency.clear()
+      } else {
+        cancelLatencyUpload?.()
+        cancelLatencyUpload = undefined
+        latencyUpload = undefined
+        latencyUnsupported = false
+      }
       if (switching) offlineDeviceID = undefined
       clearImageSources()
       cancelFamilyRefresh?.()
@@ -2498,6 +2650,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       cancelStatusReload?.()
       cancelStatusReload = undefined
       statusReadOwner = undefined
+      statusReadPending = false
       statusBaseline = false
       statusReloading = false
       statusReloadLocal = false
@@ -2520,6 +2673,9 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       })
       endAlerts(false, switching)
       const created = options.createTransport(deviceID, {
+        onRequestTiming: (sample) => {
+          if (isCurrentConnection(created)) latency.recordRequest(sample)
+        },
         onStatus: (status) => handleStatus(created, status),
         onSessionStatus: (status) => applyStatusFrame(created, status),
         onNotices: (frame) => applyNotices(created, frame, deviceID),
@@ -2646,7 +2802,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       const task = readTeamTask(data)
       if (task?.parentID !== rootID || task.sessionID !== childID) return { status: "unknown", message: "The device returned an unreadable cancellation; check the subagent before retrying." }
-      setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task } : item) } })
+      setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task, question: task.question } : item) } })
       return { status: "ok", message: "" }
     },
     answerSubagent: async (childID, questionID, text) => {
@@ -2656,13 +2812,16 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
         return { status: "failed", message: "This subagent question is no longer pending." }
       const rootID = team.rootID
       const token = selectionToken
-      const outcome = await owner.request("session.subagent.answer", { sessionID: rootID, input: { childID, questionID, text }, timeoutMs: 10_000 })
+      const answerKey = `${rootID}:${childID}:${questionID}`
+      if (childAnswers.has(answerKey)) return { status: "failed", message: "An answer to this subagent question is already being sent." }
+      childAnswers.add(answerKey)
+      const outcome = await owner.request("session.subagent.answer", { sessionID: rootID, input: { childID, questionID, text }, timeoutMs: 10_000 }).finally(() => childAnswers.delete(answerKey))
       if (token !== selectionToken || !isCurrentConnection(owner) || container.state.team?.rootID !== rootID) return { status: "unknown", message: "The family changed; check the question before retrying." }
       if (outcome.status !== "ok") return teamActionFailure(outcome, "Answer subagent")
       const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
       const task = readTeamTask(data)
       if (task?.parentID !== rootID || task.sessionID !== childID) return { status: "unknown", message: "The device returned an unreadable answer; check the subagent before retrying." }
-      setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task } : item) } })
+      setState({ team: { ...container.state.team, tasks: container.state.team.tasks.map((item) => item.sessionID === childID ? { ...item, ...task, question: task.question } : item) } })
       return { status: "ok", message: "" }
     },
     killTeamShell: async (shellID) => {
@@ -3099,6 +3258,8 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       setState({ view: { ...view, autonomy } })
     },
     dispose: () => {
+      clearPendingLatency()
+      latency.dispose()
       goalsInFlight.clear()
       const abandoned = new Set(sends.keys())
       sends.clear()
@@ -3392,7 +3553,7 @@ export function parseSessionStatus(payload: unknown): RemoteStoreState["sessionS
   return { running: new Set(running), attention: new Set(attention), outstanding: new Set(outstanding ?? []), failed: new Set(failed ?? []) }
 }
 
-export function readAutonomyFromResponse(value: unknown): SessionAutonomyView | undefined {
+function readAutonomyFromResponse(value: unknown): SessionAutonomyView | undefined {
   return readAutonomy(value)
 }
 

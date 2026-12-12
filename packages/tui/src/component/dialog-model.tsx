@@ -44,7 +44,7 @@ export function DialogModel(props: {
   const local = useLocal()
   const data = useData()
   const dialog = useDialog()
-  const { themeV2 } = useTheme().contextual("elevated")
+  const { theme } = useTheme().contextual("elevated")
   const [query, setQuery] = createSignal("")
   let settled = false
   let selectingVariant = false
@@ -147,7 +147,7 @@ export function DialogModel(props: {
             categoryView:
               model.enabled || !connected() ? undefined : (
                 <box height={1}>
-                  <text fg={themeV2.text.feedback.info.default} attributes={TextAttributes.BOLD}>
+                  <text fg={theme.text.feedback.info.default} attributes={TextAttributes.BOLD}>
                     {provider?.name ?? model.providerID}
                   </text>
                 </box>
@@ -207,9 +207,10 @@ export function DialogModel(props: {
 
   function onSelect(providerID: string, modelID: string) {
     if (props.onComplete) {
-      const variants = models()
-        .find((model) => model.providerID === providerID && model.id === modelID)
-        ?.variants.map((variant) => variant.id) ?? []
+      const variants =
+        models()
+          .find((model) => model.providerID === providerID && model.id === modelID)
+          ?.variants.map((variant) => variant.id) ?? []
       const selection = completeModelSelection({
         providerID,
         modelID,
@@ -226,6 +227,7 @@ export function DialogModel(props: {
       dialog.replace(() => (
         <DialogVariant
           variants={variants}
+          current={undefined}
           onSelect={(variant) => {
             const selection = completeModelSelection({ providerID, modelID, variants, variant })
             if (!selection) return
@@ -234,6 +236,11 @@ export function DialogModel(props: {
             dialog.clear()
           }}
           onCancel={() => props.onComplete?.({ type: "cancelled" })}
+          onClear={() => {
+            settled = true
+            props.onComplete?.({ type: "selected", selection: { providerID, modelID } })
+            dialog.clear()
+          }}
         />
       ))
       return
@@ -246,7 +253,15 @@ export function DialogModel(props: {
       return
     }
     if (list.length > 0) {
-      dialog.replace(() => <DialogVariant onSelect={(variant) => void selectVariant(providerID, modelID, variant)} />)
+      dialog.replace(() => (
+        <DialogVariant
+          onSelect={(variant) => void selectVariant(providerID, modelID, variant)}
+          onClear={() => {
+            dialog.clear()
+            void local.model.select({ providerID, modelID, variant: undefined }, { sessionID: props.sessionID })
+          }}
+        />
+      ))
       return
     }
     dialog.clear()

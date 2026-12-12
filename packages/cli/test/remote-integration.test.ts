@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { parseAgentMessage, parseChunkedValue, type RemoteResponse } from "@ycoding-ai/remote"
 import { Guardrail } from "@ycoding-ai/schema/guardrail"
+import { Telemetry } from "@ycoding-ai/schema/telemetry"
 import { Schema } from "effect"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -18,6 +19,37 @@ import type { RemoteTransport, RemoteTransportHandlers } from "../../../apps/web
 // real local adapter. Nothing here touches the user's runtime or database.
 
 type SentValue = { readonly type: string; readonly [key: string]: unknown }
+
+test("forwards anonymous Web latency through the connector into the local Server's SQLite", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-latency-"))
+  const server = await startServer(directory)
+  const relay = createRelay()
+  const bridge = new RemoteAgent({
+    relayURL: "https://relay.example",
+    local: createLocalServer({ url: server.base, auth: { type: "basic", username: "ycoding", password } }),
+    credentials: async () => ({ accessToken: "integration-token", accessExpiresAt: Date.now() + 600_000 }),
+    createConnection: relay.createConnection,
+    refreshIntervalMs: 3_600_000,
+  })
+  const sample = { kind: "request", at: "2026-10-04T12:00:00.000Z", operation: "session.list", outcome: "ok", queueMs: 2, settlementMs: 9, totalMs: 11 } as const
+  try {
+    await bridge.connect()
+    relay.deliver(request("latency_append", "machine.latency.append", undefined, { samples: [sample] }))
+    expect(valueOf(await answer(relay, "latency_append"))).toEqual({ accepted: 1 })
+    relay.deliver(request("latency_read", "machine.latency.list", undefined, { limit: 60 }))
+    const stored = Schema.decodeUnknownSync(Telemetry.Page)(valueOf(await answer(relay, "latency_read")))
+    expect(stored.data).toHaveLength(1)
+    expect(stored.data[0]?.sample).toEqual(sample)
+    expect(stored.data[0]?.receivedAt).toBeGreaterThan(0)
+    expect(stored.cursor.next).toBeUndefined()
+    relay.deliver(request("latency_invalid", "machine.latency.append", undefined, { samples: [{ ...sample, text: "private" }] }))
+    expect(errorOf(await answer(relay, "latency_invalid")).code).toBe("invalid_message")
+    relay.deliver(request("latency_scoped", "machine.latency.list", "ses_1"))
+    expect(errorOf(await answer(relay, "latency_scoped")).code).toBe("invalid_message")
+    relay.deliver(request("latency_read_again", "machine.latency.list"))
+    expect(Schema.decodeUnknownSync(Telemetry.Page)(valueOf(await answer(relay, "latency_read_again"))).data).toHaveLength(1)
+  } finally { await bridge.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
+}, 30_000)
 
 test("the real local adapter admits selected prompt skills as metadata without activating an admit-only queued input", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-prompt-skills-"))
@@ -487,15 +519,16 @@ test("a real finished run reaches the web activity store without changing Sessio
   } finally { store.dispose(); await bridge.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 }, 60_000)
 
-test("two delayed goal model calls cross the ordinary 30-second connector deadline", async () => {
+test("two delayed goal model calls cross the ordinary connector deadline", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-slow-goal-"))
-  const server = await startServer(directory, { provider: { text: synthesizedGoal, holdAfter: 2, settleDelayMs: 15_500 } })
+  const ordinaryTimeoutMs = 5_000
+  const server = await startServer(directory, { provider: { text: synthesizedGoal, holdAfter: 2, settleDelayMs: ordinaryTimeoutMs / 2 + 100 } })
   const provider = server.provider
   if (!provider) throw new Error("the isolated server must expose its provider stand-in")
   const relay = createRelay()
   const bridge = new RemoteAgent({
     relayURL: "https://relay.example",
-    local: createLocalServer({ url: server.base, auth: { type: "basic", username: "ycoding", password } }),
+    local: createLocalServer({ url: server.base, auth: { type: "basic", username: "ycoding", password } }, { timeoutMs: ordinaryTimeoutMs }),
     credentials: async () => ({ accessToken: "integration-token", accessExpiresAt: Date.now() + 600_000 }),
     createConnection: relay.createConnection,
     refreshIntervalMs: 3_600_000,
@@ -516,11 +549,11 @@ test("two delayed goal model calls cross the ordinary 30-second connector deadli
     const settled = await answer(relay, "slow_goal", 45_000)
     if (!settled?.ok) throw new Error(`goal operation failed: ${settled?.error.code}`)
     const result = settled.value
-    expect(Date.now() - started).toBeGreaterThan(30_000)
+    expect(Date.now() - started).toBeGreaterThan(ordinaryTimeoutMs)
     expect(result).toMatchObject({ data: { goal: { text: synthesizedGoal, status: "active" } } })
     expect(provider.requests()).toHaveLength(2)
   } finally { provider.releaseAll(); await bridge.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
-}, 65_000)
+}, 60_000)
 
 test("bridges authorized session operations against an isolated server", async () => {
   const directory = await mkdtemp(join(tmpdir(), "ycoding-remote-bridge-"))
@@ -566,7 +599,7 @@ test("bridges authorized session operations against an isolated server", async (
     expect(listed.data.map((session) => session.id).sort()).toEqual([hiddenSessionID, sessionID].sort())
     const idleWork = await server.request("/api/session/outstanding?failures=true")
     expect(idleWork.status, await idleWork.clone().text()).toBe(200)
-    expect(await idleWork.json()).toEqual({ data: [], running: [], failed: [] })
+    expect(await idleWork.json()).toEqual({ data: [], running: [], failed: [], lost: [] })
 
     relay.deliver(request("snapshot_1", "session.snapshot", sessionID))
     const snapshot = valueOf(await answer(relay, "snapshot_1")) as {
@@ -631,7 +664,7 @@ test("bridges authorized session operations against an isolated server", async (
     await waitFor(() => provider.requests().length > 2 ? true : undefined)
     const activeWork = await server.request("/api/session/outstanding?failures=true")
     expect(activeWork.status, await activeWork.clone().text()).toBe(200)
-    expect(await activeWork.json()).toEqual({ data: [sessionID], running: [sessionID], failed: [] })
+    expect(await activeWork.json()).toEqual({ data: [sessionID], running: [sessionID], failed: [], lost: [] })
 
     // Activation admits one synthetic goal continuation; that admission is the
     // intended effect and is asserted directly rather than as absence.

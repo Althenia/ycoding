@@ -12,12 +12,14 @@ import { SessionOrchestrationIdentity } from "@ycoding-ai/core/session/orchestra
 import {
   RemoteLimits,
   alertTitle,
+  isRemoteLatencySample,
   isSessionID,
   remoteError,
   requireSession,
   serializeResponse,
   type RemoteErrorCode,
   type RemoteOperation,
+  type RemoteLatencySample,
   type RemotePriorityMode,
   type RemoteRequest,
   type RemoteResponse,
@@ -39,7 +41,9 @@ import {
 } from "./remote-local"
 
 /** Operations the relay proxies without addressing one session. */
-export const unscopedOperations: ReadonlySet<RemoteOperation> = new Set([
+const unscopedOperations: ReadonlySet<RemoteOperation> = new Set([
+  "machine.latency.append",
+  "machine.latency.list",
   "workspace.list",
   "workspace.catalog",
   "workspace.file.find",
@@ -173,7 +177,7 @@ export function successFrames(id: string, value: unknown): readonly RemoteRespon
   return frames
 }
 
-export function failureFrame(id: string, code: RemoteErrorCode, message: string): RemoteResponse {
+function failureFrame(id: string, code: RemoteErrorCode, message: string): RemoteResponse {
   return { type: "response", id, ok: false, error: remoteError(code, message) }
 }
 
@@ -603,7 +607,7 @@ async function run(input: OperationInput) {
   }
   if (validated.kind === "status") {
     const status = await sessionStatus(input.local, input.sessions.snapshot())
-    const failed = status.failed.filter((id) => !status.requestAttention.includes(id)).sort()
+    const failed = status.failed.filter((id) => !status.requestAttention.includes(id) && !status.lost?.includes(id)).sort()
     return { running: status.running, attention: status.attention,
       ...(status.outstanding === undefined ? {} : { outstanding: status.outstanding }),
       ...(failed.length === 0 ? {} : { failed }) }
@@ -611,6 +615,8 @@ async function run(input: OperationInput) {
   if (validated.kind === "usage.providers") return { data: (await input.local.providerUsageList(validated.refresh)).data }
   if (validated.kind === "usage.summary") return { data: await input.local.usageSummary() }
   if (validated.kind === "usage.report") return { data: await input.local.usageReport(validated.input) }
+  if (validated.kind === "latency.append") return input.local.latencyAppend(validated.samples)
+  if (validated.kind === "latency.list") return input.local.latencyList(validated.input)
   if (validated.kind === "keepAwake.get") return { data: await input.local.keepAwakeGet() }
   if (validated.kind === "keepAwake.set") return { data: await input.local.keepAwakeSet(validated.enabled) }
   if (!scopedOperation(request.operation)) return unknownOperation()
@@ -849,6 +855,8 @@ function unknownOperation(): never {
 type Reply = "once" | "always" | "reject"
 
 type Validated =
+  | { readonly kind: "latency.append"; readonly samples: readonly RemoteLatencySample[] }
+  | { readonly kind: "latency.list"; readonly input: { readonly limit?: number; readonly before?: string } }
   | { readonly kind: "keepAwake.get" }
   | { readonly kind: "keepAwake.set"; readonly enabled: boolean }
   | { readonly kind: "compact"; readonly id: string }
@@ -927,6 +935,19 @@ const plainKinds: Readonly<Record<string, Validated["kind"]>> = {
 
 function validate(request: RemoteRequest): Validated {
   const fields = validateFields(request)
+  if (request.operation === "machine.latency.append" || request.operation === "machine.latency.list") {
+    if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Machine latency does not accept a Session")
+    if (request.operation === "machine.latency.append") {
+      if (!Array.isArray(fields.samples) || fields.samples.length < 1 || fields.samples.length > RemoteLimits.maxLatencyBatch ||
+        !fields.samples.every(isRemoteLatencySample)) throw new OperationError("invalid_message", "Invalid latency samples")
+      return { kind: "latency.append", samples: fields.samples }
+    }
+    if (fields.limit !== undefined && (typeof fields.limit !== "number" || !Number.isSafeInteger(fields.limit) || fields.limit < 1 || fields.limit > RemoteLimits.maxLatencyPage))
+      throw new OperationError("invalid_message", "Invalid latency page limit")
+    if (fields.before !== undefined && (typeof fields.before !== "string" || fields.before.length < 1 || fields.before.length > 256))
+      throw new OperationError("invalid_message", "Invalid latency cursor")
+    return { kind: "latency.list", input: { ...(fields.limit === undefined ? {} : { limit: fields.limit }), ...(fields.before === undefined ? {} : { before: fields.before }) } }
+  }
   if (request.operation === "machine.keepAwake.get" || request.operation === "machine.keepAwake.set") {
     if (request.sessionID !== undefined) throw new OperationError("invalid_message", "Machine controls do not accept a Session")
     if (request.operation === "machine.keepAwake.set") return { kind: "keepAwake.set", enabled: requireBoolean(fields.enabled, "enabled") }
@@ -1290,10 +1311,13 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
     return session === undefined ? undefined : rootSessionID(session, byID)
   }
   const work = await local.outstandingSessions(knownFailures === undefined)
+  if (!Array.isArray(work.lost))
+    throw new OperationError("internal_error", "Local server requires an update before remote Session status can be read")
   const executing = work.running.flatMap((id) => byID.get(id) ?? [])
   const running = new Set(executing.flatMap((session) => rootSessionID(session, byID) ?? []))
   const outstanding = new Set(work.data.flatMap((id) => rootOf(id) ?? []).filter((id) => !running.has(id)))
   const failed = knownFailures ?? new Set(work.failed.flatMap((id) => rootOf(id) ?? []))
+  const lost = new Set(work.lost.flatMap((id) => rootOf(id) ?? []))
   if (running.size > RemoteLimits.maxStatusSessions || (knownAttention !== undefined && Object.keys(knownAttention).length > RemoteLimits.maxStatusSessions))
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
   if (outstanding.size > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
@@ -1326,10 +1350,11 @@ export async function sessionStatus(local: LocalServer, sessions: readonly Sessi
   if (attention.size > RemoteLimits.maxStatusSessions)
     throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
   const requestAttention = [...attention.keys()].sort()
-  const combined = [...new Set([...requestAttention, ...failed])].sort()
+  const combined = [...new Set([...requestAttention, ...failed, ...lost])].sort()
   if (combined.length > RemoteLimits.maxStatusSessions) throw new OperationError("message_too_large", "Session status exceeds the bounded root count")
   return { running: [...running].sort(), attention: combined, requestAttention, requestNeeds: Object.fromEntries(attention), failed: [...failed],
-    ...(outstanding.size === 0 ? {} : { outstanding: [...outstanding].sort() }) }
+    ...(outstanding.size === 0 ? {} : { outstanding: [...outstanding].sort() }),
+    ...(lost.size === 0 ? {} : { lost: [...lost].sort() }) }
 }
 
 const attentionNeeds: readonly RemoteAttentionNeed[] = ["permission", "question", "review"]
@@ -1358,7 +1383,7 @@ function rootSessionID(session: SessionInfo, byID: ReadonlyMap<string, SessionIn
 }
 
 /** Running status is only ever reported for Sessions the user shared. */
-export function filterActiveSessions(value: unknown, allowed: ReadonlySet<string>) {
+function filterActiveSessions(value: unknown, allowed: ReadonlySet<string>) {
   if (typeof value !== "object" || value === null) return {}
   return Object.fromEntries(Object.entries(value).filter(([sessionID]) => allowed.has(sessionID)))
 }
@@ -1494,6 +1519,8 @@ function afterAnchor(session: SessionInfo, anchor: Cursor, order: "asc" | "desc"
 }
 
 const allowedFields: Readonly<Record<string, readonly string[]>> = {
+  "machine.latency.append": ["samples"],
+  "machine.latency.list": ["limit", "before"],
   "machine.keepAwake.get": [],
   "machine.keepAwake.set": ["enabled"],
   "workspace.list": ["sessionsOnly"],
@@ -1561,6 +1588,7 @@ function validateFields(request: RemoteRequest): Readonly<Record<string, unknown
 }
 
 const mutations: ReadonlySet<string> = new Set([
+  "machine.latency.append",
   "machine.keepAwake.set",
   "session.compact",
   "session.create",

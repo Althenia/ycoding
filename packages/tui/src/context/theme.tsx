@@ -4,23 +4,20 @@ import {
   DEFAULT_THEMES,
   addTheme,
   allThemes,
-  generateSyntax,
   hasTheme,
   isTheme,
-  resolveTheme,
-  selectedForeground,
   setCustomThemes,
   setSystemTheme,
   subscribeThemes,
   upsertTheme,
-  type Theme,
 } from "../theme"
 import { generateSystem, terminalMode } from "../theme/system"
 import { discoverThemes, themeDirectories } from "../theme/discovery"
-import { createComponentTheme, type ComponentTheme } from "../theme/v2/component"
-import type { ThemeFile } from "../theme/v2"
-import { resolveThemeFile } from "../theme/v2/resolve"
-import { themeModes } from "../theme/v2/select"
+import { createComponentTheme, type ComponentTheme } from "../theme/component"
+import type { ThemeFile } from "../theme"
+import { resolveThemeFile } from "../theme/resolve"
+import { generateSyntax } from "../theme/syntax"
+import { themeModes } from "../theme/select"
 import { createEffect, createMemo, onCleanup, onMount, type Accessor } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import { createSimpleContext } from "./helper"
@@ -47,16 +44,7 @@ const themeSource: ThemeSource = {
 
 export { discoverThemes } from "../theme/discovery"
 
-export {
-  DEFAULT_THEMES,
-  addTheme,
-  allThemes,
-  generateSyntax,
-  hasTheme,
-  selectedForeground,
-  upsertTheme,
-  type Theme,
-} from "../theme"
+export { DEFAULT_THEMES, addTheme, allThemes, hasTheme, upsertTheme } from "../theme"
 
 const THEME_REFRESH_DELAYS = [250, 1000] as const
 
@@ -70,8 +58,7 @@ type State = {
 
 type ContextName = "elevated" | "overlay"
 type ThemeService = {
-  theme: Theme
-  themeV2: ComponentTheme
+  theme: ComponentTheme
   contextual(context: ContextName): ThemeService
   readonly selected: string
   all: typeof allThemes
@@ -98,7 +85,11 @@ const [store, setStore] = createStore<State>({
 
 subscribeThemes((themes) => setStore("themes", themes))
 
-export const { use: useTheme, provider: ThemeProvider, context: ThemeContext } = createSimpleContext({
+export const {
+  use: useTheme,
+  provider: ThemeProvider,
+  context: ThemeContext,
+} = createSimpleContext({
   name: "Theme",
   init: (props: { mode: "dark" | "light"; source?: ThemeSource }) => {
     const renderer = useRenderer()
@@ -152,7 +143,7 @@ export const { use: useTheme, provider: ThemeProvider, context: ThemeContext } =
 
     onMount(() => {
       void Promise.allSettled([resolveSystemTheme(store.mode), syncCustomThemes()]).finally(() => {
-        valuesV2()
+        values()
         setStore("ready", true)
       })
     })
@@ -280,43 +271,34 @@ export const { use: useTheme, provider: ThemeProvider, context: ThemeContext } =
       if (supported.includes(store.mode)) return store.mode
       return supported[0] ?? store.mode
     }
-    const values = createMemo(() => resolveTheme(source(), mode(), sourceName()))
-    const valuesV2 = createMemo(() => {
+    const values = createMemo(() => {
       const resolveStarted = performance.now()
       const result = resolveThemeFile(file(), mode(), sourceName())
       themePerformance.set("Resolve final theme", duration(performance.now() - resolveStarted))
       return result
     })
-    const themeV2 = createComponentTheme(valuesV2, mode)
-    const contextsV2 = {
+    const theme = createComponentTheme(values, mode)
+    const contexts = {
       elevated: createComponentTheme(() => {
-        const theme = valuesV2().contexts["@context:elevated"]
+        const theme = values().contexts["@context:elevated"]
         if (!theme) throw new Error("Theme context is not defined: elevated")
         return theme
       }, mode),
       overlay: createComponentTheme(() => {
-        const theme = valuesV2().contexts["@context:overlay"]
+        const theme = values().contexts["@context:overlay"]
         if (!theme) throw new Error("Theme context is not defined: overlay")
         return theme
       }, mode),
     }
 
-    createEffect(() => renderer.setBackgroundColor(values().background))
+    createEffect(() => renderer.setBackgroundColor(values().background.default))
 
-    const syntax = createSyntaxStyleMemo(() => generateSyntax(values()))
-
-    const theme = new Proxy(values(), {
-      get(_target, prop) {
-        // @ts-expect-error Properties are forwarded to the current reactive value.
-        return values()[prop]
-      },
-    })
+    const syntax = createSyntaxStyleMemo(() => generateSyntax(values(), mode()))
     function contextual(context: ContextName) {
       return contextualServices[context]
     }
     const service: ThemeService = {
       theme,
-      themeV2,
       contextual,
       get selected() {
         return store.active
@@ -350,8 +332,8 @@ export const { use: useTheme, provider: ThemeProvider, context: ThemeContext } =
       },
     }
     const contextualServices = {
-      elevated: Object.assign(Object.create(service) as ThemeService, { themeV2: contextsV2.elevated }),
-      overlay: Object.assign(Object.create(service) as ThemeService, { themeV2: contextsV2.overlay }),
+      elevated: Object.assign(Object.create(service) as ThemeService, { theme: contexts.elevated }),
+      overlay: Object.assign(Object.create(service) as ThemeService, { theme: contexts.overlay }),
     }
     return service
   },

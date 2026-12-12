@@ -1,18 +1,30 @@
 import { Schema } from "effect"
 import { DEFAULT_THEMES } from "./builtins"
-import { generateSyntax, selectedForeground, type Theme } from "./current"
-import { toCurrentTheme } from "./resolve"
-import { ThemeFile, type ThemeFile as ThemeFileType } from "./v2"
-import { resolveThemeFile } from "./v2/resolve"
+import { ThemeFile } from "./schema"
 
 export { DEFAULT_THEMES } from "./builtins"
-export { generateSyntax, selectedForeground, type Theme } from "./current"
-export { ThemeFile, type ThemeFile as ThemeSource } from "./v2"
+export {
+  type ActionStateKey,
+  HueStep,
+  ModeDefinition,
+  ThemeDefinition,
+  ThemeFile,
+  type BackgroundDefinition,
+  type FileThemeDefinition,
+  type HueDefinition,
+  type MergeModeDefinition,
+  type Mode,
+  type StatefulColorDefinition,
+  type ContextKey,
+  type TextDefinition,
+  type ThemeTokensDefinition,
+} from "./schema"
+export type { HueScale, ResolvedActionState, ResolvedTheme, ResolvedThemeView } from "./types"
 
-const pluginThemes: Record<string, ThemeFileType> = {}
-let customThemes: Record<string, ThemeFileType> = {}
-let systemTheme: ThemeFileType | undefined
-const listeners = new Set<(themes: Record<string, ThemeFileType>) => void>()
+const pluginThemes: Record<string, ThemeFile> = {}
+let customThemes: Record<string, ThemeFile> = {}
+let systemTheme: ThemeFile | undefined
+const listeners = new Set<(themes: Record<string, ThemeFile>) => void>()
 const isThemeFile = Schema.is(ThemeFile)
 
 function listThemes() {
@@ -38,21 +50,21 @@ export function allThemes() {
   return listThemes()
 }
 
-export function isTheme(theme: unknown): theme is ThemeFileType {
+export function isTheme(theme: unknown): theme is ThemeFile {
   return isThemeFile(theme)
 }
 
-export function subscribeThemes(listener: (themes: Record<string, ThemeFileType>) => void) {
+export function subscribeThemes(listener: (themes: Record<string, ThemeFile>) => void) {
   listeners.add(listener)
   return () => listeners.delete(listener)
 }
 
-export function setCustomThemes(themes: Record<string, ThemeFileType>) {
+export function setCustomThemes(themes: Record<string, ThemeFile>) {
   customThemes = themes
   syncThemes()
 }
 
-export function setSystemTheme(theme: ThemeFileType | undefined) {
+export function setSystemTheme(theme: ThemeFile | undefined) {
   systemTheme = theme
   syncThemes()
 }
@@ -81,8 +93,4 @@ export function upsertTheme(name: string, theme: unknown) {
   }
   syncThemes()
   return true
-}
-
-export function resolveTheme(theme: ThemeFileType, mode: "dark" | "light", name = "theme"): Theme {
-  return toCurrentTheme(resolveThemeFile(theme, mode, name), mode)
 }

@@ -1,8 +1,8 @@
 import type { RemoteDeviceInfo } from "@ycoding-ai/remote"
 
-export type RemoteScenarioName = "conversation-workspace" | "session-list" | "conversation-tool-terminal-output" | "permission-guardrail-hard-review-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas"
-export type RemoteScenarioViewport = 1440 | 768 | 390
-export type RemoteScenarioView = "chat" | "sessions" | "usage" | "settings"
+type RemoteScenarioName = "conversation-workspace" | "conversation-landing" | "session-list" | "conversation-tool-terminal-output" | "permission-guardrail-hard-review-form-requests" | "empty-backend" | "selected-machine-offline" | "signed-out" | "devices-enrollment" | "autonomy-goal-notification-settings" | "usage-quotas"
+type RemoteScenarioViewport = 1440 | 768 | 390
+type RemoteScenarioView = "chat" | "sessions" | "usage" | "settings"
 
 type WireSession = {
   readonly id: string
@@ -31,6 +31,7 @@ export type RemoteScenario = {
   readonly name: RemoteScenarioName
   readonly viewport: RemoteScenarioViewport
   readonly view: RemoteScenarioView
+  readonly noSelection?: boolean
   readonly theme: "dark" | "light"
   readonly account: "ok" | "signedout"
   readonly accountID: string
@@ -144,12 +145,12 @@ const permission = (id: string, action: string, resources: readonly string[] = [
   metadata: {},
 })
 
-const guardrail = (id: string, action: string, reason: string, hardReview: boolean): WireGuardrail => ({
+const guardrail = (id: string, action: string, reason: string, hardReview: boolean, resources: readonly string[]): WireGuardrail => ({
   id,
   sessionID,
   rootSessionID: sessionID,
   action,
-  resources: [],
+  resources,
   ruleIDs: [hardReview ? "hard-destructive-action" : "ordinary-review"],
   reason,
   standard: true,
@@ -309,6 +310,12 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     sessions: sessionListSessions,
     expectedText: ["Async Auth Token Revocation Migration", "auth-gate"],
   }
+  if (name === "conversation-landing") return {
+    ...common,
+    view: "chat",
+    noSelection: true,
+    expectedText: ["New session", "Default agent"],
+  }
   if (name === "conversation-tool-terminal-output") return {
     ...common,
     view: "chat",
@@ -326,10 +333,11 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
     permissions: viewport === 768 ? [] : [permission("per_socket", viewport === 390 ? "Network Socket Access" : "Write File Request", viewport === 390 ? ["bind 0.0.0.0:8080 (TCP / LISTEN)"] : ["/etc/systemd/system/ycoding-worker.service"])],
     guardrails: viewport === 1440
       ? [
-          guardrail("grq_context", "High Context Consumption", "Refactoring involves 48 modules in src/compiler/*.", false),
-          guardrail("grq_hard", "Destructive Database Alteration & Git Force Push", "A human decision is required, even at YOLO 3.", true),
+          guardrail("grq_context", "High Context Consumption", "Refactoring involves 48 modules in src/compiler/*.", false, ["src/compiler/*"]),
+          guardrail("grq_hard", "Destructive Database Alteration & Git Force Push", "A human decision is required, even at YOLO 3.", true, ["ALTER TABLE sessions DROP COLUMN status", "git push -f"]),
         ]
-      : [guardrail("grq_hard", viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*", "A human decision is required, even at YOLO 3.", true)],
+      : [guardrail("grq_hard", viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*", "A human decision is required, even at YOLO 3.", true,
+          [viewport === 768 ? "git reset --hard HEAD~12 && git push -f" : "rm -rf /var/log/audit/*"])],
     forms: permissionGuardrailHardReviewFormRequestsForms(viewport),
     expectedText: viewport === 390
       ? ["Network Socket Access", "Guardrail review (human decision required)", "Select Target Cluster"]
@@ -345,6 +353,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   if (name === "empty-backend") return {
       ...common,
       view: "chat",
+      noSelection: true,
       emptyBackend: true,
       sessions: [],
       expectedText: ["New session", "Default agent"],
@@ -352,6 +361,7 @@ function scenario(name: RemoteScenarioName, viewport: RemoteScenarioViewport): R
   if (name === "selected-machine-offline") return {
       ...common,
       view: "chat",
+      noSelection: true,
       connection: "offline",
       devices: [studio(false)],
       sessions: [],
@@ -402,6 +412,7 @@ const viewports: readonly RemoteScenarioViewport[] = [1440, 768, 390]
 
 export const REMOTE_SCENARIOS = [
   ...scenarioNames.flatMap((name) => viewports.map((viewport) => scenario(name, viewport))),
+  scenario("conversation-landing", 390),
   scenario("empty-backend", 1440),
   scenario("selected-machine-offline", 768),
   scenario("signed-out", 390),

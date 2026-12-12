@@ -22,6 +22,19 @@ test("R7 sends explicit goal resume and preserves the returned objective", async
   expect(await requests[0]!.json()).toEqual({ goal: true, yolo: 1 })
 })
 
+test("outstanding reports lost shell notices through the generated Session client", async () => {
+  const requests: Request[] = []
+  const result = { data: [], running: [], failed: [], lost: ["ses_lost_shell"] }
+  const client = YCoding.make({ baseUrl: "http://localhost:3000", fetch: async (input, init) => {
+    requests.push(input instanceof Request ? input : new Request(input, init))
+    return Response.json(result)
+  } })
+  expect(await client.session.outstanding()).toEqual(result)
+  expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+    ["GET", "/api/session/outstanding"],
+  ])
+})
+
 test("keep-awake methods use the local-runtime HTTP contract without a Session or Location", async () => {
   const requests: Request[] = []
   const client = YCoding.make({
@@ -39,6 +52,26 @@ test("keep-awake methods use the local-runtime HTTP contract without a Session o
     ["PUT", "/api/keep-awake"],
   ])
   expect(await requests[1]!.json()).toEqual({ enabled: true })
+  expect(requests.every((request) => !request.headers.has("x-ycoding-directory"))).toBe(true)
+})
+
+test("generated telemetry methods address one local machine without Session or Location input", async () => {
+  const requests: Request[] = []
+  const sample = { kind: "request" as const, at: "2026-10-04T12:00:00.000Z", operation: "session.list" as const,
+    outcome: "ok" as const, queueMs: 1, settlementMs: 2, totalMs: 3 }
+  const client = YCoding.make({ baseUrl: "http://localhost:3000", fetch: async (input, init) => {
+    const request = input instanceof Request ? input : new Request(input, init)
+    requests.push(request)
+    return Response.json(request.method === "POST" ? { accepted: 1 } :
+      { data: [{ receivedAt: 100, sample }], cursor: {} })
+  } })
+  expect(await client.server.telemetry.append({ samples: [sample] })).toEqual({ accepted: 1 })
+  expect(await client.server.telemetry.list({ limit: 1 })).toEqual({ data: [{ receivedAt: 100, sample }], cursor: {} })
+  expect(requests.map((request) => [request.method, new URL(request.url).pathname])).toEqual([
+    ["POST", "/api/server/web-latency"], ["GET", "/api/server/web-latency"],
+  ])
+  expect(await requests[0].json()).toEqual({ samples: [sample] })
+  expect(new URL(requests[1].url).searchParams.get("limit")).toBe("1")
   expect(requests.every((request) => !request.headers.has("x-ycoding-directory"))).toBe(true)
 })
 

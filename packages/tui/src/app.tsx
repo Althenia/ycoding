@@ -70,9 +70,9 @@ import { SessionTerminalInspector } from "./routes/terminal-inspector"
 import { ProviderUsageScreen } from "./routes/session/provider-usage"
 import { SessionContextScreen } from "./routes/session/context-breakdown"
 import { WorkspacesScreen } from "./routes/workspaces"
-import { PromptHistoryProvider } from "./component/prompt/history"
-import { FrecencyProvider } from "./component/prompt/frecency"
-import { PromptStashProvider } from "./component/prompt/stash"
+import { PromptHistoryProvider } from "./prompt/history"
+import { FrecencyProvider } from "./prompt/frecency"
+import { PromptStashProvider } from "./prompt/stash"
 import { Toast, ToastProvider, useToast } from "./ui/toast"
 import { isDefaultTitle } from "./util/session"
 import * as Model from "./util/model"
@@ -447,7 +447,7 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
   const client = useClient()
   const toast = useToast()
   const themeState = useTheme()
-  const { themeV2, mode, supports, setMode, locked, lock, unlock } = themeState
+  const { theme, mode, supports, setMode, locked, lock, unlock } = themeState
   const data = useData()
   const location = useLocation()
   const exit = useExit()
@@ -762,10 +762,13 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
         name: "variant.list",
         title: "Switch model variant",
         category: "Agent",
-        palette: local.model.variant.list().length === 0 ? undefined : (true as const),
+        palette:
+          local.model.variant.list().length === 0 && local.model.variant.current() === undefined
+            ? undefined
+            : (true as const),
         slash: { name: "variants" },
         run: () => {
-          if (local.model.variant.list().length === 0) {
+          if (local.model.variant.list().length === 0 && local.model.variant.current() === undefined) {
             return toast.show({
               title: "No variants available",
               message: "The current model does not support any variants.",
@@ -1177,7 +1180,7 @@ function App(props: { pair?: DialogPairCredentials; started: number }) {
       width={dimensions().width}
       height={dimensions().height}
       flexDirection="column"
-      backgroundColor={themeV2.background.default}
+      backgroundColor={theme.background.default}
     >
       <Show when={config.data.debug?.timing}>
         <TimeToFirstDraw />

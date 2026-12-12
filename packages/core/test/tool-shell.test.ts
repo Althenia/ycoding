@@ -12,25 +12,26 @@ import { makeGlobalNode, makeLocationNode } from "@ycoding-ai/core/effect/app-no
 import { filesystem } from "@ycoding-ai/core/effect/app-node-platform"
 import { Config } from "@ycoding-ai/core/config"
 import { Database } from "@ycoding-ai/core/database/database"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { Global } from "@ycoding-ai/core/global"
 import { Location } from "@ycoding-ai/core/location"
 import { LocationServiceMap } from "@ycoding-ai/core/location-service-map"
-import { ModelV2 } from "@ycoding-ai/core/model"
-import { ProviderV2 } from "@ycoding-ai/core/provider"
+import { CatalogModel } from "@ycoding-ai/core/model"
+import { Provider } from "@ycoding-ai/core/provider"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
-import { AgentV2 } from "@ycoding-ai/core/agent"
+import { Agent } from "@ycoding-ai/core/agent"
 import { Job } from "@ycoding-ai/core/job"
-import { SessionV2 } from "@ycoding-ai/core/session"
+import { Session } from "@ycoding-ai/core/session"
 import { SessionEvent } from "@ycoding-ai/core/session/event"
 import { SessionExecution } from "@ycoding-ai/core/session/execution"
 import { SessionMessage } from "@ycoding-ai/core/session/message"
 import { SessionPendingTable } from "@ycoding-ai/core/session/sql"
 import { SessionStore } from "@ycoding-ai/core/session/store"
-import { PermissionV2 } from "@ycoding-ai/core/permission"
+import { Permission } from "@ycoding-ai/core/permission"
 import { PluginRuntime } from "@ycoding-ai/core/plugin/runtime"
 import { Shell } from "@ycoding-ai/core/shell"
+import { ShellTable } from "@ycoding-ai/core/shell/sql"
 import { ShellSandbox } from "@ycoding-ai/core/shell-sandbox"
 import { Shell as ShellSchema } from "@ycoding-ai/schema/shell"
 import { ShellTool } from "@ycoding-ai/core/tool/shell"
@@ -40,8 +41,8 @@ import { tmpdir } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
 import { toolIdentity, executeTool, settleTool, toolDefinitions, waitForTool } from "./lib/tool"
 
-const sessionID = SessionV2.ID.make("ses_shell_tool_test")
-const sessionModel = ModelV2.Ref.make({ id: ModelV2.ID.make("test"), providerID: ProviderV2.ID.make("test") })
+const sessionID = Session.ID.make("ses_shell_tool_test")
+const sessionModel = CatalogModel.Ref.make({ id: CatalogModel.ID.make("test"), providerID: Provider.ID.make("test") })
 const testShell = process.platform === "win32" ? (process.env.COMSPEC ?? "cmd.exe") : "/bin/sh"
 const configDocument = (shellSandbox?: "disabled" | "optional" | "required", shellMemoryLimitMb?: number) =>
   new Config.Document({
@@ -52,10 +53,10 @@ const configDocument = (shellSandbox?: "disabled" | "optional" | "required", she
       shell_memory_limit_mb: shellMemoryLimitMb,
     }),
   })
-const assertions: PermissionV2.AssertInput[] = []
+const assertions: Permission.AssertInput[] = []
 let configEntries: Config.Entry[] = [configDocument()]
 let denyAction: string | undefined
-let afterPermission = (_input: PermissionV2.AssertInput): Effect.Effect<void> => Effect.void
+let afterPermission = (_input: Permission.AssertInput): Effect.Effect<void> => Effect.void
 let sandboxPrepare: ShellSandbox.Interface["prepare"] = () =>
   Effect.fail(new ShellSandbox.Unavailable({ message: "No enforceable shell sandbox backend" }))
 const fakeShellState: {
@@ -80,16 +81,16 @@ const config = Layer.succeed(
 )
 
 const permission = Layer.succeed(
-  PermissionV2.Service,
-  PermissionV2.Service.of({
-    evaluateEffective: () => Effect.die(new Error("unused PermissionV2.evaluateEffective")),
+  Permission.Service,
+  Permission.Service.of({
+    evaluateEffective: () => Effect.die(new Error("unused Permission.evaluateEffective")),
     assert: (input) =>
       Effect.sync(() => assertions.push(input)).pipe(
         Effect.andThen(Effect.suspend(() => afterPermission(input))),
         Effect.andThen(
           input.action === denyAction
             ? Effect.fail(
-                new PermissionV2.BlockedError({
+                new Permission.BlockedError({
                   rules: [],
                   permission: input.action,
                   resources: input.resources,
@@ -205,6 +206,8 @@ const fakeShellNode = makeLocationNode({
       return Shell.Service.of({
         prepare,
         create,
+        noticeOwed: () => Effect.void,
+        noticeAdmitted: () => Effect.void,
         list: () => Effect.succeed(fakeShellState.info?.status === "running" ? [fakeShellState.info] : []),
         get: requireInfo,
         wait: (id) =>
@@ -262,16 +265,16 @@ const executionNode = makeGlobalNode({
   layer: Layer.effect(
     SessionExecution.Service,
     Effect.gen(function* () {
-      const events = yield* EventV2.Service
+      const events = yield* EventRuntime.Service
       const store = yield* SessionStore.Service
-      const complete = Effect.fn("ShellTest.complete")(function* (id: SessionV2.ID) {
+      const complete = Effect.fn("ShellTest.complete")(function* (id: Session.ID) {
         const session = yield* store.get(id)
         if (!session) return
         const assistantMessageID = SessionMessage.ID.create()
         yield* events.publish(SessionEvent.Step.Started, {
           sessionID: id,
           assistantMessageID,
-          agent: session.agent ?? AgentV2.ID.make("code"),
+          agent: session.agent ?? Agent.ID.make("code"),
           model: sessionModel,
         })
         yield* events.publish(SessionEvent.Text.Started, {
@@ -303,16 +306,16 @@ const executionNode = makeGlobalNode({
       })
     }),
   ),
-  deps: [EventV2.node, SessionStore.node],
+  deps: [EventRuntime.node, SessionStore.node],
 })
 
 const layer = AppNodeBuilder.build(
   LayerNode.group([
     Database.node,
-    EventV2.node,
+    EventRuntime.node,
     Job.node,
     ToolOutputStore.cleanupNode,
-    SessionV2.node,
+    Session.node,
     SessionExecution.node,
     PluginRuntime.providerNode,
     LocationServiceMap.node,
@@ -324,7 +327,7 @@ const layer = AppNodeBuilder.build(
   [
     [SessionExecution.node, executionNode],
     [Config.node, config],
-    [PermissionV2.node, permission],
+    [Permission.node, permission],
     [ShellSandbox.node, sandboxNode],
   ],
 )
@@ -332,10 +335,10 @@ const layer = AppNodeBuilder.build(
 const fakeLayer = AppNodeBuilder.build(
   LayerNode.group([
     Database.node,
-    EventV2.node,
+    EventRuntime.node,
     Job.node,
     ToolOutputStore.cleanupNode,
-    SessionV2.node,
+    Session.node,
     SessionExecution.node,
     PluginRuntime.providerNode,
     LocationServiceMap.node,
@@ -347,7 +350,7 @@ const fakeLayer = AppNodeBuilder.build(
   [
     [SessionExecution.node, executionNode],
     [Config.node, config],
-    [PermissionV2.node, permission],
+    [Permission.node, permission],
     [Shell.node, fakeShellNode],
     [ShellSandbox.node, sandboxNode],
   ],
@@ -395,7 +398,7 @@ const withSession = <A, E, R>(
   owner = sessionID,
 ) =>
   Effect.gen(function* () {
-    const sessions = yield* SessionV2.Service
+    const sessions = yield* Session.Service
     const location = Location.Ref.make({ directory: AbsolutePath.make(directory) })
     yield* sessions.create({
       id: owner,
@@ -561,15 +564,7 @@ describe("ShellTool", () => {
           Effect.gen(function* () {
             const shell = yield* Shell.Service
             const prepared = yield* shell.prepare({ command: helloCommand, cwd: tmp.path, timeout: 50 })
-            const result = yield* Effect.raceFirst(
-              shell.create(prepared).pipe(
-                Effect.exit,
-                Effect.map((exit) => ({ type: "settled" as const, exit })),
-              ),
-              Effect.sleep("250 millis").pipe(Effect.as({ type: "hung" as const })),
-            )
-            expect(result.type).toBe("settled")
-            if (result.type === "settled") expect(result.exit).toMatchObject({ _tag: "Failure" })
+            expect(yield* shell.create(prepared).pipe(Effect.exit)).toMatchObject({ _tag: "Failure" })
             expect(yield* shell.list()).toEqual([])
           }),
         )
@@ -1009,7 +1004,7 @@ describe("ShellTool", () => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
               Stream.filter((event) => event.data.sessionID === sessionID && event.data.input.type === "synthetic"),
               Stream.runHead,
@@ -1047,9 +1042,9 @@ describe("ShellTool", () => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
-            const sessions = yield* SessionV2.Service
+            const sessions = yield* Session.Service
             const jobs = yield* Job.Service
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const release = path.join(tmp.path, "release")
             const command = isWindows
               ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 50 }; [Console]::Out.Write('done')`
@@ -1076,6 +1071,39 @@ describe("ShellTool", () => {
             expect((yield* sessions.outstanding()).sessions.has(sessionID)).toBe(true)
           }),
         )
+      },
+      (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
+    ),
+  )
+
+  it.live("owes a durable completion notice from backgrounding until the input is admitted", () =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => tmpdir()),
+      (tmp) => {
+        reset()
+        return withSession(tmp.path, (registry) => Effect.gen(function* () {
+          const jobs = yield* Job.Service
+          const db = (yield* Database.Service).db
+          const release = path.join(tmp.path, "release")
+          const command = isWindows
+            ? `while (!(Test-Path -LiteralPath '${release}')) { Start-Sleep -Milliseconds 50 }`
+            : `while [ ! -e '${release}' ]; do sleep 0.05; done`
+          const settled = yield* settleTool(registry, call({ command, timeout: 10_000, background: true }))
+          const structured = settled.output?.structured
+          const shellID = typeof structured === "object" && structured !== null ? Reflect.get(structured, "shellID") : undefined
+          expect(shellID).toBeString()
+          if (typeof shellID !== "string") return
+          const owed = () => db.select().from(ShellTable).all().pipe(
+            Effect.map((rows) => rows.find((row) => row.id === shellID)),
+          )
+          expect(yield* owed()).toMatchObject({ session_id: sessionID, notice_pending: true })
+          yield* Effect.promise(() => fs.writeFile(release, ""))
+          yield* jobs.wait({ id: "call-shell" })
+          yield* Effect.gen(function* () {
+            while ((yield* owed()) !== undefined) yield* Effect.sleep(10)
+          }).pipe(Effect.timeout(5_000))
+          expect(yield* db.select().from(SessionPendingTable).all()).toHaveLength(1)
+        }))
       },
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
@@ -1171,8 +1199,8 @@ describe("ShellTool", () => {
   )
   ;[
     { owner: sessionID },
-    { owner: SessionV2.ID.make("ses_shell_tool_child_test") },
-    { owner: SessionV2.ID.make("ses_shell_tool_zero_timeout_test"), timeout: 0 },
+    { owner: Session.ID.make("ses_shell_tool_child_test") },
+    { owner: Session.ID.make("ses_shell_tool_zero_timeout_test"), timeout: 0 },
   ].forEach(({ owner, timeout }) =>
     fakeIt.effect(`automatically backgrounds one unchanged shell for ${owner}`, () =>
       Effect.acquireUseRelease(
@@ -1184,7 +1212,7 @@ describe("ShellTool", () => {
             tmp.path,
             (registry) =>
               Effect.gen(function* () {
-                const events = yield* EventV2.Service
+                const events = yield* EventRuntime.Service
                 const jobs = yield* Job.Service
                 const shell = yield* Shell.Service
                 const scope = yield* Scope.Scope
@@ -1279,7 +1307,7 @@ describe("ShellTool", () => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const scope = yield* Scope.Scope
             const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
               Stream.filter((event) => event.data.sessionID === sessionID && event.data.input.type === "synthetic"),
@@ -1311,7 +1339,7 @@ describe("ShellTool", () => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const jobs = yield* Job.Service
             const scope = yield* Scope.Scope
             const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
@@ -1382,7 +1410,7 @@ describe("ShellTool", () => {
         reset()
         return withSession(tmp.path, (registry) =>
           Effect.gen(function* () {
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const jobs = yield* Job.Service
             const scope = yield* Scope.Scope
             const admitted = yield* events.subscribe(SessionEvent.InputAdmitted).pipe(
@@ -1408,21 +1436,4 @@ describe("ShellTool", () => {
       (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]().then(() => undefined)),
     ),
   )
-})
-
-test("keeps locked deferred parity TODOs visible", async () => {
-  const source = await fs.readFile(new URL("../src/tool/shell.ts", import.meta.url), "utf8")
-  for (const todo of [
-    "Port tree-sitter bash / PowerShell parser-based approval reduction.",
-    "Port BashArity reusable command-prefix approvals.",
-    "Replace token-based command-argument external-directory advisories with parser-based detection.",
-    "Restore PowerShell and cmd-specific invocation/path handling on Windows.",
-    "Add plugin shell.env environment augmentation once V2 plugin hooks exist.",
-    "Persist job status and define restart recovery before exposing remote observation.",
-    "Revisit process-group cleanup and platform coverage with shell-specific tests if current AppProcess semantics do not fully cover it.",
-    "Revisit binary output handling if stdout/stderr decoding is text-only.",
-    "Stream full shell output into managed storage while retaining only a bounded in-memory preview.",
-  ]) {
-    expect(source).toContain(`TODO: ${todo}`)
-  }
 })

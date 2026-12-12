@@ -76,7 +76,8 @@ function harness(options: {
   sessions?: readonly AllowlistSession[]
   failStatusOnce?: boolean
   results?: Partial<Record<keyof LocalServer, unknown>>
-  credentials?: () => Promise<BridgeCredentials>
+  credentials?: (signal?: AbortSignal) => Promise<BridgeCredentials>
+  disconnect?: () => Promise<void>
   reloadSessions?: () => Promise<readonly AllowlistSession[]>
 }) {
   const { local, calls, streams } = fakeLocal({
@@ -86,12 +87,13 @@ function harness(options: {
       ),
     }),
     getSession: async (sessionID: string) => sessionInfo(sessionID),
-    activeSessions: {}, outstandingSessions: { data: [], running: [], failed: [] }, completions: { data: [] }, permissionRequests: [], formRequests: [], guardrailRequestList: [],
+    activeSessions: {}, outstandingSessions: { data: [], running: [], failed: [], lost: [] }, completions: { data: [] }, permissionRequests: [], formRequests: [], guardrailRequestList: [],
     ...options.results,
   })
   const records: ConnectionRecord[] = []
   const diagnostics: string[] = []
   const terminal: string[] = []
+  const recoverable: boolean[] = []
   let clock = 1_000
   let tokens = 0
   let failStatus = options.failStatusOnce ?? false
@@ -127,6 +129,7 @@ function harness(options: {
         },
         disconnect: async () => {
           state.disconnected = true
+          await options.disconnect?.()
         },
       }
       Object.defineProperty(record, "disconnected", { get: () => state.disconnected })
@@ -148,7 +151,7 @@ function harness(options: {
     eventRetryMaxMs: 10,
     now: () => clock,
     onDiagnostic: (message) => diagnostics.push(message),
-    onTerminal: (message) => terminal.push(message),
+    onTerminal: (message, retryable) => { terminal.push(message); recoverable.push(retryable ?? false) },
   })
   return {
     bridge,
@@ -157,6 +160,7 @@ function harness(options: {
     streams,
     diagnostics,
     terminal,
+    recoverable,
     advance: (ms: number) => {
       clock += ms
     },
@@ -273,7 +277,7 @@ describe("remote bridge", () => {
     let registered = false
     const test = harness({ results: {
       listPage: async () => ({ data: registered ? [sessionInfo("ses_new")] : [] }),
-      outstandingSessions: () => ({ data: [], running: [], failed: ["ses_new"] }),
+      outstandingSessions: () => ({ data: [], running: [], failed: ["ses_new"], lost: [] }),
     } })
     await test.bridge.connect()
     try {
@@ -287,7 +291,7 @@ describe("remote bridge", () => {
   test("stopping an idle goal through the relay refreshes outstanding work without waiting for a periodic poll", async () => {
     let outstanding = ["ses_1"]
     const test = harness({ results: {
-      outstandingSessions: () => ({ data: outstanding, running: [], failed: [] }),
+      outstandingSessions: () => ({ data: outstanding, running: [], failed: [], lost: [] }),
       autonomySet: () => ({ mode: "normal", yolo: 0, goal: { text: "Finish", status: "stopped" } }),
       getSession: async (sessionID: string) => sessionInfo(sessionID, { title: "One" }),
     } })
@@ -304,7 +308,7 @@ describe("remote bridge", () => {
   })
   test("a failed family remains in attention until its next execution starts, including after reconnect", async () => {
     let persistedFailure = true
-    const test = harness({ results: { outstandingSessions: () => ({ data: [], running: [], failed: persistedFailure ? ["ses_1"] : [] }) } })
+    const test = harness({ results: { outstandingSessions: () => ({ data: [], running: [], failed: persistedFailure ? ["ses_1"] : [], lost: [] }) } })
     await test.bridge.connect()
     try {
       await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.includes("ses_1")))
@@ -317,6 +321,34 @@ describe("remote bridge", () => {
       persistedFailure = true
       test.streams[0].stream.onEvent({ type: "session.execution.failed.1", data: { sessionID: "ses_1" } })
       await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "status" && frame.attention.includes("ses_1")).length > 2 ? true : undefined)
+    } finally { await test.bridge.close() }
+  })
+
+  test("an owed shell notice lost in a crashed service appears as attention, never as failed", async () => {
+    let lost = ["ses_1"]
+    const test = harness({ results: { outstandingSessions: () => ({ data: [], running: [], failed: [], lost }) } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.includes("ses_1")))
+      expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({
+        type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
+      })
+      lost = []
+      test.streams[0].stream.onEvent({ type: "session.execution.started.1", data: { sessionID: "ses_1" } })
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.length === 0))
+    } finally { await test.bridge.close() }
+  })
+
+  test("a lost shell notice remains actionable when that family also has a failed execution", async () => {
+    const test = harness({
+      results: { outstandingSessions: () => ({ data: [], running: [], failed: ["ses_1"], lost: ["ses_1"] }) },
+    })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.includes("ses_1")))
+      expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({
+        type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }],
+      })
     } finally { await test.bridge.close() }
   })
 
@@ -350,7 +382,7 @@ describe("remote bridge", () => {
   test("a request event during the reconnect failure read never drops a failed family from attention", async () => {
     let held: { resolve: (value: unknown) => void } | undefined
     const test = harness({ results: { outstandingSessions: () => held === undefined
-      ? { data: [], running: [], failed: ["ses_1"] }
+      ? { data: [], running: [], failed: ["ses_1"], lost: [] }
       : new Promise((resolve) => { held!.resolve = resolve }) } })
     await test.bridge.connect()
     try {
@@ -361,20 +393,20 @@ describe("remote bridge", () => {
       test.records[0].input.onOpen()
       await waitFor(() => test.calls.filter((call) => call.method === "outstandingSessions").length > 1 ? true : undefined)
       test.streams[0].stream.onEvent({ type: "guardrail.decided", data: { sessionID: "ses_1", decision: "allow" } })
-      held.resolve({ data: [], running: [], failed: ["ses_1"] })
+      held.resolve({ data: [], running: [], failed: ["ses_1"], lost: [] })
       held = undefined
       await waitFor(() => sentFrames(test.records[0]).slice(before).find((frame) => frame.type === "status"))
       await Bun.sleep(400)
       const statuses = sentFrames(test.records[0]).slice(before).filter((frame) => frame.type === "status")
       expect(statuses.length).toBeGreaterThan(0)
       expect(statuses.every((frame) => frame.attention.includes("ses_1"))).toBe(true)
-    } finally { held?.resolve({ data: [], running: [], failed: ["ses_1"] }); await test.bridge.close() }
+    } finally { held?.resolve({ data: [], running: [], failed: ["ses_1"], lost: [] }); await test.bridge.close() }
   })
 
   test("a failure-only family is in attention and failed, a family with a pending request too is in attention only, and the next execution clears both", async () => {
     let requests: unknown[] = []
     const test = harness({ sessions: [entry, second], results: {
-      outstandingSessions: () => ({ data: ["ses_2"], running: ["ses_2"], failed: ["ses_1", "ses_2"] }),
+      outstandingSessions: () => ({ data: ["ses_2"], running: ["ses_2"], failed: ["ses_1", "ses_2"], lost: [] }),
       permissionRequests: () => requests,
     } })
     await test.bridge.connect()
@@ -383,7 +415,7 @@ describe("remote bridge", () => {
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({ type: "status", running: ["ses_2"], attention: ["ses_1", "ses_2"], failed: ["ses_1", "ses_2"],
         details: [{ sessionID: "ses_1", title: "One" }, { sessionID: "ses_2", title: "Two" }] })
       requests = [{ id: "per_1", sessionID: "ses_2" }]
-      test.streams[0].stream.onEvent({ type: "permission.v2.asked", data: { sessionID: "ses_2" } })
+      test.streams[0].stream.onEvent({ type: "permission.asked", data: { sessionID: "ses_2" } })
       await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.failed?.join() === "ses_1"))
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status").at(-1)).toEqual({ type: "status", running: ["ses_2"], attention: ["ses_1", "ses_2"], failed: ["ses_1"],
         details: [{ sessionID: "ses_1", title: "One" }, { sessionID: "ses_2", title: "Two", need: "permission" }] })
@@ -395,7 +427,7 @@ describe("remote bridge", () => {
 
   test("a shell or subagent change republishes the one outstanding family set", async () => {
     let outstanding: string[] = []
-    const test = harness({ results: { outstandingSessions: () => ({ data: outstanding, running: [], failed: [] }) } })
+    const test = harness({ results: { outstandingSessions: () => ({ data: outstanding, running: [], failed: [], lost: [] }) } })
     await test.bridge.connect()
     try {
       await waitFor(() => sentFrames(test.records[0]).some((frame) => frame.type === "status") ? true : undefined)
@@ -426,7 +458,7 @@ describe("remote bridge", () => {
     const test = harness({ results: {
       outstandingSessions: () => {
         if (failNextRead) { failNextRead = false; throw new Error("transient status read") }
-        return { data: running ? ["ses_1"] : [], running: running ? ["ses_1"] : [], failed: [] }
+        return { data: running ? ["ses_1"] : [], running: running ? ["ses_1"] : [], failed: [], lost: [] }
       },
     } })
     await test.bridge.connect()
@@ -446,7 +478,7 @@ describe("remote bridge", () => {
     let running = false
     const test = harness({ results: { outstandingSessions: () => {
       if ([1, 2, 3, 5].includes(++reads)) throw new Error("transient status read")
-      return { data: running ? ["ses_1"] : [], running: running ? ["ses_1"] : [], failed: [] }
+      return { data: running ? ["ses_1"] : [], running: running ? ["ses_1"] : [], failed: [], lost: [] }
     } } })
     await test.bridge.connect()
     try {
@@ -464,7 +496,7 @@ describe("remote bridge", () => {
     let reads = 0
     const test = harness({ results: { outstandingSessions: () => {
       if (++reads === 1) throw new Error("transient status read")
-      return { data: [], running: [], failed: [] }
+      return { data: [], running: [], failed: [], lost: [] }
     } } })
     await test.bridge.connect()
     try {
@@ -482,7 +514,7 @@ describe("remote bridge", () => {
     let reads = 0
     const test = harness({ results: { outstandingSessions: () => {
       if (++reads === 1) throw new Error("transient status read")
-      return { data: [], running: [], failed: [] }
+      return { data: [], running: [], failed: [], lost: [] }
     } } })
     await test.bridge.connect()
     try {
@@ -500,7 +532,7 @@ describe("remote bridge", () => {
     const test = harness({ results: { outstandingSessions: () => {
       if (++reads === 1) return first.promise
       if (reads === 2) return second.promise
-      return { data: [], running: [], failed: [] }
+      return { data: [], running: [], failed: [], lost: [] }
     } } })
     await test.bridge.connect()
     try {
@@ -513,10 +545,10 @@ describe("remote bridge", () => {
       test.streams[0].stream.onEvent({ type: "session.execution.started.1", data: { sessionID: "ses_1" } })
       await Bun.sleep(300)
       expect(reads).toBe(2)
-      second.resolve({ data: [], running: [], failed: [] })
+      second.resolve({ data: [], running: [], failed: [], lost: [] })
       await waitFor(() => reads === 3 ? true : undefined)
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status")).toHaveLength(1)
-    } finally { second.resolve({ data: [], running: [], failed: [] }); await test.bridge.close() }
+    } finally { second.resolve({ data: [], running: [], failed: [], lost: [] }); await test.bridge.close() }
   })
   test("reports the relay's policy close reason without hiding its cause", async () => {
     const test = harness({})
@@ -599,7 +631,7 @@ describe("remote bridge", () => {
   test("execution-only status changes read active state without rescanning pending requests", async () => {
     let active: readonly string[] = []
     const sessions = Array.from({ length: 100 }, (_, index) => ({ sessionID: `ses_${index}`, directory: "/work", title: "Session" }))
-    const test = harness({ sessions, results: { outstandingSessions: () => ({ data: active, running: active, failed: [] }) } })
+    const test = harness({ sessions, results: { outstandingSessions: () => ({ data: active, running: active, failed: [], lost: [] }) } })
     await test.bridge.connect()
     try {
       await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status"), 1_000)
@@ -612,10 +644,99 @@ describe("remote bridge", () => {
     } finally { await test.bridge.close() }
   })
 
+  for (const terminal of ["succeeded", "failed", "interrupted"] as const) {
+    test(`${terminal} execution refreshes silently cancelled attention while keeping another Location's request`, async () => {
+      let running = ["ses_1", "ses_2"]
+      let ownRequest = true
+      const elsewhere = { ...second, directory: "/elsewhere" }
+      const test = harness({ sessions: [entry, elsewhere], results: {
+        getSession: async (id: string) => sessionInfo(id, { title: id === "ses_1" ? "One" : "Two",
+          directory: id === "ses_1" ? "/work" : "/elsewhere" }),
+        outstandingSessions: () => ({ data: running, running, failed: [], lost: [] }),
+        permissionRequests: (location: { directory: string }) => location.directory === "/elsewhere"
+          ? [{ id: "per_other", sessionID: "ses_2" }]
+          : ownRequest ? [{ id: "per_cancelled", sessionID: "ses_1" }] : [],
+      } })
+      await test.bridge.connect()
+      try {
+        await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.attention.length === 2))
+        test.calls.length = 0
+        test.streams[0].stream.onEvent({ type: "session.step.started.1", data: { sessionID: "ses_1" } })
+        await waitFor(() => test.calls.some((call) => call.method === "outstandingSessions") ? true : undefined)
+        expect(test.calls.filter((call) => ["permissionRequests", "formRequests", "guardrailRequestList"].includes(call.method))).toEqual([])
+
+        test.calls.length = 0
+        ownRequest = false
+        running = ["ses_2"]
+        test.streams[0].stream.onEvent({ type: `session.execution.${terminal}.1`, data: { sessionID: "ses_1" } })
+        const status = await waitFor(() => sentFrames(test.records[0]).findLast((frame) => frame.type === "status" &&
+          frame.running.join() === "ses_2"))
+        expect(status).toEqual({ type: "status", running: ["ses_2"], attention: terminal === "failed" ? ["ses_1", "ses_2"] : ["ses_2"],
+          ...(terminal === "failed" ? { failed: ["ses_1"] } : {}),
+          details: terminal === "failed"
+            ? [{ sessionID: "ses_1", title: "One" }, { sessionID: "ses_2", title: "Two", need: "permission" }]
+            : [{ sessionID: "ses_2", title: "Two", need: "permission" }] })
+        expect(test.calls.filter((call) => call.method === "permissionRequests").map((call) => call.args[0])).toEqual([{ directory: "/elsewhere" }])
+        expect(test.calls.filter((call) => call.method === "formRequests")).toHaveLength(1)
+        expect(test.calls.filter((call) => call.method === "guardrailRequestList")).toHaveLength(1)
+      } finally { await test.bridge.close() }
+    })
+  }
+
+  test("a child request replaces cancelled root attention after its execution settles", async () => {
+    let running = ["ses_1", "ses_child"]
+    let ownRequest = true
+    const child = { ...sessionInfo("ses_child"), parentID: "ses_1" } as SessionInfo
+    const test = harness({ results: {
+      listPage: async () => ({ data: [sessionInfo("ses_1", { title: "One" }), child] }),
+      getSession: async (id: string) => id === "ses_child" ? child : sessionInfo(id, { title: "One" }),
+      outstandingSessions: () => ({ data: running, running, failed: [], lost: [] }),
+      permissionRequests: () => ownRequest ? [{ id: "per_cancelled", sessionID: "ses_1" }] : [],
+      formRequests: () => [{ id: "frm_child", sessionID: "ses_child" }],
+    } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.details?.[0]?.need === "permission"))
+      test.calls.length = 0
+      ownRequest = false
+      running = ["ses_child"]
+      test.streams[0].stream.onEvent({ type: "session.execution.succeeded.1", data: { sessionID: "ses_1" } })
+      const status = await waitFor(() => sentFrames(test.records[0]).findLast((frame) => frame.type === "status" && frame.details?.[0]?.need === "question"))
+      expect(status).toEqual({ type: "status", running: ["ses_1"], attention: ["ses_1"],
+        details: [{ sessionID: "ses_1", title: "One", need: "question" }] })
+      expect(test.calls.filter((call) => call.method === "permissionRequests")).toHaveLength(1)
+      expect(test.calls.filter((call) => call.method === "formRequests")).toHaveLength(1)
+      expect(test.calls.filter((call) => call.method === "guardrailRequestList")).toHaveLength(1)
+    } finally { await test.bridge.close() }
+  })
+
+  test("lost shell attention survives terminal refresh without claiming a cancelled permission", async () => {
+    let running = ["ses_1"]
+    let lost: string[] = []
+    let ownRequest = true
+    const test = harness({ results: {
+      getSession: async (id: string) => sessionInfo(id, { title: "One" }),
+      outstandingSessions: () => ({ data: running, running, failed: [], lost }),
+      permissionRequests: () => ownRequest ? [{ id: "per_cancelled", sessionID: "ses_1" }] : [],
+    } })
+    await test.bridge.connect()
+    try {
+      await waitFor(() => sentFrames(test.records[0]).find((frame) => frame.type === "status" && frame.details?.[0]?.need === "permission"))
+      test.calls.length = 0
+      ownRequest = false
+      running = []
+      lost = ["ses_1"]
+      test.streams[0].stream.onEvent({ type: "session.execution.interrupted.1", data: { sessionID: "ses_1" } })
+      const status = await waitFor(() => sentFrames(test.records[0]).findLast((frame) => frame.type === "status" && frame.running.length === 0))
+      expect(status).toEqual({ type: "status", running: [], attention: ["ses_1"], details: [{ sessionID: "ses_1", title: "One" }] })
+      expect(test.calls.filter((call) => ["permissionRequests", "formRequests", "guardrailRequestList"].includes(call.method))).toEqual([])
+    } finally { await test.bridge.close() }
+  })
+
   test("a replaced connection sends its initial status while its predecessor read is held", async () => {
     const held = Promise.withResolvers<unknown>()
     let first = true
-    const test = harness({ results: { outstandingSessions: () => first ? held.promise : { data: [], running: [], failed: [] } } })
+    const test = harness({ results: { outstandingSessions: () => first ? held.promise : { data: [], running: [], failed: [], lost: [] } } })
     await test.bridge.connect()
     try {
       first = false
@@ -623,14 +744,14 @@ describe("remote bridge", () => {
       await waitFor(() => test.records[1], 1_000)
       await waitFor(() => sentFrames(test.records[1]).find((frame) => frame.type === "status"), 200)
       expect(sentFrames(test.records[1]).filter((frame) => frame.type === "status")).toEqual([{ type: "status", running: [], attention: [] }])
-    } finally { held.resolve({ data: [], running: [], failed: [] }); await test.bridge.close() }
+    } finally { held.resolve({ data: [], running: [], failed: [], lost: [] }); await test.bridge.close() }
   })
 
   test("sends an initial family status and coalesces transition bursts to the latest frame", async () => {
     let active: readonly string[] = []
     let permissions: unknown[] = []
     const test = harness({ results: {
-      outstandingSessions: () => ({ data: active, running: active, failed: [] }),
+      outstandingSessions: () => ({ data: active, running: active, failed: [], lost: [] }),
       permissionRequests: () => permissions,
     } })
     await test.bridge.connect()
@@ -641,7 +762,7 @@ describe("remote bridge", () => {
       for (let index = 0; index < 30; index += 1) {
         active = index % 2 === 0 || index === 29 ? ["ses_1"] : []
         permissions = index === 29 ? [{ id: "per_1", sessionID: "ses_1" }] : []
-        stream.onEvent({ type: index % 2 === 0 ? "session.step.started" : "permission.v2.asked", data: { sessionID: "ses_1" } })
+        stream.onEvent({ type: index % 2 === 0 ? "session.step.started" : "permission.asked", data: { sessionID: "ses_1" } })
       }
       await waitFor(() => sentFrames(test.records[0]).filter((frame) => frame.type === "status").length === 2 ? true : undefined, 1_000)
       expect(sentFrames(test.records[0]).filter((frame) => frame.type === "status")).toEqual([
@@ -991,9 +1112,9 @@ describe("remote bridge", () => {
     await bridge.close()
   })
 
-  test("stops on an expired credential when rotation cannot mint a new one", async () => {
+  test("hands a failed credential rotation back to the host for recovery instead of stranding a live bridge", async () => {
     let calls = 0
-    const { bridge, records, diagnostics, terminal } = harness({
+    const { bridge, records, diagnostics, terminal, recoverable } = harness({
       credentials: async () => {
         calls++
         if (calls > 1) throw new Error("network down")
@@ -1004,10 +1125,82 @@ describe("remote bridge", () => {
     records[0].input.onClose(RemoteCloseCode.unauthorized)
     await Bun.sleep(5)
 
-    expect(bridge.currentState).toBe("live")
+    expect(bridge.currentState).toBe("terminal")
     expect(diagnostics.some((message) => message.startsWith("could not rotate"))).toBe(true)
-    expect(terminal).toEqual([])
+    expect(terminal).toEqual(["Could not reconnect to the relay; retrying"])
+    expect(recoverable).toEqual([true])
     await bridge.close()
+  })
+
+  test("closing while startup reads credentials never creates a relay connection afterward", async () => {
+    const entered = Promise.withResolvers<void>()
+    const credential = Promise.withResolvers<BridgeCredentials>()
+    const test = harness({ credentials: () => { entered.resolve(); return credential.promise } })
+    const connecting = test.bridge.connect()
+    await entered.promise
+    await test.bridge.close()
+    credential.resolve({ accessToken: "synthetic", accessExpiresAt: 1_000_000 })
+    await connecting
+    expect(test.bridge.currentState).toBe("closed")
+    expect(test.records).toHaveLength(0)
+  })
+
+  test("closing while startup reads inventory never starts device authentication afterward", async () => {
+    const entered = Promise.withResolvers<void>()
+    const inventory = Promise.withResolvers<{ data: SessionInfo[] }>()
+    let credentials = 0
+    const test = harness({
+      results: { listPage: () => { entered.resolve(); return inventory.promise } },
+      credentials: async () => { credentials++; return { accessToken: "synthetic", accessExpiresAt: 1_000_000 } },
+    })
+    const connecting = test.bridge.connect()
+    await entered.promise
+    await test.bridge.close()
+    inventory.resolve({ data: [] })
+    await connecting
+    expect(test.bridge.currentState).toBe("closed")
+    expect(credentials).toBe(0)
+    expect(test.records).toHaveLength(0)
+  })
+
+  test("closing during credential rotation's disconnect cannot open a successor connection", async () => {
+    const entered = Promise.withResolvers<void>()
+    const disconnected = Promise.withResolvers<void>()
+    const test = harness({ disconnect: () => { entered.resolve(); return disconnected.promise } })
+    await test.bridge.connect()
+    test.records[0].input.onClose(RemoteCloseCode.unauthorized)
+    await entered.promise
+    await test.bridge.close()
+    disconnected.resolve()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(test.records).toHaveLength(1)
+    expect(test.bridge.currentState).toBe("closed")
+  })
+
+  test("closing aborts pending startup authentication so its owner can settle promptly", async () => {
+    const entered = Promise.withResolvers<void>()
+    const credential = Promise.withResolvers<BridgeCredentials>()
+    let signal: AbortSignal | undefined
+    const test = harness({ credentials: (next) => {
+      signal = next
+      next?.addEventListener("abort", () => credential.reject(next.reason), { once: true })
+      entered.resolve()
+      return credential.promise
+    } })
+    const connecting = test.bridge.connect().catch((error: unknown) => error)
+    try {
+      await entered.promise
+      expect(signal).toBeInstanceOf(AbortSignal)
+      await test.bridge.close()
+      await connecting
+      expect(signal?.aborted).toBe(true)
+      expect(test.records).toHaveLength(0)
+      expect(test.bridge.currentState).toBe("closed")
+    } finally {
+      credential.reject(new Error("test cleanup"))
+      await connecting
+      await test.bridge.close()
+    }
   })
 
   test("never replays an indeterminate mutation across reconnects", async () => {

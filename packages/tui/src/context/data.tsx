@@ -14,9 +14,9 @@ import type {
   McpServer,
   ModelInfo,
   PermissionSavedInfo,
-  PermissionV2Request,
+  PermissionRequest,
   ProviderRequestSummary,
-  ProviderV2Info,
+  ProviderInfo,
   ReferenceInfo,
   SessionMessageInfo,
   SessionMessageAssistant,
@@ -136,7 +136,7 @@ function mergeCompactionLifecycle(
 // until MCP elicitations carry session ownership.
 export type FormWithLocation = FormInfo & { readonly location?: LocationRef }
 
-export type SubagentPage = SessionOrchestrationPage & {
+type SubagentPage = SessionOrchestrationPage & {
   readonly offset: number
   readonly position: "top" | "older"
 }
@@ -151,7 +151,7 @@ type LocationData = {
     resource?: McpResource[]
   }
   model?: ModelInfo[]
-  provider?: ProviderV2Info[]
+  provider?: ProviderInfo[]
   reference?: ReferenceInfo[]
   // Currently running shell commands for this location, keyed by shell id. Entries are removed
   // once the command exits or is deleted, so this only ever holds in-flight shells.
@@ -175,7 +175,7 @@ type Store = {
     subagent: Record<string, SubagentPage>
     todo: Record<string, SessionTodoInfo[]>
     input: Record<string, string[]>
-    permission: Record<string, PermissionV2Request[]>
+    permission: Record<string, PermissionRequest[]>
     guardrail: Record<string, GuardrailRequestListOutput>
     // Pending forms keyed by owner: a session ID or the temporary "global" elicitation sentinel.
     form: Record<string, FormWithLocation[]>
@@ -194,7 +194,7 @@ function locationQuery(ref?: LocationRef) {
   return ref ? { directory: ref.directory, workspace: ref.workspaceID } : undefined
 }
 
-export function isMessageComplete(message: SessionMessageInfo) {
+function isMessageComplete(message: SessionMessageInfo) {
   if (message.type === "shell") return message.status !== "running"
   if (message.type === "compaction") {
     if (currentCompaction(message)) return message.status === "completed" || message.status === "failed"
@@ -295,7 +295,7 @@ function sameRevision(left: unknown[] | undefined, right: unknown[]) {
   return left?.length === right.length && right.every((value, index) => Object.is(value, left[index]))
 }
 
-export function reconcileCanonicalMessages(
+function reconcileCanonicalMessages(
   api: SessionMessageInfo[],
   current: SessionMessageInfo[],
   touched: ReadonlySet<string>,
@@ -1540,14 +1540,14 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
             time: { created: event.created },
           })
           break
-        case "permission.v2.asked":
+        case "permission.asked":
           if (store.session.permission[event.data.sessionID]?.some((request) => request.id === event.data.id)) break
           setStore("session", "permission", event.data.sessionID, [
             ...(store.session.permission[event.data.sessionID] ?? []),
             event.data,
           ])
           break
-        case "permission.v2.replied":
+        case "permission.replied":
           setStore(
             "session",
             "permission",

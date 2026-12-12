@@ -23,7 +23,6 @@ The active package set is explicit and enforced by `script/ycoding-workspace.ts`
 - `server`
 - `simulation`
 - `tui`
-- `ui`
 - `apps/web` (`@ycoding-ai/web`)
 
 The terminal application and the SolidJS browser client share one local execution runtime. Console, statistics, hosted-agent execution, and legacy SDK packages are outside the product boundary.
@@ -38,8 +37,6 @@ schema ───────────────┐
 schema ─> protocol ───┘               ├─> server ─> client ─> cli ─> tui
                                       │
 ai / plugin / database support ───────┘
-
-ui ───────────────────────────────────────────────────────────────> tui
 ```
 
 Rules:
@@ -51,7 +48,6 @@ Rules:
 - Client consumes the assembled Protocol and provides generated and composed APIs.
 - CLI owns the executable, local-service discovery, build, packaging, and TUI startup.
 - TUI owns presentation and interaction, never canonical durable state.
-- UI provides reusable theme and presentation primitives used by the TUI.
 - Remote owns the closed relay envelopes and device-authentication request shapes shared by the CLI, browser, and edge relay. It does not redefine local Session semantics.
 - Web owns the responsive browser presentation and curated public content. It must not import Core or Server implementation code. The remote browser store is a TanStack Store that owns event-sourced Session state, selection, subscriptions, notices, Team state, and mutations; connection-scoped read resources (provider usage, keep-awake, workspace lists) are TanStack Query resources keyed by device and connection generation, and one Query client discards them when the connection ends. Views read those resources through a non-suspending observer (`apps/web/src/remote/query.ts`) because a Solid Query resource read reaches the router's Suspense boundary and would detach the shell; route loaders preload a view's reads on link intent, and the shell warms the Usage, keep-awake, and workspace reads once after the selected Session settles. Browser-persisted notification preferences are a TanStack Store persisted through browser storage.
 
@@ -60,6 +56,8 @@ Client, TUI, and Web code must not import Core or Server implementation modules 
 ### Remote presentation boundary
 
 The local CLI connects outbound to the relay and maps a fixed operation set onto the existing authenticated local service. An enrolled machine's authenticated owner can access every Session in that backend. The bridge derives each Location from the paginated backend inventory; a browser cannot supply an arbitrary local URL, HTTP method, filesystem path, or Location header.
+
+The browser batches fixed, content-free latency samples through this same authenticated device connection. The relay forwards them without persistence; the connector writes through a machine-global authenticated Server operation into Core's bounded SQLite store. The browser reads only the selected machine's saved samples through a separate bounded operation, and account/relay-only events are never misattributed to that machine.
 
 The edge authenticates browser users and enrolled devices separately, checks device/account ownership, and routes bounded frames. Each device Durable Object reports current authenticated agent presence to the owner-only device-list API; enrollment and `lastSeenAt` do not imply online status. D1 owns authentication and device metadata, not presence, conversation history, or streamed tool/model output. Durable Session facts remain in the local runtime.
 
@@ -80,18 +78,19 @@ A Schema change is a public-contract change unless proven otherwise.
 Owns:
 
 - session creation, prompt admission, execution, history, compaction, and restart continuation;
-- instructions, permissions, forms, questions, shell, PTY, and filesystem behavior;
+- instructions, permissions, forms, questions, shell execution and durable shell process ownership, PTY, and filesystem behavior;
 - models, providers, credentials, and configuration;
 - durable subagent orchestration and autonomy;
 - skill discovery, activation, and session status;
 - project-artifact storage, validation, packaging, lifecycle, and accounting;
 - Location-scoped on-demand Markdown knowledge storage and derived offline graph export;
+- machine-scoped, seven-day Web latency sample retention in local SQLite;
 - database schema, migrations, event history, and projections;
 - process-global and location-scoped runtime services.
 
 Core remains independent of any specific UI.
 
-`Memory.Service` derives repository identity from the canonical Git common directory so linked worktrees share one collection, reads current configuration lazily, and owns concept validation, bounded retrieval, compare-and-swap writes, and derived files. Shared knowledge uses a separate collection under the same configured base. The built-in `memory` tool applies permissions and Session file-mutation guardrails before calling that service. It imports no UI package and exposes no separate HTTP group or hosted application. See [workspace memory](./memory.md).
+`Memory.Service` derives repository identity from the canonical Git common directory so linked worktrees share one collection, reads current configuration lazily, and owns concept validation, bounded retrieval, compare-and-swap writes, and derived files. Shared knowledge uses a separate collection under the same configured base. The built-in `memory` tool applies permissions and Session file-mutation guardrails before calling that service. It exposes no separate HTTP group or hosted application. See [workspace memory](./memory.md).
 
 ### `packages/protocol`
 
@@ -142,7 +141,6 @@ The TUI keeps bounded read models. It does not own canonical Session state.
 
 ### Supporting packages
 
-- `packages/ui`: reusable theme and visual primitives.
 - `packages/codemode`: code-mode parsing and support behavior.
 - `packages/httpapi-codegen`: Client code generation.
 - `packages/http-recorder`: deterministic provider and HTTP fixtures.
@@ -175,8 +173,6 @@ terminal input
   -> terminal render
 ```
 
-The optional development relay adds an outbound edge after local process startup. It does not replace any step in this runtime flow and carries no Session, prompt, tool, shell, or model payload in the smoke milestone.
-
 Prompt admission and provider execution are separate. A prompt is admitted durably before the process-local coordinator wakes execution. One Session is serialized locally; different Sessions may run concurrently.
 
 ## Location scope
@@ -184,6 +180,8 @@ Prompt admission and provider execution are separate. A prompt is admitted durab
 Models, providers, provider usage, tools, permissions, Session guardrails, instructions, filesystem access, plugins, and related services are resolved through a Location. Session execution resolves the Session's Location when a drain starts.
 
 `SessionGuardrail` is Location-scoped but evaluates by Session ID. It resolves the root Session through `SessionStore`, shares counters across that family, and mediates mutation immediately before side effects. `ProviderUsage` is Location-scoped and resolves credentials through the existing credential service; it returns normalized, cached snapshots without becoming part of model execution.
+
+The Location-scoped Shell records process identity and owed completion notices in the global database. At managed startup, `SessionRestart` reconciles dead shell owners before Server readiness. Protocol reports lost Session notices separately from running and failed work; the CLI maps them to root-family attention without resuming a provider request.
 
 ## Event flow
 
@@ -196,6 +194,7 @@ The TUI applies events to a Solid store and reconciles canonical Client reads. A
 | Scope | Examples | Owner |
 | --- | --- | --- |
 | Process-global | execution coordinator, application service nodes | Core process runtime |
+| Process-global durable | background shell process ownership and lost completion notices | Core shell ledger in the local database |
 | Location | models, providers, provider usage, tools, plugins, permissions, guardrail policy, filesystem, instructions | Core Location services |
 | Session durable | messages, pending prompts, autonomy, orchestration, compaction | Core database and event history |
 | Project durable | project artifacts and project configuration | Core project-artifact store |

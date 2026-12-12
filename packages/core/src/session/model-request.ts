@@ -13,12 +13,12 @@ import { OpenAIOptions } from "@ycoding-ai/ai/protocols/utils/openai-options"
 import { CACHE_POLICY_REVISION } from "@ycoding-ai/ai/cache-policy"
 import { SessionError } from "@ycoding-ai/schema/session-error"
 import { Context, Effect, Layer } from "effect"
-import type { AgentV2 } from "../agent"
+import type { Agent } from "../agent"
 import { Config } from "../config"
 import { ConfigEfficiency } from "../config/efficiency"
 import { Database } from "../database/database"
 import { makeLocationNode } from "../effect/app-node"
-import { PermissionV2 } from "../permission"
+import { Permission } from "../permission"
 import { PluginHooks } from "../plugin/hooks"
 import { OpenAICodex } from "../plugin/provider/openai-codex"
 import { ToolRegistry } from "../tool/registry"
@@ -28,7 +28,7 @@ import { SessionRunnerCache } from "./runner/cache"
 import { SessionCacheRuntime } from "./runner/cache-runtime"
 import { SessionRunnerModel } from "./runner/model"
 import PROMPT_DEFAULT from "./runner/prompt/base.txt"
-import { isProviderImage, readAttachments, toLLMMessages } from "./runner/to-llm-message"
+import { isProviderImage, readAttachments, readToolImages, toLLMMessages } from "./runner/to-llm-message"
 import { ImageAnalyzer } from "./runner/image-analyzer"
 import { ConfigImageAnalyzer } from "../config/image-analyzer"
 import { Catalog } from "../catalog"
@@ -92,8 +92,8 @@ export const baseSystem = (context: Pick<SessionContext.Loaded, "agent" | "initi
     .filter((part) => part.length > 0)
     .map(SystemPart.make)
 
-export function toolPermissions(agent: Pick<AgentV2.Info, "mode" | "permissions">, ceiling: PermissionV2.Ruleset) {
-  return PermissionV2.merge(
+export function toolPermissions(agent: Pick<Agent.Info, "mode" | "permissions">, ceiling: Permission.Ruleset) {
+  return Permission.merge(
     agent.permissions,
     ceiling,
     ...(agent.mode === "subagent"
@@ -118,7 +118,7 @@ export interface Interface {
 }
 
 /** Location-scoped outbound model-request preparation. */
-export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/SessionModelRequest") {}
+export class Service extends Context.Service<Service, Interface>()("@ycoding/SessionModelRequest") {}
 
 export const layer = (options?: SessionModelHeaders.Options) =>
   Layer.effect(
@@ -167,11 +167,15 @@ export const layer = (options?: SessionModelHeaders.Options) =>
         })
         const attachmentRead = yield* readAttachments(attachments, session.id, input.context.messages)
         const verifiedAttachments = attachmentRead.verified
-        const images = attachmentRead.materialization.images
+        const toolImages = readToolImages(input.context.messages)
+        const imageInputs = [
+          ...verifiedAttachments.filter(({ file }) => isProviderImage(file)).map(({ file, bytes }) => ({ file, bytes })),
+          ...toolImages.map(({ file, bytes }) => ({ file, bytes })),
+        ]
         let fallbackDescriptions: ReadonlyMap<string, string> | undefined
-        if (images.size > 0) {
+        if (imageInputs.length > 0) {
           const runningInfo = yield* catalog.model.get(resolved.ref.providerID, resolved.ref.id).pipe(
-            Effect.orElseSucceed(() => undefined as unknown as import("../model").ModelV2.Info | undefined),
+            Effect.orElseSucceed(() => undefined as unknown as import("../model").CatalogModel.Info | undefined),
           )
           const multimodal = runningInfo ? ImageAnalyzer.isMultimodal(runningInfo.capabilities) : false
           if (!multimodal) {
@@ -179,9 +183,6 @@ export const layer = (options?: SessionModelHeaders.Options) =>
             const analyzerInfo = Config.latest(entriesImg, "image_analyzer")
             const analyzerEnabled = analyzerInfo ? ConfigImageAnalyzer.isEnabled(analyzerInfo) : false
             if (analyzerEnabled && imageAnalyzer) {
-              const imageInputs = verifiedAttachments
-                .filter(({ file }) => isProviderImage(file))
-                .map(({ file, bytes }) => ({ file, bytes }))
               const analyzed = yield* imageAnalyzer.analyze(imageInputs).pipe(
                 Effect.orElseSucceed(() =>
                   new Map(
@@ -196,17 +197,25 @@ export const layer = (options?: SessionModelHeaders.Options) =>
             } else {
               const reason = analyzerInfo === undefined ? "image analyzer not configured" : "vision analyzer unavailable"
               fallbackDescriptions = new Map(
-                [...images.keys()].map((digest) => {
-                  const file = verifiedAttachments.find((v) => v.file.content.digest === digest)?.file
-                  return [digest, ImageAnalyzer.failureBlock(file!, reason)] as const
-                }),
+                imageInputs.map(({ file }) => [file.content.digest, ImageAnalyzer.failureBlock(file, reason)] as const),
               )
             }
           }
         }
+        const descriptions = fallbackDescriptions
         const attachmentMaterialization = {
           ...attachmentRead.materialization,
-          ...(fallbackDescriptions ? { fallbackDescriptions } : {}),
+          ...(descriptions
+            ? {
+                fallbackDescriptions: descriptions,
+                toolImageDescriptions: new Map(
+                  toolImages.flatMap(({ uri, file }) => {
+                    const description = descriptions.get(file.content.digest)
+                    return description === undefined ? [] : [[uri, description] as const]
+                  }),
+                ),
+              }
+            : {}),
         }
         const loweredHistory = input.context.messages.map((message) =>
           toLLMMessages([message], resolved.ref, providerMetadataKey, materialized, attachmentMaterialization),

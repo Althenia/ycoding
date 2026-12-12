@@ -8,7 +8,7 @@ import { DialogAgent } from "../../src/component/dialog-agent"
 import { DialogConfig } from "../../src/component/dialog-config"
 import { DialogCustomEndpoint } from "../../src/component/dialog-custom-endpoint"
 import { DialogDebug } from "../../src/component/dialog-debug"
-import { DialogIntegration, DialogIntegrationMethods } from "../../src/component/dialog-integration"
+import { beginOAuth, DialogIntegration, DialogIntegrationMethods } from "../../src/component/dialog-integration"
 import { DialogMcp } from "../../src/component/dialog-mcp"
 import { DialogModel } from "../../src/component/dialog-model"
 import { DialogMoveSession } from "../../src/component/dialog-move-session"
@@ -18,12 +18,11 @@ import { DialogSessionRename } from "../../src/component/dialog-session-rename"
 import { DialogSkill } from "../../src/component/dialog-skill"
 import { DialogStash } from "../../src/component/dialog-stash"
 import { DialogStatus } from "../../src/component/dialog-status"
-import { DialogTag } from "../../src/component/dialog-tag"
 import { DialogVariant } from "../../src/component/dialog-variant"
-import { PromptStashProvider } from "../../src/component/prompt/stash"
+import { PromptStashProvider } from "../../src/prompt/stash"
 import { ArgsProvider } from "../../src/context/args"
 import { ClientProvider } from "../../src/context/client"
-import { ClipboardProvider } from "../../src/context/clipboard"
+import { ClipboardProvider, type ClipboardService } from "../../src/context/clipboard"
 import { DataProvider, useData } from "../../src/context/data"
 import { Keymap } from "../../src/context/keymap"
 import { LocalProvider } from "../../src/context/local"
@@ -53,6 +52,10 @@ const renders = path.resolve(import.meta.dir, "../../../../.aphrodite/renders")
 const state = "/tmp/ycoding/dialog-remaining-capture"
 const sessionID = "ses_dialog_capture"
 const location = { directory, project: { id: "proj_test", directory: worktree } }
+const oauthCancelled: string[] = []
+const oauthSubmitted: string[] = []
+let oauthManualCode = false
+let oauthStatus: "pending" | "complete" = "pending"
 const viewports = [
   { width: 189, height: 69 },
   { width: 220, height: 69 },
@@ -83,7 +86,7 @@ const states = [
     { providerID: "openai", modelID: "gpt-5-2" },
     { providerID: "google", modelID: "gemini-3-pro" },
   ]} /> },
-  { name: "select-variant", settle: "deep reasoning · highest cost", evidence: "lower latency", view: () => <DialogVariant variants={["max", "balanced", "fast"]} current="balanced" /> },
+  { name: "select-variant", settle: "Select variant", evidence: "balanced", view: () => <DialogVariant variants={["max", "balanced", "fast"]} current="balanced" /> },
   { name: "switch-session", settle: "Provider cache audit", evidence: "Theme migration", view: () => <DialogSessionList pinned={[sessionID]} messageCounts={{ [sessionID]: 1_204, ses_docs_capture: 88, ses_keymap_capture: 41, ses_theme_capture: 210 }} now={captureNow} /> },
   { name: "session-goal", settle: "Set autonomous goal", evidence: "Activate the concrete goal dialog", view: () => <DialogSessionGoal sessionID={sessionID} currentGoal="Activate the concrete goal dialog" /> },
   { name: "session-timeline", settle: "Fix shared cache accounting", evidence: "Verify baseline", view: () => <DialogTimeline sessionID={sessionID} onMove={() => {}} presentation={[
@@ -106,10 +109,179 @@ const states = [
   { name: "retry-action", settle: "429 rate limited", evidence: "Cancel the turn", view: () => <DialogRetryAction title="Provider connection" message="Could not connect to the provider. Check your network and credentials." label="Open provider settings" link="https://opencode.ai/go" request={{ provider: "Anthropic", error: "429 rate limited", retryAfter: "retry after 30s" }} /> },
   { name: "help", settle: "Keyboard shortcuts", evidence: "Cycle variant", view: () => <DialogHelp shortcuts={helpShortcuts} /> },
   { name: "stash", settle: "cache-accounting-wip", evidence: "⌃x k drop", view: () => <DialogStash onSelect={() => {}} /> },
-  { name: "tag", settle: "dialog-remaining-capture.test.tsx", view: () => <DialogTag /> },
   { name: "run-skill", settle: "Scoped Go implementation", evidence: "Penpot UX/UI work", view: () => <DialogSkill onSelect={() => {}} /> },
   { name: "debug", settle: "Renderer stats", evidence: "Console", view: () => <DialogDebug /> },
 ] as const
+
+test("the variant dialog renders only Grok's four offered effort IDs", async () => {
+  const app = await testRender(
+    () => <DialogProviders><DialogVariant variants={["low", "medium", "high", "xhigh"]} current="high" /></DialogProviders>,
+    { width: 100, height: 30 },
+  )
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("Select variant") && frame.includes("xhigh"))
+    const frame = app.captureCharFrame()
+    for (const effort of ["low", "medium", "high", "xhigh"]) expect(frame).toContain(effort)
+    expect(frame).not.toContain("500k")
+    expect(frame).not.toContain("Extra High")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("OAuth authorization details remain visible in a short, narrow terminal", async () => {
+  oauthCancelled.length = 0
+  oauthManualCode = false
+  oauthStatus = "pending"
+  function OAuthFixture() {
+    const dialog = useDialog()
+    onMount(() => void beginOAuth(integrations[2], { id: "github", type: "oauth", label: "Login with GitHub Copilot" }, dialog))
+    return null
+  }
+
+  for (const viewport of [{ width: 40, height: 12 }, { width: 120, height: 12 }]) {
+    let copied: string | undefined
+    const app = await testRender(() => <DialogProviders clipboard={{ write: async (value) => { copied = value } }}><OAuthFixture /></DialogProviders>, { ...viewport, kittyKeyboard: true })
+    app.renderer.start()
+    try {
+      await app.waitForFrame((frame) => frame.includes("Waiting for authorization"))
+      const rows = app.captureCharFrame().replace(/\n$/, "").split("\n")
+      expect(rows).toHaveLength(viewport.height)
+      expect(rows.join("\n")).toContain("Login with GitHub Copilot")
+      expect(rows.join("\n")).toContain("auth.example.test")
+      expect(rows.join("\n")).toContain("client_id=synthetic-")
+      expect(rows.join("\n")).toContain("client&scope=profile")
+      expect(rows.join("\n")).toContain("TEST-ONLY")
+      expect(rows.join("\n")).toContain("Waiting for authorization")
+      expect(rows.join("\n")).toContain("copy")
+      const titleRow = rows.findIndex((row) => row.includes("Login with GitHub Copilot"))
+      expect(titleRow).toBeLessThanOrEqual(2)
+      expect(rows[titleRow]).toContain("esc")
+      for (const row of rows) expect(row.length).toBeLessThanOrEqual(viewport.width)
+      app.mockInput.pressKey("c")
+      await app.waitForFrame(() => copied === "TEST-ONLY")
+      expect(copied).toBe("TEST-ONLY")
+      app.mockInput.pressEscape()
+      await app.waitForFrame((frame) => !frame.includes("Login with GitHub Copilot"))
+      await app.waitForFrame(() => oauthCancelled.includes("attempt_layout"))
+    } finally {
+      app.renderer.destroy()
+    }
+  }
+})
+
+test("auto OAuth keeps polling while accepting a manual code and cancels only when closed", async () => {
+  oauthCancelled.length = 0
+  oauthSubmitted.length = 0
+  oauthManualCode = true
+  oauthStatus = "pending"
+  function OAuthFixture() {
+    const dialog = useDialog()
+    onMount(() => void beginOAuth(integrations[2], { id: "github", type: "oauth", label: "Login with GitHub Copilot" }, dialog))
+    return null
+  }
+  const app = await testRender(() => <DialogProviders><OAuthFixture /></DialogProviders>, { width: 80, height: 18, kittyKeyboard: true })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("Waiting for authorization") && frame.includes("enter authorization code"))
+    app.mockInput.pressKey("e")
+    await app.waitForFrame((frame) => frame.includes("Authorization code"))
+    expect(oauthCancelled).toEqual([])
+    await app.mockInput.typeText("code#state")
+    app.mockInput.pressEnter()
+    await app.waitForFrame(() => oauthSubmitted.length === 1)
+    expect(oauthSubmitted).toEqual(["code#state"])
+    expect(oauthCancelled).toEqual([])
+    await app.waitForFrame((frame) => frame.includes("Code submitted"))
+    app.mockInput.pressKey("e")
+    await app.renderOnce()
+    expect(app.captureCharFrame()).not.toContain("Paste authorization code")
+    expect(app.captureCharFrame()).toContain("Code submitted")
+    oauthStatus = "complete"
+    await app.waitForFrame((frame) => !frame.includes("Waiting for authorization"))
+    expect(oauthCancelled).toEqual([])
+  } finally {
+    app.renderer.destroy()
+    oauthManualCode = false
+    oauthStatus = "pending"
+  }
+})
+
+test("auto OAuth without manual capability has no code action", async () => {
+  oauthManualCode = false
+  oauthStatus = "pending"
+  function OAuthFixture() {
+    const dialog = useDialog()
+    onMount(() => void beginOAuth(integrations[2], { id: "github", type: "oauth", label: "Login with GitHub Copilot" }, dialog))
+    return null
+  }
+  const app = await testRender(() => <DialogProviders><OAuthFixture /></DialogProviders>, { width: 80, height: 18, kittyKeyboard: true })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("Waiting for authorization"))
+    expect(app.captureCharFrame()).not.toContain("enter authorization code")
+    app.mockInput.pressKey("e")
+    expect(app.captureCharFrame()).not.toContain("Authorization code")
+    app.mockInput.pressEscape()
+    await app.waitForFrame(() => oauthCancelled.includes("attempt_layout"))
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("automatic completion while manual code entry is open settles without cancellation", async () => {
+  oauthCancelled.length = 0
+  oauthSubmitted.length = 0
+  oauthManualCode = true
+  oauthStatus = "pending"
+  function OAuthFixture() {
+    const dialog = useDialog()
+    onMount(() => void beginOAuth(integrations[2], { id: "github", type: "oauth", label: "Login with GitHub Copilot" }, dialog))
+    return null
+  }
+  const app = await testRender(() => <DialogProviders><OAuthFixture /></DialogProviders>, { width: 80, height: 18, kittyKeyboard: true })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("enter authorization code"))
+    app.mockInput.pressKey("e")
+    await app.waitForFrame((frame) => frame.includes("Paste authorization code"))
+    oauthStatus = "complete"
+    await app.waitForFrame((frame) => !frame.includes("Authorization code"))
+    expect(oauthSubmitted).toEqual([])
+    expect(oauthCancelled).toEqual([])
+  } finally {
+    app.renderer.destroy()
+    oauthManualCode = false
+    oauthStatus = "pending"
+  }
+})
+
+test("escape from manual code entry cancels its one owned attempt", async () => {
+  oauthCancelled.length = 0
+  oauthSubmitted.length = 0
+  oauthManualCode = true
+  oauthStatus = "pending"
+  function OAuthFixture() {
+    const dialog = useDialog()
+    onMount(() => void beginOAuth(integrations[2], { id: "github", type: "oauth", label: "Login with GitHub Copilot" }, dialog))
+    return null
+  }
+  const app = await testRender(() => <DialogProviders><OAuthFixture /></DialogProviders>, { width: 80, height: 18, kittyKeyboard: true })
+  app.renderer.start()
+  try {
+    await app.waitForFrame((frame) => frame.includes("enter authorization code"))
+    app.mockInput.pressKey("e")
+    await app.waitForFrame((frame) => frame.includes("Paste authorization code"))
+    app.mockInput.pressEscape()
+    await app.waitForFrame(() => oauthCancelled.length === 1)
+    expect(oauthCancelled).toEqual(["attempt_layout"])
+    expect(oauthSubmitted).toEqual([])
+  } finally {
+    app.renderer.destroy()
+    oauthManualCode = false
+  }
+})
 
 test("the Connect integration menu opens the custom endpoint dialog", async () => {
   let opened = false
@@ -190,12 +362,12 @@ test("captures concrete remaining dialog fixtures at canonical terminal dimensio
   }
 }, 120_000)
 
-function DialogProviders(props: { children: JSX.Element }) {
+function DialogProviders(props: { children: JSX.Element; clipboard?: ClipboardService }) {
   const events = createEventStream()
   const transport = createFetch(route, events)
   return (
     <TestTuiContexts paths={{ state }}>
-      <ClipboardProvider>
+      <ClipboardProvider value={props.clipboard}>
         <ArgsProvider>
           <ConfigProvider config={createTuiResolvedConfig({ session: { thinking: "show" } })}>
             <Keymap.Provider>
@@ -274,7 +446,21 @@ function expectAt(rows: string[], row: number, column: number, text: string) {
   expect(rows[row]?.slice(column, column + text.length)).toBe(text)
 }
 
-function route(url: URL) {
+async function route(url: URL, request: Request) {
+  if (url.pathname === "/api/integration/github-copilot/connect/oauth")
+    return json({ location, data: { attemptID: "attempt_layout", url: "https://auth.example.test/authorize?client_id=synthetic-client&scope=profile", instructions: "Enter code: TEST-ONLY", mode: "auto", ...(oauthManualCode ? { manualCode: true } : {}), time: { created: 1, expires: 2 } } })
+  if (url.pathname === "/api/integration/github-copilot/connect/oauth/attempt_layout" && request.method === "GET")
+    return json({ location, data: { status: oauthStatus, time: { created: 1, expires: 2 } } })
+  if (url.pathname === "/api/integration/github-copilot/connect/oauth/attempt_layout/complete" && request.method === "POST") {
+    const input: unknown = await request.json()
+    if (input && typeof input === "object" && "code" in input && typeof input.code === "string")
+      oauthSubmitted.push(input.code)
+    return new Response(null, { status: 204 })
+  }
+  if (url.pathname === "/api/integration/github-copilot/connect/oauth/attempt_layout" && request.method === "DELETE") {
+    oauthCancelled.push("attempt_layout")
+    return new Response(null, { status: 204 })
+  }
   if (url.pathname === "/api/location") return json(location)
   if (url.pathname === "/api/session") return json({ data: sessions, cursor: {} })
   if (url.pathname === `/api/session/${sessionID}`) return json({ data: session })

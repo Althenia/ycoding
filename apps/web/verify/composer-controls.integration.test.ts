@@ -253,7 +253,6 @@ test("status stays inside a fixed-height composer and pending picks survive unre
     await wait(page, `document.querySelector('[role="slider"]') !== null`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
-    await page.pressKey("ArrowRight", "ArrowRight", 39)
     await page.evaluate(`document.querySelector('button[aria-label="Close model picker"]')?.click()`)
     const idle = await page.evaluate<number>(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
     expect(idle).toBeLessThanOrEqual(160)
@@ -358,9 +357,7 @@ test("Goal is visibly off after completion and other terminal states while its c
 test("managed subagents keep a read-only context bar without autonomy actions", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat`)
-    await wait(page, `document.querySelector('.conversation-breadcrumb strong') !== null`)
-    await page.evaluate(`location.hash='#session=ses_child'`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&session_id=ses_child&device_id=dev_studio`)
     await wait(page, `document.querySelector('.subagent-bar') !== null`)
     expect(await page.evaluate<boolean>(`document.querySelector('.subagent-bar .session-status__yolo-trigger,.subagent-bar .session-status__goal-trigger') === null && [...document.querySelectorAll('.workspace__main .composer')].every((element) => element.getClientRects().length === 0 || element.closest('[inert]') !== null)`)).toBe(true)
   } finally { await page.close() }
@@ -411,8 +408,8 @@ test("Conversation autonomy controls issue Session-scoped relay operations", asy
     try {
       await active.setViewport(width, 844)
       await active.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=autonomy-goal-notification-settings-${width === 390 ? 390 : 1440}`)
-      await wait(active, `document.querySelector('a[href="/remote"]') !== null`)
-      await active.evaluate(`document.querySelector('a[href="/remote"]')?.click()`)
+      await wait(active, `document.querySelector('a[href^="/remote/session?"]') !== null`)
+      await active.evaluate(`document.querySelector('a[href^="/remote/session?"]')?.click()`)
       await wait(active, `document.querySelector('.workspace__main .session-status__goal-trigger')?.textContent?.includes('Goal') === true`)
       await active.evaluate(`document.querySelector('.workspace__main .session-status__goal-trigger')?.click()`)
       await wait(active, `document.querySelector('.session-status__goal-popover button')?.textContent === 'Stop goal'`)
@@ -451,7 +448,7 @@ test("full skill list scrolls to the last skill without unrelated updates snappi
   } finally { await page.close() }
 }, 30_000)
 
-test("model effort supports keyboard and pointer choices and explicit reset to Base", async () => {
+test("model effort supports keyboard and pointer choices and a separate clear action", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
@@ -460,11 +457,11 @@ test("model effort supports keyboard and pointer choices and explicit reset to B
     await wait(page, `document.querySelector('[role="slider"]') !== null`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("low")
     await page.evaluate(`(() => { const slider = document.querySelector('[role="slider"]'); const rect = slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); })()`)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("high")
-    await page.evaluate(`document.querySelector('button[aria-label="Reset reasoning effort"]')?.click()`)
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
+    await page.evaluate(`document.querySelector('button[aria-label="Clear reasoning effort override"]')?.click()`)
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("No effort override")
   } finally { await page.close() }
 }, 30_000)
 
@@ -505,7 +502,7 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     expect(await page.evaluate<boolean>(`[...document.querySelectorAll('.model-control__model')].some(item => item.textContent.includes('gpt-6-sol-fast') || item.textContent.includes('claude-opus-5-5-fast'))`)).toBe(false)
     await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('Claude Opus 5.5'))?.click()`)
     expect(await page.evaluate<string>(`document.querySelector('button[aria-label="Fast model"]')?.getAttribute('aria-pressed')`)).toBe("true")
-    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Base")
+    expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("No effort override")
     await type(page, ".mini-composer__mount textarea", "Use Claude fast")
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
     expect(await page.evaluate<unknown>(`window.composerRequests().at(-1)?.input`)).toMatchObject({ model: { providerID: "anthropic", id: "claude-opus-5-5-fast" } })
@@ -564,7 +561,6 @@ test("every effort level has a distinct gradient and AA hero text in both themes
       await wait(page, `document.querySelector('[role="slider"]') !== null`)
       await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
       await page.pressKey("Home", "Home", 36)
-      await page.pressKey("ArrowRight", "ArrowRight", 39)
       const views: { level: string; gradient: string; color: string; background: string }[] = []
       for (const [index] of variants.entries()) {
         if (index) await page.pressKey("ArrowRight", "ArrowRight", 39)
@@ -586,14 +582,14 @@ test("effort thumb follows drag before snapping, keeps keyboard semantics and su
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.click()`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
-    await page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), r=slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, pointerId:7, clientX:r.left, clientY:r.top+15 })); slider.dispatchEvent(new PointerEvent('pointermove', { bubbles:true, pointerId:7, clientX:r.left+r.width*.72, clientY:r.top+15 })); })()`)
+    await page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), r=slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles:true, pointerId:7, clientX:r.left, clientY:r.top+15 })); slider.dispatchEvent(new PointerEvent('pointermove', { bubbles:true, pointerId:7, clientX:r.left+r.width*.52, clientY:r.top+15 })); })()`)
     const dragging = await page.evaluate<{ position: number; committed: string; fill: number }>(`(() => { const slider=document.querySelector('[role="slider"]'), thumb=slider.querySelector('.model-control__thumb'), fill=slider.querySelector('.model-control__fill'), track=slider.querySelector('.model-control__track').getBoundingClientRect(), t=thumb.getBoundingClientRect(); return { position:(t.left+t.width/2-track.left)/track.width, committed:slider.getAttribute('aria-valuetext'), fill:fill.getBoundingClientRect().width/track.width } })()`)
-    expect(dragging.position).toBeGreaterThan(.65)
-    expect(dragging.position).toBeLessThan(.8)
+    expect(dragging.position).toBeGreaterThan(.45)
+    expect(dragging.position).toBeLessThan(.6)
     expect(dragging.fill).toBeGreaterThanOrEqual(dragging.position)
     expect(dragging.fill - dragging.position).toBeLessThan(.12)
-    expect(dragging.committed).toBe("Base")
-    await page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), r=slider.getBoundingClientRect(); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, pointerId:7, clientX:r.left+r.width*.72, clientY:r.top+15 })); })()`)
+    expect(dragging.committed).toBe("low")
+    await page.evaluate(`(() => { const slider=document.querySelector('[role="slider"]'), r=slider.getBoundingClientRect(); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles:true, pointerId:7, clientX:r.left+r.width*.52, clientY:r.top+15 })); })()`)
     expect(await page.evaluate<string>(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("medium")
     await Bun.sleep(300)
     const mediumColor = await page.evaluate<string>(`getComputedStyle(document.querySelector('.model-control__switch strong')).color`)
@@ -624,14 +620,19 @@ test("effort slider keeps its thumb inside the pill and reveals sparkles with ef
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Model"]')?.click()`)
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     const geometry = () => page.evaluate<{ readonly inside: boolean; readonly glow: number; readonly sparkles: number; readonly trackHeight: number; readonly fillCoversThumb: boolean }>(`(() => { const slider=document.querySelector('[role="slider"]'), track=slider.querySelector('.model-control__track'), t=track.getBoundingClientRect(), thumb=slider.querySelector('.model-control__thumb').getBoundingClientRect(), fill=slider.querySelector('.model-control__fill').getBoundingClientRect(); return { inside: thumb.left >= t.left - .5 && thumb.right <= t.right + .5 && thumb.top >= t.top - .5 && thumb.bottom <= t.bottom + .5, glow: Number(getComputedStyle(slider.querySelector('.model-control__sparkles')).opacity), sparkles: slider.querySelectorAll('.model-control__sparkles i').length, trackHeight: t.height, fillCoversThumb: fill.right >= thumb.right - .5 } })()`)
+    await page.evaluate(`document.querySelector('[aria-label="Clear reasoning effort override"]').click()`)
+    await Bun.sleep(300)
+    const unselected = await geometry()
+    expect(unselected.inside).toBe(true)
+    expect(unselected.glow).toBe(0)
+    expect(unselected.sparkles).toBeGreaterThan(6)
+    expect(unselected.trackHeight).toBeGreaterThanOrEqual(44)
+    expect(unselected.fillCoversThumb).toBe(true)
     await page.pressKey("Home", "Home", 36)
     await Bun.sleep(300)
-    const base = await geometry()
-    expect(base.inside).toBe(true)
-    expect(base.glow).toBe(0)
-    expect(base.sparkles).toBeGreaterThan(6)
-    expect(base.trackHeight).toBeGreaterThanOrEqual(44)
-    expect(base.fillCoversThumb).toBe(true)
+    const first = await geometry()
+    expect(first.inside).toBe(true)
+    expect(first.glow).toBeGreaterThan(0)
     await page.pressKey("End", "End", 35)
     await Bun.sleep(300)
     const top = await geometry()
@@ -740,7 +741,7 @@ test("upload progress is visible and cancelling stops it without removing the at
     await page.evaluate(`document.querySelector('.mini-composer__mount .composer__upload button')?.click()`)
     expect(await page.evaluate<string>(`window.composerRequests().at(-1)?.operation`)).toBe("upload.cancel")
     expect(await page.evaluate<number>(`document.querySelectorAll('.mini-composer__mount .composer__attachment').length`)).toBe(1)
-    expect(await page.evaluate<string>(`document.querySelector('.mini-composer__mount .composer__attachment-error')?.textContent`)).toContain("cancelled")
+    expect(await page.evaluate<boolean>(`document.querySelector('.mini-composer__mount .composer__attachment-error') === null`)).toBe(true)
   } finally { await page.close() }
 }, 30_000)
 
@@ -791,6 +792,7 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
       const page = await browser!.openPage()
       try {
         await page.setViewport(width!, height!)
+        await page.injectOnNewDocument(`localStorage.removeItem('ycoding.remote.recent-models'); localStorage.removeItem('ycoding.remote.preferred-model')`)
         await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
         await wait(page, `document.querySelectorAll('.composer textarea').length === 2`)
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
@@ -834,7 +836,7 @@ test("keyboard and mouse autocomplete, pending identity, and creation work acros
         if (width! < 480) expect(await page.evaluate<boolean>(`(() => { const item=document.querySelector('.model-control__switch'), rect=item.getBoundingClientRect(); return item.contains(document.elementFromPoint((rect.left+rect.right)/2,(rect.top+rect.bottom)/2)); })()`)).toBe(true)
         await page.evaluate(`document.querySelector('.model-control__switch')?.click()`)
         await wait(page, `document.querySelector('.mini-picker__search') !== null`)
-        expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.mini-picker__group')].map(item => item.textContent.trim())`)).toEqual(["Anthropic", "OpenAI"])
+        expect(await page.evaluate<string[]>(`[...document.querySelectorAll('.mini-picker__group')].map(item => item.textContent.trim())`)).toEqual(["OpenAI", "Anthropic"])
         await page.evaluate(`(() => { const field = document.querySelector('.mini-picker__search'); field.value = 'Claude'; field.dispatchEvent(new InputEvent('input', { bubbles: true })); })()`)
         await page.evaluate(`document.querySelector('.model-control__surface [role="option"]')?.click()`)
         await wait(page, `document.querySelector('[role="slider"][aria-label="Reasoning effort"]') !== null`)

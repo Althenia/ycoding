@@ -109,9 +109,7 @@ test("resolves the selected skill winner", async () => {
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("i")
     await app.waitForFrame((frame) => frame.includes("Choose a skill to keep"))
-    await Bun.sleep(10)
     app.mockInput.pressArrow("down")
-    await Bun.sleep(10)
     app.mockInput.pressEnter()
     await app.waitForFrame(() => calls.length === 1)
     expect(calls).toEqual([{ winner: "loser", loser: "winner" }])
@@ -133,7 +131,6 @@ test("refreshes the server-derived skills after a conflict is already resolved",
     app.mockInput.pressKey("x", { ctrl: true })
     app.mockInput.pressKey("i")
     await app.waitForFrame((frame) => frame.includes("Choose a skill to keep"))
-    await Bun.sleep(10)
     app.mockInput.pressEnter()
     await app.waitForFrame((frame) => !frame.includes("1 conflict"))
     expect(app.captureCharFrame()).not.toContain("1 conflict")
@@ -152,7 +149,7 @@ async function mount(
   } = {},
 ) {
   let skills = initial
-  let separator: ReturnType<typeof useTheme>["themeV2"]["text"]["separator"]
+  let separator: ReturnType<typeof useTheme>["theme"]["text"]["separator"]
   const api = {
     session: {
       skills: async (_input: { sessionID: string }) => skills,
@@ -165,7 +162,7 @@ async function mount(
   } as unknown as YCodingClient
 
   function Rail() {
-    separator = useTheme().themeV2.text.separator
+    separator = useTheme().theme.text.separator
     const [loaded, setLoaded] = createSignal(initial)
     const refetch = async () => setLoaded(await api.session.skills({ sessionID: "ses_1" }))
     return <SkillsRailContent skills={loaded()} sessionID="ses_1" refetch={refetch} />

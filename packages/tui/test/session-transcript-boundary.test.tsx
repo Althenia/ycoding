@@ -1,13 +1,14 @@
 /** @jsxImportSource @opentui/solid */
 import { testRender } from "@opentui/solid"
 import { describe, expect, test } from "bun:test"
+import { ErrorBoundary } from "solid-js"
 import type { SessionMessageInfo } from "@ycoding-ai/client"
 import type { DataSessionCompactionLifecycle } from "../src/context/data"
 import { SessionRowView } from "../src/routes/session/index"
 import { ConfigProvider } from "../src/config"
 import { ThemeProvider } from "../src/context/theme"
 import { DEFAULT_THEMES } from "../src/theme/builtins"
-import { resolveThemeFile } from "../src/theme/v2/resolve"
+import { resolveThemeFile } from "../src/theme/resolve"
 import { TestTuiContexts } from "./fixture/tui-environment"
 import { createTuiResolvedConfig } from "./fixture/tui-runtime"
 
@@ -48,6 +49,32 @@ function frame(app: Awaited<ReturnType<typeof testRender>>) {
 }
 
 describe("transcript row residency", () => {
+  test("a resident row outside its Session reports current context guidance", async () => {
+    const message: Extract<SessionMessageInfo, { type: "assistant" }> = {
+      id: "msg_missing_session_context",
+      type: "assistant",
+      agent: "build",
+      model: { providerID: "openai", id: "fixture-model" },
+      content: [],
+      time: { created: 1, completed: 2 },
+    }
+    const app = await testRender(
+      () => (
+        <ErrorBoundary fallback={(error) => <text>{error instanceof Error ? error.message : String(error)}</text>}>
+          <SessionRowView row={{ type: "assistant-footer", messageID: message.id }} message={() => message} />
+        </ErrorBoundary>
+      ),
+      { width: 100, height: 4 },
+    )
+    try {
+      await app.renderOnce()
+      expect(app.captureCharFrame()).toContain("must be used within a Session component")
+      expect(app.captureCharFrame()).not.toContain("V2")
+    } finally {
+      app.renderer.destroy()
+    }
+  })
+
   test("allocates no lines or child context for a hidden goal tool", async () => {
     const message: Extract<SessionMessageInfo, { type: "assistant" }> = {
       id: "msg_hidden_goal",
@@ -147,7 +174,7 @@ describe("transcript row residency", () => {
     app.renderer.destroy()
   })
 
-  test("renders sanitized V2 compaction lifecycle labels", async () => {
+  test("renders sanitized compaction lifecycle labels", async () => {
     const theme = resolveThemeFile(DEFAULT_THEMES.ycoding, "dark", "ycoding")
     const lifecycles = [
       {
@@ -228,7 +255,7 @@ describe("transcript row residency", () => {
     }
   })
 
-  test("renders real V1 and V2 failed compactions as zero-line diagnostic-only state", async () => {
+  test("renders failed compactions from versions 1 and 2 as zero-line diagnostic-only state", async () => {
     const legacy: Extract<SessionMessageInfo, { type: "compaction" }> = {
       id: "msg_compaction_failed_v1",
       type: "compaction",

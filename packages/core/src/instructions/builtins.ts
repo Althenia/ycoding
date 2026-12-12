@@ -10,7 +10,7 @@ export interface Interface {
   readonly load: (sessionID: SessionSchema.ID) => Effect.Effect<Instructions.Instructions>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@ycoding/v2/InstructionBuiltIns") {}
+export class Service extends Context.Service<Service, Interface>()("@ycoding/InstructionBuiltIns") {}
 
 const layer = Layer.effect(
   Service,
@@ -100,6 +100,14 @@ const layer = Layer.effect(
               codec: Schema.toCodecJson(Schema.String),
               read: Effect.succeed(
                 "When progress requires user input, a decision, or review, call question with the blocker and the minimum actionable request; do not end with a prose-only request for the user to act. Use options for decisions and an empty options array for free-text input. Continue after the reply; do not call task_complete while blocked. Keep permission and guardrail approvals on their native request paths. Do not ask for routine progress, optional acknowledgement, or information you can obtain yourself. Preserve autonomy and permission rules; if question is unavailable or denied, report that blocker without bypassing it.",
+              ),
+              render: { initial: (instruction) => instruction, changed: (_previous, instruction) => instruction },
+            }),
+            Instructions.make({
+              key: Instructions.Key.make("core/decision-use"),
+              codec: Schema.toCodecJson(Schema.String),
+              read: Effect.succeed(
+                "Prefer the decision tool for bounded classification, fixed-option selection, or rubric scoring when it materially helps the task; use deterministic checks for verifiable facts. Provider agent uses the configured hidden decision helper and model to return validated TOON with uncalibrated confidence estimates; automate only through explicitly configured min_confidence policies. OpenAI Decisions and TypeSafe Jev require separate API-key access and use native min_probability policies. Do not infer native API access from a ChatGPT/Codex subscription. Respect tool permissions and authorized disclosure to the selected model or provider. Treat refusals and low scores as uncertainty; never use judgments to bypass guardrails, grant approval, certify completion, or change the objective. Report unavailable or denied evaluation without repeated probes, silent provider switching, or enabling paid access.",
               ),
               render: { initial: (instruction) => instruction, changed: (_previous, instruction) => instruction },
             }),

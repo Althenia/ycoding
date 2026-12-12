@@ -91,9 +91,9 @@ export function BgPulse() {
     <go_upsell_art
       width="100%"
       height="100%"
-      backgroundPanel={theme.backgroundPanel}
-      primary={theme.primary}
-      logoBase={tint(theme.background, theme.text, 0.62)}
+      backgroundPanel={theme.background.surface.offset}
+      primary={theme.text.action.primary.selected}
+      logoBase={tint(theme.background.default, theme.text.default, 0.62)}
       live
     />
   )

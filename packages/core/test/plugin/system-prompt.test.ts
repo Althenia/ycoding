@@ -1,31 +1,30 @@
 import { describe, expect, test } from "bun:test"
 import { SystemPart } from "@ycoding-ai/ai"
-import { AgentV2 } from "@ycoding-ai/core/agent"
+import { Agent } from "@ycoding-ai/core/agent"
 import { Catalog } from "@ycoding-ai/core/catalog"
-import { PluginV2 } from "@ycoding-ai/core/plugin"
+import { PluginRegistry } from "@ycoding-ai/core/plugin"
 import { PluginHooks } from "@ycoding-ai/core/plugin/hooks"
 import { PluginHost } from "@ycoding-ai/core/plugin/host"
 import { SystemPromptPlugin } from "@ycoding-ai/core/plugin/system-prompt"
-import { SessionV2 } from "@ycoding-ai/core/session"
+import { Session } from "@ycoding-ai/core/session"
 import type { SessionHooks } from "@ycoding-ai/plugin/effect/session"
 import { Model } from "@ycoding-ai/schema/model"
 import { Provider } from "@ycoding-ai/schema/provider"
 import { Effect } from "effect"
 import { testEffect } from "../lib/effect"
 import { PluginTestLayer } from "./fixture"
-import PROMPT_META from "../../src/plugin/system-prompt/meta.txt"
 import PROMPT_DEFAULT from "../../src/session/runner/prompt/base.txt"
 
 const it = testEffect(PluginTestLayer)
 const fallback = PROMPT_DEFAULT
 const makeHost = Effect.gen(function* () {
-  const plugins = yield* PluginV2.Service
+  const plugins = yield* PluginRegistry.Service
   return yield* PluginHost.make(plugins)
 })
 
 const context = (id: string, system = fallback): SessionHooks["context"] => ({
-  sessionID: SessionV2.ID.make("ses_system_prompt"),
-  agent: AgentV2.ID.make("build"),
+  sessionID: Session.ID.make("ses_system_prompt"),
+  agent: Agent.ID.make("build"),
   model: Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make(id) }),
   system: [SystemPart.make(system)],
   messages: [],
@@ -33,18 +32,27 @@ const context = (id: string, system = fallback): SessionHooks["context"] => ({
 })
 
 describe("SystemPromptPlugin", () => {
-  test("uses V2 vocabulary in the Meta prompt", () => {
-    expect(PROMPT_META).toContain("When webfetch returns")
-    expect(PROMPT_META).toContain("subagent tool")
-    expect(PROMPT_META).toContain("shell tool")
-    expect(PROMPT_META).toContain("read for reading files")
-    expect(PROMPT_META).toContain("edit for editing")
-    expect(PROMPT_META).toContain("write for creating files")
-    expect(PROMPT_META).toContain("Do not invent or guess a public YCoding documentation URL")
-    expect(PROMPT_META).not.toMatch(
-      /TodoWrite|Task tool|WebFetch|\bBash\b|Read for reading files|Edit for editing|Write for creating files|https:\/\/(?:v2\.)?ycoding\.ai/,
-    )
-  })
+  it.effect("gives Meta models a prompt in current tool vocabulary", () =>
+    Effect.gen(function* () {
+      const hooks = yield* PluginHooks.Service
+      yield* SystemPromptPlugin.MetaPlugin.effect(yield* makeHost)
+      const event = context("meta/muse-spark-1.1")
+
+      yield* hooks.trigger("session", "context", event)
+
+      const system = event.system.map((part) => part.text).join("\n")
+      expect(system).toContain("When webfetch returns")
+      expect(system).toContain("subagent tool")
+      expect(system).toContain("shell tool")
+      expect(system).toContain("read for reading files")
+      expect(system).toContain("edit for editing")
+      expect(system).toContain("write for creating files")
+      expect(system).toContain("Do not invent or guess a public YCoding documentation URL")
+      expect(system).not.toMatch(
+        /TodoWrite|Task tool|WebFetch|\bBash\b|Read for reading files|Edit for editing|Write for creating files|https:\/\/(?:v2\.)?ycoding\.ai/,
+      )
+    }),
+  )
 
   test("uses granular IDs with a common prefix", () => {
     expect(SystemPromptPlugin.Plugins.map((plugin) => plugin.id)).toEqual([
@@ -92,10 +100,10 @@ describe("SystemPromptPlugin", () => {
 
   it.effect("preserves an explicit agent system prompt", () =>
     Effect.gen(function* () {
-      const agents = yield* AgentV2.Service
+      const agents = yield* Agent.Service
       const hooks = yield* PluginHooks.Service
       yield* agents.transform((draft) =>
-        draft.update(AgentV2.ID.make("build"), (agent) => {
+        draft.update(Agent.ID.make("build"), (agent) => {
           agent.system = "Custom agent prompt"
         }),
       )

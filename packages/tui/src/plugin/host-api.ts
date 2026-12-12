@@ -1,9 +1,9 @@
 import type {
   McpServer,
   YCodingClient,
-  PermissionV2Request,
-  ProviderV2Info,
-  QuestionV2Request,
+  PermissionRequest,
+  ProviderInfo,
+  QuestionRequest,
   SessionInfo,
   SessionMessageAssistant,
   SessionMessageInfo,
@@ -13,9 +13,6 @@ import type { Info as TuiConfigInfo } from "../config"
 
 type LspStatus = { id: string; root: string; status: string }
 type McpStatus = McpServer["status"]
-type Provider = ProviderV2Info
-type PermissionRequest = PermissionV2Request
-type QuestionRequest = QuestionV2Request
 type Session = SessionInfo
 type Message = SessionMessageInfo
 type Part = SessionMessageAssistant["content"][number]
@@ -25,38 +22,15 @@ type PluginConfig = { plugin?: ReadonlyArray<string | readonly [string, PluginOp
 import type { YCodingEvent } from "@ycoding-ai/client/promise"
 import type { PromptInput } from "@ycoding-ai/schema"
 import type { Types } from "effect"
-import type { CliRenderer, KeyEvent, RGBA, Renderable, SlotMode } from "@opentui/core"
+import type { CliRenderer, KeyEvent, Renderable, SlotMode } from "@opentui/core"
 import type { Binding, Keymap } from "@opentui/keymap"
-import {
-  createBindingLookup as createKeymapBindingLookup,
-  type BindingConfig,
-  type CreateBindingLookupOptions,
-  type KeySequenceFormatPart,
-  type SequenceBindingLike,
-} from "@opentui/keymap/extras"
+import type { KeySequenceFormatPart, SequenceBindingLike } from "@opentui/keymap/extras"
 import type { JSX, SolidPlugin } from "@opentui/solid"
+import type { ComponentTheme } from "../theme/component"
 
 export type { CliRenderer, KeyEvent, Renderable, SlotMode } from "@opentui/core"
-export { stringifyKeySequence, stringifyKeyStroke } from "@opentui/keymap"
-export type { Binding, KeyLike, KeySequencePart, KeyStringifyInput, StringifyOptions } from "@opentui/keymap"
-export { formatCommandBindings, formatKeySequence } from "@opentui/keymap/extras"
-export type {
-  BindingConfig,
-  BindingLookup,
-  BindingValue,
-  CreateBindingLookupOptions,
-  FormatCommandBindingsOptions,
-  FormatKeySequenceOptions,
-  KeySequenceFormatPart,
-  SequenceBindingLike,
-} from "@opentui/keymap/extras"
-
-export function createBindingLookup(
-  config: BindingConfig<Renderable, KeyEvent> | undefined,
-  options?: CreateBindingLookupOptions<Renderable, KeyEvent>,
-) {
-  return createKeymapBindingLookup<Renderable, KeyEvent>(config ?? {}, options)
-}
+export type { Binding } from "@opentui/keymap"
+export type { KeySequenceFormatPart, SequenceBindingLike } from "@opentui/keymap/extras"
 
 export type TuiRouteCurrent =
   | {
@@ -198,7 +172,7 @@ export type TuiToast = {
 
 export type TuiAttentionWhen = "always" | "focused" | "blurred"
 
-export const TuiAttentionSoundNames = ["default", "question", "permission", "error", "done", "subagent_done"] as const
+const TuiAttentionSoundNames = ["default", "question", "permission", "error", "done", "subagent_done"] as const
 export type TuiAttentionSoundName = (typeof TuiAttentionSoundNames)[number]
 
 export type TuiAttentionSound =
@@ -266,64 +240,8 @@ export type TuiAttention = {
   soundboard: TuiAttentionSoundboard
 }
 
-export type TuiThemeCurrent = {
-  readonly primary: RGBA
-  readonly secondary: RGBA
-  readonly accent: RGBA
-  readonly error: RGBA
-  readonly warning: RGBA
-  readonly success: RGBA
-  readonly info: RGBA
-  readonly text: RGBA
-  readonly textMuted: RGBA
-  readonly selectedListItemText: RGBA
-  readonly background: RGBA
-  readonly backgroundPanel: RGBA
-  readonly backgroundElement: RGBA
-  readonly backgroundMenu: RGBA
-  readonly border: RGBA
-  readonly borderActive: RGBA
-  readonly borderSubtle: RGBA
-  readonly diffAdded: RGBA
-  readonly diffRemoved: RGBA
-  readonly diffContext: RGBA
-  readonly diffHunkHeader: RGBA
-  readonly diffHighlightAdded: RGBA
-  readonly diffHighlightRemoved: RGBA
-  readonly diffAddedBg: RGBA
-  readonly diffRemovedBg: RGBA
-  readonly diffContextBg: RGBA
-  readonly diffLineNumber: RGBA
-  readonly diffAddedLineNumberBg: RGBA
-  readonly diffRemovedLineNumberBg: RGBA
-  readonly markdownText: RGBA
-  readonly markdownHeading: RGBA
-  readonly markdownLink: RGBA
-  readonly markdownLinkText: RGBA
-  readonly markdownCode: RGBA
-  readonly markdownBlockQuote: RGBA
-  readonly markdownEmph: RGBA
-  readonly markdownStrong: RGBA
-  readonly markdownHorizontalRule: RGBA
-  readonly markdownListItem: RGBA
-  readonly markdownListEnumeration: RGBA
-  readonly markdownImage: RGBA
-  readonly markdownImageText: RGBA
-  readonly markdownCodeBlock: RGBA
-  readonly syntaxComment: RGBA
-  readonly syntaxKeyword: RGBA
-  readonly syntaxFunction: RGBA
-  readonly syntaxVariable: RGBA
-  readonly syntaxString: RGBA
-  readonly syntaxNumber: RGBA
-  readonly syntaxType: RGBA
-  readonly syntaxOperator: RGBA
-  readonly syntaxPunctuation: RGBA
-  readonly thinkingOpacity: number
-}
-
 export type TuiTheme = {
-  readonly current: TuiThemeCurrent
+  readonly current: ComponentTheme
   readonly selected: string
   has: (name: string) => boolean
   set: (name: string) => boolean
@@ -332,7 +250,7 @@ export type TuiTheme = {
   readonly ready: boolean
 }
 
-/** @deprecated Persistent TUI KV storage is not supported in V2. */
+/** @deprecated Persistent TUI KV storage is not supported. */
 export type TuiKV = {
   get: <Value = unknown>(key: string, fallback?: Value) => Value
   set: (key: string, value: unknown) => void
@@ -342,7 +260,7 @@ export type TuiKV = {
 export type TuiState = {
   readonly ready: boolean
   readonly config: SdkConfig
-  readonly provider: ReadonlyArray<Provider>
+  readonly provider: ReadonlyArray<ProviderInfo>
   readonly path: {
     state: string
     config: string
@@ -569,11 +487,6 @@ export type TuiPluginInstallResult =
       missing?: boolean
     }
 
-export type TuiWorkspace = {
-  current: () => string | undefined
-  set: (workspaceID?: string) => void
-}
-
 export type TuiPluginApi = {
   app: TuiApp
   attention: TuiAttention
@@ -597,7 +510,7 @@ export type TuiPluginApi = {
     dialog: TuiDialogStack
   }
   readonly tuiConfig: Frozen<TuiConfigView>
-  /** @deprecated Persistent TUI KV storage is not supported in V2. */
+  /** @deprecated Persistent TUI KV storage is not supported. */
   kv: TuiKV
   state: TuiState
   theme: TuiTheme

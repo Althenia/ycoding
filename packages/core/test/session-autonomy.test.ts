@@ -4,7 +4,7 @@ import { Database } from "@ycoding-ai/core/database/database"
 import { Project } from "@ycoding-ai/core/project"
 import { ProjectTable } from "@ycoding-ai/core/project/sql"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
-import { SessionV2 } from "@ycoding-ai/core/session"
+import { Session } from "@ycoding-ai/core/session"
 import { SessionAutonomy } from "@ycoding-ai/core/session/autonomy"
 import { goalReminder } from "@ycoding-ai/core/session/live-state"
 import { SessionTable } from "@ycoding-ai/core/session/sql"
@@ -12,7 +12,7 @@ import { GoalTool } from "@ycoding-ai/core/tool/goal"
 import { testEffect } from "./lib/effect"
 
 const it = testEffect(Database.layer({ path: ":memory:" }))
-const sessionID = SessionV2.ID.make("ses_autonomy")
+const sessionID = Session.ID.make("ses_autonomy")
 
 const setup = Effect.gen(function* () {
   const { db } = yield* Database.Service
@@ -254,6 +254,27 @@ it.effect("applies a guarded goal calculation only at the expected autonomy revi
     expect(stale.applied).toBe(false)
     expect(stale.state.yolo).toBe(1)
     expect(stale.state.goal).toMatchObject({ text: "Calculated goal", status: "stopped" })
+  }),
+)
+
+it.effect("compare-and-set stop preserves the objective and rejects changed or terminal autonomy", () =>
+  Effect.gen(function* () {
+    const service = yield* setup
+    yield* service.setYolo({ sessionID, yolo: 2 })
+    yield* service.setGoal({ sessionID, text: "Verified objective", rawText: "User request" })
+    yield* service.report({ sessionID })
+    const before = yield* service.snapshot(sessionID)
+    const stopped = yield* service.stopGoalIfCurrent({ sessionID, expectedSequence: before.sequence })
+    expect(stopped).toEqual({ applied: true, state: {
+      ...before.state, goal: { ...before.state.goal!, status: "stopped" },
+    } })
+    const after = yield* service.snapshot(sessionID)
+    expect(after.sequence).toBe(before.sequence + 1)
+    expect((yield* service.stopGoalIfCurrent({ sessionID, expectedSequence: after.sequence })).applied).toBe(false)
+    expect(yield* service.snapshot(sessionID)).toEqual(after)
+    yield* service.setGoal({ sessionID, text: "New objective" })
+    expect((yield* service.stopGoalIfCurrent({ sessionID, expectedSequence: before.sequence })).applied).toBe(false)
+    expect((yield* service.get(sessionID)).goal).toMatchObject({ text: "New objective", status: "active" })
   }),
 )
 

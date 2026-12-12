@@ -14,11 +14,11 @@ import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { Credential } from "@ycoding-ai/core/credential"
 import { FSUtil } from "@ycoding-ai/core/fs-util"
 import { Watcher } from "@ycoding-ai/core/filesystem/watcher"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { Global } from "@ycoding-ai/core/global"
 import { Location } from "@ycoding-ai/core/location"
 import { Project } from "@ycoding-ai/core/project"
-import { ProviderV2 } from "@ycoding-ai/core/provider"
+import { Provider } from "@ycoding-ai/core/provider"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
 import { WellKnown } from "@ycoding-ai/core/wellknown"
 import { Integration } from "@ycoding-ai/schema/integration"
@@ -81,7 +81,7 @@ function testLayer(
       ),
     ),
   )
-  return AppNodeBuilder.build(LayerNode.group([Config.node, EventV2.node]), [
+  return AppNodeBuilder.build(LayerNode.group([Config.node, EventRuntime.node]), [
     [Config.node, Config.configured(options)],
     [Location.node, locationLayer],
     [
@@ -321,7 +321,7 @@ describe("Config", () => {
             await fs.mkdir(project, { recursive: true })
             await fs.writeFile(file, JSON.stringify({ shell: "first" }))
           })
-          const updates = yield* PubSub.unbounded<Watcher.Update>()
+          const updates = yield* PubSub.unbounded<Watcher.Update>({ replay: 8 })
           const watcher = Layer.succeed(
             Watcher.Service,
             Watcher.Service.of({
@@ -331,11 +331,10 @@ describe("Config", () => {
 
           return yield* Effect.gen(function* () {
             const config = yield* Config.Service
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             const changed = yield* events
               .subscribe(ConfigSchema.Event.Updated)
-              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-            yield* Effect.sleep("10 millis")
+              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
 
             yield* PubSub.publish(updates, {
               type: "update",
@@ -367,7 +366,7 @@ describe("Config", () => {
             await fs.mkdir(project, { recursive: true })
             await fs.writeFile(command, "review")
           })
-          const updates = yield* PubSub.unbounded<Watcher.Update>()
+          const updates = yield* PubSub.unbounded<Watcher.Update>({ replay: 8 })
           const watcher = Layer.succeed(
             Watcher.Service,
             Watcher.Service.of({
@@ -377,12 +376,11 @@ describe("Config", () => {
 
           return yield* Effect.gen(function* () {
             const config = yield* Config.Service
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             yield* config.entries()
             const changed = yield* events
               .subscribe(ConfigSchema.Event.Updated)
-              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped)
-            yield* Effect.sleep("10 millis")
+              .pipe(Stream.take(1), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
 
             // Agents, commands and skills live inside watched config directories but are not
             // config entries, so deleting one leaves the discovered entry list untouched.
@@ -414,12 +412,11 @@ describe("Config", () => {
 
           return yield* Effect.gen(function* () {
             const config = yield* Config.Service
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             expect(Config.latest(yield* config.entries(), "shell")).toBe("global")
             const changed = yield* events
               .subscribe(ConfigSchema.Event.Updated)
-              .pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped)
-            yield* Effect.sleep("10 millis")
+              .pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped({ startImmediately: true }))
 
             yield* Effect.promise(() =>
               fs.writeFile(path.join(project, "ycoding.json"), JSON.stringify({ shell: "project" })),
@@ -520,7 +517,7 @@ describe("Config", () => {
 
           return yield* Effect.gen(function* () {
             const config = yield* Config.Service
-            const events = yield* EventV2.Service
+            const events = yield* EventRuntime.Service
             expect(Config.latest(yield* config.entries(), "shell")).toBe("secret")
             const updated = yield* events
               .subscribe(ConfigSchema.Event.Updated)

@@ -24,16 +24,6 @@ import { useRoute } from "./route"
 import { useData } from "./data"
 import { useLocation } from "./location"
 
-export type LocalTheme = {
-  secondary: RGBA
-  accent: RGBA
-  success: RGBA
-  warning: RGBA
-  primary: RGBA
-  error: RGBA
-  info: RGBA
-}
-
 export function parseModel(model: string) {
   const [providerID, ...rest] = model.split("/")
   return {
@@ -55,13 +45,17 @@ export function recentModels(model: ModelPreferenceModel, recent: ModelPreferenc
     .map((item) => ({ providerID: item.providerID, modelID: item.modelID }))
 }
 
-export const { use: useLocal, provider: LocalProvider, context: LocalContext } = createSimpleContext({
+export const {
+  use: useLocal,
+  provider: LocalProvider,
+  context: LocalContext,
+} = createSimpleContext({
   name: "Local",
   init: () => {
     const data = useData()
     const client = useClient()
     const toast = useToast()
-    const { theme, themeV2, mode } = useTheme()
+    const { theme, mode } = useTheme()
     const route = useRoute()
     const paths = useTuiPaths()
     const args = useArgs()
@@ -98,7 +92,7 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
       const colors = createMemo(() => {
         const step = mode() === "light" ? 800 : 200
         return dedupeWith(
-          themeV2.categorical.map((scale) => scale[step]),
+          theme.categorical.map((scale) => scale[step]),
           (first, second) => first.equals(second),
         )
       })
@@ -137,8 +131,13 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
           if (agent?.color) {
             const color = agent.color
             if (color.startsWith("#")) return RGBA.fromHex(color)
-            // already validated by config, just satisfying TS here
-            return theme[color as keyof typeof theme] as RGBA
+            if (color === "primary") return theme.text.action.primary.selected
+            if (color === "secondary") return theme.categorical[0][mode() === "light" ? 800 : 200]
+            if (color === "accent") return theme.hue.accent[mode() === "light" ? 800 : 200]
+            if (color === "success") return theme.text.feedback.success.default
+            if (color === "warning") return theme.text.feedback.warning.default
+            if (color === "error") return theme.text.feedback.error.default
+            if (color === "info") return theme.text.feedback.info.default
           }
           return colors()[index % colors().length]
         },
@@ -247,8 +246,7 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
         const pending = sessionID ? pendingTargets()[sessionID] : undefined
         if (pending) return pending
         const saved = sessionID ? data.session.get(sessionID)?.model : undefined
-        if (saved)
-          return { providerID: saved.providerID, modelID: saved.id, variant: saved.variant }
+        if (saved) return { providerID: saved.providerID, modelID: saved.id, variant: saved.variant }
         const configured = agent.current()?.model
         const value = sessionID
           ? getFirstValidModel(
@@ -311,16 +309,8 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
             prior?.providerID === target.providerID && prior.modelID === target.modelID
               ? prior.variant
               : modelStore.variant[modelPreferenceKey(target)]
-          const variant = explicit
-            ? requested
-            : info.variants.some((item) => item.id === remembered) ? remembered : undefined
-          if (
-            prior &&
-            (prior.variant === undefined || data.location.model
-              .list(activeLocation())
-              ?.find((item) => item.providerID === prior.providerID && item.id === prior.modelID)
-              ?.variants.some((item) => item.id === prior.variant))
-          ) {
+          const variant = explicit ? requested : remembered
+          if (prior) {
             setModelStore("variant", modelPreferenceKey(prior), prior.variant)
           }
           setModelStore("variant", modelPreferenceKey(target), variant)
@@ -334,10 +324,7 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
           setPendingTargets((current) => ({ ...current, [sessionID]: desired }))
           save()
         },
-        commitPending(
-          sessionID: string,
-          model: { providerID: string; id: string; variant?: string },
-        ) {
+        commitPending(sessionID: string, model: { providerID: string; id: string; variant?: string }) {
           const pending = pendingTargets()[sessionID]
           if (!pending) return
           if (pending.providerID !== model.providerID || pending.modelID !== model.id) return
@@ -457,13 +444,7 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
             return selection()?.variant
           },
           current() {
-            const v = this.selected()
-            if (
-              route.data.type === "session" &&
-              (pendingTargets()[route.data.sessionID] || data.session.get(route.data.sessionID)?.model)
-            ) return v
-            if (v && this.list().includes(v)) return v
-            return undefined
+            return this.selected()
           },
           list() {
             const m = selectedModel()
@@ -520,9 +501,10 @@ export const { use: useLocal, provider: LocalProvider, context: LocalContext } =
         pinned,
         slots,
         togglePin(sessionID: string) {
-          const request = data.session.get(sessionID)?.time.pinned === undefined
-            ? client.api.session.pin({ sessionID })
-            : client.api.session.unpin({ sessionID })
+          const request =
+            data.session.get(sessionID)?.time.pinned === undefined
+              ? client.api.session.pin({ sessionID })
+              : client.api.session.unpin({ sessionID })
           void request.catch((error) => {
             toast.show({
               message: `Failed to update pin: ${errorMessage(error)}`,

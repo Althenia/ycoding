@@ -7,7 +7,7 @@ import { AppProcess } from "@ycoding-ai/core/process"
 import { AppNodeBuilder } from "@ycoding-ai/core/effect/app-node-builder"
 import { LayerNode } from "@ycoding-ai/core/effect/layer-node"
 import { Config } from "@ycoding-ai/core/config"
-import { EventV2 } from "@ycoding-ai/core/event"
+import { EventRuntime } from "@ycoding-ai/core/event"
 import { Global } from "@ycoding-ai/core/global"
 import { Location } from "@ycoding-ai/core/location"
 import { AbsolutePath } from "@ycoding-ai/core/schema"
@@ -95,7 +95,7 @@ const layer = AppNodeBuilder.build(
   LayerNode.group([
     AppProcess.node,
     Config.node,
-    EventV2.node,
+    EventRuntime.node,
     Global.node,
     Location.node,
     ShellSandbox.node,
@@ -210,6 +210,22 @@ const waitForCapturedBytes = (file: string, size: number) =>
   })
 
 describe("Shell output", () => {
+  posixIt("exposes all captured bytes when an immediately exiting shell reports terminal", () =>
+    Effect.gen(function* () {
+      const bytes = Buffer.from("fast shell output\n")
+      const { shell, info } = yield* createShell("printf 'fast shell output\\n'")
+      const deadline = Date.now() + 15_000
+      while ((yield* shell.get(info.id)).status === "running") {
+        if (Date.now() >= deadline) yield* Effect.die(new Error("the shell command did not exit"))
+        yield* Effect.sleep(Duration.millis(10))
+      }
+      const page = yield* shell.output(info.id)
+      expect(page.size).toBe(bytes.length)
+      expect(page.cursor).toBe(bytes.length)
+      expect(page.output).toBe(bytes.toString("utf8"))
+    }),
+  )
+
   posixIt("joins every page to the standard decoding of the captured bytes", () =>
     Effect.gen(function* () {
       const bytes = boundaryFixture()

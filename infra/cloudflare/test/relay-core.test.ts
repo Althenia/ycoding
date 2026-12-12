@@ -538,6 +538,19 @@ describe("relay core: request admission", () => {
     expect(h.requestsTo("agent-1")[0]).toMatchObject({ operation: "session.prompt", sessionID: "ses_other" })
   })
 
+  test("forwards owned machine latency without storing samples in relay D1", async () => {
+    const h = harness()
+    await attachBoth(h)
+    h.reset()
+    const sample = { kind: "request", at: "2026-10-04T12:00:00.000Z", operation: "session.list", outcome: "ok", queueMs: 2, settlementMs: 8, totalMs: 10 }
+    await h.relay.handleClientMessage("client-1", request("latency_1", "machine.latency.append", undefined, { samples: [sample] }))
+    expect(h.requestsTo("agent-1")).toMatchObject([{ operation: "machine.latency.append", input: { samples: [sample] } }])
+    expect(h.database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%latency%'").all()).toEqual([])
+    h.setClientAuthority({ ok: false, reason: "Browser session is not authorized" })
+    await h.relay.handleClientMessage("client-1", request("latency_2", "machine.latency.list"))
+    expect(h.requestsTo("agent-1")).toHaveLength(1)
+  })
+
   test("reports malformed frames with the client id and closes frames without one", async () => {
     const h = harness()
     await attachBoth(h)
@@ -838,8 +851,6 @@ describe("relay core: subscriptions and events", () => {
 
     await h.relay.handleAgentMessage("agent-1", JSON.stringify({ type: "event", sessionID: "ses_secret", event: { seq: 1 } }))
     expect(h.messagesTo("client-1")).toEqual([])
-    expect(h.closed).toEqual([])
-
     expect(h.closed).toEqual([])
   })
 
@@ -1205,7 +1216,7 @@ describe("relay core: per-connection frame order and authority windows", () => {
 
 describe("relay core: protocol metadata", () => {
   test("reports the contract revision it speaks", () => {
-    expect(RemoteProtocolVersion).toBe(3)
+    expect(RemoteProtocolVersion).toBe(4)
   })
 })
 
@@ -2008,7 +2019,7 @@ describe("relay core: one System alert owner per browser", () => {
     })
     h.reset()
     const delivering = status(h, ["ses_a"])
-    await Promise.race([reading, Bun.sleep(100).then(() => { throw new Error("Fresh authority read was bypassed") })])
+    await Promise.race([reading, delivering.then(() => { throw new Error("Fresh authority read was bypassed") })])
     h.relay.detach("tab-1")
     resume()
     await delivering
