@@ -1,0 +1,50 @@
+/**
+ * Curated public changelog.
+ *
+ * Authored from the per-version release notes shipped with each release. It
+ * describes user-visible behavior only and omits removed or internal surfaces.
+ */
+
+export type ChangeTag = "Added" | "Changed" | "Fixed"
+
+export type ChangeEntry = {
+  readonly tag: ChangeTag
+  readonly text: string
+}
+
+export type ReleaseEntry = {
+  readonly version: string
+  readonly date: string
+  readonly title: string
+  readonly tags: readonly ChangeTag[]
+  readonly changes: readonly ChangeEntry[]
+}
+
+export const RELEASES: readonly ReleaseEntry[] = [
+  {
+    version: "0.1.0",
+    date: "2026-12-13",
+    title: "YCoding for Apple Silicon and the web",
+    tags: ["Added"],
+    changes: [
+      { tag: "Added", text: "On Apple Silicon, install YCoding Desktop, the terminal app and their shared runtime from one release. Use --cli-only to skip Desktop." },
+      { tag: "Added", text: "Switch between Board, Focus and Timeline to follow running tasks and review replies." },
+      { tag: "Added", text: "Start a coding Session in the terminal, review proposed edits and shell commands, and decide which actions to allow." },
+      { tag: "Added", text: "Delegate independent tasks to subagents and follow their progress from the same Session." },
+      { tag: "Added", text: "Connect the web app to a running YCoding service to read conversations, send prompts and respond to approval requests from another device." },
+    ],
+  },
+]
+
+export function changeTagCounts(releases: readonly ReleaseEntry[]): Record<ChangeTag, number> {
+  return releases
+    .flatMap((release) => release.changes)
+    .reduce<Record<ChangeTag, number>>(
+      (counts, change) => ({ ...counts, [change.tag]: counts[change.tag] + 1 }),
+      { Added: 0, Changed: 0, Fixed: 0 },
+    )
+}
+
+export function releaseYears(releases: readonly ReleaseEntry[]): readonly string[] {
+  return [...new Set(releases.map((release) => release.date.slice(0, 4)))].sort().reverse()
+}

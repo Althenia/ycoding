@@ -1,0 +1,4625 @@
+use crate::analytics::operations::{self, Metric, Outcome};
+use crate::budget::{Backend, Budget};
+use crate::catalog::{definition, index_definition};
+use crate::metadata::{bootstrap, commit_error};
+use crate::session::{Event, tool_result};
+use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
+use redb::{
+    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    WriteTransaction,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
+use std::marker::PhantomData;
+use std::ops::{Bound, Deref};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub cache_bytes: usize,
+    pub queue_capacity: usize,
+    pub max_snapshots: usize,
+}
+
+impl Options {
+    pub const fn core() -> Self {
+        Self {
+            cache_bytes: 128 * 1024 * 1024,
+            queue_capacity: 256,
+            max_snapshots: 64,
+        }
+    }
+    pub const fn meeting() -> Self {
+        Self {
+            cache_bytes: 64 * 1024 * 1024,
+            ..Self::core()
+        }
+    }
+    fn validate(&self) -> Result<(), Error> {
+        if !(1..=128 * 1024 * 1024).contains(&self.cache_bytes) {
+            return Err(Error::InvalidConfiguration(
+                "cache must be 1 byte through 128 MiB",
+            ));
+        }
+        if !(1..=256).contains(&self.queue_capacity) || !(1..=256).contains(&self.max_snapshots) {
+            return Err(Error::InvalidConfiguration(
+                "queue and snapshot bounds must be 1 through 256",
+            ));
+        }
+        Ok(())
+    }
+}
+
+const GROUP_COMMIT_MAX: usize = 16;
+const HIGH_BURST: usize = 8;
+
+type Request = Box<dyn FnOnce(&mut WriteBatch<'_>, Durability) + Send>;
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Interactive,
+    Background,
+}
+
+struct QueuedRequest {
+    run: Request,
+    snapshot: bool,
+}
+
+#[derive(Default)]
+struct WriteQueues {
+    high: VecDeque<QueuedRequest>,
+    low: VecDeque<QueuedRequest>,
+    consecutive_high: usize,
+    closed: bool,
+}
+
+impl WriteQueues {
+    fn pop(&mut self) -> Option<QueuedRequest> {
+        if self.low.is_empty() {
+            self.consecutive_high = 0;
+            return self.high.pop_front();
+        }
+        if self.consecutive_high < HIGH_BURST
+            && let Some(request) = self.high.pop_front()
+        {
+            self.consecutive_high += 1;
+            return Some(request);
+        }
+        self.consecutive_high = 0;
+        self.low.pop_front()
+    }
+}
+
+#[derive(Default)]
+struct WriteQueue {
+    queues: Mutex<WriteQueues>,
+    ready: Condvar,
+}
+
+impl WriteQueue {
+    fn push(&self, lane: Lane, capacity: usize, request: QueuedRequest) -> Result<(), Error> {
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if queues.closed {
+            return Err(Error::Closed);
+        }
+        let lane = match lane {
+            Lane::Interactive => &mut queues.high,
+            Lane::Background => &mut queues.low,
+        };
+        if lane.len() >= capacity {
+            return Err(Error::QueueFull);
+        }
+        lane.push_back(request);
+        drop(queues);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn take_batch(&self, batch: &mut Vec<QueuedRequest>) -> bool {
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        while queues.high.is_empty() && queues.low.is_empty() && !queues.closed {
+            queues = self
+                .ready
+                .wait(queues)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        while batch.len() < GROUP_COMMIT_MAX
+            && let Some(request) = queues.pop()
+        {
+            let snapshot = request.snapshot;
+            batch.push(request);
+            if snapshot {
+                break;
+            }
+        }
+        !batch.is_empty()
+    }
+
+    fn close(&self) {
+        self.queues
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .closed = true;
+        self.ready.notify_all();
+    }
+}
+
+struct WriterActivity {
+    epoch: Instant,
+    started: AtomicU64,
+    exited: AtomicBool,
+}
+
+impl WriterActivity {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            started: AtomicU64::new(0),
+            exited: AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&self) {
+        let elapsed = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+        self.started
+            .store(elapsed.saturating_add(1), Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.started.store(0, Ordering::Release);
+    }
+
+    fn running_for(&self) -> Option<Duration> {
+        let started = self.started.load(Ordering::Acquire);
+        (started != 0).then(|| {
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(started - 1))
+        })
+    }
+}
+
+struct WriterExit(Arc<WriterActivity>, Arc<WriteState>);
+
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        self.0.end();
+        self.0.exited.store(true, Ordering::Release);
+        self.1.shutdown.fire();
+    }
+}
+const TRANSACTION_WORK: usize = 65_536;
+const COMPACTION_CACHE_BYTES: usize = 512 * 1024 * 1024;
+const PROJECTION_KEY_TABLES: &[&str] = &[
+    crate::project::ProjectTable::NAME,
+    crate::project::DirectoryTable::NAME,
+    crate::analytics::facts::CursorTable::NAME,
+    crate::analytics::facts::BackfillTable::NAME,
+    crate::workspace_view::ViewTable::NAME,
+    crate::session::SessionTable::NAME,
+    crate::session::TaskTable::NAME,
+    crate::session::NotificationTable::NAME,
+    crate::session::PendingTable::NAME,
+    crate::session::TodoTable::NAME,
+    crate::session::MessageTable::NAME,
+    crate::session::TranscriptRowTable::NAME,
+    crate::session::TranscriptCheckpointTable::NAME,
+    crate::session::TranscriptEpochTable::NAME,
+    crate::session::ContextStateTable::NAME,
+    crate::session::InstructionStateTable::NAME,
+    crate::session::SequenceTable::NAME,
+    crate::session::EventTable::NAME,
+    crate::session::JobTable::NAME,
+    crate::resources::ShellTable::NAME,
+    crate::resources::RequestTable::NAME,
+];
+
+pub struct Store {
+    client: Client,
+    writer: Option<JoinHandle<()>>,
+    _owner: PhantomData<Rc<()>>,
+}
+
+#[derive(Clone)]
+pub struct Client(Arc<Shared>, Option<Arc<ReadBudget>>);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StorageMetrics {
+    pub physical_bytes: u64,
+    pub logical_live_bytes: u64,
+    pub index_bytes: u64,
+    pub table_bytes: BTreeMap<&'static str, u64>,
+    pub active_snapshots: usize,
+    pub max_snapshots: usize,
+    pub committed_writes: u64,
+    pub estimated_reclaimable_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadUsage {
+    pub work: usize,
+    pub rows: usize,
+    pub tables: BTreeMap<&'static str, usize>,
+}
+
+struct ReadBudget {
+    limit: usize,
+    parent: Option<Arc<ReadBudget>>,
+    usage: Mutex<ReadUsage>,
+}
+
+impl ReadBudget {
+    fn reserve(&self) -> Result<(), Error> {
+        let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
+        let work = usage
+            .work
+            .checked_add(1)
+            .filter(|work| *work <= self.limit)
+            .ok_or(Error::Rejected(
+                "read statement exceeds stored-row work limit",
+            ))?;
+        if let Some(parent) = &self.parent {
+            parent.reserve()?;
+        }
+        usage.work = work;
+        Ok(())
+    }
+
+    fn observe(&self, table: &'static str) {
+        let mut usage = self.usage.lock().unwrap_or_else(|error| error.into_inner());
+        usage.rows += 1;
+        *usage.tables.entry(table).or_default() += 1;
+        drop(usage);
+        if let Some(parent) = &self.parent {
+            parent.observe(table);
+        }
+    }
+}
+
+pub struct ReadStatement {
+    client: Client,
+}
+
+impl ReadStatement {
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn usage(&self) -> ReadUsage {
+        self.client
+            .1
+            .as_ref()
+            .expect("read statement budget")
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    pub fn reset(&mut self) {
+        let budget = self.client.1.as_ref().expect("read statement budget");
+        self.client.1 = Some(Arc::new(ReadBudget {
+            limit: budget.limit,
+            parent: budget.parent.clone(),
+            usage: Mutex::default(),
+        }));
+    }
+}
+
+#[derive(Clone)]
+pub struct WeakClient(Weak<Shared>, Option<Arc<ReadBudget>>);
+
+impl WeakClient {
+    pub fn upgrade(&self) -> Option<Client> {
+        self.0
+            .upgrade()
+            .map(|shared| Client(shared, self.1.clone()))
+    }
+
+    pub fn refers_to(&self, client: &Client) -> bool {
+        std::ptr::eq(Weak::as_ptr(&self.0), Arc::as_ptr(&client.0))
+    }
+
+    pub fn ensure_open(&self) -> Result<(), Error> {
+        self.0.upgrade().ok_or(Error::Closed)?.ensure_open()
+    }
+}
+
+type EventObserver = Arc<dyn Fn(&[Event]) -> bool + Send + Sync>;
+type CommitObserver = Arc<dyn Fn(&[&'static str]) -> bool + Send + Sync>;
+type ProjectionObserver =
+    Arc<dyn Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool + Send + Sync>;
+
+struct ObserverList<O>(RwLock<Arc<Vec<O>>>);
+
+impl<O> Default for ObserverList<O> {
+    fn default() -> Self {
+        Self(RwLock::default())
+    }
+}
+
+impl<O: Clone> ObserverList<O> {
+    fn register(&self, observer: O) {
+        let mut registered = self.0.write().unwrap_or_else(|error| error.into_inner());
+        Arc::make_mut(&mut registered).push(observer);
+    }
+
+    fn publish(&self, call: impl Fn(&O) -> bool) {
+        let registered = Arc::clone(&self.0.read().unwrap_or_else(|error| error.into_inner()));
+        let mut expired = Vec::new();
+        for (index, observer) in registered.iter().enumerate() {
+            if !catch_unwind(AssertUnwindSafe(|| call(observer))).unwrap_or(false) {
+                expired.push(index);
+            }
+        }
+        if !expired.is_empty() {
+            let mut current = self.0.write().unwrap_or_else(|error| error.into_inner());
+            let mut expired = expired.into_iter().peekable();
+            let mut position = 0;
+            Arc::make_mut(&mut current).retain(|_| {
+                let keep = expired.next_if_eq(&position).is_none();
+                position += 1;
+                keep
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Observers {
+    events: ObserverList<EventObserver>,
+    commits: ObserverList<CommitObserver>,
+    projections: ObserverList<ProjectionObserver>,
+}
+
+type ShutdownObserver = Box<dyn FnOnce() + Send>;
+
+struct ShutdownObservers(Mutex<Option<Vec<ShutdownObserver>>>);
+
+impl Default for ShutdownObservers {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Vec::new())))
+    }
+}
+
+impl ShutdownObservers {
+    fn fire(&self) {
+        let registered = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        for observer in registered.into_iter().flatten() {
+            let _ = catch_unwind(AssertUnwindSafe(observer));
+        }
+    }
+}
+
+struct WriteState {
+    storage_budget: Option<Budget>,
+    observers: Observers,
+    shutdown: ShutdownObservers,
+    fenced: AtomicBool,
+    stamp: Arc<Stamp>,
+    flushing: RwLock<Option<PublishedRead>>,
+    committed_writes: AtomicU64,
+    catalog: Catalog,
+}
+
+struct Shared {
+    usage_validation: Arc<crate::usage_cells::Validation>,
+    path: Option<std::path::PathBuf>,
+    backup: Mutex<crate::backup::State>,
+    analytics: Mutex<crate::analytics::Link>,
+    database: RwLock<Option<Arc<Database>>>,
+    queue: Arc<WriteQueue>,
+    writer: ThreadId,
+    activity: Arc<WriterActivity>,
+    closed: AtomicBool,
+    write: Arc<WriteState>,
+    snapshots: Arc<AtomicUsize>,
+    options: Options,
+    metadata: Metadata,
+}
+
+impl Shared {
+    fn ensure_open(&self) -> Result<(), Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        if self.write.fenced.load(Ordering::Acquire) {
+            return Err(Error::WriterFenced);
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn initialize(
+        path: impl AsRef<Path>,
+        options: Options,
+        catalog: Catalog,
+        metadata: Metadata,
+    ) -> Result<Self, Error> {
+        options.validate()?;
+        catalog.validate()?;
+        metadata.validate()?;
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
+        let file = storage_budget.create_store_file(path)?;
+        Self::start(
+            Database::builder()
+                .set_cache_size(options.cache_bytes)
+                .create_with_backend(Backend::new(storage_budget, path, file)?)?,
+            options,
+            catalog,
+            Some(metadata),
+            Some(std::fs::canonicalize(path)?),
+        )
+    }
+
+    pub fn open(path: impl AsRef<Path>, options: Options, catalog: Catalog) -> Result<Self, Error> {
+        options.validate()?;
+        catalog.validate()?;
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
+        Self::start(
+            storage_budget.open(
+                path,
+                Database::builder().set_cache_size(options.cache_bytes),
+            )?,
+            options,
+            catalog,
+            None,
+            Some(std::fs::canonicalize(path)?),
+        )
+    }
+
+    pub fn compact(path: impl AsRef<Path>) -> Result<bool, Error> {
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
+        let mut builder = Database::builder();
+        builder
+            .set_cache_size(COMPACTION_CACHE_BYTES)
+            .set_repair_callback(redb::RepairSession::abort);
+        let mut database = storage_budget.open(path, &builder)?;
+        let compacted = database.compact(redb::CompactionMode::Maximum)?;
+        database.close()?;
+        Ok(compacted)
+    }
+
+    pub fn disposable(
+        options: Options,
+        catalog: Catalog,
+        metadata: Metadata,
+    ) -> Result<Self, Error> {
+        options.validate()?;
+        catalog.validate()?;
+        metadata.validate()?;
+        Self::start(
+            Database::builder()
+                .set_cache_size(options.cache_bytes)
+                .create_with_backend(redb::backends::InMemoryBackend::new())?,
+            options,
+            catalog,
+            Some(metadata),
+            None,
+        )
+    }
+
+    fn start(
+        database: Database,
+        options: Options,
+        catalog: Catalog,
+        initial: Option<Metadata>,
+        path: Option<std::path::PathBuf>,
+    ) -> Result<Self, Error> {
+        let storage_budget = path.as_deref().map(Budget::for_store).transpose()?;
+        let database = Arc::new(database);
+        let write = Arc::new(WriteState {
+            storage_budget,
+            observers: Observers::default(),
+            shutdown: ShutdownObservers::default(),
+            fenced: AtomicBool::new(false),
+            flushing: RwLock::default(),
+            stamp: Arc::new(Stamp {
+                epoch: AtomicU64::new(0),
+                projection_position: AtomicU64::new(0),
+                analytics_privacy: AtomicU64::new(0),
+                tables: TableVersions::new(catalog),
+            }),
+            committed_writes: AtomicU64::new(0),
+            catalog,
+        });
+        let queue = Arc::new(WriteQueue::default());
+        let (ready, startup) = mpsc::sync_channel(1);
+        let usage_validation = Arc::new(crate::usage_cells::Validation::new(
+            initial.is_some()
+                || catalog.version
+                    != crate::native::catalog(crate::native::DatabaseKind::Core).version,
+        ));
+        let owned_database = Arc::clone(&database);
+        let owned_write = Arc::clone(&write);
+        let owned_queue = Arc::clone(&queue);
+        let activity = Arc::new(WriterActivity::new());
+        let owned_activity = Arc::clone(&activity);
+        let writer = thread::Builder::new()
+            .name("ycoding-store-writer".to_owned())
+            .spawn(move || {
+                let _exit = WriterExit(Arc::clone(&owned_activity), Arc::clone(&owned_write));
+                let metadata = match bootstrap(&owned_database, catalog, initial) {
+                    Ok(metadata) => {
+                        if ready.send(Ok(metadata.clone())).is_err() {
+                            return;
+                        }
+                        metadata
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
+                };
+                let mut requests = Vec::with_capacity(GROUP_COMMIT_MAX);
+                let mut batch = WriteBatch {
+                    database: &owned_database,
+                    state: &owned_write,
+                    metadata: &metadata,
+                    pending: Vec::with_capacity(GROUP_COMMIT_MAX),
+                    needs_flush: false,
+                };
+                while owned_queue.take_batch(&mut requests) {
+                    let last = requests.len() - 1;
+                    for (index, request) in requests.drain(..).enumerate() {
+                        owned_activity.begin();
+                        let durability = if index == last {
+                            Durability::Immediate
+                        } else {
+                            Durability::None
+                        };
+                        if catch_unwind(AssertUnwindSafe(|| (request.run)(&mut batch, durability)))
+                            .is_err()
+                        {
+                            owned_write.fence();
+                        }
+                    }
+                    owned_activity.begin();
+                    batch.finish();
+                    owned_activity.end();
+                }
+            })?;
+        let metadata = match startup.recv() {
+            Ok(Ok(metadata)) => metadata,
+            result => {
+                queue.close();
+                let joined = writer.join();
+                if joined.is_err() {
+                    return Err(Error::WriterPanicked);
+                }
+                return Err(match result {
+                    Ok(Err(error)) => error,
+                    _ => Error::WriterPanicked,
+                });
+            }
+        };
+        Ok(Self {
+            client: Client(
+                Arc::new(Shared {
+                    usage_validation,
+                    path: path.clone(),
+                    backup: Mutex::new(crate::backup::State::new(path)),
+                    analytics: Mutex::default(),
+                    database: RwLock::new(Some(database)),
+                    queue,
+                    writer: writer.thread().id(),
+                    activity,
+                    closed: AtomicBool::new(false),
+                    write,
+                    snapshots: Arc::new(AtomicUsize::new(0)),
+                    options,
+                    metadata,
+                }),
+                None,
+            ),
+            writer: Some(writer),
+            _owner: PhantomData,
+        })
+    }
+
+    pub fn client(&self) -> Client {
+        self.client.clone()
+    }
+
+    pub fn shutdown(mut self) -> Result<(), Error> {
+        self.join()
+    }
+
+    pub(crate) fn close_with<R>(
+        mut self,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
+    ) -> Result<(Database, R), Error> {
+        self.client.0.closed.store(true, Ordering::Release);
+        self.client.0.queue.close();
+        self.client.0.write.shutdown.fire();
+        if let Some(writer) = self.writer.take() {
+            writer.join().map_err(|_| Error::WriterPanicked)?;
+        }
+        let database = self
+            .client
+            .0
+            .database
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .ok_or(Error::Closed)?;
+        let database = Arc::try_unwrap(database).map_err(|_| Error::Domain {
+            kind: "database_busy",
+            message: "exclusive database operation requires released snapshots",
+        })?;
+        let state = &self.client.0.write;
+        state.admit()?;
+        let mut outcome = state.transact(
+            &database,
+            &self.client.0.metadata,
+            Durability::Immediate,
+            operation,
+        );
+        if let Ok((_, Some(changes))) = &mut outcome
+            && !state.bump(changes)
+        {
+            outcome = Err(Error::WriterFenced);
+        }
+        state.stabilize();
+        let (result, changes) = outcome?;
+        if let Some(changes) = changes {
+            state.publish(&changes);
+        }
+        Ok((database, result))
+    }
+
+    fn join(&mut self) -> Result<(), Error> {
+        self.client.0.closed.store(true, Ordering::Release);
+        self.client.0.queue.close();
+        self.client.0.write.shutdown.fire();
+        let result = self.writer.take().map_or(Ok(()), |writer| {
+            writer.join().map_err(|_| Error::WriterPanicked)
+        });
+        let database = self
+            .client
+            .0
+            .database
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(database) = database {
+            match Arc::try_unwrap(database) {
+                Ok(database) => {
+                    if let Err(error) = database.close() {
+                        tracing::warn!(%error, "redb database close failed during Store shutdown");
+                        if !self.client.is_fenced() {
+                            return result.and(Err(error.into()));
+                        }
+                    }
+                }
+                Err(shared) => {
+                    tracing::warn!(
+                        active_snapshots = self.client.active_snapshots(),
+                        database_refs = Arc::strong_count(&shared),
+                        "redb database could not be closed exclusively during Store shutdown"
+                    );
+                }
+            }
+        }
+        result
+    }
+}
+
+impl Deref for Store {
+    type Target = Client;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl Client {
+    pub(crate) fn usage_validation(&self) -> &crate::usage_cells::Validation {
+        &self.0.usage_validation
+    }
+    pub fn read_statement(&self, limit: usize) -> ReadStatement {
+        ReadStatement {
+            client: Self(
+                self.0.clone(),
+                Some(Arc::new(ReadBudget {
+                    limit,
+                    parent: self.1.clone(),
+                    usage: Mutex::default(),
+                })),
+            ),
+        }
+    }
+    pub fn downgrade(&self) -> WeakClient {
+        WeakClient(Arc::downgrade(&self.0), self.1.clone())
+    }
+
+    pub fn prepare_pruning(
+        &self,
+        now: i64,
+        free_bytes: impl FnOnce(&Path) -> Result<u64, Error>,
+    ) -> Result<crate::backup::Status, Error> {
+        let mut state = self
+            .0
+            .backup
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.prepare(
+            now,
+            free_bytes,
+            self.0.write.catalog,
+            &self.0.metadata,
+            || {
+                let snapshot = self.snapshot()?;
+                if !snapshot.usage_validated {
+                    crate::upgrade::decimal::validate_current_decimal(&snapshot.read)?;
+                }
+                if self.0.write.catalog.version
+                    == crate::native::catalog(crate::native::DatabaseKind::Core).version
+                    && crate::usage_cells::recovering(&snapshot)?
+                {
+                    return Err(Error::Rejected("prepared Usage rebuild is in progress"));
+                }
+                Ok(snapshot)
+            },
+        )
+    }
+
+    pub fn active_snapshots(&self) -> usize {
+        self.0.snapshots.load(Ordering::Acquire)
+    }
+
+    pub fn physical_storage_bytes(&self) -> Option<u64> {
+        self.0
+            .path
+            .as_ref()?
+            .metadata()
+            .ok()
+            .map(|metadata| metadata.len())
+    }
+
+    pub fn storage_metrics(&self) -> Result<StorageMetrics, Error> {
+        self.0.ensure_open()?;
+        let active_snapshots = self.active_snapshots();
+        let max_snapshots = self.0.options.max_snapshots;
+        let committed_writes = self.0.write.committed_writes.load(Ordering::Relaxed);
+        let database = {
+            let guard = self
+                .0
+                .database
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            guard.as_ref().cloned().ok_or(Error::Closed)?
+        };
+        let read = database.begin_read()?;
+        let mut logical_live_bytes = 0_u64;
+        let mut index_bytes = 0_u64;
+        let mut total_live_and_meta = 0_u64;
+        let mut fragmented_bytes = 0_u64;
+        let mut table_bytes = BTreeMap::new();
+        for table in self.0.write.catalog.tables() {
+            match read.open_table(definition(table.name)) {
+                Ok(opened) => {
+                    let stats = opened.stats()?;
+                    let stored = stats.stored_bytes();
+                    logical_live_bytes = logical_live_bytes.saturating_add(stored);
+                    table_bytes.insert(table.name, stored);
+                    total_live_and_meta = total_live_and_meta
+                        .saturating_add(stored)
+                        .saturating_add(stats.metadata_bytes());
+                    fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                }
+                Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+            for index in table.indexes {
+                match read.open_table(definition(index.name)) {
+                    Ok(opened) => {
+                        let stats = opened.stats()?;
+                        let stored = stats.stored_bytes();
+                        index_bytes = index_bytes.saturating_add(stored);
+                        total_live_and_meta = total_live_and_meta
+                            .saturating_add(stored)
+                            .saturating_add(stats.metadata_bytes());
+                        fragmented_bytes =
+                            fragmented_bytes.saturating_add(stats.fragmented_bytes());
+                    }
+                    Err(redb::TableError::TableDoesNotExist(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        match read.open_table(definition("storage_metadata")) {
+            Ok(opened) => {
+                let stats = opened.stats()?;
+                total_live_and_meta = total_live_and_meta
+                    .saturating_add(stats.stored_bytes())
+                    .saturating_add(stats.metadata_bytes());
+                fragmented_bytes = fragmented_bytes.saturating_add(stats.fragmented_bytes());
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        drop(read);
+        let physical_bytes = match &self.0.path {
+            Some(path) => std::fs::metadata(path)?.len(),
+            None => total_live_and_meta.saturating_add(fragmented_bytes),
+        };
+        let estimated_reclaimable_bytes = physical_bytes
+            .saturating_sub(total_live_and_meta)
+            .max(fragmented_bytes)
+            .min(physical_bytes);
+        Ok(StorageMetrics {
+            physical_bytes,
+            logical_live_bytes,
+            index_bytes,
+            table_bytes,
+            active_snapshots,
+            max_snapshots,
+            committed_writes,
+            estimated_reclaimable_bytes,
+        })
+    }
+    pub(crate) fn attach_analytics(&self, link: crate::analytics::Link) {
+        *self
+            .0
+            .analytics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = link;
+    }
+
+    pub fn analytics(&self) -> Result<crate::analytics::Handle, crate::analytics::Error> {
+        self.0
+            .analytics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .handle()
+    }
+    pub fn submit_with_snapshot<R, F>(&self, operation: F) -> Result<Receipt<(R, Snapshot)>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.0.ensure_open()?;
+        self.0
+            .snapshots
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < self.0.options.max_snapshots).then_some(count + 1)
+            })
+            .map_err(|_| Error::SnapshotLimit)?;
+        let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
+        let budget = self.1.clone();
+        let validation = Arc::clone(&self.0.usage_validation);
+        self.submit_operation(
+            Lane::Interactive,
+            true,
+            true,
+            operation,
+            move |value, database, state| {
+                let usage_validated = validation.complete();
+                let (read, view) = stamped(database, &state.stamp)?;
+                Ok((
+                    value,
+                    Snapshot {
+                        read: Arc::new(read),
+                        usage_validated,
+                        _permit: permit,
+                        _database: Arc::clone(database),
+                        catalog: state.catalog,
+                        view,
+                        reads: Mutex::default(),
+                        budget,
+                    },
+                ))
+            },
+            |_| {},
+        )
+    }
+    pub fn metadata(&self) -> &Metadata {
+        &self.0.metadata
+    }
+    pub fn catalog(&self) -> Catalog {
+        self.0.write.catalog
+    }
+    pub fn projection_position(&self) -> u64 {
+        self.0
+            .write
+            .stamp
+            .projection_position
+            .load(Ordering::SeqCst)
+    }
+    pub fn is_fenced(&self) -> bool {
+        self.0.write.fenced.load(Ordering::Acquire)
+    }
+
+    pub fn writer_stalled(&self, bound: Duration) -> bool {
+        if self.0.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.0.activity.exited.load(Ordering::Acquire)
+            || self
+                .0
+                .activity
+                .running_for()
+                .is_some_and(|running| running >= bound)
+    }
+
+    pub fn analytics_privacy_current(&self, fence: &AnalyticsPrivacyFence) -> bool {
+        if self.0.closed.load(Ordering::Acquire)
+            || self.is_fenced()
+            || !Arc::ptr_eq(&self.0.write.stamp, &fence.stamp)
+        {
+            return false;
+        }
+        let stamp = &self.0.write.stamp;
+        let before = stamp.epoch.load(Ordering::SeqCst);
+        before.is_multiple_of(2)
+            && stamp.analytics_privacy.load(Ordering::SeqCst) == fence.generation
+            && before == stamp.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn versions_current(&self, versions: &Versions) -> bool {
+        if self.0.closed.load(Ordering::Acquire)
+            || self.is_fenced()
+            || !Arc::ptr_eq(&self.0.write.stamp, &versions.view.stamp)
+        {
+            return false;
+        }
+        let stamp = &self.0.write.stamp;
+        let before = stamp.epoch.load(Ordering::SeqCst);
+        let current = before.is_multiple_of(2)
+            && versions.tables.iter().all(|name| {
+                stamp.tables.index(name).is_some_and(|index| {
+                    stamp.tables.versions[index].load(Ordering::SeqCst)
+                        == versions.view.versions[index]
+                })
+            });
+        current && before == stamp.epoch.load(Ordering::SeqCst)
+    }
+
+    pub fn submit<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Interactive,
+            false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_background<R, F>(&self, operation: F) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Background,
+            false,
+            true,
+            operation,
+            |value, _, _| Ok(value),
+            |_| {},
+        )
+    }
+
+    pub fn submit_owned<R, F, O>(&self, operation: F, observe: O) -> Result<Receipt<R>, Error>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+        O: FnOnce(&Result<R, Error>) + Send + 'static,
+    {
+        self.submit_operation(
+            Lane::Interactive,
+            false,
+            false,
+            operation,
+            |value, _, _| Ok(value),
+            observe,
+        )
+    }
+
+    pub fn observe_events(&self, observer: impl Fn(&[Event]) -> bool + Send + Sync + 'static) {
+        self.0.write.observers.events.register(Arc::new(observer));
+    }
+
+    pub fn observe_commits(
+        &self,
+        observer: impl Fn(&[&'static str]) -> bool + Send + Sync + 'static,
+    ) {
+        self.0.write.observers.commits.register(Arc::new(observer));
+    }
+
+    pub fn observe_projections(
+        &self,
+        observer: impl Fn(&[&'static str], &[(&'static str, Vec<u8>)], &[Event], u64) -> bool
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        self.0
+            .write
+            .observers
+            .projections
+            .register(Arc::new(observer));
+    }
+
+    pub fn observe_shutdown(&self, observer: impl FnOnce() + Send + 'static) {
+        {
+            let mut registered = self
+                .0
+                .write
+                .shutdown
+                .0
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(observers) = registered.as_mut()
+                && self.0.ensure_open().is_ok()
+            {
+                observers.push(Box::new(observer));
+                return;
+            }
+        }
+        let _ = catch_unwind(AssertUnwindSafe(observer));
+    }
+
+    fn submit_operation<R: Send + 'static, V: Send + 'static>(
+        &self,
+        lane: Lane,
+        snapshot: bool,
+        cancel_on_drop: bool,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error> + Send + 'static,
+        finish: impl FnOnce(R, &Arc<Database>, &WriteState) -> Result<V, Error> + Send + 'static,
+        observe: impl FnOnce(&Result<V, Error>) + Send + 'static,
+    ) -> Result<Receipt<V>, Error> {
+        self.0.ensure_open()?;
+        let writer = self.0.writer;
+        if writer == thread::current().id() {
+            return Err(Error::Reentrant);
+        }
+        let completion = Arc::new(Completion {
+            state: Mutex::new(CompletionState {
+                result: None,
+                cancelled: false,
+                started: false,
+                waker: None,
+            }),
+            ready: Condvar::new(),
+        });
+        let owned_completion = Arc::clone(&completion);
+        let run = Box::new(move |batch: &mut WriteBatch<'_>, durability| {
+            {
+                let mut state = owned_completion
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if state.cancelled {
+                    return;
+                }
+                state.started = true;
+            }
+            let started = Instant::now();
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                batch.state.admit()?;
+                batch
+                    .state
+                    .transact(batch.database, batch.metadata, durability, operation)
+            }))
+            .unwrap_or_else(|_| {
+                batch.state.fence();
+                Err(Error::WriterPanicked)
+            });
+            let settle = move |result: Result<R, Error>,
+                               durable: Result<(), Error>,
+                               database: &Arc<Database>,
+                               state: &WriteState| {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    durable
+                        .and(result)
+                        .and_then(|value| finish(value, database, state))
+                }))
+                .unwrap_or_else(|_| {
+                    state.fence();
+                    Err(Error::WriterPanicked)
+                });
+                if catch_unwind(AssertUnwindSafe(|| observe(&result))).is_err() {
+                    state.fence();
+                }
+                operations::record(
+                    Metric::StoreWriteMicros,
+                    started.elapsed().as_micros() as u64,
+                    measured(&result),
+                );
+                if catch_unwind(AssertUnwindSafe(|| owned_completion.complete(result))).is_err() {
+                    state.fence();
+                }
+            };
+            match result {
+                Ok((value, None)) if !batch.needs_flush && !snapshot => {
+                    settle(Ok(value), Ok(()), batch.database, batch.state);
+                }
+                Ok((value, changes)) => {
+                    if changes.is_some() {
+                        batch.needs_flush = matches!(durability, Durability::None);
+                    }
+                    batch.pending.push(PendingWrite {
+                        changes,
+                        settle: Box::new(move |durable, database, state| {
+                            settle(Ok(value), durable, database, state);
+                        }),
+                    });
+                }
+                Err(error) => settle(Err(error), Ok(()), batch.database, batch.state),
+            }
+        });
+        self.0.queue.push(
+            lane,
+            self.0.options.queue_capacity,
+            QueuedRequest { run, snapshot },
+        )?;
+        Ok(Receipt {
+            completion,
+            writer,
+            cancel_on_drop,
+        })
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, Error> {
+        let start = Instant::now();
+        let max = self.0.options.max_snapshots;
+        let reserve = if self
+            .0
+            .write
+            .catalog
+            .require::<crate::session::TranscriptRowTable>()
+            .is_ok()
+            && max >= 8
+        {
+            2
+        } else {
+            0
+        };
+        let result = self.open_snapshot(max - reserve, false);
+        operations::record(
+            Metric::StoreReadMicros,
+            start.elapsed().as_micros() as u64,
+            measured(&result),
+        );
+        result
+    }
+
+    pub fn transcript_snapshot(&self) -> Result<Snapshot, Error> {
+        let start = Instant::now();
+        let result = self.open_snapshot(self.0.options.max_snapshots, true);
+        operations::record(
+            Metric::StoreReadMicros,
+            start.elapsed().as_micros() as u64,
+            measured(&result),
+        );
+        result
+    }
+
+    fn open_snapshot(&self, limit: usize, committed: bool) -> Result<Snapshot, Error> {
+        self.0.ensure_open()?;
+        let database = self
+            .0
+            .database
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let database = database.as_ref().ok_or(Error::Closed)?;
+        self.0
+            .snapshots
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < limit).then_some(count + 1)
+            })
+            .map_err(|_| Error::SnapshotLimit)?;
+        let permit = SnapshotPermit(Arc::clone(&self.0.snapshots));
+        let usage_validated = self.usage_validation().complete();
+        let state = &self.0.write;
+        let (read, view) = if state.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
+            && let (read, Some(view)) = stamped(database, &state.stamp)?
+        {
+            (Arc::new(read), Some(view))
+        } else {
+            let flushing = state
+                .flushing
+                .read()
+                .unwrap_or_else(|error| error.into_inner());
+            self.0.ensure_open()?;
+            if let Some(published) = flushing.as_ref() {
+                operations::record(Metric::StoreCommitOverlap, 1, Outcome::Ok);
+                (
+                    published.read.clone(),
+                    committed.then(|| published.view.clone()),
+                )
+            } else {
+                let (read, view) = stamped(database, &state.stamp)?;
+                (Arc::new(read), view)
+            }
+        };
+        Ok(Snapshot {
+            read,
+            usage_validated,
+            _permit: permit,
+            _database: Arc::clone(database),
+            catalog: self.0.write.catalog,
+            view,
+            reads: Mutex::default(),
+            budget: self.1.clone(),
+        })
+    }
+}
+
+fn measured<T>(result: &Result<T, Error>) -> Outcome {
+    match result {
+        Ok(_) => Outcome::Ok,
+        Err(Error::QueueFull | Error::SnapshotLimit | Error::StorageBudgetExceeded) => {
+            Outcome::Busy
+        }
+        Err(_) => Outcome::Failed,
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.join();
+    }
+}
+
+struct CompletionState<R> {
+    result: Option<Result<R, Error>>,
+    cancelled: bool,
+    started: bool,
+    waker: Option<Waker>,
+}
+struct Completion<R> {
+    state: Mutex<CompletionState<R>>,
+    ready: Condvar,
+}
+impl<R> Completion<R> {
+    fn complete(&self, result: Result<R, Error>) {
+        let waker = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.result = Some(result);
+            state.waker.take()
+        };
+        self.ready.notify_all();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+pub struct Receipt<R> {
+    completion: Arc<Completion<R>>,
+    writer: ThreadId,
+    cancel_on_drop: bool,
+}
+impl<R> Receipt<R> {
+    pub fn wait(self) -> Result<R, Error> {
+        if self.writer == thread::current().id() {
+            return Err(Error::Reentrant);
+        }
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(result) = state.result.take() {
+                return result;
+            }
+            state = self
+                .completion
+                .ready
+                .wait(state)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// Waits at most `timeout`. `None` means the outcome is still unknown: the
+    /// receipt is dropped, which cancels only an operation the writer has not
+    /// claimed; a claimed operation still settles durably.
+    pub fn wait_timeout(self, timeout: Duration) -> Option<Result<R, Error>> {
+        if self.writer == thread::current().id() {
+            return Some(Err(Error::Reentrant));
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(result) = state.result.take() {
+                return Some(result);
+            }
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            state = self
+                .completion
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
+        }
+    }
+}
+impl<R> Future for Receipt<R> {
+    type Output = Result<R, Error>;
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(result) = state.result.take() {
+            return Poll::Ready(result);
+        }
+        state.waker = Some(context.waker().clone());
+        Poll::Pending
+    }
+}
+impl<R> Drop for Receipt<R> {
+    fn drop(&mut self) {
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.cancel_on_drop && !state.started {
+            state.cancelled = true;
+        }
+        state.waker = None;
+    }
+}
+
+fn epoch_advance(epoch: &AtomicU64) {
+    if epoch.load(Ordering::SeqCst) != u64::MAX {
+        epoch.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Debug)]
+struct Stamp {
+    epoch: AtomicU64,
+    projection_position: AtomicU64,
+    analytics_privacy: AtomicU64,
+    tables: TableVersions,
+}
+
+#[derive(Debug)]
+struct TableVersions {
+    names: Vec<&'static str>,
+    versions: Vec<AtomicU64>,
+}
+
+impl TableVersions {
+    fn new(catalog: Catalog) -> Self {
+        let names = catalog
+            .tables()
+            .iter()
+            .map(|table| table.name)
+            .collect::<Vec<_>>();
+        let versions = (0..names.len()).map(|_| AtomicU64::new(0)).collect();
+        Self { names, versions }
+    }
+
+    fn bump(&self, changed: &[&'static str]) {
+        if changed.is_empty() || changed.iter().any(|name| !self.names.contains(name)) {
+            for version in &self.versions {
+                epoch_advance(version);
+            }
+            return;
+        }
+        for name in changed {
+            if let Some(index) = self.index(name) {
+                epoch_advance(&self.versions[index]);
+            }
+        }
+    }
+
+    fn capture(&self) -> Vec<u64> {
+        self.versions
+            .iter()
+            .map(|version| version.load(Ordering::SeqCst))
+            .collect()
+    }
+
+    fn index(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|known| *known == name)
+    }
+}
+
+fn stamped(
+    database: &Database,
+    stamp: &Arc<Stamp>,
+) -> Result<(ReadTransaction, Option<SnapshotView>), Error> {
+    let before = stamp.epoch.load(Ordering::SeqCst);
+    let versions = stamp.tables.capture();
+    let analytics_privacy = stamp.analytics_privacy.load(Ordering::SeqCst);
+    let projection_position = stamp.projection_position.load(Ordering::SeqCst);
+    let read = database.begin_read()?;
+    let after = stamp.epoch.load(Ordering::SeqCst);
+    let view = (before == after && before.is_multiple_of(2)).then(|| SnapshotView {
+        epoch: before,
+        stamp: Arc::clone(stamp),
+        versions,
+        analytics_privacy,
+        projection_position,
+    });
+    Ok((read, view))
+}
+
+struct PublishedRead {
+    read: Arc<ReadTransaction>,
+    view: SnapshotView,
+}
+
+struct Changes {
+    position: u64,
+    tables: Vec<&'static str>,
+    keys: Vec<(&'static str, Vec<u8>)>,
+    events: Vec<Event>,
+    analytics_privacy: bool,
+}
+
+type Settle = Box<dyn FnOnce(Result<(), Error>, &Arc<Database>, &WriteState)>;
+
+struct PendingWrite {
+    changes: Option<Changes>,
+    settle: Settle,
+}
+
+struct WriteBatch<'a> {
+    database: &'a Arc<Database>,
+    state: &'a WriteState,
+    metadata: &'a Metadata,
+    pending: Vec<PendingWrite>,
+    needs_flush: bool,
+}
+
+impl WriteBatch<'_> {
+    fn finish(&mut self) {
+        let durable = if self.state.fenced.load(Ordering::Acquire) {
+            Err(Error::WriterFenced)
+        } else if self.needs_flush {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let mut transaction = self.database.begin_write()?;
+                transaction.set_durability(Durability::Immediate)?;
+                transaction.set_quick_repair(true);
+                transaction.commit().map_err(commit_error)
+            }))
+            .unwrap_or(Err(Error::WriterPanicked));
+            if result.is_err() {
+                self.state.fence();
+            }
+            result
+        } else {
+            Ok(())
+        };
+        self.needs_flush = false;
+        if let Err(error) = durable {
+            let mut uncertain = matches!(error, Error::CommitUncertain(_)).then_some(error);
+            for write in self.pending.drain(..) {
+                (write.settle)(
+                    Err(uncertain.take().unwrap_or(Error::WriterFenced)),
+                    self.database,
+                    self.state,
+                );
+            }
+            return;
+        }
+        let bumped = self
+            .pending
+            .iter_mut()
+            .filter_map(|write| write.changes.as_mut())
+            .all(|changes| self.state.bump(changes));
+        if !bumped {
+            for write in self.pending.drain(..) {
+                (write.settle)(Err(Error::WriterFenced), self.database, self.state);
+            }
+            return;
+        }
+        self.state.stabilize();
+        for write in self.pending.drain(..) {
+            if let Some(changes) = write.changes {
+                self.state.publish(&changes);
+            }
+            (write.settle)(Ok(()), self.database, self.state);
+        }
+    }
+}
+
+impl WriteState {
+    fn fence(&self) {
+        if !self.fenced.swap(true, Ordering::AcqRel) {
+            self.flushing
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            self.shutdown.fire();
+        }
+    }
+
+    fn admit(&self) -> Result<(), Error> {
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::WriterFenced);
+        }
+        if let Some(budget) = &self.storage_budget {
+            budget.admit()?;
+        }
+        Ok(())
+    }
+
+    fn bump(&self, changes: &mut Changes) -> bool {
+        let Ok(previous) = self.stamp.projection_position.try_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |position| position.checked_add(1),
+        ) else {
+            self.fence();
+            return false;
+        };
+        changes.position = previous + 1;
+        self.stamp.tables.bump(&changes.tables);
+        if changes.analytics_privacy {
+            epoch_advance(&self.stamp.analytics_privacy);
+        }
+        true
+    }
+
+    fn stabilize(&self) {
+        if !self.fenced.load(Ordering::Acquire)
+            && !self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2)
+        {
+            epoch_advance(&self.stamp.epoch);
+            self.flushing
+                .write()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+        }
+    }
+
+    fn publish(&self, changes: &Changes) {
+        self.committed_writes.fetch_add(1, Ordering::Relaxed);
+        let observers = &self.observers;
+        if !changes.tables.is_empty() || !changes.events.is_empty() {
+            observers.projections.publish(|observer| {
+                observer(
+                    &changes.tables,
+                    &changes.keys,
+                    &changes.events,
+                    changes.position,
+                )
+            });
+        }
+        if !changes.tables.is_empty() {
+            observers
+                .commits
+                .publish(|observer| observer(&changes.tables));
+        }
+        if !changes.events.is_empty() {
+            observers
+                .events
+                .publish(|observer| observer(&changes.events));
+        }
+    }
+
+    fn transact<R>(
+        &self,
+        database: &Database,
+        metadata: &Metadata,
+        durability: Durability,
+        operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
+    ) -> Result<(R, Option<Changes>), Error> {
+        let mut transaction = database.begin_write().inspect_err(|_| self.fence())?;
+        transaction.set_durability(durability)?;
+        let mut write = Write {
+            transaction: &transaction,
+            metadata,
+            catalog: self.catalog,
+            dirty: false,
+            analytics_privacy_changed: false,
+            changed: Vec::new(),
+            changed_keys: Vec::new(),
+            failed: false,
+            rejection: None,
+            events: Vec::new(),
+            remaining_work: TRANSACTION_WORK,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| operation(&mut write)));
+        let dirty = write.dirty || !write.events.is_empty();
+        let failed = write.failed;
+        let rejection = write.rejection.take();
+        let changes = Changes {
+            position: 0,
+            tables: std::mem::take(&mut write.changed),
+            keys: std::mem::take(&mut write.changed_keys),
+            events: std::mem::take(&mut write.events),
+            analytics_privacy: write.analytics_privacy_changed,
+        };
+        let result = match result {
+            Ok(Ok(value)) if !failed && dirty => {
+                transaction.set_quick_repair(true);
+                if self.stamp.epoch.load(Ordering::SeqCst).is_multiple_of(2) {
+                    if matches!(durability, Durability::None) {
+                        let (read, view) = stamped(database, &self.stamp)?;
+                        let mut flushing = self
+                            .flushing
+                            .write()
+                            .unwrap_or_else(|error| error.into_inner());
+                        *flushing = Some(PublishedRead {
+                            read: Arc::new(read),
+                            view: view.ok_or(Error::WriterFenced)?,
+                        });
+                    }
+                    epoch_advance(&self.stamp.epoch);
+                }
+                transaction
+                    .commit()
+                    .map_err(commit_error)
+                    .inspect_err(|error| {
+                        if matches!(error, Error::CommitUncertain(_)) {
+                            self.fence();
+                        }
+                    })?;
+                return Ok((value, Some(changes)));
+            }
+            Ok(Ok(value)) if !failed => Ok((value, None)),
+            Ok(Ok(_)) => Err(rejection.unwrap_or(Error::TransactionAborted)),
+            Ok(Err(error)) => Err(error),
+            Err(_) => {
+                self.fence();
+                Err(Error::WriterPanicked)
+            }
+        };
+        match transaction.abort() {
+            Ok(()) => result,
+            Err(abort) => {
+                self.fence();
+                if matches!(result, Err(Error::StorageBudgetExceeded)) {
+                    result
+                } else {
+                    Err(Error::RollbackFailed(abort))
+                }
+            }
+        }
+    }
+}
+
+pub struct Write<'a> {
+    transaction: &'a WriteTransaction,
+    metadata: &'a Metadata,
+    catalog: Catalog,
+    dirty: bool,
+    analytics_privacy_changed: bool,
+    changed: Vec<&'static str>,
+    changed_keys: Vec<(&'static str, Vec<u8>)>,
+    failed: bool,
+    rejection: Option<Error>,
+    events: Vec<Event>,
+    remaining_work: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexOrder {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexCursor {
+    pub logical_key: Vec<u8>,
+    pub primary_key: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub struct IndexEntry<R> {
+    pub record: R,
+    pub cursor: IndexCursor,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct IndexQuery<'a> {
+    pub lower: Bound<&'a [u8]>,
+    pub upper: Bound<&'a [u8]>,
+    pub prefix: Option<&'a [u8]>,
+    pub order: IndexOrder,
+    pub after: Option<&'a IndexCursor>,
+    pub limit: usize,
+}
+
+impl Write<'_> {
+    pub(crate) fn mark_analytics_privacy_changed(&mut self) {
+        self.analytics_privacy_changed = true;
+    }
+
+    pub(crate) fn catalog(&self) -> Catalog {
+        self.catalog
+    }
+    fn materialize<T: TableSpec>(&mut self, record: T::Record) -> Result<T::Record, Error> {
+        tool_result::read::<T>(self.catalog, record, |k| {
+            self.get::<crate::resources::KvTable>(k)
+        })
+    }
+    pub(crate) fn clear_usage_batch(
+        &mut self,
+        name: &'static str,
+        limit: usize,
+    ) -> Result<usize, Error> {
+        if !crate::usage_cells::TABLES.iter().any(|table| {
+            table.name == name && table.indexes.is_empty() && self.catalog.tables().contains(table)
+        }) {
+            return Err(self.reject(Error::UnregisteredTable(name)));
+        }
+        self.work(limit + 1)?;
+        let mut table = self.transaction.open_table(definition(name))?;
+        let keys = table
+            .iter()?
+            .take(limit)
+            .map(|entry| entry.map(|(key, _)| key.value().to_vec()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for key in &keys {
+            table.remove(key.as_slice())?;
+        }
+        if !keys.is_empty() {
+            self.dirty = true;
+            if !self.changed.contains(&name) {
+                self.changed.push(name);
+            }
+        }
+        Ok(keys.len())
+    }
+
+    pub(crate) fn import_bun<R>(
+        &mut self,
+        operation: impl FnOnce(&mut Self) -> Result<R, Error>,
+    ) -> Result<Option<R>, Error> {
+        for table in self.catalog.tables() {
+            if crate::bun_import::blocks_import_when_populated(table.name)
+                && !self
+                    .transaction
+                    .open_table(definition(table.name))?
+                    .is_empty()?
+            {
+                return Ok(None);
+            }
+        }
+        self.remaining_work = usize::MAX;
+        operation(self).map(Some)
+    }
+
+    fn work(&mut self, units: usize) -> Result<(), Error> {
+        let Some(remaining) = self.remaining_work.checked_sub(units) else {
+            return Err(self.reject(Error::Domain {
+                kind: "transaction_work_limit",
+                message: "transaction exceeds 65536 logical work units",
+            }));
+        };
+        self.remaining_work = remaining;
+        Ok(())
+    }
+
+    pub(crate) fn record_event(&mut self, event: Event) {
+        self.events.push(event);
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        self.metadata
+    }
+    pub fn index_range<T: TableSpec>(
+        &mut self,
+        name: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
+        self.work(1)?;
+        let result: Result<Vec<_>, Error> = (|| {
+            self.catalog.require::<T>()?;
+            let index = index_definition::<T>(name)?;
+            let rows = read_index_range::<T>(
+                &self.transaction.open_table(definition(T::NAME))?,
+                &self.transaction.open_table(definition(index.name))?,
+                index,
+                IndexQuery {
+                    limit: query.limit.min(self.remaining_work + 1),
+                    ..query
+                },
+                None,
+            )?;
+            self.work(rows.len())?;
+            rows.into_iter()
+                .map(|entry| {
+                    Ok(IndexEntry {
+                        record: self.materialize::<T>(entry.record)?,
+                        cursor: entry.cursor,
+                    })
+                })
+                .collect()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn reject(&mut self, error: Error) -> Error {
+        self.failed = true;
+        if self.rejection.is_none() {
+            self.rejection = match &error {
+                Error::Domain { kind, message } => Some(Error::Domain { kind, message }),
+                Error::Rejected(reason) => Some(Error::Rejected(reason)),
+                _ => None,
+            };
+        }
+        error
+    }
+
+    pub fn index<T: TableSpec>(
+        &mut self,
+        name: &str,
+        key: &[u8],
+        after_primary: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.work(1)?;
+        let result: Result<Vec<_>, Error> = (|| {
+            self.catalog.require::<T>()?;
+            let index = index_definition::<T>(name)?;
+            let rows = read_index::<T>(
+                &self.transaction.open_table(definition(T::NAME))?,
+                &self.transaction.open_table(definition(index.name))?,
+                index,
+                key,
+                after_primary,
+                limit.min(self.remaining_work + 1),
+                None,
+            )?;
+            self.work(rows.len())?;
+            rows.into_iter().map(|r| self.materialize::<T>(r)).collect()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn scan<T: TableSpec>(
+        &mut self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let rows = self
+                .transaction
+                .open_table(definition(T::NAME))?
+                .range((lower, upper))?
+                .take(limit.min(self.remaining_work + 1))
+                .map(|entry| {
+                    let (key, value) = entry?;
+                    self.materialize::<T>(decode_record::<T>(key.value(), value.value())?)
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            self.work(rows.len())?;
+            Ok(rows)
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+    pub fn get<T: TableSpec>(&mut self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let table = self.transaction.open_table(definition(T::NAME))?;
+            table
+                .get(key)?
+                .map(|value| self.materialize::<T>(decode_record::<T>(key, value.value())?))
+                .transpose()
+        })();
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub(crate) fn registered<T: TableSpec>(&self) -> bool {
+        self.catalog.require::<T>().is_ok()
+    }
+
+    pub fn put<T: TableSpec>(&mut self, record: &T::Record) -> Result<(), Error> {
+        self.work(1)?;
+        let result = self.put_inner::<T>(record).and_then(|()| {
+            let key = T::primary_key(record);
+            crate::analytics::facts::source_changed(self, T::NAME, &key, false)
+        });
+        self.dirty |= result.is_ok();
+        if result.is_ok() && !self.changed.contains(&T::NAME) {
+            self.changed.push(T::NAME);
+        }
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn put_inner<T: TableSpec>(&mut self, record: &T::Record) -> Result<(), Error> {
+        self.catalog.require::<T>()?;
+        let key = T::primary_key(record);
+        let old = {
+            let table = self.transaction.open_table(definition(T::NAME))?;
+            table
+                .get(key.as_slice())?
+                .map(|value| decode_record::<T>(&key, value.value()))
+                .transpose()?
+        };
+        self.update_indexes::<T>(old.as_ref(), Some(record), &key)?;
+        if let Some(old) = &old {
+            tool_result::remove::<T>(self, old, &key)?;
+        }
+        let encoded = tool_result::encode::<T>(self, record, &key)?;
+        self.transaction
+            .open_table(definition(T::NAME))?
+            .insert(key.as_slice(), encoded.as_slice())?;
+        if T::NAME == crate::session::MessageTable::NAME {
+            crate::session::transcript::message_changed::<T>(
+                self,
+                old.as_ref(),
+                Some((record, &encoded)),
+            )?;
+        } else if T::NAME == crate::session::JobTable::NAME {
+            crate::session::transcript::job_changed::<T>(self, record, false)?;
+        }
+        if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+            self.changed_keys.push((T::NAME, key));
+        }
+        Ok(())
+    }
+
+    pub fn delete<T: TableSpec>(&mut self, key: &[u8]) -> Result<bool, Error> {
+        self.work(1)?;
+        let result = (|| {
+            self.catalog.require::<T>()?;
+            let old = {
+                let table = self.transaction.open_table(definition(T::NAME))?;
+                table
+                    .get(key)?
+                    .map(|value| decode_record::<T>(key, value.value()))
+                    .transpose()?
+            };
+            let Some(old) = old else {
+                return Ok(false);
+            };
+            self.update_indexes::<T>(Some(&old), None, key)?;
+            tool_result::remove::<T>(self, &old, key)?;
+            self.transaction
+                .open_table(definition(T::NAME))?
+                .remove(key)?;
+            if T::NAME == crate::session::MessageTable::NAME {
+                crate::session::transcript::message_changed::<T>(self, Some(&old), None)?;
+            } else if T::NAME == crate::session::JobTable::NAME {
+                crate::session::transcript::job_changed::<T>(self, &old, true)?;
+            }
+            crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
+            Ok(true)
+        })();
+        self.dirty |= matches!(result, Ok(true));
+        if matches!(result, Ok(true)) {
+            if !self.changed.contains(&T::NAME) {
+                self.changed.push(T::NAME);
+            }
+            if PROJECTION_KEY_TABLES.contains(&T::NAME) {
+                self.changed_keys.push((T::NAME, key.to_vec()));
+            }
+        }
+        self.failed |= result.is_err();
+        result
+    }
+
+    fn update_indexes<T: TableSpec>(
+        &mut self,
+        old: Option<&T::Record>,
+        new: Option<&T::Record>,
+        primary: &[u8],
+    ) -> Result<(), Error> {
+        for index in T::INDEXES {
+            let membership = |row: &T::Record| T::index_key(index, row);
+            let previous = old.map(membership).transpose()?.flatten();
+            let next = new.map(membership).transpose()?.flatten();
+            if previous.is_none() && next.is_none() {
+                continue;
+            }
+            let unchanged = previous == next;
+            let mut table = self.transaction.open_table(definition(index.name))?;
+            if let Some(key) = &previous {
+                let storage_key = index_storage_key(index, key, primary);
+                let existing = if unchanged {
+                    table.get(storage_key.as_slice())?
+                } else {
+                    table.remove(storage_key.as_slice())?
+                };
+                if existing.is_none_or(|value| value.value() != primary) {
+                    return Err(Error::Incompatible("missing or inconsistent index entry"));
+                }
+            }
+            if !unchanged && let Some(key) = &next {
+                let storage_key = index_storage_key(index, key, primary);
+                if index.unique
+                    && table
+                        .get(storage_key.as_slice())?
+                        .is_some_and(|existing| existing.value() != primary)
+                {
+                    return Err(Error::UniqueViolation { index: index.name });
+                }
+                table.insert(storage_key.as_slice(), primary)?;
+            }
+            if T::NAME == crate::session::MessageTable::NAME
+                && index.name == "session_message_session_seq_idx"
+            {
+                if let Some(key) = previous {
+                    self.changed_keys.push((index.name, key));
+                }
+                if !unchanged && let Some(key) = next {
+                    self.changed_keys.push((index.name, key));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn index_storage_key(index: &IndexDefinition, key: &[u8], primary: &[u8]) -> Vec<u8> {
+    if index.unique {
+        return key.to_vec();
+    }
+    tuple_key(&[KeyPart::Bytes(key), KeyPart::Bytes(primary)])
+}
+
+fn decode_record<T: TableSpec>(key: &[u8], bytes: &[u8]) -> Result<T::Record, Error> {
+    let record = T::decode(bytes)?;
+    if T::primary_key(&record) != key {
+        return Err(Error::Incompatible("record primary identity mismatch"));
+    }
+    Ok(record)
+}
+
+struct SnapshotPermit(Arc<AtomicUsize>);
+impl Drop for SnapshotPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SnapshotView {
+    epoch: u64,
+    stamp: Arc<Stamp>,
+    versions: Vec<u64>,
+    analytics_privacy: u64,
+    projection_position: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnalyticsPrivacyFence {
+    stamp: Arc<Stamp>,
+    generation: u64,
+}
+
+impl SnapshotView {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.epoch == other.epoch && Arc::ptr_eq(&self.stamp, &other.stamp)
+    }
+
+    pub(crate) fn same_reads(&self, other: &Self, reads: &BTreeSet<&'static str>) -> bool {
+        self.same(other)
+            || (Arc::ptr_eq(&self.stamp, &other.stamp)
+                && reads.iter().all(|name| {
+                    self.stamp
+                        .tables
+                        .index(name)
+                        .is_some_and(|index| self.versions[index] == other.versions[index])
+                }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Versions {
+    view: SnapshotView,
+    tables: BTreeSet<&'static str>,
+}
+
+impl Versions {
+    pub(crate) fn exclude<T: TableSpec>(&mut self) {
+        self.tables.remove(T::NAME);
+    }
+
+    pub fn current(&self, snapshot: &Snapshot) -> bool {
+        snapshot
+            .view
+            .as_ref()
+            .is_some_and(|view| self.view.same_reads(view, &self.tables))
+    }
+}
+
+pub struct Snapshot {
+    pub(crate) usage_validated: bool,
+    pub(crate) read: Arc<ReadTransaction>,
+    _permit: SnapshotPermit,
+    _database: Arc<Database>,
+    catalog: Catalog,
+    view: Option<SnapshotView>,
+    reads: Mutex<BTreeSet<&'static str>>,
+    budget: Option<Arc<ReadBudget>>,
+}
+
+pub struct SnapshotStatement<'a> {
+    snapshot: &'a Snapshot,
+    budget: ReadBudget,
+}
+
+impl SnapshotStatement<'_> {
+    pub fn get<T: TableSpec>(&self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        self.snapshot.get_with_budget::<T>(key, Some(&self.budget))
+    }
+
+    pub fn scan<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.snapshot.scan_with_budget::<T>(
+            lower,
+            upper,
+            IndexOrder::Ascending,
+            limit,
+            Some(&self.budget),
+        )
+    }
+}
+
+impl Snapshot {
+    fn materialize<T: TableSpec>(
+        &self,
+        record: T::Record,
+        budget: Option<&ReadBudget>,
+    ) -> Result<T::Record, Error> {
+        tool_result::read::<T>(self.catalog, record, |k| {
+            self.get_with_budget::<crate::resources::KvTable>(k, budget)
+        })
+    }
+    pub fn read_statement(&self, limit: usize) -> SnapshotStatement<'_> {
+        SnapshotStatement {
+            snapshot: self,
+            budget: ReadBudget {
+                limit,
+                parent: self.budget.clone(),
+                usage: Mutex::new(ReadUsage::default()),
+            },
+        }
+    }
+
+    pub(crate) fn view(&self) -> Option<&SnapshotView> {
+        self.view.as_ref()
+    }
+
+    pub fn table_version<T: TableSpec>(&self) -> Option<u64> {
+        let view = self.view.as_ref()?;
+        view.stamp
+            .tables
+            .index(T::NAME)
+            .map(|index| view.versions[index])
+    }
+
+    pub fn projection_position(&self) -> Option<u64> {
+        self.view.as_ref().map(|view| view.projection_position)
+    }
+
+    pub fn analytics_privacy_fence(&self) -> Option<AnalyticsPrivacyFence> {
+        let view = self.view.as_ref()?;
+        Some(AnalyticsPrivacyFence {
+            stamp: view.stamp.clone(),
+            generation: view.analytics_privacy,
+        })
+    }
+
+    pub fn versions(&self, tables: &[&'static str]) -> Option<Versions> {
+        let view = self.view.clone()?;
+        let mut reads = self.reads();
+        reads.extend(tables);
+        Some(Versions {
+            view,
+            tables: reads,
+        })
+    }
+
+    pub(crate) fn reset_reads(&self) {
+        self.reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn reads(&self) -> BTreeSet<&'static str> {
+        self.reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn track<T: TableSpec>(&self) {
+        self.reads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(T::NAME);
+    }
+
+    pub fn index_range<T: TableSpec>(
+        &self,
+        name: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexEntry<T::Record>>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let index = index_definition::<T>(name)?;
+        read_index_range::<T>(
+            &self.read.open_table(definition(T::NAME))?,
+            &self.read.open_table(definition(index.name))?,
+            index,
+            query,
+            self.budget.as_deref(),
+        )?
+        .into_iter()
+        .map(|entry| {
+            Ok(IndexEntry {
+                record: self.materialize::<T>(entry.record, self.budget.as_deref())?,
+                cursor: entry.cursor,
+            })
+        })
+        .collect()
+    }
+
+    pub fn index_cursors<T: TableSpec>(
+        &self,
+        name: &str,
+        query: IndexQuery<'_>,
+    ) -> Result<Vec<IndexCursor>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let index = index_definition::<T>(name)?;
+        let records = self.read.open_table(definition(T::NAME))?;
+        let table = self.read.open_table(definition(index.name))?;
+        let Some((lower, upper)) = index_range_bounds(index, &query) else {
+            return Ok(Vec::new());
+        };
+        let mut range = table.range((
+            lower.as_ref().map(Vec::as_slice),
+            upper.as_ref().map(Vec::as_slice),
+        ))?;
+        std::iter::from_fn(|| {
+            if let Some(budget) = &self.budget
+                && let Err(error) = budget.reserve()
+            {
+                return Some(Err(error));
+            }
+            match query.order {
+                IndexOrder::Ascending => range.next(),
+                IndexOrder::Descending => range.next_back(),
+            }
+            .map(|entry| entry.map_err(Error::from))
+        })
+        .take(query.limit)
+        .map(|entry| {
+            let (storage_key, primary) = entry?;
+            if let Some(budget) = &self.budget {
+                budget.observe(index.name);
+                budget.reserve()?;
+            }
+            let record = records.get(primary.value())?;
+            if record.is_none() {
+                return Err(Error::Incompatible("dangling index entry"));
+            }
+            if let Some(budget) = &self.budget {
+                budget.observe(T::NAME);
+            }
+            index_cursor(index, storage_key.value(), primary.value())
+        })
+        .collect()
+    }
+
+    pub fn get<T: TableSpec>(&self, key: &[u8]) -> Result<Option<T::Record>, Error> {
+        self.get_with_budget::<T>(key, self.budget.as_deref())
+    }
+
+    fn get_with_budget<T: TableSpec>(
+        &self,
+        key: &[u8],
+        budget: Option<&ReadBudget>,
+    ) -> Result<Option<T::Record>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        if let Some(budget) = budget {
+            budget.reserve()?;
+        }
+        self.read
+            .open_table(definition(T::NAME))?
+            .get(key)?
+            .map(|value| {
+                if let Some(budget) = budget {
+                    budget.observe(T::NAME);
+                }
+                self.materialize::<T>(decode_record::<T>(key, value.value())?, budget)
+            })
+            .transpose()
+    }
+
+    pub fn scan<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.scan_ordered::<T>(lower, upper, IndexOrder::Ascending, limit)
+    }
+
+    pub fn scan_ordered<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        order: IndexOrder,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.scan_with_budget::<T>(lower, upper, order, limit, self.budget.as_deref())
+    }
+
+    fn scan_with_budget<T: TableSpec>(
+        &self,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        order: IndexOrder,
+        limit: usize,
+        budget: Option<&ReadBudget>,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let table = self.read.open_table(definition(T::NAME))?;
+        let mut range = table.range((lower, upper))?;
+        std::iter::from_fn(|| {
+            if let Some(budget) = budget
+                && let Err(error) = budget.reserve()
+            {
+                return Some(Err(error));
+            }
+            match order {
+                IndexOrder::Ascending => range.next(),
+                IndexOrder::Descending => range.next_back(),
+            }
+            .map(|entry| entry.map_err(Error::from))
+        })
+        .take(limit)
+        .map(|entry| {
+            let (key, value) = entry?;
+            if let Some(budget) = budget {
+                budget.observe(T::NAME);
+            }
+            self.materialize::<T>(decode_record::<T>(key.value(), value.value())?, budget)
+        })
+        .collect()
+    }
+
+    pub fn index<T: TableSpec>(
+        &self,
+        name: &str,
+        key: &[u8],
+        after_primary: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<T::Record>, Error> {
+        self.track::<T>();
+        self.catalog.require::<T>()?;
+        let index = index_definition::<T>(name)?;
+        read_index::<T>(
+            &self.read.open_table(definition(T::NAME))?,
+            &self.read.open_table(definition(index.name))?,
+            index,
+            key,
+            after_primary,
+            limit,
+            self.budget.as_deref(),
+        )?
+        .into_iter()
+        .map(|r| self.materialize::<T>(r, self.budget.as_deref()))
+        .collect()
+    }
+}
+
+fn read_index<T: TableSpec>(
+    records: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    index: &IndexDefinition,
+    key: &[u8],
+    after_primary: Option<&[u8]>,
+    limit: usize,
+    budget: Option<&ReadBudget>,
+) -> Result<Vec<T::Record>, Error> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if index.unique {
+        if let Some(budget) = budget {
+            budget.reserve()?;
+        }
+        let Some(primary) = table.get(key)? else {
+            return Ok(Vec::new());
+        };
+        if let Some(budget) = budget {
+            budget.observe(index.name);
+        }
+        if after_primary.is_some_and(|after| primary.value() <= after) {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![index_record::<T>(
+            records,
+            index,
+            key,
+            primary.value(),
+            budget,
+        )?]);
+    }
+    let prefix = tuple_key(&[KeyPart::Bytes(key)]);
+    let mut end = prefix.clone();
+    end.pop();
+    end.push(1);
+    let start = after_primary.map(|primary| index_storage_key(index, key, primary));
+    let lower = start
+        .as_ref()
+        .map_or(Bound::Included(prefix.as_slice()), |start| {
+            Bound::Excluded(start.as_slice())
+        });
+    let mut range = table.range((lower, Bound::Excluded(end.as_slice())))?;
+    std::iter::from_fn(|| {
+        if let Some(budget) = budget
+            && let Err(error) = budget.reserve()
+        {
+            return Some(Err(error));
+        }
+        range.next().map(|entry| entry.map_err(Error::from))
+    })
+    .take(limit)
+    .map(|entry| {
+        let (storage_key, primary) = entry?;
+        if let Some(budget) = budget {
+            budget.observe(index.name);
+        }
+        if storage_key.value() != index_storage_key(index, key, primary.value()) {
+            return Err(Error::Incompatible("index primary tiebreak mismatch"));
+        }
+        index_record::<T>(records, index, key, primary.value(), budget)
+    })
+    .collect()
+}
+
+fn read_index_range<T: TableSpec>(
+    records: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    table: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    index: &IndexDefinition,
+    query: IndexQuery<'_>,
+    budget: Option<&ReadBudget>,
+) -> Result<Vec<IndexEntry<T::Record>>, Error> {
+    let Some((lower, upper)) = index_range_bounds(index, &query) else {
+        return Ok(Vec::new());
+    };
+    let mut range = table.range((
+        lower.as_ref().map(Vec::as_slice),
+        upper.as_ref().map(Vec::as_slice),
+    ))?;
+    std::iter::from_fn(|| {
+        if let Some(budget) = budget
+            && let Err(error) = budget.reserve()
+        {
+            return Some(Err(error));
+        }
+        match query.order {
+            IndexOrder::Ascending => range.next(),
+            IndexOrder::Descending => range.next_back(),
+        }
+        .map(|entry| entry.map_err(Error::from))
+    })
+    .take(query.limit)
+    .map(|entry| {
+        let (storage_key, primary) = entry?;
+        if let Some(budget) = budget {
+            budget.observe(index.name);
+            budget.reserve()?;
+        }
+        let value = records
+            .get(primary.value())?
+            .ok_or(Error::Incompatible("dangling index entry"))?;
+        if let Some(budget) = budget {
+            budget.observe(T::NAME);
+        }
+        let record = decode_record::<T>(primary.value(), value.value())?;
+        let logical_key =
+            T::index_key(index, &record)?.ok_or(Error::Incompatible("stale index entry"))?;
+        if storage_key.value() != index_storage_key(index, &logical_key, primary.value()) {
+            return Err(Error::Incompatible("stale or inconsistent index entry"));
+        }
+        Ok(IndexEntry {
+            record,
+            cursor: IndexCursor {
+                logical_key,
+                primary_key: primary.value().to_vec(),
+            },
+        })
+    })
+    .collect()
+}
+
+type IndexBounds = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+
+fn index_range_bounds(index: &IndexDefinition, query: &IndexQuery<'_>) -> Option<IndexBounds> {
+    if query.limit == 0 {
+        return None;
+    }
+    let mut lower = logical_bound(index, query.lower, false);
+    let mut upper = logical_bound(index, query.upper, true);
+    if let Some(prefix) = query.prefix {
+        let prefix = if index.unique {
+            prefix.to_vec()
+        } else {
+            let mut encoded = tuple_key(&[KeyPart::Bytes(prefix)]);
+            encoded.truncate(encoded.len() - 2);
+            encoded
+        };
+        upper = tighter_bound(
+            upper,
+            prefix_end(&prefix).map_or(Bound::Unbounded, Bound::Excluded),
+            false,
+        );
+        lower = tighter_bound(lower, Bound::Included(prefix), true);
+    }
+    if let Some(cursor) = query.after {
+        let cursor = Bound::Excluded(index_storage_key(
+            index,
+            &cursor.logical_key,
+            &cursor.primary_key,
+        ));
+        match query.order {
+            IndexOrder::Ascending => lower = tighter_bound(lower, cursor, true),
+            IndexOrder::Descending => upper = tighter_bound(upper, cursor, false),
+        }
+    }
+    if let (Bound::Included(lo) | Bound::Excluded(lo), Bound::Included(hi) | Bound::Excluded(hi)) =
+        (&lower, &upper)
+        && (lo > hi
+            || (lo == hi
+                && (!matches!(lower, Bound::Included(_)) || !matches!(upper, Bound::Included(_)))))
+    {
+        return None;
+    }
+    Some((lower, upper))
+}
+
+fn index_cursor(
+    index: &IndexDefinition,
+    storage_key: &[u8],
+    primary: &[u8],
+) -> Result<IndexCursor, Error> {
+    let logical_key = if index.unique {
+        storage_key.to_vec()
+    } else {
+        let mut bytes = storage_key
+            .strip_prefix(&[3])
+            .ok_or(Error::Incompatible("invalid index key"))?;
+        let mut logical = Vec::new();
+        loop {
+            let Some((&byte, rest)) = bytes.split_first() else {
+                return Err(Error::Incompatible("unterminated index key"));
+            };
+            bytes = rest;
+            if byte != 0 {
+                logical.push(byte);
+                continue;
+            }
+            let Some((&escaped, rest)) = bytes.split_first() else {
+                return Err(Error::Incompatible("unterminated index key"));
+            };
+            bytes = rest;
+            match escaped {
+                0 => break,
+                255 => logical.push(0),
+                _ => return Err(Error::Incompatible("invalid index key escape")),
+            }
+        }
+        logical
+    };
+    if storage_key != index_storage_key(index, &logical_key, primary) {
+        return Err(Error::Incompatible("index primary tiebreak mismatch"));
+    }
+    Ok(IndexCursor {
+        logical_key,
+        primary_key: primary.to_vec(),
+    })
+}
+
+fn logical_bound(index: &IndexDefinition, bound: Bound<&[u8]>, upper: bool) -> Bound<Vec<u8>> {
+    if index.unique {
+        return bound.map(<[u8]>::to_vec);
+    }
+    let (key, included) = match bound {
+        Bound::Included(key) => (key, true),
+        Bound::Excluded(key) => (key, false),
+        Bound::Unbounded => return Bound::Unbounded,
+    };
+    let start = tuple_key(&[KeyPart::Bytes(key)]);
+    let key = if included == upper {
+        prefix_end(&start).expect("terminated index group has a successor")
+    } else {
+        start
+    };
+    if upper {
+        Bound::Excluded(key)
+    } else {
+        Bound::Included(key)
+    }
+}
+
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let position = prefix.iter().rposition(|byte| *byte != u8::MAX)?;
+    let mut end = prefix[..=position].to_vec();
+    end[position] += 1;
+    Some(end)
+}
+
+fn tighter_bound(left: Bound<Vec<u8>>, right: Bound<Vec<u8>>, lower: bool) -> Bound<Vec<u8>> {
+    let (left_key, right_key) = match (&left, &right) {
+        (Bound::Unbounded, _) => return right,
+        (_, Bound::Unbounded) => return left,
+        (
+            Bound::Included(left) | Bound::Excluded(left),
+            Bound::Included(right) | Bound::Excluded(right),
+        ) => (left, right),
+    };
+    let take_left = if left_key == right_key {
+        matches!(left, Bound::Excluded(_))
+    } else if lower {
+        left_key > right_key
+    } else {
+        left_key < right_key
+    };
+    if take_left { left } else { right }
+}
+
+fn index_record<T: TableSpec>(
+    records: &impl ReadableTable<&'static [u8], &'static [u8]>,
+    index: &IndexDefinition,
+    key: &[u8],
+    primary: &[u8],
+    budget: Option<&ReadBudget>,
+) -> Result<T::Record, Error> {
+    if let Some(budget) = budget {
+        budget.reserve()?;
+    }
+    let value = records
+        .get(primary)?
+        .ok_or(Error::Incompatible("dangling index entry"))?;
+    if let Some(budget) = budget {
+        budget.observe(T::NAME);
+    }
+    let record = decode_record::<T>(primary, value.value())?;
+    if T::index_key(index, &record)?.as_deref() != Some(key) {
+        return Err(Error::Incompatible("stale index entry"));
+    }
+    Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Options, Store};
+    use crate::catalog::definition;
+    use crate::{Catalog, Error, IndexDefinition, Metadata, TableDeclaration, TableSpec};
+    use redb::{Database, ReadableTable, StorageBackend};
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    type SyncBarrier = Arc<std::sync::Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+    #[derive(Debug)]
+    struct SyncFault {
+        file: redb::backends::FileBackend,
+        syncs_until_error: Arc<AtomicUsize>,
+        barrier: SyncBarrier,
+    }
+
+    impl StorageBackend for SyncFault {
+        fn len(&self) -> Result<u64, redb::BackendError> {
+            self.file.len()
+        }
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), redb::BackendError> {
+            self.file.read(offset, out)
+        }
+        fn set_len(&self, len: u64) -> Result<(), redb::BackendError> {
+            self.file.set_len(len)
+        }
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), redb::BackendError> {
+            self.file.write(offset, data)
+        }
+        fn close(&self) -> Result<(), redb::BackendError> {
+            self.file.close()
+        }
+        fn sync_data(&self) -> Result<(), redb::BackendError> {
+            self.file.sync_data()?;
+            let barrier = self
+                .barrier
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some((reached, release)) = barrier {
+                reached.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            if self
+                .syncs_until_error
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                == Ok(1)
+            {
+                return Err(io::Error::other("injected post-fsync acknowledgement failure").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn durable_commit_ack_failure_fences_queued_operations_without_replay() {
+        assert_commit_fenced_after_sync(1, 1);
+        assert_commit_fenced_after_sync(2, 2);
+    }
+
+    fn assert_commit_fenced_after_sync(sync: usize, expected_generation: u64) {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-store-sync-fault-{}-{sync}.redb",
+            std::process::id()
+        ));
+        let syncs_until_error = Arc::new(AtomicUsize::new(0));
+        let backend = SyncFault {
+            file: redb::backends::FileBackend::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap(),
+            ),
+            syncs_until_error: Arc::clone(&syncs_until_error),
+            barrier: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let options = Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 2,
+            max_snapshots: 2,
+        };
+        let db = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create_with_backend(backend)
+            .unwrap();
+        let store = Store::start(
+            db,
+            options,
+            Catalog::EMPTY,
+            Some(Metadata::new([9; 16], 1)),
+            None,
+        )
+        .unwrap();
+        let (reached, started) = mpsc::channel();
+        let (release, barrier) = mpsc::channel();
+        let receipt = store
+            .submit_with_snapshot(move |tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
+                tx.transaction
+                    .open_table(definition("storage_metadata"))?
+                    .insert(b"generation".as_slice(), 2_u64.to_be_bytes().as_slice())?;
+                reached.send(()).unwrap();
+                barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(10)).unwrap();
+        let executed = Arc::new(AtomicBool::new(false));
+        let owned_executed = Arc::clone(&executed);
+        let queued = store
+            .submit(move |_| {
+                owned_executed.store(true, Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
+        syncs_until_error.store(sync, Ordering::Release);
+        release.send(()).unwrap();
+        assert!(matches!(receipt.wait(), Err(Error::CommitUncertain(_))));
+        assert!(store.is_fenced());
+        assert!(matches!(store.snapshot(), Err(Error::WriterFenced)));
+        assert!(matches!(queued.wait(), Err(Error::WriterFenced)));
+        assert!(!executed.load(Ordering::Acquire));
+        assert!(matches!(store.submit(|_| Ok(())), Err(Error::WriterFenced)));
+        store.shutdown().unwrap();
+        let reopened = Store::open(&path, options, Catalog::EMPTY).unwrap();
+        assert_eq!(reopened.metadata().generation, expected_generation);
+        reopened.shutdown().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_submissions_settle_without_the_sync_a_write_requires() {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-store-empty-sync-{}.redb",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let syncs_until_error = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Mutex::new(None));
+        let options = Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 2,
+            max_snapshots: 2,
+        };
+        let db = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create_with_backend(SyncFault {
+                file: redb::backends::FileBackend::new(file),
+                syncs_until_error: Arc::clone(&syncs_until_error),
+                barrier: Arc::clone(&barrier),
+            })
+            .unwrap();
+        let store = Store::start(
+            db,
+            options,
+            STAMP_CATALOG,
+            Some(Metadata::new([9; 16], 1)),
+            None,
+        )
+        .unwrap();
+        let writes_before = store.storage_metrics().unwrap().committed_writes;
+        syncs_until_error.store(1, Ordering::Release);
+        for _ in 0..2 {
+            store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        }
+        assert_eq!(syncs_until_error.load(Ordering::Acquire), 1);
+        assert_eq!(
+            store.storage_metrics().unwrap().committed_writes,
+            writes_before
+        );
+        assert!(!store.is_fenced());
+
+        assert!(matches!(
+            store.submit(|tx| tx.put::<Stamp>(&1)).unwrap().wait(),
+            Err(Error::CommitUncertain(_))
+        ));
+        assert!(store.is_fenced());
+        store.shutdown().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_submission_preserves_quick_repair_allocator_state() {
+        use redb::ReadableDatabase;
+
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-store-quick-repair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let crash_copy = dir.join("crash-copy.redb");
+        let store = Store::initialize(
+            &path,
+            Options::core(),
+            STAMP_CATALOG,
+            Metadata::new([10; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| tx.put::<Stamp>(&42))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let writes = store.storage_metrics().unwrap().committed_writes;
+        for _ in 0..3 {
+            store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        }
+        assert_eq!(store.storage_metrics().unwrap().committed_writes, writes);
+
+        std::fs::copy(&path, &crash_copy).unwrap();
+        let reopened = Database::builder()
+            .set_repair_callback(redb::RepairSession::abort)
+            .open(&crash_copy)
+            .expect("empty submission must preserve quick-repair allocator state");
+        let read = reopened.begin_read().unwrap();
+        let table = read.open_table(definition(Stamp::NAME)).unwrap();
+        assert_eq!(
+            table
+                .get(Stamp::primary_key(&42).as_slice())
+                .unwrap()
+                .unwrap()
+                .value(),
+            Stamp::encode(&42).unwrap().as_slice()
+        );
+        drop(table);
+        drop(read);
+        drop(reopened);
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_observers_run_before_join_and_at_late_registration() {
+        let mut store = disposable_store();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (notified, calls) = mpsc::channel();
+        let join_thread = std::thread::current().id();
+        let early = notified.clone();
+        client.observe_shutdown(move || {
+            release.send(()).unwrap();
+            early.send(std::thread::current().id()).unwrap();
+        });
+        assert!(calls.try_recv().is_err());
+        store.join().unwrap();
+        blocker.wait().unwrap();
+        assert_eq!(calls.try_recv().unwrap(), join_thread);
+        client.observe_shutdown(move || notified.send(std::thread::current().id()).unwrap());
+        assert_eq!(calls.try_recv().unwrap(), join_thread);
+        drop(store);
+        assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn priority_lanes_have_independent_capacity_and_drain_fairly_on_shutdown() {
+        let store = Store::disposable(
+            Options {
+                queue_capacity: 10,
+                ..Options::core()
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let (entered, release, blocker) = hold_writer(&client);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (send, order) = mpsc::channel();
+        let mut receipts = Vec::new();
+        for i in 10..20 {
+            let send = send.clone();
+            receipts.push(
+                client
+                    .submit_background(move |_| {
+                        send.send(i).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            client.submit_background(|_| Ok(())),
+            Err(Error::QueueFull)
+        ));
+        for i in 0..10 {
+            let send = send.clone();
+            receipts.push(
+                client
+                    .submit(move |_| {
+                        send.send(i).unwrap();
+                        Ok(())
+                    })
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(client.submit(|_| Ok(())), Err(Error::QueueFull)));
+        release.send(()).unwrap();
+        store.shutdown().unwrap();
+        blocker.wait().unwrap();
+        for receipt in receipts {
+            receipt.wait().unwrap();
+        }
+        assert_eq!(
+            order.try_iter().collect::<Vec<_>>(),
+            [
+                0, 1, 2, 3, 4, 5, 6, 7, 10, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19
+            ]
+        );
+        assert!(matches!(
+            client.submit_background(|_| Ok(())),
+            Err(Error::Closed)
+        ));
+    }
+
+    fn hold_writer(
+        client: &super::Client,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>, super::Receipt<()>) {
+        let (entered, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let receipt = client
+            .submit(move |_| {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        (started, release, receipt)
+    }
+
+    #[test]
+    fn projection_wakes_distinguish_checkpoint_owners_and_backfill() {
+        use crate::analytics::facts::{self, Backfill, BackfillTable, CursorTable};
+        let store = Store::disposable(
+            Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap();
+        let (send, receive) = mpsc::channel();
+        store
+            .client()
+            .observe_projections(move |_, keys, _, _| send.send(keys.to_vec()).is_ok());
+        store
+            .submit(|tx| {
+                facts::advance(tx, "fixture", 0)?;
+                tx.put::<BackfillTable>(&Backfill::default())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let keys = receive.try_recv().unwrap();
+        assert!(keys.contains(&(
+            CursorTable::NAME,
+            crate::tuple_key(&[crate::KeyPart::String(&"fixture".into())])
+        )));
+        assert!(keys.contains(&(BackfillTable::NAME, vec![])));
+        store
+            .submit(|tx| {
+                facts::rewind(tx, "fixture")?;
+                tx.delete::<BackfillTable>(&[])
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(receive.try_recv().unwrap(), keys);
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn group_commit_isolates_errors_and_flushes_before_publication() {
+        assert_group_commit(false);
+        assert_group_commit(true);
+    }
+
+    #[test]
+    fn clean_snapshot_request_ends_the_group_before_later_writes() {
+        let store = disposable_store();
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        let boundary = store.submit_with_snapshot(|_| Ok(())).unwrap();
+        let later = store.submit(|tx| tx.put::<Stamp>(&2)).unwrap();
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        let ((), snapshot) = boundary.wait().unwrap();
+        first.wait().unwrap();
+        later.wait().unwrap();
+        assert!(snapshot.view().is_some());
+        assert_eq!(
+            snapshot.get::<Stamp>(&Stamp::primary_key(&1)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            snapshot.get::<Stamp>(&Stamp::primary_key(&2)).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn panic_fences_pending_writes_and_wakes_shutdown_observers() {
+        let store = disposable_store();
+        let observed = Arc::new(AtomicBool::new(false));
+        let commits = Arc::clone(&observed);
+        store.observe_commits(move |_| {
+            commits.store(true, Ordering::Release);
+            true
+        });
+        let (fenced, notification) = mpsc::channel();
+        store.observe_shutdown(move || fenced.send(std::thread::current().id()).unwrap());
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let first = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        let failing = store
+            .submit(|_| -> Result<(), Error> { panic!("test write panic") })
+            .unwrap();
+        let last = store.submit(|tx| tx.put::<Stamp>(&2)).unwrap();
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        assert!(matches!(failing.wait(), Err(Error::WriterPanicked)));
+        assert!(matches!(first.wait(), Err(Error::WriterFenced)));
+        assert!(matches!(last.wait(), Err(Error::WriterFenced)));
+        assert!(!observed.load(Ordering::Acquire));
+        assert!(store.is_fenced());
+        assert_eq!(notification.try_recv().unwrap(), store.client.0.writer);
+        store.shutdown().unwrap();
+        assert!(notification.try_recv().is_err());
+    }
+
+    fn assert_group_commit(clean_tail: bool) {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-store-group-{}-{clean_tail}.redb",
+            std::process::id()
+        ));
+        let crash_copy = path.with_extension("copy");
+        let syncs_until_error = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(std::sync::Mutex::new(None));
+        let options = Options::core();
+        let database = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create_with_backend(SyncFault {
+                file: redb::backends::FileBackend::new(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .unwrap(),
+                ),
+                syncs_until_error: Arc::clone(&syncs_until_error),
+                barrier: Arc::clone(&barrier),
+            })
+            .unwrap();
+        let store = Store::start(
+            database,
+            options,
+            STAMP_CATALOG,
+            Some(Metadata::new([9; 16], 1)),
+            None,
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                for key in 100..132_u64 {
+                    tx.put::<Stamp>(&key)?;
+                    tx.put::<Other>(&key)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        store
+            .submit(|tx| {
+                for key in 100..132_u64 {
+                    tx.delete::<Stamp>(&Stamp::primary_key(&key))?;
+                    tx.delete::<Other>(&Other::primary_key(&key))?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let baseline_writes = store.storage_metrics().unwrap().committed_writes;
+        let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = Arc::clone(&trace);
+        let positions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_positions = Arc::clone(&positions);
+        let observed_client = store.client().downgrade();
+        let baseline_position = store.snapshot().unwrap().projection_position().unwrap();
+        store.observe_projections(move |changed, _, _, position| {
+            observed_positions.lock().unwrap().push((
+                position,
+                observed_client
+                    .upgrade()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap()
+                    .projection_position(),
+            ));
+            observed.lock().unwrap().push(changed.to_vec());
+            true
+        });
+        let (entered, release, blocker) = hold_writer(&store);
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let owned = Arc::clone(&trace);
+        let first = store
+            .submit_owned(
+                |tx| {
+                    tx.put::<Stamp>(&1)?;
+                    tx.put::<Stamp>(&2)
+                },
+                move |result| {
+                    assert!(result.is_ok());
+                    owned.lock().unwrap().push(vec!["first receipt"]);
+                },
+            )
+            .unwrap();
+        let rejected = store
+            .submit(|tx| {
+                tx.put::<Stamp>(&3)?;
+                Err::<(), _>(Error::Rejected("test rollback"))
+            })
+            .unwrap();
+        let owned = Arc::clone(&trace);
+        let last = store
+            .submit_owned(
+                |tx| tx.put::<Other>(&4),
+                move |result| {
+                    assert!(result.is_ok());
+                    owned.lock().unwrap().push(vec!["last receipt"]);
+                },
+            )
+            .unwrap();
+        let clean = clean_tail.then(|| {
+            store
+                .submit(|tx| tx.get::<Other>(&Other::primary_key(&4)))
+                .unwrap()
+        });
+        let (reached, flushing) = mpsc::channel();
+        let (resume, held) = mpsc::channel();
+        *barrier.lock().unwrap() = Some((reached, held));
+        syncs_until_error.store(3, Ordering::Release);
+        release.send(()).unwrap();
+        blocker.wait().unwrap();
+        flushing.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(trace.lock().unwrap().is_empty());
+        assert!(store.snapshot().unwrap().projection_position().is_none());
+        assert!(matches!(
+            rejected.wait_timeout(Duration::ZERO),
+            Some(Err(Error::Rejected("test rollback")))
+        ));
+        let ordinary = store
+            .snapshot()
+            .unwrap()
+            .get::<Stamp>(&Stamp::primary_key(&1))
+            .unwrap();
+        let during = store.client().transcript_snapshot().unwrap();
+        let visible = during.get::<Stamp>(&Stamp::primary_key(&1)).unwrap();
+        let position = during.projection_position();
+        drop(during);
+        resume.send(()).unwrap();
+        assert_eq!(ordinary, None, "unflushed group leaked into a store read");
+        assert_eq!(visible, None, "unflushed group leaked into the transcript");
+        assert_eq!(position, Some(baseline_position));
+
+        first.wait().unwrap();
+        last.wait().unwrap();
+        if let Some(clean) = clean {
+            assert_eq!(clean.wait().unwrap(), Some(4));
+        }
+        assert_eq!(
+            *trace.lock().unwrap(),
+            [
+                vec![Stamp::NAME],
+                vec!["first receipt"],
+                vec![Other::NAME],
+                vec!["last receipt"]
+            ]
+        );
+        let final_position = store.snapshot().unwrap().projection_position().unwrap();
+        assert_eq!(final_position, baseline_position + 2);
+        assert_eq!(
+            *positions.lock().unwrap(),
+            vec![
+                (baseline_position + 1, Some(final_position)),
+                (final_position, Some(final_position))
+            ]
+        );
+        assert_eq!(syncs_until_error.swap(0, Ordering::AcqRel), 1);
+        assert_eq!(
+            store.storage_metrics().unwrap().committed_writes - baseline_writes,
+            2
+        );
+        std::fs::copy(&path, &crash_copy).unwrap();
+        let reopened = Database::builder()
+            .set_repair_callback(redb::RepairSession::abort)
+            .open(&crash_copy)
+            .unwrap();
+        let reopened = Store::start(reopened, options, STAMP_CATALOG, None, None).unwrap();
+        let view = reopened.snapshot().unwrap();
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&1)).unwrap(), Some(1));
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&2)).unwrap(), Some(2));
+        assert_eq!(view.get::<Stamp>(&Stamp::primary_key(&3)).unwrap(), None);
+        assert_eq!(view.get::<Other>(&Other::primary_key(&4)).unwrap(), Some(4));
+        drop(view);
+        reopened.shutdown().unwrap();
+        store.shutdown().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(crash_copy).unwrap();
+    }
+
+    struct Stamp;
+    impl TableSpec for Stamp {
+        type Record = u64;
+        const NAME: &'static str = "test_stamp";
+        const INDEXES: &'static [IndexDefinition] =
+            &[IndexDefinition::secondary("test_stamp_value_idx")];
+        fn primary_key(row: &u64) -> Vec<u8> {
+            row.to_be_bytes().to_vec()
+        }
+        fn encode(row: &u64) -> Result<Vec<u8>, Error> {
+            Ok(row.to_be_bytes().to_vec())
+        }
+        fn decode(bytes: &[u8]) -> Result<u64, Error> {
+            if bytes.len() != 8 {
+                return Err(Error::Rejected("stamp codec"));
+            }
+            Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+        }
+        fn index_key(index: &IndexDefinition, row: &u64) -> Result<Option<Vec<u8>>, Error> {
+            if index.name != "test_stamp_value_idx" {
+                return Err(Error::UnregisteredIndex);
+            }
+            Ok(Some(row.to_be_bytes().to_vec()))
+        }
+    }
+    struct Other;
+    impl TableSpec for Other {
+        type Record = u64;
+        const NAME: &'static str = "test_other";
+        const INDEXES: &'static [IndexDefinition] = &[];
+        fn primary_key(row: &u64) -> Vec<u8> {
+            row.to_be_bytes().to_vec()
+        }
+        fn encode(row: &u64) -> Result<Vec<u8>, Error> {
+            Ok(row.to_be_bytes().to_vec())
+        }
+        fn decode(bytes: &[u8]) -> Result<u64, Error> {
+            if bytes.len() != 8 {
+                return Err(Error::Rejected("other codec"));
+            }
+            Ok(u64::from_be_bytes(bytes.try_into().unwrap()))
+        }
+        fn index_key(_: &IndexDefinition, _: &u64) -> Result<Option<Vec<u8>>, Error> {
+            Err(Error::UnregisteredIndex)
+        }
+    }
+    const STAMP_CATALOG: Catalog = Catalog::new(
+        1,
+        &[
+            TableDeclaration::of::<Stamp>(),
+            TableDeclaration::of::<Other>(),
+        ],
+    );
+
+    fn disposable_store() -> Store {
+        Store::disposable(
+            Options {
+                cache_bytes: 1024 * 1024,
+                queue_capacity: 4,
+                max_snapshots: 8,
+            },
+            STAMP_CATALOG,
+            Metadata::new([7; 16], 1),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn snapshot_statements_bound_each_page_and_keep_the_same_snapshot_and_parent_limit() {
+        use std::ops::Bound;
+
+        let store = disposable_store();
+        store
+            .submit(|tx| tx.put::<Stamp>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        store
+            .submit(|tx| tx.put::<Stamp>(&2))
+            .unwrap()
+            .wait()
+            .unwrap();
+        for _ in 0..2 {
+            let statement = snapshot.read_statement(1);
+            assert_eq!(
+                statement.get::<Stamp>(&1_u64.to_be_bytes()).unwrap(),
+                Some(1)
+            );
+            assert!(matches!(
+                statement.get::<Stamp>(&2_u64.to_be_bytes()),
+                Err(Error::Rejected(
+                    "read statement exceeds stored-row work limit"
+                ))
+            ));
+        }
+        assert_eq!(
+            snapshot
+                .read_statement(2)
+                .scan::<Stamp>(Bound::Unbounded, Bound::Unbounded, 2)
+                .unwrap(),
+            vec![1]
+        );
+        let parent = store.read_statement(1);
+        let snapshot = parent.client().snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .read_statement(1)
+                .get::<Stamp>(&1_u64.to_be_bytes())
+                .unwrap(),
+            Some(1)
+        );
+        assert!(matches!(
+            snapshot
+                .read_statement(1)
+                .get::<Stamp>(&2_u64.to_be_bytes()),
+            Err(Error::Rejected(
+                "read statement exceeds stored-row work limit"
+            ))
+        ));
+        assert_eq!(parent.usage().work, 1);
+    }
+
+    #[test]
+    fn read_statement_keeps_one_bound_across_128_row_pages_and_snapshots() {
+        use std::ops::Bound;
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                for row in 0..10_001 {
+                    tx.put::<Stamp>(&row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let statement = store.read_statement(10_000);
+        let mut after = None;
+        for _ in 0..78 {
+            let snapshot = statement.client().snapshot().unwrap();
+            let rows = snapshot
+                .scan::<Stamp>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    128,
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 128);
+            after = rows.last().map(Stamp::primary_key);
+        }
+        let snapshot = statement.client().snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .scan::<Stamp>(
+                    Bound::Excluded(after.as_deref().unwrap()),
+                    Bound::Unbounded,
+                    16,
+                )
+                .unwrap()
+                .len(),
+            16
+        );
+        assert!(matches!(
+            snapshot.get::<Stamp>(&10_000_u64.to_be_bytes()),
+            Err(Error::Rejected(
+                "read statement exceeds stored-row work limit"
+            ))
+        ));
+        let usage = statement.usage();
+        assert_eq!((usage.work, usage.rows), (10_000, 10_000));
+        assert_eq!(
+            usage.tables,
+            std::collections::BTreeMap::from([(Stamp::NAME, 10_000)])
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .scan::<Stamp>(Bound::Unbounded, Bound::Unbounded, 10_001)
+                .unwrap()
+                .len(),
+            10_001
+        );
+    }
+
+    #[test]
+    fn read_statement_counts_physical_index_rows_before_output_filtering() {
+        use super::{IndexOrder, IndexQuery};
+        use std::ops::Bound;
+        let store = disposable_store();
+        store
+            .submit(|tx| tx.put::<Stamp>(&42))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let statement = store.read_statement(7);
+        let snapshot = statement.client().snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .index::<Stamp>("test_stamp_value_idx", &42_u64.to_be_bytes(), None, 1)
+                .unwrap(),
+            [42]
+        );
+        let query = |order| IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: None,
+            order,
+            after: None,
+            limit: 1,
+        };
+        assert_eq!(
+            snapshot
+                .index_range::<Stamp>("test_stamp_value_idx", query(IndexOrder::Ascending))
+                .unwrap()
+                .into_iter()
+                .filter(|_| false)
+                .count(),
+            0
+        );
+        assert_eq!(
+            snapshot
+                .index_cursors::<Stamp>("test_stamp_value_idx", query(IndexOrder::Descending))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (6, 6));
+        assert!(
+            snapshot
+                .index::<Stamp>("test_stamp_value_idx", &42_u64.to_be_bytes(), None, 1)
+                .is_err()
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (7, 7));
+        assert_eq!(
+            statement.usage().tables,
+            std::collections::BTreeMap::from([(Stamp::NAME, 3), ("test_stamp_value_idx", 4)])
+        );
+    }
+
+    #[test]
+    fn read_statement_counts_unique_index_entries_rejected_by_resume() {
+        struct Unique;
+        impl TableSpec for Unique {
+            type Record = u64;
+            const NAME: &'static str = "test_unique";
+            const INDEXES: &'static [IndexDefinition] =
+                &[IndexDefinition::unique("test_unique_value_idx")];
+            fn primary_key(row: &u64) -> Vec<u8> {
+                Stamp::primary_key(row)
+            }
+            fn encode(row: &u64) -> Result<Vec<u8>, Error> {
+                Stamp::encode(row)
+            }
+            fn decode(bytes: &[u8]) -> Result<u64, Error> {
+                Stamp::decode(bytes)
+            }
+            fn index_key(_: &IndexDefinition, row: &u64) -> Result<Option<Vec<u8>>, Error> {
+                Ok(Some(row.to_be_bytes().to_vec()))
+            }
+        }
+        const UNIQUE_CATALOG: Catalog = Catalog::new(1, &[TableDeclaration::of::<Unique>()]);
+        let store =
+            Store::disposable(Options::core(), UNIQUE_CATALOG, Metadata::new([8; 16], 1)).unwrap();
+        store
+            .submit(|tx| tx.put::<Unique>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let mut statement = store.read_statement(2);
+        assert_eq!(
+            statement
+                .client()
+                .snapshot()
+                .unwrap()
+                .index::<Unique>("test_unique_value_idx", &1_u64.to_be_bytes(), None, 1)
+                .unwrap(),
+            [1]
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (2, 2));
+        statement.reset();
+        assert!(
+            statement
+                .client()
+                .snapshot()
+                .unwrap()
+                .index::<Unique>(
+                    "test_unique_value_idx",
+                    &1_u64.to_be_bytes(),
+                    Some(&1_u64.to_be_bytes()),
+                    1
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (1, 1));
+        assert_eq!(
+            statement.usage().tables,
+            std::collections::BTreeMap::from([("test_unique_value_idx", 1)])
+        );
+    }
+
+    #[test]
+    fn read_statement_observes_entries_before_decode_failure_and_counts_misses_as_work() {
+        use std::ops::Bound;
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                tx.put::<Stamp>(&1)?;
+                tx.transaction
+                    .open_table(definition(Stamp::NAME))?
+                    .insert(1_u64.to_be_bytes().as_slice(), b"invalid".as_slice())?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let mut statement = store.read_statement(2);
+        let old = statement.client().snapshot().unwrap();
+        assert!(old.get::<Stamp>(&2_u64.to_be_bytes()).unwrap().is_none());
+        assert!(
+            old.scan::<Stamp>(Bound::Excluded(&1_u64.to_be_bytes()), Bound::Unbounded, 128)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (2, 0));
+        statement.reset();
+        assert!(matches!(
+            old.get::<Stamp>(&1_u64.to_be_bytes()),
+            Err(Error::Rejected(
+                "read statement exceeds stored-row work limit"
+            ))
+        ));
+        let snapshot = statement.client().snapshot().unwrap();
+        assert!(matches!(
+            snapshot.get::<Stamp>(&1_u64.to_be_bytes()),
+            Err(Error::Rejected("stamp codec"))
+        ));
+        assert!(matches!(
+            snapshot.scan::<Stamp>(Bound::Unbounded, Bound::Unbounded, 1),
+            Err(Error::Rejected("stamp codec"))
+        ));
+        assert_eq!((statement.usage().work, statement.usage().rows), (2, 2));
+    }
+
+    #[test]
+    fn read_statement_nested_concurrent_scopes_and_resets_keep_separate_limits() {
+        let store = disposable_store();
+        store
+            .submit(|tx| tx.put::<Stamp>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let parent = store.read_statement(80);
+        let mut statement = parent.client().read_statement(64);
+        let successes = std::thread::scope(|scope| {
+            let handles = (0..4)
+                .map(|_| {
+                    let client = statement.client().clone();
+                    scope.spawn(move || {
+                        let snapshot = client.snapshot().unwrap();
+                        (0..32)
+                            .filter(|_| snapshot.get::<Stamp>(&1_u64.to_be_bytes()).is_ok())
+                            .count()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(successes, 64);
+        assert_eq!((statement.usage().rows, parent.usage().rows), (64, 64));
+        let weak = statement.client().downgrade();
+        statement.reset();
+        assert_eq!(statement.usage(), super::ReadUsage::default());
+        assert!(
+            weak.upgrade()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .get::<Stamp>(&1_u64.to_be_bytes())
+                .is_err()
+        );
+        let snapshot = statement.client().snapshot().unwrap();
+        assert_eq!(
+            (0..32)
+                .filter(|_| snapshot.get::<Stamp>(&1_u64.to_be_bytes()).is_ok())
+                .count(),
+            16
+        );
+        assert_eq!((statement.usage().rows, parent.usage().rows), (16, 80));
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<Stamp>(&1_u64.to_be_bytes())
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(parent.usage().rows, 80);
+    }
+
+    #[test]
+    fn read_statement_zero_work_and_dropped_snapshots_preserve_permits_and_commits() {
+        let store = disposable_store();
+        let statement = store.read_statement(1);
+        let (_, snapshot) = statement
+            .client()
+            .submit_with_snapshot(|tx| tx.put::<Stamp>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(statement.usage(), super::ReadUsage::default());
+        assert_eq!(
+            snapshot.get::<Stamp>(&1_u64.to_be_bytes()).unwrap(),
+            Some(1)
+        );
+        drop(snapshot);
+        for _ in 0..16 {
+            let empty = statement.client().snapshot().unwrap();
+            assert!(empty.get::<Stamp>(&1_u64.to_be_bytes()).is_err());
+        }
+        let zero = store.read_statement(0);
+        assert!(
+            zero.client()
+                .snapshot()
+                .unwrap()
+                .get::<Stamp>(&1_u64.to_be_bytes())
+                .is_err()
+        );
+        assert_eq!(zero.usage(), super::ReadUsage::default());
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<Stamp>(&1_u64.to_be_bytes())
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!((statement.usage().work, statement.usage().rows), (1, 1));
+    }
+
+    #[test]
+    fn metadata_index_cursors_match_decoded_bounds_prefix_order_and_resume() {
+        use super::{IndexOrder, IndexQuery};
+        use crate::{
+            KeyPart,
+            session::{Event, EventTable},
+            tuple_key,
+        };
+        use std::ops::Bound;
+        let store = Store::disposable(
+            Options::core(),
+            crate::native::catalog(crate::native::DatabaseKind::Core),
+            Metadata::new([17; 16], 1),
+        )
+        .unwrap();
+        store
+            .submit(|tx| {
+                for owner in ["ses_metadata", "ses_other"] {
+                    crate::session::reserve_sequence(tx, &owner.into(), 5)?;
+                    for seq in 1..=5 {
+                        EventTable::insert(
+                            tx,
+                            &Event {
+                                id: format!("evt_{owner}_{seq}").into(),
+                                aggregate_id: owner.into(),
+                                seq,
+                                created: seq,
+                                type_: "session.test.1".into(),
+                                data: ycoding_schema::JsonValue::Null,
+                            },
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        for name in ["event_aggregate_seq_idx", "event_aggregate_type_seq_idx"] {
+            let owner = "ses_metadata".into();
+            let kind = "session.test.1".into();
+            let mut parts = vec![KeyPart::String(&owner)];
+            if name == "event_aggregate_type_seq_idx" {
+                parts.push(KeyPart::String(&kind));
+            }
+            let prefix = tuple_key(&parts);
+            parts.push(KeyPart::I64(2));
+            let lower = tuple_key(&parts);
+            parts.pop();
+            parts.push(KeyPart::I64(5));
+            let upper = tuple_key(&parts);
+            for order in [IndexOrder::Ascending, IndexOrder::Descending] {
+                let mut after = None;
+                let mut sequences = Vec::new();
+                loop {
+                    let query = || IndexQuery {
+                        lower: Bound::Included(&lower),
+                        upper: Bound::Excluded(&upper),
+                        prefix: Some(&prefix),
+                        order,
+                        after: after.as_ref(),
+                        limit: 2,
+                    };
+                    let metadata = snapshot.index_cursors::<EventTable>(name, query()).unwrap();
+                    let decoded = snapshot.index_range::<EventTable>(name, query()).unwrap();
+                    assert_eq!(
+                        metadata,
+                        decoded
+                            .iter()
+                            .map(|entry| entry.cursor.clone())
+                            .collect::<Vec<_>>()
+                    );
+                    sequences.extend(decoded.iter().map(|entry| entry.record.seq));
+                    if metadata.is_empty() {
+                        break;
+                    }
+                    after = metadata.last().cloned();
+                }
+                assert_eq!(
+                    sequences,
+                    match order {
+                        IndexOrder::Ascending => vec![2, 3, 4],
+                        IndexOrder::Descending => vec![4, 3, 2],
+                    }
+                );
+                assert!(
+                    snapshot
+                        .index_cursors::<EventTable>(
+                            name,
+                            IndexQuery {
+                                lower: Bound::Included(&upper),
+                                upper: Bound::Excluded(&lower),
+                                prefix: Some(&prefix),
+                                order,
+                                after: None,
+                                limit: 0,
+                            }
+                        )
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_index_cursors_do_not_decode_records_or_weaken_decoded_reads() {
+        use super::{IndexOrder, IndexQuery};
+        use std::ops::Bound;
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                tx.put::<Stamp>(&1)?;
+                tx.transaction
+                    .open_table(definition(Stamp::NAME))?
+                    .insert(1_u64.to_be_bytes().as_slice(), b"invalid".as_slice())?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let query = || IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: None,
+            order: IndexOrder::Ascending,
+            after: None,
+            limit: 1,
+        };
+        let snapshot = store.snapshot().unwrap();
+        let metadata = snapshot
+            .index_cursors::<Stamp>("test_stamp_value_idx", query())
+            .unwrap();
+        assert_eq!(metadata[0].logical_key, 1_u64.to_be_bytes());
+        assert_eq!(metadata[0].primary_key, 1_u64.to_be_bytes());
+        assert_eq!(
+            snapshot.reads(),
+            std::collections::BTreeSet::from([Stamp::NAME])
+        );
+        assert!(
+            snapshot
+                .index_range::<Stamp>("test_stamp_value_idx", query())
+                .is_err()
+        );
+        drop(snapshot);
+        store
+            .submit(|tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
+                tx.transaction.open_table(definition(Stamp::NAME))?.insert(
+                    1_u64.to_be_bytes().as_slice(),
+                    2_u64.to_be_bytes().as_slice(),
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(
+            snapshot
+                .index_cursors::<Stamp>("test_stamp_value_idx", query())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            snapshot
+                .index_range::<Stamp>("test_stamp_value_idx", query())
+                .is_err()
+        );
+        drop(snapshot);
+        store
+            .submit(|tx| {
+                tx.dirty = true; // Raw fault injection bypasses the typed write API.
+                tx.transaction
+                    .open_table(definition(Stamp::NAME))?
+                    .remove(1_u64.to_be_bytes().as_slice())?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(
+            store
+                .snapshot()
+                .unwrap()
+                .index_cursors::<Stamp>("test_stamp_value_idx", query())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn versions_stay_current_until_a_read_or_declared_table_changes() {
+        let store = disposable_store();
+        let put = |store: &Store, value: u64, other: bool| {
+            store
+                .submit(move |tx| {
+                    if other {
+                        return tx.put::<Other>(&value);
+                    }
+                    tx.put::<Stamp>(&value)
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        };
+        let read = store.snapshot().unwrap();
+        read.get::<Stamp>(&1_u64.to_be_bytes()).unwrap();
+        let tracked = read.versions(&[]).unwrap();
+        let declared = store.snapshot().unwrap().versions(&[Other::NAME]).unwrap();
+        let unread = store.snapshot().unwrap().versions(&[]).unwrap();
+        put(&store, 1, true);
+        let current = store.snapshot().unwrap();
+        assert!(tracked.current(&current));
+        assert!(store.client().versions_current(&tracked));
+        assert!(!store.client().versions_current(&declared));
+        assert!(!declared.current(&current));
+        assert!(unread.current(&current));
+        put(&store, 2, false);
+        let current = store.snapshot().unwrap();
+        assert!(!tracked.current(&current));
+        assert!(!store.client().versions_current(&tracked));
+        assert!(unread.current(&current));
+        let other = disposable_store();
+        assert!(!other.client().versions_current(&unread));
+        assert!(!unread.current(&other.snapshot().unwrap()));
+    }
+
+    #[test]
+    fn snapshot_views_track_committed_content_not_empty_transactions() {
+        let store = disposable_store();
+        let view = |store: &Store| store.snapshot().unwrap().view().unwrap().clone();
+        let first = view(&store);
+        assert_eq!(first.projection_position, 0);
+        assert!(first.same(&view(&store)));
+        store.submit(|_| Ok(())).unwrap().wait().unwrap();
+        assert!(first.same(&view(&store)));
+        assert_eq!(store.snapshot().unwrap().projection_position(), Some(0));
+        let read = store
+            .submit(|tx| tx.get::<Stamp>(&1_u64.to_be_bytes()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(read, None);
+        assert!(first.same(&view(&store)));
+        let removed = store
+            .submit(|tx| tx.delete::<Stamp>(&1_u64.to_be_bytes()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!removed);
+        assert!(first.same(&view(&store)));
+        let (_, snapshot) = store
+            .submit_with_snapshot(|_| Ok(()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(first.same(snapshot.view().unwrap()));
+        store
+            .submit(|tx| tx.put::<Stamp>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let committed = view(&store);
+        assert_eq!(committed.projection_position, 1);
+        assert!(!first.same(&committed));
+        store
+            .submit(|tx| tx.put::<Stamp>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let rewritten = view(&store);
+        assert!(!committed.same(&rewritten));
+        let rejected = store
+            .submit(|tx| {
+                tx.put::<Stamp>(&2)?;
+                Err::<(), _>(Error::Rejected("abort without commit"))
+            })
+            .unwrap()
+            .wait();
+        assert!(rejected.is_err());
+        assert!(rewritten.same(&view(&store)));
+        assert_eq!(store.snapshot().unwrap().projection_position(), Some(2));
+        assert_eq!(
+            store
+                .snapshot()
+                .unwrap()
+                .get::<Stamp>(&2_u64.to_be_bytes())
+                .unwrap(),
+            None
+        );
+        let removed = store
+            .submit(|tx| tx.delete::<Stamp>(&1_u64.to_be_bytes()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(removed);
+        let deleted = view(&store);
+        assert!(!rewritten.same(&deleted));
+        let removed = store
+            .submit(|tx| tx.delete::<Stamp>(&1_u64.to_be_bytes()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!removed);
+        assert!(deleted.same(&view(&store)));
+        let (_, snapshot) = store
+            .submit_with_snapshot(|tx| tx.put::<Stamp>(&3))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let stamped = snapshot.view().unwrap().clone();
+        assert!(!deleted.same(&stamped));
+        assert!(stamped.same(&view(&store)));
+        store.shutdown().unwrap();
+
+        let reopened = disposable_store();
+        let other = reopened.snapshot().unwrap().view().unwrap().clone();
+        assert_eq!(other.epoch, first.epoch);
+        assert!(!other.same(&first));
+        let epoch = &reopened.client.0.write.stamp.epoch;
+        epoch.store(1, Ordering::SeqCst);
+        assert!(reopened.snapshot().unwrap().view().is_none());
+        epoch.store(2, Ordering::SeqCst);
+        assert_eq!(reopened.snapshot().unwrap().view().unwrap().epoch, 2);
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn snapshot_read_sets_track_typed_reads_and_only_read_tables_gate_views() {
+        use super::{IndexOrder, IndexQuery};
+        use std::collections::BTreeSet;
+        use std::ops::Bound;
+
+        let store = disposable_store();
+        store
+            .submit(|tx| {
+                tx.put::<Stamp>(&1)?;
+                tx.put::<Stamp>(&2)
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let snapshot = store.snapshot().unwrap();
+        let reads = BTreeSet::from(["test_stamp"]);
+        assert_eq!(
+            snapshot.get::<Stamp>(&1_u64.to_be_bytes()).unwrap(),
+            Some(1)
+        );
+        assert_eq!(snapshot.reads(), reads);
+        snapshot.reset_reads();
+        assert_eq!(
+            snapshot
+                .scan::<Stamp>(Bound::Unbounded, Bound::Unbounded, 10)
+                .unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(snapshot.reads(), reads);
+        snapshot.reset_reads();
+        assert_eq!(
+            snapshot
+                .index::<Stamp>("test_stamp_value_idx", &1_u64.to_be_bytes(), None, 10)
+                .unwrap(),
+            vec![1]
+        );
+        assert_eq!(snapshot.reads(), reads);
+        snapshot.reset_reads();
+        assert_eq!(
+            snapshot
+                .index_range::<Stamp>(
+                    "test_stamp_value_idx",
+                    IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Unbounded,
+                        prefix: None,
+                        order: IndexOrder::Ascending,
+                        after: None,
+                        limit: 10,
+                    },
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(snapshot.reads(), reads);
+        snapshot.reset_reads();
+        assert!(snapshot.reads().is_empty());
+        snapshot.get::<Stamp>(&1_u64.to_be_bytes()).unwrap();
+        assert_eq!(snapshot.reads(), reads);
+        let staged = snapshot.view().unwrap().clone();
+        drop(snapshot);
+        let view = |store: &Store| store.snapshot().unwrap().view().unwrap().clone();
+        assert!(staged.same_reads(&view(&store), &reads));
+        store
+            .submit(|tx| tx.put::<Other>(&1))
+            .unwrap()
+            .wait()
+            .unwrap();
+        let unrelated = view(&store);
+        assert!(!staged.same(&unrelated));
+        assert!(staged.same_reads(&unrelated, &reads));
+        assert!(!staged.same_reads(&unrelated, &BTreeSet::from(["test_other"])));
+        assert!(!staged.same_reads(&unrelated, &BTreeSet::from(["missing_table"])));
+        store
+            .submit(|tx| tx.put::<Stamp>(&3))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(!staged.same_reads(&view(&store), &reads));
+        let before_delete = view(&store);
+        let removed = store
+            .submit(|tx| tx.delete::<Other>(&1_u64.to_be_bytes()))
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert!(removed);
+        let after_delete = view(&store);
+        assert!(!before_delete.same_reads(&after_delete, &BTreeSet::from(["test_other"])));
+        assert!(before_delete.same_reads(&after_delete, &reads));
+        store.shutdown().unwrap();
+
+        let reopened = disposable_store();
+        assert!(!staged.same_reads(&view(&reopened), &reads));
+        assert!(!staged.same_reads(&view(&reopened), &BTreeSet::new()));
+        reopened.shutdown().unwrap();
+    }
+
+    #[test]
+    fn snapshot_taken_during_commit_is_uncacheable() {
+        let path = std::env::temp_dir().join(format!(
+            "ycoding-store-commit-epoch-{}.redb",
+            std::process::id()
+        ));
+        let barrier = Arc::new(std::sync::Mutex::new(None));
+        let backend = SyncFault {
+            file: redb::backends::FileBackend::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap(),
+            ),
+            syncs_until_error: Arc::new(AtomicUsize::new(0)),
+            barrier: Arc::clone(&barrier),
+        };
+        let options = Options {
+            cache_bytes: 1024 * 1024,
+            queue_capacity: 2,
+            max_snapshots: 4,
+        };
+        let db = Database::builder()
+            .set_cache_size(options.cache_bytes)
+            .create_with_backend(backend)
+            .unwrap();
+        let store = Store::start(
+            db,
+            options,
+            STAMP_CATALOG,
+            Some(Metadata::new([9; 16], 1)),
+            None,
+        )
+        .unwrap();
+        let before = store.snapshot().unwrap().view().unwrap().clone();
+        let (reached, entered) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        *barrier.lock().unwrap() = Some((reached, held));
+        let receipt = store.submit(|tx| tx.put::<Stamp>(&1)).unwrap();
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let during = store.snapshot().unwrap();
+        assert!(during.view().is_none());
+        drop(during);
+        release.send(()).unwrap();
+        receipt.wait().unwrap();
+        let after = store.snapshot().unwrap().view().unwrap().clone();
+        assert!(!before.same(&after));
+        store.shutdown().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writes_reuse_pages_freed_by_deletes_without_compaction() {
+        struct Blob;
+        impl TableSpec for Blob {
+            type Record = (u64, Vec<u8>);
+            const NAME: &'static str = "test_reused_blob";
+            const INDEXES: &'static [IndexDefinition] = &[];
+            fn primary_key(row: &(u64, Vec<u8>)) -> Vec<u8> {
+                row.0.to_be_bytes().to_vec()
+            }
+            fn encode(row: &(u64, Vec<u8>)) -> Result<Vec<u8>, Error> {
+                let mut out = row.0.to_be_bytes().to_vec();
+                out.extend_from_slice(&row.1);
+                Ok(out)
+            }
+            fn decode(bytes: &[u8]) -> Result<(u64, Vec<u8>), Error> {
+                if bytes.len() < 8 {
+                    return Err(Error::Rejected("blob codec"));
+                }
+                let id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                Ok((id, bytes[8..].to_vec()))
+            }
+            fn index_key(
+                _: &IndexDefinition,
+                _: &(u64, Vec<u8>),
+            ) -> Result<Option<Vec<u8>>, Error> {
+                Err(Error::UnregisteredIndex)
+            }
+        }
+        const BLOB_CATALOG: Catalog = Catalog::new(1, &[crate::TableDeclaration::of::<Blob>()]);
+
+        let dir =
+            std::env::temp_dir().join(format!("ycoding-store-page-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let store = Store::initialize(
+            &path,
+            Options::core(),
+            BLOB_CATALOG,
+            Metadata::new([5; 16], 1),
+        )
+        .unwrap();
+
+        let payload = vec![9_u8; 256 * 1024];
+        store
+            .submit(move |tx| {
+                for id in 1..=32_u64 {
+                    tx.put::<Blob>(&(id, payload.clone()))?;
+                }
+                tx.put::<Blob>(&(33, b"retained".to_vec()))
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let high_water = std::fs::metadata(&path).unwrap().len();
+
+        store
+            .submit(|tx| {
+                for id in 1..=32_u64 {
+                    tx.delete::<Blob>(&id.to_be_bytes())?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        let held = store.snapshot().unwrap();
+        let after_deletes = std::fs::metadata(&path).unwrap().len();
+        assert!(after_deletes >= high_water);
+
+        let metrics = store.storage_metrics().unwrap();
+        assert_eq!(metrics.active_snapshots, 1);
+        assert_eq!(metrics.max_snapshots, Options::core().max_snapshots);
+        assert!(metrics.committed_writes >= 2);
+        assert_eq!(metrics.physical_bytes, after_deletes);
+        assert!(metrics.estimated_reclaimable_bytes > 0);
+        assert!(metrics.table_bytes.contains_key(Blob::NAME));
+
+        drop(held);
+        assert_eq!(store.active_snapshots(), 0);
+
+        for batch in 0..4_u64 {
+            let payload = vec![7_u8; 256 * 1024];
+            store
+                .submit(move |tx| {
+                    for id in 0..8_u64 {
+                        tx.put::<Blob>(&(100 + batch * 8 + id, payload.clone()))?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .wait()
+                .unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() <= high_water);
+        let snapshot = store.snapshot().unwrap();
+        assert!(
+            snapshot
+                .get::<Blob>(&1_u64.to_be_bytes())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            snapshot
+                .get::<Blob>(&33_u64.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .1,
+            b"retained"
+        );
+        assert_eq!(
+            snapshot
+                .get::<Blob>(&131_u64.to_be_bytes())
+                .unwrap()
+                .unwrap()
+                .1
+                .len(),
+            256 * 1024
+        );
+        drop(snapshot);
+
+        store.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn projection_observer_runs_before_commit_and_event_observers_with_scoped_keys() {
+        const PROJ_CATALOG: Catalog = Catalog::new(
+            1,
+            &[
+                TableDeclaration::of::<crate::resources::ShellTable>(),
+                TableDeclaration::of::<Other>(),
+            ],
+        );
+        let store = Store::disposable(
+            Options {
+                cache_bytes: 1024 * 1024,
+                queue_capacity: 4,
+                max_snapshots: 8,
+            },
+            PROJ_CATALOG,
+            Metadata::new([8; 16], 1),
+        )
+        .unwrap();
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        let observed_keys = Arc::new(std::sync::Mutex::new(Vec::<(
+            Vec<&'static str>,
+            Vec<(&'static str, Vec<u8>)>,
+            usize,
+        )>::new()));
+
+        let order_proj = Arc::clone(&order);
+        let keys_proj = Arc::clone(&observed_keys);
+        store.observe_projections(move |changed, changed_keys, events, _position| {
+            order_proj.lock().unwrap().push("project");
+            keys_proj
+                .lock()
+                .unwrap()
+                .push((changed.to_vec(), changed_keys.to_vec(), events.len()));
+            true
+        });
+        let order_commit = Arc::clone(&order);
+        store.observe_commits(move |_| {
+            order_commit.lock().unwrap().push("committed");
+            true
+        });
+        let order_event = Arc::clone(&order);
+        store.observe_events(move |_| {
+            order_event.lock().unwrap().push("notify");
+            true
+        });
+
+        let shell = crate::resources::Shell {
+            id: "shl_proj_1".into(),
+            session_id: None,
+            pid: 1234,
+            process_started: None,
+            owner_pid: 1,
+            owner_started: "now".into(),
+            notice_pending: 0,
+            time_created: 10,
+            time_lost: None,
+            start_seq: -1,
+        };
+        let expected_shell_key = crate::resources::ShellTable::primary_key(&shell);
+        let shell_for_put = shell.clone();
+        store
+            .submit(move |tx| {
+                tx.put::<crate::resources::ShellTable>(&shell_for_put)?;
+                tx.put::<Other>(&42)?;
+                tx.record_event(crate::session::Event {
+                    id: "evt_proj_1".into(),
+                    aggregate_id: "ses_1".into(),
+                    seq: 1,
+                    created: 10,
+                    type_: "session.updated.1".into(),
+                    data: ycoding_schema::JsonValue::Null,
+                });
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify"]
+        );
+
+        let delete_key = expected_shell_key.clone();
+        store
+            .submit(move |tx| {
+                assert!(tx.delete::<crate::resources::ShellTable>(&delete_key)?);
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["project", "committed", "notify", "project", "committed"]
+        );
+
+        let recorded = observed_keys.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0].1,
+            vec![(
+                crate::resources::ShellTable::NAME,
+                expected_shell_key.clone()
+            )]
+        );
+        assert_eq!(recorded[0].2, 1);
+        assert_eq!(
+            recorded[1].1,
+            vec![(crate::resources::ShellTable::NAME, expected_shell_key)]
+        );
+        assert_eq!(recorded[1].2, 0);
+        drop(recorded);
+
+        store.shutdown().unwrap();
+    }
+
+    #[test]
+    fn offline_compact_shrinks_fragmented_file_and_refuses_open_store() {
+        struct Blob;
+        impl TableSpec for Blob {
+            type Record = (u64, Vec<u8>);
+            const NAME: &'static str = "test_compact_blob";
+            const INDEXES: &'static [IndexDefinition] = &[];
+            fn primary_key(row: &(u64, Vec<u8>)) -> Vec<u8> {
+                row.0.to_be_bytes().to_vec()
+            }
+            fn encode(row: &(u64, Vec<u8>)) -> Result<Vec<u8>, Error> {
+                let mut out = row.0.to_be_bytes().to_vec();
+                out.extend_from_slice(&row.1);
+                Ok(out)
+            }
+            fn decode(bytes: &[u8]) -> Result<(u64, Vec<u8>), Error> {
+                if bytes.len() < 8 {
+                    return Err(Error::Rejected("blob codec"));
+                }
+                let id = u64::from_be_bytes(bytes[..8].try_into().unwrap());
+                Ok((id, bytes[8..].to_vec()))
+            }
+            fn index_key(
+                _: &IndexDefinition,
+                _: &(u64, Vec<u8>),
+            ) -> Result<Option<Vec<u8>>, Error> {
+                Err(Error::UnregisteredIndex)
+            }
+        }
+        const CATALOG: Catalog = Catalog::new(1, &[TableDeclaration::of::<Blob>()]);
+        let dir = std::env::temp_dir().join(format!(
+            "ycoding-store-offline-compact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("core.redb");
+        let store =
+            Store::initialize(&path, Options::core(), CATALOG, Metadata::new([14; 16], 1)).unwrap();
+        let payload = vec![0x5au8; 256 * 1024];
+        store
+            .submit(move |tx| {
+                for id in 0..32_u64 {
+                    tx.put::<Blob>(&(id, payload.clone()))?;
+                }
+                tx.put::<Blob>(&(999, b"retained".to_vec()))?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        let high_water = std::fs::metadata(&path).unwrap().len();
+        store
+            .submit(|tx| {
+                for id in 0..32_u64 {
+                    assert!(tx.delete::<Blob>(&id.to_be_bytes())?);
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+
+        assert!(matches!(
+            Store::compact(&path),
+            Err(Error::Storage(redb::Error::DatabaseAlreadyOpen))
+        ));
+
+        store.shutdown().unwrap();
+        let compacted = Store::compact(&path).unwrap();
+        assert!(compacted);
+        let after = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            after < high_water / 2,
+            "expected compaction to reclaim fragmented space: before={high_water} after={after}"
+        );
+
+        let reopened = Store::open(&path, Options::core(), CATALOG).unwrap();
+        let snap = reopened.snapshot().unwrap();
+        assert_eq!(
+            snap.get::<Blob>(&999_u64.to_be_bytes()).unwrap(),
+            Some((999, b"retained".to_vec()))
+        );
+        assert_eq!(snap.get::<Blob>(&0_u64.to_be_bytes()).unwrap(), None);
+        drop(snap);
+        reopened.shutdown().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -1,0 +1,437 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
+import { Icon } from "../../ui/icon"
+import { visualViewportFrame, watchVisualViewport } from "../../ui/visual-viewport"
+import { Modal } from "../../ui/modal"
+import { useTheme } from "../../theme/theme-store"
+import { catalogKey, type CatalogTarget, type ModelOption } from "../catalog"
+import type { ModelRefView } from "../projection"
+import { useRemote } from "../context"
+import type { AtelierView } from "./atelier-view"
+import { workspaceLabels } from "../view-model"
+import {
+  filterPaletteActions,
+  highlightSegments,
+  paletteActions,
+  paletteSections,
+  type PaletteAction,
+  type PaletteContext,
+  type PaletteIntent,
+  type PaletteModelBinding,
+} from "./command-palette-model"
+import { modelSelectionKey, orderedModelOptions, pickModelOption } from "./composer-logic"
+import type { AutonomyMode } from "../autonomy"
+import { noticeCenterView } from "./notifications"
+import { connectionStatusView, type RemoteView } from "./shell-model"
+import { COMMAND_PALETTE_EVENT } from "./status-footer"
+import "./command-palette.css"
+
+const sessionLimit = 25
+const maxFocusFrames = 30
+
+export type PaletteHandlers = {
+  readonly go: (view: "new" | "sessions" | "session" | "projects" | "usage" | "settings") => void
+  readonly openSession: (sessionID: string) => void
+  readonly openTeam: () => void
+  readonly atelierView: (view: AtelierView) => void
+  readonly draft: (text: string) => void
+  readonly approvalMode: (mode: AutonomyMode, sessionID: string) => void
+  readonly connectProvider: (target: CatalogTarget, returnFocus: HTMLElement) => void
+  readonly dotsConnection: (returnFocus: HTMLElement) => void
+}
+
+/**
+ * The header control and modal that list every action available in the current view.
+ * Ctrl or Cmd+K opens it anywhere; Ctrl+P opens it outside text fields, where macOS binds it
+ * to cursor movement. Cmd+P stays the browser's print shortcut. Actions that
+ * need text (a goal, a configured command's arguments) fill the composer draft and focus
+ * it instead of asking for the text inside the palette.
+ */
+export function CommandPalette(props: {
+  readonly view: RemoteView
+  readonly canCreateSession: boolean
+  readonly sessionSelected: boolean
+  readonly managedChild: boolean
+  readonly hasTeam: boolean
+  readonly atelierView?: AtelierView
+  readonly workspaceID?: string
+  readonly modelBinding?: PaletteModelBinding
+  readonly handlers: PaletteHandlers
+}): JSX.Element {
+  const remote = useRemote()
+  const theme = useTheme()
+  const [open, setOpen] = createSignal(false)
+  const [closing, setClosing] = createSignal(false)
+  const [generation, setGeneration] = createSignal(1)
+  const [modelView, setModelView] = createSignal(false)
+  const [modelScope, setModelScope] = createSignal<string>()
+  const fallbackOpener = () => document.querySelector<HTMLElement>(".app-header__palette") ?? document.body
+  let opener: HTMLElement | undefined
+  let requestClose: (() => void) | undefined
+
+  onMount(() => {
+    const root = document.documentElement
+    const release = watchVisualViewport((viewport) => {
+      const frame = visualViewportFrame(viewport)
+      if (!frame) {
+        root.style.removeProperty("--command-palette-top")
+        root.style.removeProperty("--command-palette-height")
+        return
+      }
+      root.style.setProperty("--command-palette-top", `${frame.top}px`)
+      root.style.setProperty("--command-palette-height", `${frame.height}px`)
+    })
+    onCleanup(() => {
+      release()
+      root.style.removeProperty("--command-palette-top")
+      root.style.removeProperty("--command-palette-height")
+    })
+  })
+
+  const target = (): CatalogTarget | undefined => props.view === "/remote"
+    ? props.workspaceID === undefined ? undefined : { workspaceID: props.workspaceID }
+    : props.sessionSelected && remote.state().activeSessionID !== undefined ? { sessionID: remote.state().activeSessionID! } : undefined
+
+  const context = createMemo((): PaletteContext => {
+    const state = remote.state()
+    const connected = state.connection.kind === "connected" && state.transport.kind === "open"
+    const sessionID = props.sessionSelected ? state.activeSessionID : undefined
+    const catalog = sessionID === undefined ? undefined : state.catalogs[catalogKey({ sessionID })]
+    const ready = catalog?.status === "ready" ? catalog : undefined
+    const labels = workspaceLabels(state.sessionGroups)
+    return {
+      view: props.view,
+      connected,
+      canCreateSession: props.canCreateSession,
+      canSelectModel: target() !== undefined && state.catalogs[catalogKey(target()!)]?.status === "ready" && (props.view === "/remote" || props.view === "/remote/session"),
+      canConnectProvider: target() !== undefined,
+      session: sessionID === undefined ? undefined : {
+        id: sessionID,
+        running: state.view?.id === sessionID && state.view.status === "running",
+        managedChild: props.managedChild,
+        canSetApproval: state.view?.id === sessionID && state.view.autonomy !== undefined,
+        ...(state.view?.id === sessionID && state.view.autonomy !== undefined
+          ? { execution: state.view.autonomy.effective?.execution ?? state.view.autonomy.execution ?? "sandboxed" } : {}),
+        goalActive: state.view?.id === sessionID && state.view.autonomy?.goal?.status === "active",
+        ...(state.view?.id === sessionID && state.view.autonomy !== undefined
+          ? { deferred: state.view.autonomy.effective?.deferred ?? state.view.autonomy.defer !== undefined } : {}),
+        canRefreshInteraction: state.interaction?.status === "error",
+      },
+      commands: ready?.commands ?? [],
+      skills: ready?.skills.map((skill) => ({ id: skill.id, name: skill.name, description: skill.description })) ?? [],
+      sessions: state.sessions
+        .filter((session) => session.parentID === undefined)
+        .slice(0, sessionLimit)
+        .map((session) => ({ id: session.id, title: session.title, running: session.running, archived: session.archived })),
+      devices: state.devices
+        .filter((device) => device.status === "active")
+        .map((device) => ({ id: device.id, name: remote.deviceName(device), online: device.online, active: device.id === state.activeDeviceID })),
+      activeDeviceID: state.activeDeviceID,
+      workspaces: state.sessionGroups.map((group) => ({ id: group.id, label: labels.get(group.id) ?? group.name ?? group.directory })),
+      selectedWorkspaceID: state.selectedWorkspaceID,
+      theme: theme.preference(),
+      scheme: theme.scheme(),
+      unreadNotifications: noticeCenterView(state.noticeSync, state.notifications).unread,
+      canReconnect: connectionStatusView({
+        connection: state.connection,
+        transportKind: state.transport.kind,
+        activeDeviceID: state.activeDeviceID,
+        advertised: state.advertised.length,
+        lastRelayDrop: state.lastRelayDrop,
+      })?.showReconnect === true,
+      hasTeam: props.hasTeam,
+      ...(props.atelierView === undefined ? {} : { atelierView: props.atelierView }),
+      signedIn: state.owner !== undefined,
+    }
+  })
+  const actions = createMemo(() => paletteActions(context()))
+
+  const openPalette = (invoker?: HTMLElement) => {
+    const active = invoker ?? document.activeElement
+    opener = active instanceof HTMLElement && active !== document.body && active.isConnected ? active : fallbackOpener()
+    if (closing()) setGeneration((current) => current + 1)
+    setOpen(true)
+    setModelView(false)
+    setClosing(false)
+  }
+
+  const ownsShortcut = () => document.querySelector("dialog[open]") === null
+  const keydown = (event: KeyboardEvent) => {
+    if (event.defaultPrevented) return
+    const key = event.key.toLowerCase()
+    const plain = !event.altKey && !event.shiftKey
+    const opens = (key === "k" && (event.metaKey || event.ctrlKey) && plain) ||
+      (key === "p" && event.ctrlKey && !event.metaKey && plain && !typingTarget(event.target))
+    if (!opens) return
+    if (open()) {
+      event.preventDefault()
+      requestClose?.()
+      return
+    }
+    if (!ownsShortcut()) return
+    event.preventDefault()
+    openPalette()
+  }
+  const invoke = (event: Event) => {
+    if (open()) return
+    openPalette(event instanceof CustomEvent && event.detail instanceof HTMLElement ? event.detail : undefined)
+  }
+  window.addEventListener("keydown", keydown)
+  window.addEventListener(COMMAND_PALETTE_EVENT, invoke)
+  onCleanup(() => {
+    window.removeEventListener("keydown", keydown)
+    window.removeEventListener(COMMAND_PALETTE_EVENT, invoke)
+  })
+
+  const run = (intent: PaletteIntent) => {
+    switch (intent.type) {
+      case "compact": void remote.store.compactSession(); return
+      case "interrupt": void remote.store.interrupt(); return
+      case "stopGoal": void remote.store.stopGoal(); return
+      case "approvalMode": {
+        const session = context().session
+        if (session?.canSetApproval) props.handlers.approvalMode(intent.mode, session.id)
+        return
+      }
+      case "execution": void remote.store.setExecution(intent.execution); return
+      case "defer": void remote.store.setDefer(intent.defer); return
+      case "dotsConnection": {
+        const returnFocus = opener ?? fallbackOpener()
+        if (returnFocus) props.handlers.dotsConnection(returnFocus)
+        return
+      }
+      case "keepAwake": {
+        const scope = remote.scope()
+        if (scope) void remote.queries.toggleKeepAwake(scope)
+        return
+      }
+      case "refreshInteraction": remote.store.refreshInteraction(); return
+      case "skill": void remote.store.activateSkill(intent.skill); return
+      case "draft": props.handlers.draft(intent.text); return
+      case "go": props.handlers.go(intent.view); return
+      case "openSession": props.handlers.openSession(intent.sessionID); return
+      case "team": props.handlers.openTeam(); return
+      case "atelierView": props.handlers.atelierView(intent.view); return
+      case "device": remote.store.connect(intent.deviceID); return
+      case "workspace": remote.store.selectWorkspace(intent.workspaceID); return
+      case "theme": theme.setPreference(intent.preference); return
+      case "scheme": theme.setScheme(intent.scheme); return
+      case "readNotifications": void remote.store.readAllNotifications(); return
+      case "model": setModelScope(modelSelectionKey(target(), remote.state().activeDeviceID, remote.state().generation)); setModelView(true); return
+      case "connectProvider": {
+        const current = target()
+        if (current) props.handlers.connectProvider(current, opener ?? fallbackOpener())
+        return
+      }
+      case "reconnect": {
+        const deviceID = remote.state().activeDeviceID
+        if (deviceID !== undefined) remote.store.connect(deviceID)
+        return
+      }
+      case "signOut": void remote.store.logout(); return
+    }
+  }
+
+  return (
+    <>
+      <Show when={open() || closing()}>
+        <Show when={generation()} keyed>{(current) => (
+          <Portal>
+          <Modal
+            class="overlay--dialog overlay--command-palette"
+            label="Command palette"
+            returnFocus={opener ?? fallbackOpener()}
+            requestClose={(close) => { requestClose = close }}
+            onDismiss={() => { setClosing(true); setOpen(false) }}
+            onClose={() => { if (generation() === current) setClosing(false) }}
+          >
+            <Show when={modelView()} fallback={<PaletteBody view={props.view} actions={actions()} onRun={(action) => { if (action.intent.type !== "model") requestClose?.(); run(action.intent) }} />}>
+              <PaletteModels models={target() ? remote.state().catalogs[catalogKey(target()!)]?.models ?? [] : []} binding={modelScope() === modelSelectionKey(target(), remote.state().activeDeviceID, remote.state().generation) ? props.modelBinding : undefined} scopeKey={modelScope()} onBack={() => setModelView(false)} />
+            </Show>
+          </Modal>
+          </Portal>
+        )}</Show>
+      </Show>
+    </>
+  )
+}
+
+function PaletteModels(props: { readonly models: readonly ModelOption[]; readonly binding?: PaletteModelBinding; readonly scopeKey?: string; readonly onBack: () => void }): JSX.Element {
+  const [query, setQuery] = createSignal("")
+  const [active, setActive] = createSignal(0)
+  const binding = () => props.binding?.key === props.scopeKey ? props.binding : undefined
+  const models = createMemo(() => orderedModelOptions(props.models, binding()?.recent() ?? [], binding()?.selected()).filter((item) => `${item.name} ${item.id} ${item.providerName ?? item.providerID}`.toLowerCase().includes(query().trim().toLowerCase())))
+  const recentCount = () => models().filter((item) => item.recentSelection !== undefined).length
+  let input: HTMLInputElement | undefined
+  onMount(() => input?.focus())
+  const choose = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => {
+    const owner = binding()
+    if (!owner) return
+    const chosen = pickModelOption(props.models, item, owner.selected(), owner.rememberedVariant)
+    if (!chosen) return
+    owner.choose(chosen)
+    props.onBack()
+  }
+  return <div class="command-palette command-palette--models" onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); props.onBack() } }}>
+    <div class="command-palette__model-head"><button type="button" class="button button--ghost" onClick={props.onBack}>Back to actions</button><strong>Choose model</strong></div>
+    <label class="command-palette__search"><Icon name="search" size={16} /><input ref={input} class="command-palette__input" type="search" role="combobox" aria-label="Search models" aria-expanded="true" aria-controls="command-palette-models" aria-activedescendant={models().length ? `palette-model-${active()}` : undefined} placeholder="Search models…" value={query()} onInput={(event) => { setQuery(event.currentTarget.value); setActive(0) }} onKeyDown={(event) => {
+      const next = event.key === "Home" ? 0 : event.key === "End" ? models().length - 1 : event.key === "ArrowDown" ? Math.min(active() + 1, models().length - 1) : event.key === "ArrowUp" ? Math.max(active() - 1, 0) : undefined
+      if (next !== undefined) { event.preventDefault(); setActive(Math.max(0, next)); document.getElementById(`palette-model-${next}`)?.scrollIntoView({ block: "nearest" }); return }
+      if (event.key === "Enter" && !event.isComposing && models()[active()]) { event.preventDefault(); choose(models()[active()]!) }
+    }} /></label>
+    <div id="command-palette-models" class="command-palette__list" role="listbox" aria-label="Models"><For each={models()} fallback={<p class="command-palette__empty">No matching models.</p>}>{(item, index) => <><Show when={index() === 0 || index() === recentCount() || index() > recentCount() && models()[index() - 1]?.providerID !== item.providerID}><div class="command-palette__heading">{item.recentSelection ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`palette-model-${index()}`} type="button" role="option" aria-selected={index() === active()} class="command-palette__option command-palette__model" data-active={index() === active() ? "" : undefined} disabled={!binding()} onPointerMove={() => setActive(index())} onClick={() => choose(item)}><span class="command-palette__title">{item.name}</span><span class="command-palette__description">{item.recentSelection ? `${item.providerName ?? item.providerID} · ` : ""}{item.speed?.base ?? item.id}{item.recentSelection?.profile ? ` · Profile ${item.recentSelection.profile}` : ""}</span></button></>}</For></div>
+  </div>
+}
+
+function PaletteBody(props: {
+  readonly view: RemoteView
+  readonly actions: readonly PaletteAction[]
+  readonly onRun: (action: PaletteAction) => void
+}): JSX.Element {
+  const [query, setQuery] = createSignal("")
+  const [activeID, setActiveID] = createSignal<string>()
+  const ranked = () => query().trim().length > 0
+  const results = createMemo(() => filterPaletteActions(props.actions, query()))
+  const sections = createMemo(() => paletteSections(results(), props.view, ranked()))
+  const flat = createMemo(() => sections().flatMap((section) => section.actions))
+  const optionId = (action: PaletteAction) => `command-palette-option-${action.id}`
+  const activeAction = () => flat().find((action) => action.id === activeID())
+  const activePosition = () => Math.max(flat().findIndex((action) => action.id === activeID()), 0)
+  let previousActions = props.actions
+  let scrollAnchor: { readonly id: string; readonly top: number } | undefined
+  let list: HTMLDivElement | undefined
+  let input: HTMLInputElement | undefined
+  onMount(() => input?.focus())
+
+  const rememberScrollAnchor = () => {
+    if (!list) return
+    const top = list.getBoundingClientRect().top
+    const anchor = [...list.querySelectorAll<HTMLElement>('[role="option"]')].find((row) => row.getBoundingClientRect().bottom > top)
+    if (anchor) scrollAnchor = { id: anchor.id, top: anchor.getBoundingClientRect().top }
+  }
+
+  onMount(rememberScrollAnchor)
+
+  createEffect(() => {
+    if (!flat().some((action) => action.id === activeID())) setActiveID(flat()[0]?.id)
+  })
+
+  createEffect(() => {
+    const actions = props.actions
+    if (actions === previousActions) return
+    previousActions = actions
+    const previousAnchor = scrollAnchor
+    const anchor = previousAnchor && document.getElementById(previousAnchor.id)
+    if (list && previousAnchor && anchor) list.scrollTop += anchor.getBoundingClientRect().top - previousAnchor.top
+    rememberScrollAnchor()
+  })
+
+  const move = (next: number) => {
+    const action = flat()[Math.max(0, Math.min(next, flat().length - 1))]
+    if (!action) return
+    setActiveID(action.id)
+    list?.querySelector<HTMLElement>(`[id="${optionId(action)}"]`)?.scrollIntoView({ block: "nearest" })
+  }
+  const keydown = (event: KeyboardEvent) => {
+    if (event.key === "ArrowDown") { event.preventDefault(); move(activePosition() + 1); return }
+    if (event.key === "ArrowUp") { event.preventDefault(); move(activePosition() - 1); return }
+    if (event.key === "Home") { event.preventDefault(); move(0); return }
+    if (event.key === "End") { event.preventDefault(); move(flat().length - 1); return }
+    if (event.key !== "Enter" || event.isComposing) return
+    const action = activeAction()
+    if (!action) return
+    event.preventDefault()
+    props.onRun(action)
+  }
+
+  return (
+    <div class="command-palette">
+      <div class="command-palette__head">
+      <label class="command-palette__search" for="command-palette-input">
+        <span class="visually-hidden">Search actions</span>
+        <Icon name="search" size={16} />
+        <input
+          ref={input}
+          id="command-palette-input"
+          class="command-palette__input"
+          type="text"
+          role="combobox"
+          aria-expanded="true"
+          aria-haspopup="listbox"
+          aria-autocomplete="list"
+          aria-controls="command-palette-list"
+          aria-activedescendant={activeAction() ? optionId(activeAction()!) : undefined}
+          placeholder="Search actions or type a /command"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck={false}
+          enterkeyhint="go"
+          autofocus
+          value={query()}
+          onInput={(event) => { setQuery(event.currentTarget.value); setActiveID(results()[0]?.id); if (list) list.scrollTop = 0 }}
+          onKeyDown={keydown}
+        />
+      </label>
+      <Show when={!ranked() && sections().length > 1}>
+        <nav class="command-palette__categories" aria-label="Action groups">
+          <For each={sections()}>{(section) => <button type="button" aria-pressed={activeAction()?.group === section.group} onClick={() => {
+            move(flat().findIndex((item) => item.id === section.actions[0]?.id))
+            input?.focus({ preventScroll: true })
+          }}>{section.group}</button>}</For>
+        </nav>
+      </Show>
+      </div>
+      <p class="visually-hidden" role="status">{flat().length === 0 ? "No matching action" : `${flat().length} ${flat().length === 1 ? "action" : "actions"}`}</p>
+      <div ref={list} id="command-palette-list" class="command-palette__list" role="listbox" aria-label="Actions" tabindex="-1" onScroll={rememberScrollAnchor}>
+        <Show when={flat().length > 0} fallback={<p class="command-palette__empty">{props.actions.length === 0 ? "No actions are available." : "No matching action."}</p>}>
+          <For each={sections().map((section) => section.group ?? "Results")}>{(group) => {
+            const section = () => sections().find((item) => (item.group ?? "Results") === group)
+            return (
+            <div class="command-palette__group" role="group" aria-labelledby={group === "Results" ? undefined : `command-palette-group-${group}`} aria-label={group === "Results" ? "Results" : undefined}>
+              <Show when={group !== "Results"}><div id={`command-palette-group-${group}`} class="command-palette__heading">{group}</div></Show>
+              <For each={section()?.actions.map((action) => action.id) ?? []}>{(id) => {
+                const action = () => flat().find((item) => item.id === id)
+                return (
+                <div
+                  id={`command-palette-option-${id}`}
+                  role="option"
+                  aria-selected={activeID() === id}
+                  class="command-palette__option"
+                  data-active={activeID() === id ? "" : undefined}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onPointerMove={() => { if (activeID() !== id) setActiveID(id) }}
+                  onClick={() => { const current = action(); if (current) props.onRun(current) }}
+                >
+                  <span class="command-palette__title"><For each={highlightSegments(action()?.title ?? "", ranked() ? query() : "")}>{(run) => run.match ? <mark class="command-palette__match">{run.text}</mark> : run.text}</For></span>
+                  <Show when={action()?.description}>{(description) => <span class="command-palette__description">{description()}</span>}</Show>
+                  <Show when={section()?.group === undefined}><span class="command-palette__group-tag">{action()?.group}</span></Show>
+                  <Show when={action()?.hint}>{(hint) => <kbd class="command-palette__keys">{hint()}</kbd>}</Show>
+                </div>
+                )
+              }}</For>
+            </div>
+            )
+          }}</For>
+        </Show>
+      </div>
+    </div>
+  )
+}
+
+function typingTarget(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+}
+
+/**
+ * Focuses the composer field once its route panel is interactive. Navigation to the
+ * conversation mounts the panel a frame or two later, so the lookup retries briefly.
+ */
+export function focusComposerField(frame = 0): void {
+  const field = document.querySelector<HTMLTextAreaElement>(".composer-resident:not([inert]) .composer__input")
+  if (field && !field.disabled) {
+    field.focus()
+    field.setSelectionRange(field.value.length, field.value.length)
+    return
+  }
+  if (frame < maxFocusFrames) requestAnimationFrame(() => focusComposerField(frame + 1))
+}

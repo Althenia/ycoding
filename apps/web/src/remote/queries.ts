@@ -1,0 +1,913 @@
+import { QueryClient, queryOptions, skipToken, type QueryKey } from "@tanstack/solid-query"
+import type { CoordinationBoard } from "./presentation/contracts"
+import type {
+  RemoteIncidentGuidance,
+  RemoteIncidentGuidanceInput,
+  RemoteIncidentRecent,
+  RemoteIncidentRecentInput,
+  RemoteIncidentReport,
+  RemoteIncidentReportInput,
+  RemoteWorkspaceInfo,
+  RemoteUsageDashboard,
+  RemoteUsageDashboardInput,
+  RemoteUsageForecast,
+  RemoteUsageMetrics,
+  RemoteUsageTokens,
+} from "@ycoding-ai/remote"
+import type { OperationName as RemoteOperation } from "./wire-views"
+import { readCentralPolicy, readProject, readProjects, readSessionCandidates, type CentralPolicy, type ProjectBundle, type SessionCandidate } from "./coordination"
+import { readUsageForecast } from "./usage-read"
+import { keepAwakeAnswer, readKeepAwakeStatus, type KeepAwakeState } from "./keep-awake"
+import { describeOutcome } from "./outcome"
+import { readMonitoring, type Monitoring } from "./monitoring"
+import { readSnapshot } from "./projection"
+import { readTeamChildren } from "./team-read"
+import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
+import { reportKey, reportNeedsNewerConnector, retainFailedQuotas, settleUsageSection, unsupportedReportMessage, usageReportSlots, usageStageReportKey, type UsageOverview, type UsageProvider, type UsageQuota, type UsageReport, type UsageReportInput, type UsageSection, type UsageSectionName, type UsageStage, type UsageSummary } from "./ui/usage-model"
+
+/** One device connection: a device switch, disconnect, or rejected credential starts a new generation. */
+export type QueryScope = { readonly deviceID: string; readonly generation: number }
+
+export type RemoteLink = {
+  readonly request: (scope: QueryScope, operation: RemoteOperation, request?: RemoteTransportRequest) => Promise<RemoteRequestOutcome>
+  readonly recoveries: () => number
+  /** Settles true at the next recovery signal after `since`, or false when the scope ends first. */
+  readonly recovered: (scope: QueryScope, since: number) => Promise<boolean>
+}
+
+/** Reads ride the relay transport, not the browser network, so offline detection must not pause them. */
+export const createRemoteQueryClient = () => new QueryClient({
+  defaultOptions: { queries: { networkMode: "always", refetchOnWindowFocus: false, refetchOnReconnect: false }, mutations: { networkMode: "always" } },
+})
+
+const idleScope: QueryScope = { deviceID: "", generation: 0 }
+
+export const remoteKeys = {
+  root: ["remote"] as const,
+  scope: (scope: QueryScope) => ["remote", scope.deviceID, scope.generation] as const,
+  usage: (scope: QueryScope) => [...remoteKeys.scope(scope), "usage"] as const,
+  usageProviders: (scope: QueryScope) => [...remoteKeys.usage(scope), "providers"] as const,
+  usageSummary: (scope: QueryScope) => [...remoteKeys.usage(scope), "summary"] as const,
+  usageForecast: (scope: QueryScope) => [...remoteKeys.usage(scope), "forecast", "backend"] as const,
+  usageStage: (scope: QueryScope) => [...remoteKeys.usage(scope), "dashboard"] as const,
+  usageReport: (scope: QueryScope, input: UsageReportInput) => [...remoteKeys.usage(scope), "report", reportKey(input)] as const,
+  incident: (scope: QueryScope) => [...remoteKeys.scope(scope), "incident"] as const,
+  incidentReport: (scope: QueryScope, input: RemoteIncidentReportInput) =>
+    [...remoteKeys.incident(scope), "report", JSON.stringify({ group: input.group, from: input.from, to: input.to, offset: input.offset, limit: input.limit })] as const,
+  incidentRecent: (scope: QueryScope, input: RemoteIncidentRecentInput) =>
+    [...remoteKeys.incident(scope), "recent", JSON.stringify({ provider: input.provider, model: input.model, agent: input.agent, limit: input.limit })] as const,
+  incidentGuidanceModel: (scope: QueryScope, input: RemoteIncidentGuidanceInput) =>
+    [...remoteKeys.incident(scope), "guidance", input.provider, input.model] as const,
+  incidentGuidance: (scope: QueryScope, input: IncidentGuidanceQueryInput) =>
+    [...remoteKeys.incidentGuidanceModel(scope, input), input.sessionID ?? ""] as const,
+  monitoring: (scope: QueryScope) => [...remoteKeys.scope(scope), "monitoring"] as const,
+  keepAwake: (scope: QueryScope) => [...remoteKeys.scope(scope), "keepAwake"] as const,
+  dots: (scope: QueryScope) => [...remoteKeys.scope(scope), "dots"] as const,
+  workspaces: (scope: QueryScope) => [...remoteKeys.scope(scope), "workspaces"] as const,
+  coordination: (scope: QueryScope) => [...remoteKeys.scope(scope), "coordination"] as const,
+  swarmBoard: (scope: QueryScope, masterSessionID: string, groupID: string) => [...remoteKeys.scope(scope), "swarm-board", masterSessionID, groupID] as const,
+  projectCandidates: (scope: QueryScope, search: string) => [...remoteKeys.scope(scope), "project-candidates", search] as const,
+  childSnapshot: (scope: QueryScope, sessionID: string, revision: number) => [...remoteKeys.scope(scope), "child-snapshot", sessionID, revision] as const,
+  childTeam: (scope: QueryScope, familyID: string, parentID: string, cursor?: string) => [...remoteKeys.scope(scope), "child-team", familyID, parentID, cursor ?? ""] as const,
+}
+
+export type CoordinationOverview = { readonly groups: readonly ProjectBundle[]; readonly central: CentralPolicy | undefined }
+export type CoordinationOperation = "coordination.create" | "coordination.update" | "coordination.delete" | "coordination.attach" | "coordination.detach"
+export type CoordinationFailure = { readonly reached: false; readonly message: string; readonly unconfirmed?: true }
+export type CoordinationChange = { readonly reached: true } | CoordinationFailure
+
+export type IncidentGuidanceQueryInput = RemoteIncidentGuidanceInput & { readonly sessionID?: string }
+
+type DashboardInput = RemoteUsageDashboardInput
+export type UsageResult<T> = { readonly status: "ready"; readonly data: T } | { readonly status: "unsupported" }
+
+export type UsageRead<T> = { readonly status: "idle" | "loading" | "ready" | "unsupported" | "error"; readonly data?: T; readonly message?: string }
+
+type QueryView<T> = { readonly status: "pending" | "error" | "success"; readonly fetchStatus: "fetching" | "paused" | "idle"; readonly data: T | undefined; readonly error: Error | null }
+
+/** Reading `data` of a pending Solid query suspends its nearest boundary, so every read helper settles the status first. */
+export function usageRead<T>(query: QueryView<UsageResult<T>>): UsageRead<T> {
+  if (query.status === "pending") return { status: query.fetchStatus === "fetching" ? "loading" : "idle" }
+  const data = query.data?.status === "ready" ? query.data.data : undefined
+  const kept = data === undefined ? {} : { data }
+  if (query.fetchStatus === "fetching") return { status: "loading", ...kept }
+  if (query.status === "error") return { status: "error", ...kept, message: query.error?.message ?? "Usage could not be loaded." }
+  return query.data?.status === "unsupported" ? { status: "unsupported" } : { status: "ready", ...kept }
+}
+
+export function keepAwakeState(query: QueryView<KeepAwakeState>): KeepAwakeState {
+  if (query.status === "pending") return { read: query.fetchStatus === "fetching" ? "loading" : "idle" }
+  if (query.data?.read === "ready") return query.data
+  if (query.fetchStatus === "fetching") return { read: "loading", ...(query.data?.change === undefined ? {} : { change: query.data.change }) }
+  return query.data ?? { read: "idle" }
+}
+
+const isUnknown = (outcome: RemoteRequestOutcome) => (outcome.status === "failed" || outcome.status === "unknown") && outcome.error.code === "outcome_unknown"
+
+export function createRemoteQueries(link: RemoteLink, client: QueryClient) {
+  const refreshing = new Set<string>()
+  /** A read whose one automatic retry after an unknown outcome also failed replays nothing until an explicit refresh; the failed query object carries the mark. */
+  const exhausted = new WeakMap<object, Error>()
+
+  const usageQuery = <T>(input: {
+    readonly scope: QueryScope | undefined
+    readonly enabled: boolean
+    readonly key: (scope: QueryScope) => readonly unknown[]
+    readonly operation: RemoteOperation
+    readonly request: (refresh: boolean) => RemoteTransportRequest
+    readonly read: (raw: unknown) => T | undefined
+    readonly unsupported?: (outcome: RemoteRequestOutcome) => boolean
+    readonly label: string
+    readonly unreadable: string
+  }) => {
+    const scope = input.scope ?? idleScope
+    const queryKey = input.key(scope)
+    return queryOptions({
+      queryKey,
+      enabled: input.scope !== undefined && input.enabled,
+      staleTime: 60_000,
+      retry: false,
+      queryFn: async (): Promise<UsageResult<T>> => {
+        const refresh = refreshing.delete(JSON.stringify(queryKey))
+        const query = client.getQueryCache().find({ queryKey, exact: true })
+        const failure = query === undefined ? undefined : exhausted.get(query)
+        if (!refresh && failure !== undefined) throw failure
+        if (query !== undefined) exhausted.delete(query)
+        const since = link.recoveries()
+        let outcome = await link.request(scope, input.operation, input.request(refresh))
+        const retried = isUnknown(outcome)
+        if (retried) {
+          if (!await link.recovered(scope, since)) throw new Error(describeOutcome({ status: "unavailable", reason: "cancelled" }, input.label))
+          outcome = await link.request(scope, input.operation, input.request(refresh))
+        }
+        if (input.unsupported?.(outcome)) return { status: "unsupported" }
+        const raw = outcome.status === "ok" && typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+        const data = input.read(raw)
+        if (data !== undefined) return { status: "ready", data }
+        const error = new Error(outcome.status === "ok" ? input.unreadable : describeOutcome(outcome, input.label))
+        const failed = client.getQueryCache().find({ queryKey, exact: true })
+        if (retried && failed !== undefined) exhausted.set(failed, error)
+        throw error
+      },
+    })
+  }
+
+  const usageProviders = (scope: QueryScope | undefined, enabled: boolean) => usageQuery<readonly UsageProvider[]>({
+    scope, enabled, key: remoteKeys.usageProviders, operation: "providerUsage.list",
+    request: (refresh) => refresh ? { input: { refresh: true } } : {},
+    read: readUsageProviders, label: "Usage", unreadable: "The device returned unreadable usage data.",
+  })
+
+  const usageSummary = (scope: QueryScope | undefined, enabled: boolean) => usageQuery<UsageSummary>({
+    scope, enabled, key: remoteKeys.usageSummary, operation: "usage.get", request: () => ({}),
+    read: readUsageMetrics, label: "Usage", unreadable: "The device returned unreadable usage data.",
+  })
+
+  const usageForecast = (scope: QueryScope | undefined, enabled: boolean) => usageQuery<RemoteUsageForecast>({
+    scope, enabled, key: remoteKeys.usageForecast, operation: "providerUsage.forecast", request: () => ({ input: { localScope: "backend" } }),
+    read: readUsageForecast, label: "Usage forecast", unreadable: "The device returned an unreadable usage forecast.",
+  })
+
+  const usageReport = (scope: QueryScope | undefined, enabled: boolean, report: UsageReportInput) => usageQuery<UsageReport>({
+    scope, enabled: enabled && (report.limit === undefined || Number.isInteger(report.limit) && report.limit >= 1 && report.limit <= 200),
+    key: (current) => remoteKeys.usageReport(current, report), operation: "usage.report", request: () => ({ input: report }),
+    read: (raw) => readUsageReport(raw, report.group),
+    unsupported: (outcome) => outcome.status === "failed" && reportNeedsNewerConnector(report) && outcome.error.code === "invalid_message",
+    label: "Usage report", unreadable: "The device returned an unreadable usage report.",
+  })
+
+  const usageStage = (scope: QueryScope | undefined) => queryOptions<UsageStage>({
+    queryKey: remoteKeys.usageStage(scope ?? idleScope), queryFn: skipToken, enabled: false, gcTime: Infinity,
+  })
+  const usageStageOwner = (options: ReturnType<typeof usageStage>) =>
+    client.getQueryCache().build<UsageStage, Error, UsageStage, QueryKey>(client, options)
+
+  type Settlement = {
+    selection?: { readonly key: string }
+    active?: { readonly restore: () => void }
+    waiting?: boolean
+    readonly pending: Map<string, Promise<void>>
+  }
+  const settlements = new WeakMap<object, Settlement>()
+  const usageReportKeys = (input: DashboardInput) => usageReportSlots.flatMap((slot) => {
+    const report = input[slot]
+    return report === undefined ? [] : [usageStageReportKey(slot, report)]
+  })
+  const settlementFor = (owner: object): Settlement => {
+    const stored = settlements.get(owner)
+    if (stored !== undefined) return stored
+    const next = { pending: new Map<string, Promise<void>>() }
+    settlements.set(owner, next)
+    return next
+  }
+
+  const selectUsageDashboardInput = (scope: QueryScope, input: DashboardInput) => {
+    const owner = usageStageOwner(usageStage(scope))
+    const settlement = settlementFor(owner)
+    const key = JSON.stringify(usageReportKeys(input))
+    if (settlement.selection?.key === key) return false
+    settlement.selection = { key }
+    const previous = settlement.active
+    const waiting = settlement.waiting === true
+    settlement.active = undefined
+    settlement.waiting = false
+    previous?.restore()
+    return previous !== undefined || waiting
+  }
+
+  const loadUsageDashboard = async (scope: QueryScope, input: DashboardInput, reason: "entry" | "filter" | "refresh" | "retry" | "settle", target?: UsageSectionName): Promise<void> => {
+    const options = usageStage(scope)
+    const owner = usageStageOwner(options)
+    const active = () => client.getQueryCache().find({ queryKey: options.queryKey, exact: true }) === owner
+    const settlement = reason === "settle" ? settlementFor(owner) : undefined
+    if (settlement?.active !== undefined || settlement?.waiting === true) return
+    const current = owner.state.data ?? { reports: {} }
+    const wants = (section: UsageSectionName, previous: UsageSection<unknown> | undefined) => {
+      if (target !== undefined && section !== target || previous?.phase === "loading") return false
+      if (reason === "settle") return previous?.phase === "preparing"
+      return reason !== "filter" || previous?.data === undefined
+    }
+    const overview = reason !== "filter" && wants("overview", current.overview)
+    const quota = reason !== "filter" && wants("quota", current.quota)
+    const reports = usageReportSlots.flatMap((slot) => {
+      const report = input[slot]
+      if (report === undefined || report.limit !== undefined && (!Number.isInteger(report.limit) || report.limit < 1 || report.limit > 200)) return []
+      const key = usageStageReportKey(slot, report)
+      return wants(slot, current.reports[key]) ? [{ slot, key, report }] : []
+    })
+    if (!overview && !quota && reports.length === 0) return
+
+    const refresh = reason === "entry" || reason === "refresh"
+    const requestKey = JSON.stringify(reports.map(({ key }) => key))
+    const pendingRead = refresh ? undefined : settlements.get(owner)?.pending.get(requestKey)
+    if (pendingRead !== undefined) {
+      const selection = settlement?.selection
+      if (settlement !== undefined) settlement.waiting = true
+      await pendingRead
+      if (!active() || settlement?.selection !== selection) return
+      if (settlement !== undefined) settlement.waiting = false
+      await loadUsageDashboard(scope, input, reason, target)
+      return
+    }
+    const flight = settlement === undefined ? undefined : {
+      restore: () => {
+        const pending = owner.state.data ?? current
+        const restored = reports.flatMap(({ key }) => {
+          const value = current.reports[key]
+          return value === undefined ? [] : [[key, value] as const]
+        })
+        owner.setData({
+          overview: overview ? current.overview : pending.overview,
+          quota: quota ? current.quota : pending.quota,
+          reports: { ...pending.reports, ...Object.fromEntries(restored) },
+        })
+      },
+    }
+    const finished = flight === undefined ? undefined : Promise.withResolvers<void>()
+    if (settlement !== undefined && flight !== undefined && finished !== undefined) {
+      settlement.active = flight
+      settlement.pending.set(requestKey, finished.promise)
+    }
+
+    const loading = <T>(previous: UsageSection<T> | undefined): UsageSection<T> => ({ ...previous, phase: "loading", message: undefined })
+    owner.setData({
+      overview: overview ? loading(current.overview) : current.overview,
+      quota: quota ? loading(current.quota) : current.quota,
+      reports: { ...current.reports, ...Object.fromEntries(reports.map(({ key }) => [key, loading(current.reports[key])])) },
+    })
+
+    const request = Object.fromEntries(reports.map(({ slot, report }) => [slot, report]))
+    const since = link.recoveries()
+    const outcome = await (async () => {
+      const first = await link.request(scope, "usage.dashboard", { input: { ...request, refresh } })
+      if (reason === "settle" || !isUnknown(first)) return first
+      if (!await link.recovered(scope, since) || !active()) return first
+      return link.request(scope, "usage.dashboard", { input: { ...request, refresh: false } })
+    })().catch((error: unknown): RemoteRequestOutcome => ({ status: "failed", error: { code: "internal_error", message: error instanceof Error ? error.message : "Usage could not be loaded." } }))
+    if (settlement !== undefined) {
+      settlement.pending.delete(requestKey)
+      finished?.resolve()
+      if (settlement.active !== flight) return
+      settlement.active = undefined
+    }
+    if (!active()) return
+
+    const unreadable = { phase: "error", message: "The device returned unreadable usage data." } as const
+    const raw = outcome.status === "ok" && usageRecord(outcome.value) ? outcome.value.data : undefined
+    const failure = outcome.status === "ok" ? unreadable : ({ phase: "error", message: describeOutcome(outcome, "Usage") } as const)
+    const unavailable = outcome.status === "failed" && outcome.error.code === "unknown_operation"
+    const data = usageRecord(raw) && raw.status === "ready" && count(raw.asOf) && typeof raw.revision === "string" ? { value: raw, asOf: raw.asOf } : undefined
+    const common = unavailable ? { phase: "unsupported" } as const
+      : usageRecord(raw) && raw.status === "preparing" ? { phase: "preparing" } as const
+      : usageRecord(raw) && raw.status === "error" && typeof raw.message === "string" ? { phase: "error", message: raw.message } as const
+      : failure
+    const pending = owner.state.data ?? current
+    const live = overview && data !== undefined ? readDashboardLive(data.value.live) : undefined
+    const base = data === undefined ? common : live === undefined || !validUsageSummary(data.value.summary) ||
+      data.value.backfilling !== undefined && typeof data.value.backfilling !== "boolean" ? unreadable
+      : { phase: "ready", asOf: data.asOf, data: { live, backfilling: data.value.backfilling } } as const satisfies UsageSection<UsageOverview>
+    const readQuota = quota && data !== undefined ? readDashboardQuota(data.value.quota) : undefined
+    const nextQuota = data === undefined ? common : readQuota === undefined ? unreadable
+      : readQuota.status === "preparing" ? { phase: "preparing" } as const
+      : readQuota.status === "error" ? { phase: "error", message: readQuota.message } as const
+      : { phase: "ready", asOf: data.asOf, data: retainFailedQuotas(pending.quota?.data, readQuota) } as const
+    const updates = reports.map(({ slot, key, report }) => {
+      const value = data === undefined ? undefined : readUsageReport(data.value[slot], report.group)
+      const result = outcome.status === "failed" && outcome.error.code === "invalid_message" && reportNeedsNewerConnector(report)
+        ? { phase: "unsupported", message: unsupportedReportMessage(report) } as const
+        : data === undefined ? common : value === undefined ? unreadable : { phase: "ready", asOf: data.asOf, data: value } as const
+      return [key, settleUsageSection(pending.reports[key], result)] as const
+    })
+    owner.setData({
+      overview: overview ? settleUsageSection(pending.overview, base) : pending.overview,
+      quota: quota ? settleUsageSection<UsageQuota>(pending.quota, nextQuota) : pending.quota,
+      reports: { ...pending.reports, ...Object.fromEntries(updates) },
+    })
+  }
+
+  const unsupportedIncident = (outcome: RemoteRequestOutcome) => outcome.status === "failed" && outcome.error.code === "unknown_operation"
+
+  const incidentReport = (scope: QueryScope | undefined, enabled: boolean, input: RemoteIncidentReportInput) => usageQuery<RemoteIncidentReport["data"]>({
+    scope, enabled: enabled && validIncidentReport(input), key: (current) => remoteKeys.incidentReport(current, input),
+    operation: "incident.report", request: () => ({ input: reportInput(input) }),
+    read: (raw) => readIncidentReport(raw, input.group),
+    unsupported: unsupportedIncident, label: "Incident report", unreadable: "The device returned an unreadable incident report.",
+  })
+
+  const incidentRecent = (scope: QueryScope | undefined, enabled: boolean, input: RemoteIncidentRecentInput) => usageQuery<RemoteIncidentRecent["data"]>({
+    scope, enabled: enabled && validIncidentRecent(input), key: (current) => remoteKeys.incidentRecent(current, input),
+    operation: "incident.recent", request: () => ({ input: recentInput(input) }),
+    read: readIncidentRecent,
+    unsupported: unsupportedIncident, label: "Recent incidents", unreadable: "The device returned unreadable incident data.",
+  })
+
+  const incidentGuidance = (scope: QueryScope | undefined, enabled: boolean, input: IncidentGuidanceQueryInput) => usageQuery<RemoteIncidentGuidance["data"]>({
+    scope, enabled: enabled && validModelPair(input) && (input.sessionID === undefined || input.sessionID.length > 0),
+    key: (current) => remoteKeys.incidentGuidance(current, input),
+    operation: "incident.guidance.get", request: () => guidanceRequest(input),
+    read: readIncidentGuidance,
+    unsupported: unsupportedIncident, label: "Model guidance", unreadable: "The device returned unreadable model guidance.",
+  })
+
+  const clearIncidentGuidance = async (scope: QueryScope, input: IncidentGuidanceQueryInput): Promise<RemoteIncidentGuidance["data"]> => {
+    const outcome = await link.request(scope, "incident.guidance.clear", guidanceRequest(input))
+    if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Clear model guidance"))
+    const guidance = readIncidentGuidance(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined)
+    if (guidance === undefined) throw new Error("The device returned unreadable model guidance.")
+    await client.invalidateQueries({ queryKey: remoteKeys.incidentGuidanceModel(scope, input) }, { cancelRefetch: false })
+    return guidance
+  }
+
+  /** Explicit refresh or retry: the next read of each key sends any refresh flag, skips an exhausted error, and replaces a read in flight. */
+  const refetchFresh = async (keys: readonly (readonly unknown[])[]) => {
+    keys.forEach((key) => refreshing.add(JSON.stringify(key)))
+    await Promise.all(keys.map((queryKey) => client.refetchQueries({ queryKey, type: "all" })))
+  }
+
+  const refreshUsage = async (scope: QueryScope) => {
+    await Promise.all([
+      refetchFresh([remoteKeys.usageSummary(scope), remoteKeys.usageForecast(scope)]),
+      refetchFresh([remoteKeys.usageProviders(scope)]).then(() => refetchFresh([remoteKeys.usageForecast(scope)])),
+    ])
+  }
+
+  const retryUsageReport = (scope: QueryScope, input: UsageReportInput) => refetchFresh([remoteKeys.usageReport(scope, input)])
+  const retryIncidentReport = (scope: QueryScope, input: RemoteIncidentReportInput) => refetchFresh([remoteKeys.incidentReport(scope, input)])
+  const retryIncidentRecent = (scope: QueryScope, input: RemoteIncidentRecentInput) => refetchFresh([remoteKeys.incidentRecent(scope, input)])
+  const retryIncidentGuidance = (scope: QueryScope, input: IncidentGuidanceQueryInput) => refetchFresh([remoteKeys.incidentGuidance(scope, input)])
+
+  const monitoring = (scope: QueryScope | undefined, enabled: boolean) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.monitoring(current), enabled: scope !== undefined && enabled,
+      staleTime: 60_000, refetchOnMount: "always", retry: false,
+      queryFn: async (): Promise<UsageResult<Monitoring>> => {
+        const outcome = await link.request(current, "monitoring.get", { timeoutMs: 5_000 })
+        if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return { status: "unsupported" }
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Monitoring"))
+        const data = readMonitoring(typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined)
+        if (data === undefined) throw new Error("The machine returned unreadable monitoring data.")
+        return { status: "ready", data }
+      },
+    })
+  }
+
+  const keepAwake = (scope: QueryScope | undefined, enabled: boolean) => {
+    const current = scope ?? idleScope
+    const queryKey = remoteKeys.keepAwake(current)
+    return queryOptions({
+      queryKey,
+      enabled: scope !== undefined && enabled,
+      staleTime: 15_000,
+      refetchOnMount: "always",
+      retry: false,
+      queryFn: async (): Promise<KeepAwakeState> => {
+        const prior = client.getQueryData<KeepAwakeState>(queryKey)
+        if (prior?.change?.state === "sending") return prior
+        const outcome = await link.request(current, "keepAwake.get", { timeoutMs: 5_000 })
+        return keepAwakeAnswer(outcome, prior?.change?.state === "unknown" ? { change: prior.change } : {})
+      },
+    })
+  }
+
+  const keepAwakeMutation = (scope: QueryScope | undefined) => {
+    const current = scope ?? idleScope
+    const queryKey = remoteKeys.keepAwake(current)
+    return {
+      mutationKey: [...queryKey, "set"] as const,
+      mutationFn: async (enabled: boolean): Promise<{ readonly reached: boolean; readonly reload: boolean }> => {
+        const prior = client.getQueryData<KeepAwakeState>(queryKey)
+        if (prior?.read !== "ready" || prior.status === undefined || prior.status.state === "unsupported" || prior.change?.state === "sending")
+          return { reached: false, reload: false }
+        const status = prior.status
+        await client.cancelQueries({ queryKey })
+        client.setQueryData<KeepAwakeState>(queryKey, { read: "ready", status, change: { state: "sending", enabled } })
+        const outcome = await link.request(current, "keepAwake.set", { input: { enabled } })
+        if (client.getQueryData(queryKey) === undefined) return { reached: false, reload: false }
+        const write = (next: KeepAwakeState) => client.setQueryData<KeepAwakeState>(queryKey, next)
+        const unconfirmed = (message: string) => write({ read: "ready", status, change: { state: "unknown", enabled, message } })
+        const verb = enabled ? "on" : "off"
+        if (outcome.status === "ok") {
+          const answered = readKeepAwakeStatus(outcome.value)
+          if (answered === undefined) {
+            unconfirmed(`The machine answered unreadably, so the result of turning it ${verb} is unconfirmed. The state shown is what it last reported.`)
+            return { reached: false, reload: true }
+          }
+          const heldByDefer = !enabled && answered.state === "on" && answered.deferHold === true
+          const reached = answered.manual === undefined
+            ? heldByDefer || answered.state === (enabled ? "on" : "off")
+            : answered.manual === enabled
+          const mismatch = (answered.state === "on" || answered.state === "off") && !reached
+          write({
+            read: "ready",
+            status: answered,
+            ...(mismatch
+              ? {
+                  change: {
+                    state: "failed" as const,
+                    enabled,
+                  message: answered.manual === undefined
+                    ? `The machine reports it is ${answered.state === "on" ? "On" : "Off"}.`
+                    : `The machine reports its manual preference is ${answered.manual ? "On" : "Off"}.`,
+                  },
+                }
+              : {}),
+          })
+          return { reached, reload: false }
+        }
+        if (outcome.status === "unknown") {
+          unconfirmed(`The result of turning it ${verb} is unconfirmed. The state shown is what the machine reports now; nothing was sent again.`)
+          return { reached: false, reload: true }
+        }
+        write({ read: "ready", status, change: { state: "failed", enabled, message: describeOutcome(outcome, "Keep machine awake") } })
+        return { reached: false, reload: false }
+      },
+      onSettled: async (result: { readonly reload: boolean } | undefined) => {
+        if (result?.reload) await client.invalidateQueries({ queryKey }, { cancelRefetch: false })
+      },
+    }
+  }
+
+  const toggleKeepAwake = async (scope: QueryScope): Promise<{ readonly reached: boolean; readonly message?: string }> => {
+    const state = await client.fetchQuery(keepAwake(scope, true))
+    if (state.read !== "ready" || state.status === undefined) return { reached: false, message: state.message ?? "Keep machine awake could not be read." }
+    if (state.status.state === "unsupported") return { reached: false, message: state.status.message ?? "This machine cannot be kept awake from YCoding." }
+    const mutation = keepAwakeMutation(scope)
+    const result = await mutation.mutationFn(!(state.status.manual ?? state.status.state === "on"))
+    await mutation.onSettled(result)
+    return { reached: result.reached }
+  }
+
+  const workspaces = (scope: QueryScope | undefined, enabled: boolean) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.workspaces(current),
+      enabled: scope !== undefined && enabled,
+      staleTime: 60_000,
+      retry: false,
+      queryFn: async (): Promise<readonly RemoteWorkspaceInfo[]> => {
+        const outcome = await link.request(current, "workspace.list")
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Workspaces"))
+        const listed = readWorkspaces(outcome.value)
+        if (listed === undefined) throw new Error("The device returned an unreadable workspace list.")
+        return listed
+      },
+    })
+  }
+
+  const coordination = (scope: QueryScope | undefined, enabled: boolean) => {
+    const current = scope ?? idleScope
+    const unreadable = new Error("The device returned an unreadable project answer.")
+    return queryOptions({
+      queryKey: remoteKeys.coordination(current),
+      enabled: scope !== undefined && enabled,
+      staleTime: 15_000,
+      refetchOnMount: "always",
+      retry: false,
+      queryFn: async (): Promise<CoordinationOverview> => {
+        const listed = await link.request(current, "coordination.list", { timeoutMs: 10_000 })
+        if (listed.status !== "ok") throw new Error(describeOutcome(listed, "Projects"))
+        const summaries = readProjects(listed.value)
+        if (summaries === undefined) throw unreadable
+        const groups: ProjectBundle[] = []
+        for (let start = 0; start < summaries.length; start += 3) {
+          groups.push(...await Promise.all(summaries.slice(start, start + 3).map(async (summary) => {
+            const outcome = await link.request(current, "coordination.get", { input: { groupID: summary.id }, timeoutMs: 10_000 })
+            if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Projects"))
+            const detail = readProject(outcome.value)
+            if (detail === undefined) throw unreadable
+            return { summary, detail }
+          })))
+        }
+        const settings = await link.request(current, "coordination.settings", { timeoutMs: 10_000 })
+        return { groups, central: settings.status === "ok" ? readCentralPolicy(settings.value) : undefined }
+      },
+    })
+  }
+
+  const refreshCoordination = (scope: QueryScope) => refetchFresh([remoteKeys.coordination(scope)])
+
+  const swarmBoard = (scope: QueryScope | undefined, enabled: boolean, masterSessionID: string, groupID: string) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.swarmBoard(current, masterSessionID, groupID),
+      enabled: scope !== undefined && enabled,
+      retry: false,
+      queryFn: async () => {
+        const outcome = await link.request(current, "coordination.board", { input: { groupID }, timeoutMs: 10_000 })
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Swarm Board"))
+        const value = outcome.value
+        const board = (typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined) as CoordinationBoard | undefined
+        if (board?.groupID !== groupID || !board.nodes.some((node) => node.role === "master" && node.sessionID === masterSessionID))
+          throw new Error("The device returned a Board for a different Project or Master Session.")
+        return board
+      },
+    })
+  }
+
+  const settleCoordination = async (scope: QueryScope, outcome: RemoteRequestOutcome): Promise<CoordinationChange> => {
+    const reread = () => client.refetchQueries({ queryKey: remoteKeys.coordination(scope), type: "all" }).catch(() => undefined)
+    if (outcome.status === "ok") {
+      await reread()
+      return { reached: true }
+    }
+    if (outcome.status === "unknown") {
+      await reread()
+      return { reached: false, unconfirmed: true, message: `${describeOutcome(outcome, "Projects")}. The result is unconfirmed and was not sent again; the list below shows what the machine reports now.` }
+    }
+    if (outcome.status === "failed") await reread()
+    return { reached: false, message: describeOutcome(outcome, "Projects") }
+  }
+
+  const changeCoordination = async (scope: QueryScope, operation: CoordinationOperation, input: Readonly<Record<string, unknown>>): Promise<CoordinationChange> =>
+    settleCoordination(scope, await link.request(scope, operation, { input }))
+
+  const deleteProjectSession = async (scope: QueryScope, sessionID: string): Promise<CoordinationChange> =>
+    settleCoordination(scope, await link.request(scope, "session.remove", { sessionID }))
+
+  const createProjectSession = async (scope: QueryScope, target: { readonly workspace: string } | { readonly directory: string }, id = `ses_${crypto.randomUUID().replaceAll("-", "")}`, title?: string): Promise<{ readonly reached: true; readonly sessionID: string } | CoordinationFailure> => {
+    const outcome = await link.request(scope, "session.create", { ...("workspace" in target ? { workspaceID: target.workspace } : {}), input: { id, ...("directory" in target ? { location: { directory: target.directory } } : {}), ...(title === undefined ? {} : { title }) } })
+    if (outcome.status === "ok") {
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const echoed = typeof data === "object" && data !== null ? Reflect.get(data, "id") : undefined
+      return echoed === id ? { reached: true, sessionID: id } : { reached: false, message: "The device returned a different Session than the one requested. Check Sessions before trying again." }
+    }
+    if (outcome.status === "unknown") return { reached: false, unconfirmed: true, message: `${describeOutcome(outcome, "Session creation")}. The Session may already exist; it was not created again.` }
+    return { reached: false, message: describeOutcome(outcome, "Session creation") }
+  }
+
+  const projectCandidates = (scope: QueryScope | undefined, enabled: boolean, search: string) => {
+    const current = scope ?? idleScope
+    const needle = search.trim()
+    return queryOptions({
+      queryKey: remoteKeys.projectCandidates(current, needle),
+      enabled: scope !== undefined && enabled,
+      staleTime: 10_000,
+      retry: false,
+      queryFn: async (): Promise<readonly SessionCandidate[]> => {
+        const outcome = await link.request(current, "session.list", { input: { limit: 25, order: "active", parentID: null, background: "exclude", searchFields: "summary", ...(needle === "" ? {} : { search: needle }) }, timeoutMs: 10_000 })
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Sessions"))
+        return readSessionCandidates(outcome.value)
+      },
+    })
+  }
+
+  const childSnapshot = (scope: QueryScope | undefined, enabled: boolean, sessionID: string, revision: number) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.childSnapshot(current, sessionID, revision),
+      enabled: scope !== undefined && enabled && sessionID.length > 0,
+      staleTime: Infinity,
+      retry: false,
+      queryFn: async ({ signal }) => {
+        const outcome = await link.request(current, "session.snapshot", { sessionID, input: { limit: 40 }, hydrateLive: false, signal })
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Child conversation"))
+        const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+        const snapshot = readSnapshot(data)
+        if (snapshot?.sessionID !== sessionID || snapshot.watermarkSessionID !== undefined && snapshot.watermarkSessionID !== sessionID) throw new Error("The device returned a different or unreadable child conversation.")
+        return snapshot
+      },
+    })
+  }
+
+  const childTeam = (scope: QueryScope | undefined, enabled: boolean, familyID: string, parentID: string, cursor?: string) => {
+    const current = scope ?? idleScope
+    return queryOptions({
+      queryKey: remoteKeys.childTeam(current, familyID, parentID, cursor),
+      enabled: scope !== undefined && enabled && parentID.length > 0,
+      staleTime: 15_000,
+      retry: false,
+      queryFn: async () => {
+        const outcome = await link.request(current, "session.subagent.list", { sessionID: parentID, ...(cursor === undefined ? {} : { input: { cursor } }) })
+        if (outcome.status !== "ok") throw new Error(describeOutcome(outcome, "Child subagents"))
+        const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+        const page = readTeamChildren(data, parentID)
+        if (!page || page.next !== undefined && page.next === cursor || page.tasks.some(task => task.sessionID === familyID)) throw new Error("The device returned an unreadable or unrelated child list.")
+        return page
+      },
+    })
+  }
+
+  return {
+    coordination, swarmBoard, refreshCoordination, changeCoordination, deleteProjectSession, createProjectSession, projectCandidates, childSnapshot, childTeam,
+    usageProviders, usageSummary, usageForecast, usageReport, usageStage, selectUsageDashboardInput, loadUsageDashboard, refreshUsage, retryUsageReport,
+    incidentReport, incidentRecent, incidentGuidance, clearIncidentGuidance, retryIncidentReport, retryIncidentRecent, retryIncidentGuidance,
+    monitoring, keepAwake, keepAwakeMutation, toggleKeepAwake, workspaces,
+  }
+}
+
+export type RemoteQueries = ReturnType<typeof createRemoteQueries>
+
+const integerIn = (value: unknown, minimum: number, maximum: number) =>
+  value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum && value <= maximum)
+const name = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 128
+const count = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+
+const validModelPair = (input: RemoteIncidentGuidanceInput) => name(input.provider) && name(input.model)
+
+const validIncidentReport = (input: RemoteIncidentReportInput) =>
+  (input.group === "model" || input.group === "agent") && integerIn(input.from, 0, Number.MAX_SAFE_INTEGER) && integerIn(input.to, 0, Number.MAX_SAFE_INTEGER) &&
+  integerIn(input.offset, 0, Number.MAX_SAFE_INTEGER) && integerIn(input.limit, 1, 200) &&
+  (input.from === undefined || input.to === undefined || input.from <= input.to)
+
+const validIncidentRecent = (input: RemoteIncidentRecentInput) =>
+  validModelPair(input) && (input.agent === undefined || name(input.agent)) && integerIn(input.limit, 1, 50)
+
+const reportInput = (input: RemoteIncidentReportInput): RemoteIncidentReportInput => ({
+  group: input.group,
+  ...(input.from === undefined ? {} : { from: input.from }),
+  ...(input.to === undefined ? {} : { to: input.to }),
+  ...(input.offset === undefined ? {} : { offset: input.offset }),
+  ...(input.limit === undefined ? {} : { limit: input.limit }),
+})
+
+const recentInput = (input: RemoteIncidentRecentInput): RemoteIncidentRecentInput => ({
+  provider: input.provider,
+  model: input.model,
+  ...(input.agent === undefined ? {} : { agent: input.agent }),
+  ...(input.limit === undefined ? {} : { limit: input.limit }),
+})
+
+const guidanceRequest = (input: IncidentGuidanceQueryInput): RemoteTransportRequest => ({
+  input: { provider: input.provider, model: input.model },
+  ...(input.sessionID === undefined ? {} : { sessionID: input.sessionID }),
+})
+
+export function readIncidentReport(value: unknown, group: RemoteIncidentReportInput["group"]): RemoteIncidentReport["data"] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const raw: unknown = Reflect.get(value, "rows")
+  const groups: unknown = Reflect.get(value, "groups")
+  if (!Array.isArray(raw) || !count(groups)) return undefined
+  const rows = raw.flatMap((row: unknown) => {
+    if (typeof row !== "object" || row === null) return []
+    const agent = Reflect.get(row, "agent")
+    const providerID = Reflect.get(row, "providerID")
+    const modelID = Reflect.get(row, "modelID")
+    const fallbacks = Reflect.get(row, "fallbacks")
+    const escalated = Reflect.get(row, "escalated")
+    const rejected = Reflect.get(row, "rejected")
+    const last = Reflect.get(row, "last")
+    if (!name(providerID) || !name(modelID) || (group === "agent") !== (agent !== undefined) || (agent !== undefined && !name(agent)) ||
+      !count(fallbacks) || !count(escalated) || !count(rejected) || !count(last)) return []
+    return [{ providerID, modelID, ...(agent === undefined ? {} : { agent }), fallbacks, escalated, rejected, last }]
+  })
+  if (rows.length !== raw.length || rows.length > groups) return undefined
+  return { rows, groups }
+}
+
+const incidentKinds = ["fallback", "guardrail-escalated", "guardrail-rejected"] as const
+
+function readModelRef(value: unknown) {
+  if (typeof value !== "object" || value === null) return undefined
+  const id = Reflect.get(value, "id")
+  const providerID = Reflect.get(value, "providerID")
+  const variant = Reflect.get(value, "variant")
+  const profile = Reflect.get(value, "profile")
+  if (!name(id) || !name(providerID) || (variant !== undefined && !name(variant)) || (profile !== undefined && !name(profile))) return undefined
+  return { id, providerID, ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }) }
+}
+
+export function readIncidentRecent(value: unknown): RemoteIncidentRecent["data"] | undefined {
+  const items = typeof value === "object" && value !== null ? Reflect.get(value, "items") : undefined
+  if (!Array.isArray(items)) return undefined
+  const read = items.flatMap((item: unknown) => {
+    if (typeof item !== "object" || item === null) return []
+    const id = Reflect.get(item, "id")
+    const time = Reflect.get(item, "time")
+    const kind = Reflect.get(item, "kind")
+    const category = Reflect.get(item, "category")
+    const ruleIDs = Reflect.get(item, "ruleIDs")
+    const agent = Reflect.get(item, "agent")
+    const variant = Reflect.get(item, "variant")
+    const profile = Reflect.get(item, "profile")
+    const decidedBy = Reflect.get(item, "decidedBy")
+    const target = Reflect.get(item, "target") === undefined ? undefined : readModelRef(Reflect.get(item, "target"))
+    if (!name(id) || !count(time) || !incidentKinds.includes(kind) || typeof category !== "string" || category.length > 128 ||
+      !Array.isArray(ruleIDs) || !ruleIDs.every((rule) => typeof rule === "string" && rule.length <= 128) || !name(agent) ||
+      (variant !== undefined && !name(variant)) || (profile !== undefined && !name(profile)) ||
+      (decidedBy !== undefined && decidedBy !== "decision-model" && decidedBy !== "client") ||
+      (Reflect.get(item, "target") !== undefined && target === undefined)) return []
+    return [{ id, time, kind, category, ruleIDs: [...ruleIDs], agent,
+      ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }),
+      ...(target === undefined ? {} : { target }), ...(decidedBy === undefined ? {} : { decidedBy }) }]
+  })
+  return read.length === items.length ? { items: read } : undefined
+}
+
+export function readIncidentGuidance(value: unknown): RemoteIncidentGuidance["data"] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const enabled = Reflect.get(value, "enabled")
+  const text = Reflect.get(value, "text")
+  const clearedAt = Reflect.get(value, "clearedAt")
+  if (typeof enabled !== "boolean" || (text !== undefined && (typeof text !== "string" || text.length > 4_096)) || (clearedAt !== undefined && !count(clearedAt))) return undefined
+  return { enabled, ...(text === undefined ? {} : { text }), ...(clearedAt === undefined ? {} : { clearedAt }) }
+}
+
+function readUsageProviders(value: unknown): readonly UsageProvider[] | undefined {
+  return Array.isArray(value) && value.every(validUsageProvider) ? value : undefined
+}
+
+const usageRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value)
+const usageNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value)
+const usageAmount = (value: unknown): value is number => usageNumber(value) && value >= 0
+const usageLiteral = <const T extends string>(value: unknown, values: readonly T[]): value is T => values.some((literal) => literal === value)
+
+function validUsageProvider(value: unknown): value is UsageProvider {
+  return usageRecord(value) && typeof value.providerID === "string" && typeof value.label === "string" &&
+    usageLiteral(value.status, ["available", "stale", "unsupported", "unauthorized", "error"]) &&
+    usageLiteral(value.source, ["provider_api", "local_client_rpc", "response_headers", "response_stream", "provider_internal_api", "local_session"]) &&
+    usageLiteral(value.stability, ["stable", "client_contract", "observed", "best_effort"]) &&
+    usageNumber(value.updatedAt) && !Number.isNaN(new Date(value.updatedAt).getTime()) &&
+    (value.profile === undefined || typeof value.profile === "string") && (value.message === undefined || typeof value.message === "string") &&
+    Array.isArray(value.windows) && value.windows.every((window: unknown) => usageRecord(window) &&
+      typeof window.id === "string" && typeof window.label === "string" && (window.group === undefined || typeof window.group === "string" && window.group !== "") &&
+      usageLiteral(window.unit, ["percent", "usd", "requests", "tokens", "count"]) &&
+      [window.used, window.limit, window.remaining, window.resetAt, window.periodSeconds].every((amount) => amount === undefined || usageAmount(amount)) &&
+      (window.unlimited === undefined || typeof window.unlimited === "boolean"))
+}
+
+function validOutcomes(value: unknown) {
+  return value === undefined || typeof value === "object" && value !== null && ["completed", "failed", "cancelled"].every((key) => count(Reflect.get(value, key)))
+}
+
+const speedAmounts = ["generationP50TokensPerSecond", "generationP90TokensPerSecond", "generationP95TokensPerSecond", "meanTokensPerSecond", "firstOutputP50Ms", "firstOutputP95Ms", "firstOutputP99Ms", "totalP50Ms", "totalP95Ms", "totalP99Ms", "outputTokensPerSecond"]
+
+function validSpeed(speed: unknown): speed is UsageReport["speed"] {
+  return speed === undefined || usageRecord(speed) &&
+    ["generationSamples", "providerTimedSamples", "observedSamples", "samples"].every((key) => count(speed[key])) &&
+    speedAmounts.every((key) => speed[key] === undefined || usageAmount(speed[key]))
+}
+
+function readUsageMetrics(value: unknown): UsageSummary | undefined {
+  return validUsageSummary(value) ? value : undefined
+}
+
+function validUsageTokens(value: unknown): value is RemoteUsageTokens {
+  return usageRecord(value) && [value.input, value.output, value.reasoning].every(usageNumber) &&
+    usageRecord(value.cache) && [value.cache.read, value.cache.write].every(usageNumber)
+}
+
+function validUsageMetrics(value: unknown): value is RemoteUsageMetrics & Record<string, unknown> {
+  return usageRecord(value) && [value.logical, value.physical, value.helpers, value.continued, value.fallback].every(usageAmount) &&
+    validUsageTokens(value.tokens) && (value.cost === undefined || usageAmount(value.cost)) &&
+    (value.costProvenance === undefined || usageLiteral(value.costProvenance, ["recorded", "current_catalog"])) &&
+    (value.cacheReadReported === undefined || typeof value.cacheReadReported === "boolean") && validOutcomes(value.outcomes) &&
+    (value.costCoverage === undefined || usageRecord(value.costCoverage) && count(value.costCoverage.pricedRequests) && count(value.costCoverage.unpricedRequests))
+}
+
+function validUsageModel(value: unknown): value is NonNullable<UsageSummary["models"]>[number]["model"] & Record<string, unknown> {
+  return usageRecord(value) && typeof value.providerID === "string" && typeof value.id === "string" &&
+    (value.variant === undefined || typeof value.variant === "string")
+}
+
+function validUsageSummary(value: unknown): value is UsageSummary {
+  return usageRecord(value) && validUsageMetrics(value) &&
+    (value.latestInvalidation === undefined || typeof value.latestInvalidation === "string") &&
+    (value.latestNamespace === undefined || typeof value.latestNamespace === "string") &&
+    (value.latestTiming === undefined || usageRecord(value.latestTiming) &&
+      [value.latestTiming.promptEvalDurationNs, value.latestTiming.generationDurationNs, value.latestTiming.loadDurationNs].every((amount) => amount === undefined || usageNumber(amount))) &&
+    (value.models === undefined || Array.isArray(value.models) && value.models.every((model: unknown) => usageRecord(model) &&
+      validUsageModel(model.model) && count(model.requests) && validUsageTokens(model.tokens) &&
+      (model.cacheReadReported === undefined || typeof model.cacheReadReported === "boolean") &&
+      (model.cost === undefined || usageAmount(model.cost)) &&
+      (model.costProvenance === undefined || usageLiteral(model.costProvenance, ["recorded", "current_catalog"])) &&
+      (model.cost === undefined) === (model.costProvenance === undefined)))
+}
+
+const liveRate = (value: unknown) => value === undefined || typeof value === "number" && Number.isFinite(value) && value >= 0
+
+function readDashboardLive(value: unknown): Extract<RemoteUsageDashboard, { readonly status: "ready" }>["live"] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const asOf = Reflect.get(value, "asOf")
+  const active = Reflect.get(value, "active")
+  const streaming = Reflect.get(value, "streaming")
+  const rate = Reflect.get(value, "outputTokensPerSecond")
+  const models = Reflect.get(value, "models")
+  const history = Reflect.get(value, "history")
+  if (!count(asOf) || !count(active) || !count(streaming) || !liveRate(rate) || !Array.isArray(models) || models.length > 50 || !Array.isArray(history) || history.length > 120) return undefined
+  const readModels = models.flatMap((entry: unknown) => {
+    if (typeof entry !== "object" || entry === null) return []
+    const model = readModelRef(Reflect.get(entry, "model"))
+    const modelActive = Reflect.get(entry, "active")
+    const modelStreaming = Reflect.get(entry, "streaming")
+    const modelRate = Reflect.get(entry, "outputTokensPerSecond")
+    if (model === undefined || !count(modelActive) || !count(modelStreaming) || !liveRate(modelRate)) return []
+    return [{ model, active: modelActive, streaming: modelStreaming, ...(modelRate === undefined ? {} : { outputTokensPerSecond: modelRate }) }]
+  })
+  const readHistory = history.flatMap((entry: unknown) => {
+    if (typeof entry !== "object" || entry === null) return []
+    const at = Reflect.get(entry, "at")
+    const pointActive = Reflect.get(entry, "active")
+    const pointRate = Reflect.get(entry, "outputTokensPerSecond")
+    if (!count(at) || !count(pointActive) || !liveRate(pointRate)) return []
+    return [{ at, active: pointActive, ...(pointRate === undefined ? {} : { outputTokensPerSecond: pointRate }) }]
+  })
+  if (readModels.length !== models.length || readHistory.length !== history.length) return undefined
+  return { asOf, active, streaming, ...(rate === undefined ? {} : { outputTokensPerSecond: rate }), models: readModels, history: readHistory }
+}
+
+function readDashboardQuota(value: unknown): Extract<RemoteUsageDashboard, { readonly status: "ready" }>["quota"] | undefined {
+  if (typeof value !== "object" || value === null) return undefined
+  const status = Reflect.get(value, "status")
+  if (status === "preparing") return { status }
+  if (status === "error") {
+    const message = Reflect.get(value, "message")
+    return typeof message === "string" ? { status, message } : undefined
+  }
+  if (status !== "ready") return undefined
+  const providers = readUsageProviders(Reflect.get(value, "providers"))
+  const forecast = readUsageForecast(Reflect.get(value, "forecast"))
+  return providers === undefined || forecast === undefined ? undefined : { status, providers, forecast }
+}
+
+export function readUsageReport(value: unknown, group: UsageReportInput["group"]): UsageReport | undefined {
+  return validUsageReport(value, group) ? value : undefined
+}
+
+function validUsageReport(value: unknown, group: UsageReportInput["group"]): value is UsageReport {
+  if (!usageRecord(value) || value.group !== group || !Array.isArray(value.rows) ||
+    !Number.isInteger(value.rowCount) || !usageAmount(value.rowCount) ||
+    (value.nextOffset !== undefined && (!Number.isInteger(value.nextOffset) || !usageAmount(value.nextOffset))) ||
+    !validUsageMetrics(value.total) || !validSpeed(value.speed)) return false
+  const typed = ["provider", "provider-profile-model", "provider-model", "model-id", "profile", "prompt", "task"].includes(group)
+  return value.rows.every((row: unknown) => usageRecord(row) && typeof row.key === "string" && typeof row.label === "string" &&
+    validUsageMetrics(row) && (row.cost === undefined) === (row.costProvenance === undefined) &&
+    validSpeed(row.speed) && (row.concurrency === undefined || usageAmount(row.concurrency)) &&
+    (row.model === undefined || usageRecord(row.model) && validUsageModel(row.model) && (row.model.profile === undefined || typeof row.model.profile === "string")) &&
+    (row.dimensions === undefined || validUsageDimensions(row.dimensions)) &&
+    (!typed || row.model === undefined && usageRecord(row.dimensions) && row.dimensions.group === group))
+}
+
+function validUsageDimensions(value: unknown): value is NonNullable<UsageReport["rows"][number]["dimensions"]> {
+  if (!usageRecord(value)) return false
+  if (value.group === "provider") return typeof value.providerID === "string"
+  if (value.group === "model-id") return typeof value.modelID === "string"
+  if (value.group === "provider-model") return typeof value.providerID === "string" && typeof value.modelID === "string"
+  if (value.group === "profile" || value.group === "provider-profile-model") return typeof value.providerID === "string" &&
+    (value.group === "profile" || typeof value.modelID === "string") &&
+    usageLiteral(value.profileState, ["recorded", "provider-default"]) &&
+    (value.profile === undefined || typeof value.profile === "string") && (value.profileState === "recorded") === (typeof value.profile === "string")
+  if (value.group === "prompt") return usageLiteral(value.attribution, ["complete", "partial", "unattributed"]) &&
+    (value.anchor === undefined || usageRecord(value.anchor) && typeof value.anchor.sessionID === "string" && typeof value.anchor.inputID === "string")
+  if (value.group === "task") return usageLiteral(value.attribution, ["complete", "partial", "unattributed"]) &&
+    (value.sessionID === undefined || typeof value.sessionID === "string")
+  return false
+}
+
+export function readWorkspaces(payload: unknown): readonly RemoteWorkspaceInfo[] | undefined {
+  if (typeof payload !== "object" || payload === null) return undefined
+  const data = Reflect.get(payload, "data")
+  if (!Array.isArray(data)) return undefined
+  const workspaces = data.flatMap((value: unknown) => {
+    if (typeof value !== "object" || value === null) return []
+    const id = Reflect.get(value, "id")
+    const projectID = Reflect.get(value, "projectID")
+    const directory = Reflect.get(value, "directory")
+    const name = Reflect.get(value, "name")
+    const workspaceID = Reflect.get(value, "workspaceID")
+    if (typeof id !== "string" || id.length === 0 || typeof projectID !== "string" || projectID.length === 0 || typeof directory !== "string" || directory.length === 0 || (name !== undefined && typeof name !== "string") || (workspaceID !== undefined && typeof workspaceID !== "string")) return []
+    return [{ id, projectID, directory, ...(workspaceID === undefined ? {} : { workspaceID }), ...(name === undefined ? {} : { name }) }]
+  })
+  if (workspaces.length !== data.length || new Set(workspaces.map((workspace) => workspace.id)).size !== workspaces.length) return undefined
+  return workspaces
+}

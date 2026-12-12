@@ -1,0 +1,2 @@
+apps/shared/src/protocol/generated/
+infra/cloudflare/worker-configuration.d.ts

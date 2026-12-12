@@ -1,0 +1,9 @@
+[
+  {"id": "one", "type": "user", "text": "hello", "time": {"created": 1}},
+  {"id": "two", "type": "user", "text": "later", "time": {"created": 2}},
+  {"id": "system", "type": "system", "text": "system reminder"},
+  {"id": "synthetic", "type": "synthetic", "text": "synthetic selection"},
+  {"id": "shell", "type": "shell", "command": "pwd"},
+  {"id": "assistant", "type": "assistant", "content": [{"type": "text", "text": "full response"}]},
+  {"id": "compact", "type": "compaction", "summary": "compaction body"}
+]

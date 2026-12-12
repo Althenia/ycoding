@@ -1,0 +1,144 @@
+import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, type JSX } from "solid-js"
+import { CustomSelect } from "../../ui/custom-select"
+import { Icon } from "../../ui/icon"
+import { Modal } from "../../ui/modal"
+import { useRemote } from "../context"
+import { actionableDecisions } from "../decision-dock"
+import type { AtelierViewStore } from "./atelier-view"
+import { boardGates } from "./board-gates"
+import { FileChangeCard } from "./file-change-card"
+import { promptUnits } from "./prompt-units"
+import { relativeStamp, swimlanes, type TimelineNode } from "./timeline-model"
+import "./reading-room.css"
+
+type Side = "sessions" | "changes"
+
+export function createReadingRoom(atelier: AtelierViewStore, active: () => boolean, phone: () => boolean) {
+  const remote = useRemote()
+  const state = () => remote.state()
+  const [sessions, setSessions] = createSignal(false)
+  const [changes, setChanges] = createSignal(false)
+  const [selected, select] = createSignal<string>()
+  const timeline = () => atelier.view() === "timeline"
+  const enabled = () => active() && atelier.view() !== "board"
+  const label = (side: Side) => side === "sessions" ? "Sessions" : timeline() ? "Inspector" : "Changes"
+  const opened = (side: Side) => side === "sessions" ? sessions() : changes()
+  const trigger = (side: Side) => document.querySelector<HTMLButtonElement>(phone() ? ".reader-switch__menu" : `.reader-switch [aria-controls="reader-${side}"]`)
+  const close = (side: Side) => {
+    if (side === "sessions") setSessions(false)
+    if (side === "changes") setChanges(false)
+    trigger(side)?.focus({ preventScroll: true })
+  }
+  const toggle = (side: Side) => {
+    if (opened(side)) return close(side)
+    if (side === "sessions") setSessions(true)
+    if (side === "changes") setChanges(true)
+    if (!phone()) queueMicrotask(() => document.querySelector<HTMLElement>(`#reader-${side} ${side === "sessions" ? "input[type=search]" : ".reader-panel__collapse"}`)?.focus({ preventScroll: true }))
+  }
+  createEffect(on([enabled, phone], () => { setChanges(false); setSessions(false) }))
+  createEffect(on([timeline, () => state().activeSessionID], () => { setChanges(false); select(undefined) }))
+  const decisions = createMemo(() => active() ? actionableDecisions({ view: state().view, team: state().team, activeSessionID: state().activeSessionID }) : [])
+  const graph = createMemo(() => {
+    if (!enabled() || !timeline() && !changes()) return undefined
+    const view = state().view
+    const messages = view?.messages ?? []
+    return swimlanes({ units: promptUnits(messages, view?.status), messages, tasks: state().team?.tasks ?? [],
+      changes: (view?.capturedChanges ?? []).map(change => ({ placementMessageID: change.placementMessageID, files: change.files.length ? change.files : [change] })),
+      gates: boardGates(decisions(), view?.id) })
+  })
+  const events = () => graph()?.nodes ?? []
+  const current = createMemo(() => timeline() ? events().find(node => node.id === selected()) ?? events().at(-1) : undefined)
+  const open = (node: TimelineNode) => {
+    const id = state().activeSessionID
+    if (!id) return
+    close("changes")
+    atelier.set("focus")
+    atelier.remember(id, { anchor: { top: 0, key: node.messageID ?? node.unitID }, origin: { view: "timeline", sheet: `event:${node.id}` } })
+  }
+  return { enabled, phone, timeline, sessions, changes, label, opened, trigger, close, toggle, select, graph, events, current, open, decisions }
+}
+
+export type ReadingRoom = ReturnType<typeof createReadingRoom>
+
+export function ReaderSwitch(props: { readonly room: ReadingRoom }): JSX.Element {
+  const room = props.room
+  const [menu, setMenu] = createSignal(false)
+  let group: HTMLDivElement | undefined
+  createEffect(() => {
+    if (!menu()) return
+    const dismiss = (event: Event) => { if (event.target instanceof Node && !group?.contains(event.target)) setMenu(false) }
+    document.addEventListener("pointerdown", dismiss)
+    document.addEventListener("focusin", dismiss)
+    onCleanup(() => {
+      document.removeEventListener("pointerdown", dismiss)
+      document.removeEventListener("focusin", dismiss)
+    })
+  })
+  return <div ref={group} class="reader-switch" role="group" aria-label="Reading panels" onKeyDown={event => {
+    if (event.key !== "Escape" || !menu()) return
+    event.preventDefault()
+    event.stopPropagation()
+    setMenu(false)
+    group?.querySelector<HTMLButtonElement>(".reader-switch__menu")?.focus()
+  }}>
+    <Show when={room.phone()}><button class="reader-switch__menu" type="button" aria-expanded={menu()} aria-controls="reader-options" onClick={() => setMenu(!menu())}>Panels<Icon name={menu() ? "chevron-up" : "chevron-down"} size={14} /></button></Show>
+    <Show when={!room.phone() || menu()}><div class="reader-switch__options" id="reader-options">
+      <For each={["sessions", "changes"] as const}>{side => <button type="button" aria-controls={`reader-${side}`} aria-expanded={room.opened(side)} onClick={() => { setMenu(false); room.toggle(side) }}>
+        <Icon name={side === "sessions" ? "list" : room.timeline() ? "target" : "diff"} size={16} />{room.label(side)}
+      </button>}</For>
+    </div></Show>
+  </div>
+}
+
+function ReaderEvidence(props: { readonly room: ReadingRoom }): JSX.Element {
+  const remote = useRemote()
+  const room = props.room
+  const files = createMemo(() => {
+    const changes = remote.state().view?.capturedChanges ?? []
+    if (!room.timeline()) return changes
+    const current = room.current()
+    if (!current?.messageID) return []
+    const linked = changes.filter(file => file.placementMessageID === current.messageID)
+    return current.kind === "artifact" ? linked.filter((_, index) => current.id === `artifact:${current.messageID}:${index}`) : linked
+  })
+  const checks = createMemo(() => room.events().filter(node => node.check && (!room.timeline() || node.unitID === room.current()?.unitID)))
+  const activity = createMemo(() => room.events().filter(node => node.kind === "tool" || node.kind === "fork" || node.kind === "merge"))
+  const rows = (nodes: readonly TimelineNode[]) => <ul class="reader-evidence__events"><For each={nodes}>{node => <li data-state={node.state}>
+    <span>{node.label}</span><span>{node.state}</span><Show when={node.summary}><small>{node.summary}</small></Show>
+  </li>}</For></ul>
+  return <div class="reader-evidence">
+    <Show when={room.timeline()}><Show when={room.current()} fallback={<p>No event selected.</p>}>{node => <>
+      <CustomSelect label="Selected event" value={node().id} placeholder="Select an event" onChange={room.select}
+        options={room.events().map(item => ({ value: item.id, label: item.label, detail: item.summary }))} />
+      <p>{[node().at === undefined ? undefined : relativeStamp(node().at!), node().state, node().summary].filter(Boolean).join(" · ")}</p>
+    </>}</Show></Show>
+    <Show when={files().length} fallback={<Show when={!room.timeline()}><p>No captured changes reported for this Session.</p></Show>}>
+      <FileChangeCard inCompanion previewFirst files={files} />
+    </Show>
+    <Show when={checks().length}><section><h3>Checks</h3>{rows(checks())}</section></Show>
+    <Show when={!room.timeline() && activity().length}><section><h3>Activity</h3>{rows(activity())}</section></Show>
+    <Show when={room.current()}>{node => <button class="button button--ghost" type="button" onClick={() => room.open(node())}>Open in Focus<Icon name="arrow-right" size={16} /></button>}</Show>
+  </div>
+}
+
+export function ReaderPanels(props: { readonly room: ReadingRoom; readonly sessions: () => JSX.Element; readonly newChat: () => JSX.Element }): JSX.Element {
+  const room = props.room
+  const content = (side: Side) => side === "sessions" ? props.sessions() : <ReaderEvidence room={room} />
+  return <For each={["sessions", "changes"] as const}>{side => <Show when={room.opened(side)}>
+    <Show when={!room.phone()} fallback={<Modal class="overlay--sheet reader-sheet" label={room.label(side)} returnFocus={room.trigger(side)!} onClose={() => room.close(side)}>
+      <div id={`reader-${side}`} class="reader-panel__body">{content(side)}</div>
+    </Modal>}>
+      <aside class="reader-panel" id={`reader-${side}`} aria-label={room.label(side)} onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented) return
+        event.preventDefault()
+        event.stopPropagation()
+        room.close(side)
+      }}>
+        <header><h2>{room.label(side)}</h2><Show when={side === "sessions"}>{props.newChat()}</Show>
+          <button class="reader-panel__collapse" type="button" aria-label={`Collapse ${room.label(side)}`} onClick={() => room.close(side)}><Icon name="panel-left" size={16} /></button>
+        </header>
+        <div class="reader-panel__body">{content(side)}</div>
+      </aside>
+    </Show>
+  </Show>}</For>
+}

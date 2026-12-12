@@ -1,0 +1,24 @@
+[package]
+name = "ycoding-ai"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-channel.workspace = true
+compio = { workspace = true, features = ["ring"] }
+compio-ws.workspace = true
+cyper.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+h2 = "=0.4.20"
+http = "=1.5.0"
+maitake-sync.workspace = true
+ring.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+ycoding-schema = { path = "../schema" }

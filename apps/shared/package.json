@@ -1,0 +1,18 @@
+{
+  "name": "@ycoding-ai/remote",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "type": "module",
+  "exports": {
+    ".": "./src/remote/index.ts",
+    "./transport": "./src/remote/transport.ts",
+    "./wire": "./src/remote/wire.ts",
+    "./endpoint": "./src/remote/endpoint.ts"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "2.16.0"
+  },
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "2.16.0"
+  }
+}

@@ -1,0 +1,279 @@
+#![cfg(target_os = "macos")]
+
+use gpui::{Context, TestAppContext, Window, div, prelude::*};
+use std::{cell::RefCell, rc::Rc};
+use ycoding_desktop::{
+    gpui_view,
+    ui::{self, Intent, Page},
+    usage::{Control, View},
+};
+
+struct Usage {
+    actions: Rc<RefCell<Vec<Intent>>>,
+}
+
+impl Render for Usage {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.actions.clone();
+        let state = ui::State {
+            page: Page::Usage,
+            ..Default::default()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(gpui_view::workspace_rows(
+                &state,
+                Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                window.viewport_size().width,
+                None,
+                None,
+                ycoding_desktop::presentation::shell_palette("light", false),
+                true,
+            ))
+    }
+}
+
+#[gpui::test]
+fn usage_tabs_are_clickable_for_all_thirteen_views(cx: &mut TestAppContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let observed = actions.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Usage { actions: observed });
+    for selector in [
+        "usage-Overview",
+        "usage-Usage",
+        "usage-Models",
+        "usage-Daily",
+        "usage-Hourly",
+        "usage-Monthly",
+        "usage-Sessions",
+        "usage-Projects",
+        "usage-Stats",
+        "usage-Agents",
+        "usage-Prompts",
+        "usage-Tasks",
+        "usage-Incidents",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        cx.simulate_click(bounds.center(), Default::default());
+    }
+    assert_eq!(
+        *actions.borrow(),
+        View::ALL.map(|view| Intent::Usage(Control::Select(view)))
+    );
+}
+
+#[gpui::test]
+fn retained_session_and_project_rows_open_and_close_details_without_a_request(
+    cx: &mut TestAppContext,
+) {
+    struct RetainedUsage {
+        state: ui::State,
+        actions: Rc<RefCell<Vec<Intent>>>,
+    }
+
+    impl Render for RetainedUsage {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let actions = self.actions.clone();
+            div().size_full().child(gpui_view::workspace_rows(
+                &self.state,
+                Rc::new(move |intent| actions.borrow_mut().push(intent)),
+                window.viewport_size().width,
+                None,
+                None,
+                ycoding_desktop::presentation::shell_palette("light", false),
+                true,
+            ))
+        }
+    }
+
+    for (view, key, label) in [
+        (View::Sessions, "ses_deleted", "Session ses_deleted"),
+        (View::Projects, "prj_example", "Measured project"),
+    ] {
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observe = actions.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| {
+            let mut state = ui::State {
+                page: Page::Usage,
+                ..Default::default()
+            };
+            state.usage_query.view = view;
+            state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 1,
+                version: "synthetic".into(),
+                pid: 1,
+            };
+            state.usage = ui::Read::Ready(ui::AtRevision {
+                revision: 1,
+                value: ycoding_desktop::usage::Report {
+                    rows: vec![ycoding_desktop::usage::Row {
+                        label: label.into(),
+                        detail: Some(ycoding_desktop::usage::RowDetail {
+                            key: key.into(),
+                            lines: vec!["Cost $10.00 partial".into()],
+                        }),
+                        lines: vec![],
+                        incident: None,
+                        quota: None,
+                        accounting: None,
+                    }],
+                    ..Default::default()
+                },
+            });
+            RetainedUsage {
+                state,
+                actions: observe,
+            }
+        });
+        assert!(cx.debug_bounds("usage-close-retained-details").is_none());
+        let row = cx.debug_bounds("usage-retained-details-0").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        let close = cx.debug_bounds("usage-close-retained-details").unwrap();
+        cx.simulate_click(close.center(), Default::default());
+        assert!(cx.debug_bounds("usage-close-retained-details").is_none());
+        assert!(actions.borrow().is_empty());
+    }
+}
+
+#[gpui::test]
+fn overview_ledger_draws_seven_day_bars_and_model_rows_and_keeps_their_geometry_while_loading(
+    cx: &mut TestAppContext,
+) {
+    use ycoding_desktop::usage::{Ledger, ModelSpend, Report, Spend, SpendDay};
+
+    struct Overview(ui::State);
+
+    impl Render for Overview {
+        fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(gpui_view::workspace_rows(
+                    &self.0,
+                    Rc::new(|_| {}),
+                    window.viewport_size().width,
+                    None,
+                    None,
+                    ycoding_desktop::presentation::shell_palette("dark", false),
+                    false,
+                ))
+        }
+    }
+
+    let day = |date: &str, weekday: &'static str, spend: Option<Spend>| SpendDay {
+        date: date.into(),
+        weekday,
+        spend,
+    };
+    let ledger = Ledger {
+        steps: Some(6),
+        tokens: None,
+        cost: Spend::Incomplete(1.58),
+        days: vec![
+            day("2027-01-09", "Sat", Some(Spend::Priced(0.5))),
+            day("2027-01-10", "Sun", None),
+            day("2027-01-11", "Mon", Some(Spend::Priced(1.0))),
+            day("2027-01-12", "Tue", Some(Spend::Unreported)),
+            day("2027-01-13", "Wed", Some(Spend::Incomplete(0.25))),
+            day("2027-01-14", "Thu", None),
+            day("2027-01-15", "Fri", Some(Spend::Priced(0.75))),
+        ],
+        models: vec![
+            ModelSpend {
+                name: "openai/gpt-5.4-codex".into(),
+                steps: 4,
+                input: Some("780K".into()),
+                output: Some("54K".into()),
+                cost: Spend::Priced(2.84),
+            },
+            ModelSpend {
+                name: "local/llama".into(),
+                steps: 2,
+                input: None,
+                output: None,
+                cost: Spend::Incomplete(0.),
+            },
+        ],
+    };
+    let state = |usage| {
+        let mut state = ui::State {
+            page: Page::Usage,
+            usage,
+            ..Default::default()
+        };
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 1,
+            version: "synthetic".into(),
+            pid: 1,
+        };
+        state
+    };
+    let ready = state(ui::Read::Ready(ui::AtRevision {
+        revision: 1,
+        value: Report {
+            ledger: Some(ledger),
+            ..Default::default()
+        },
+    }));
+    let chart = {
+        let (_, cx) = cx.add_window_view(move |_, _| Overview(ready));
+        cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(840.)));
+        let chart = cx.debug_bounds("usage-daily").unwrap();
+        const TRACKS: [&str; 7] = [
+            "usage-day-track-0",
+            "usage-day-track-1",
+            "usage-day-track-2",
+            "usage-day-track-3",
+            "usage-day-track-4",
+            "usage-day-track-5",
+            "usage-day-track-6",
+        ];
+        const FILLS: [&str; 7] = [
+            "usage-day-fill-0",
+            "usage-day-fill-1",
+            "usage-day-fill-2",
+            "usage-day-fill-3",
+            "usage-day-fill-4",
+            "usage-day-fill-5",
+            "usage-day-fill-6",
+        ];
+        let tracks: Vec<_> = TRACKS
+            .iter()
+            .map(|selector| cx.debug_bounds(selector).unwrap())
+            .collect();
+        let fills: Vec<_> = FILLS
+            .iter()
+            .map(|selector| cx.debug_bounds(selector))
+            .collect();
+        for pair in tracks.windows(2) {
+            assert_eq!(pair[0].size, pair[1].size);
+            assert!(pair[1].left() > pair[0].right());
+        }
+        let height = |index: usize| f32::from(fills[index].unwrap().size.height);
+        let full = f32::from(tracks[2].size.height);
+        assert!(
+            (height(2) - full).abs() < 0.5,
+            "the peak day fills its track"
+        );
+        assert!((height(0) - full / 2.).abs() < 0.5);
+        assert!((height(4) - full / 4.).abs() < 0.5);
+        for empty in [1, 3, 5] {
+            assert!(fills[empty].is_none(), "day {empty} has no reported spend");
+        }
+        let first = cx.debug_bounds("usage-model-0").unwrap();
+        assert!(first.bottom() <= cx.debug_bounds("usage-model-1").unwrap().top());
+        assert!(cx.debug_bounds("usage-model-1-input-unreported").is_some());
+        assert!(cx.debug_bounds("usage-ledger-tokens-unreported").is_some());
+        chart
+    };
+
+    let loading = state(ui::Read::Loading);
+    let (_, cx) = cx.add_window_view(move |_, _| Overview(loading));
+    cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(840.)));
+    let reserved = cx.debug_bounds("usage-daily").unwrap();
+    assert_eq!(reserved.size, chart.size);
+    assert!(cx.debug_bounds("usage-day-fill-0").is_none());
+}

@@ -1,0 +1,650 @@
+import { describe, expect, test } from "bun:test"
+import { QueryObserver } from "@tanstack/solid-query"
+import type { RemoteUsageDashboard, RemoteUsageGroup } from "@ycoding-ai/remote"
+import { createRemoteQueries, createRemoteQueryClient, keepAwakeState, remoteKeys, usageRead, type QueryScope, type RemoteLink } from "./queries"
+import { usageStageReportKey } from "./ui/usage-model"
+import { readMonitoring } from "./monitoring"
+import type { RemoteRequestOutcome, RemoteTransportRequest } from "./transport"
+
+type View<T> = { status: "pending" | "error" | "success"; fetchStatus: "fetching" | "paused" | "idle"; data: T | undefined; error: Error | null }
+
+const pending = <T>(fetchStatus: View<T>["fetchStatus"]) => new Proxy({ status: "pending", fetchStatus, error: null } as View<T>, {
+  get(target, property) {
+    if (property === "data") throw new Error("A pending read suspends the route panel")
+    return Reflect.get(target, property)
+  },
+})
+
+describe("query read helpers", () => {
+  test("usage reads describe a pending query without reading its data", () => {
+    expect(usageRead(pending("fetching"))).toEqual({ status: "loading" })
+    expect(usageRead(pending("idle"))).toEqual({ status: "idle" })
+  })
+
+  test("usage reads keep settled data while a refresh is in flight", () => {
+    expect(usageRead({ status: "success", fetchStatus: "fetching", data: { status: "ready", data: 3 }, error: null })).toEqual({ status: "loading", data: 3 })
+    expect(usageRead({ status: "error", fetchStatus: "idle", data: { status: "ready", data: 3 }, error: new Error("lost") })).toEqual({ status: "error", data: 3, message: "lost" })
+    expect(usageRead({ status: "success", fetchStatus: "idle", data: { status: "unsupported" }, error: null })).toEqual({ status: "unsupported" })
+  })
+
+  test("keep-awake reads describe a pending query without reading its data", () => {
+    expect(keepAwakeState(pending("fetching"))).toEqual({ read: "loading" })
+    expect(keepAwakeState(pending("idle"))).toEqual({ read: "idle" })
+  })
+
+  test("keep-awake reads keep an unconfirmed change while the machine is read again", () => {
+    const change = { state: "unknown" as const, enabled: true, message: "unconfirmed" }
+    expect(keepAwakeState({ status: "success", fetchStatus: "fetching", data: { read: "error", message: "lost", change }, error: null })).toEqual({ read: "loading", change })
+  })
+})
+
+const report = { rows: [{ providerID: "p", modelID: "m", fallbacks: 1, escalated: 2, rejected: 3, last: 4 }], groups: 1 }
+const agentReport = { rows: [{ providerID: "p", modelID: "m", agent: "build", fallbacks: 0, escalated: 1, rejected: 0, last: 9 }], groups: 3 }
+const recent = { items: [{ id: "inc_1", time: 5, kind: "guardrail-rejected", category: "hard", ruleIDs: ["standard.review.force-push"], agent: "build", decidedBy: "client" }] } as const
+const note = { enabled: true, text: "note" }
+
+function incidents(answer: (operation: string, request: RemoteTransportRequest | undefined, scope: QueryScope) => RemoteRequestOutcome = (operation, request) => ({
+  status: "ok",
+  value: { data: operation === "incident.report" ? (request?.input?.group === "agent" ? agentReport : report) : operation === "incident.recent" ? recent : note },
+}), recovered = false) {
+  const calls: { operation: string; request: RemoteTransportRequest | undefined; scope: QueryScope }[] = []
+  const link: RemoteLink = {
+    request: async (scope, operation, request) => {
+      calls.push({ operation, request, scope })
+      return answer(operation, request, scope)
+    },
+    recoveries: () => 0,
+    recovered: async () => recovered,
+  }
+  const client = createRemoteQueryClient()
+  return { calls, client, queries: createRemoteQueries(link, client) }
+}
+
+const scope: QueryScope = { deviceID: "dev_1", generation: 1 }
+
+describe("descendant reads", () => {
+  const child = (sessionID = "ses_grandchild", parentID = "ses_child") => ({ sessionID, parentID, description: "Nested task", state: "waiting", revision: 1, time: { created: 1, updated: 2 }, question: { id: "qst_nested", text: "Proceed?" } })
+  test("reads one v5 snapshot envelope and rejects another Session's history", async () => {
+    const snapshot = { session: { id: "ses_child" }, messages: [], watermark: { aggregateID: "ses_child", seq: 4 }, sourceEpoch: "epoch_child" }
+    const h = incidents(() => ({ status: "ok", value: { data: snapshot } }))
+    expect(await h.client.fetchQuery(h.queries.childSnapshot(scope, true, "ses_child", 1))).toMatchObject({ sessionID: "ses_child", watermark: 4, sourceEpoch: "epoch_child", messages: [] })
+    expect(h.calls).toEqual([{ operation: "session.snapshot", scope, request: { sessionID: "ses_child", input: { limit: 40 }, hydrateLive: false, signal: expect.any(AbortSignal) } }])
+    h.client.clear()
+    for (const value of [snapshot, { data: { ...snapshot, session: { id: "ses_other" } } }, { data: { ...snapshot, watermark: { aggregateID: "ses_other", seq: 4 } } }]) {
+      const invalid = incidents(() => ({ status: "ok", value }))
+      await expect(invalid.client.fetchQuery(invalid.queries.childSnapshot(scope, true, "ses_child", 1))).rejects.toThrow("different or unreadable")
+      invalid.client.clear()
+    }
+  })
+  test("requests a bounded page from the owning parent, with its opaque cursor", async () => {
+    const h = incidents(() => ({ status: "ok", value: { data: { data: [child()], cursor: { next: "next-page" } } } }))
+    const first = await h.client.fetchQuery(h.queries.childTeam(scope, true, "ses_root", "ses_child"))
+    expect(first).toMatchObject({ tasks: [{ sessionID: "ses_grandchild", parentID: "ses_child", question: { id: "qst_nested" } }], next: "next-page" })
+    expect(h.calls).toEqual([{ operation: "session.subagent.list", scope, request: { sessionID: "ses_child" } }])
+    await h.client.fetchQuery(h.queries.childTeam(scope, true, "ses_root", "ses_child"))
+    expect(h.calls).toHaveLength(1)
+    const next = incidents(() => ({ status: "ok", value: { data: { data: [], cursor: {} } } }))
+    expect(await next.client.fetchQuery(next.queries.childTeam(scope, true, "ses_root", "ses_child", "next-page"))).toEqual({ tasks: [] })
+    expect(next.calls[0]?.request).toEqual({ sessionID: "ses_child", input: { cursor: "next-page" } })
+    h.client.clear(); next.client.clear()
+  })
+  test("unrelated, malformed, duplicate and cyclic pages are errors, never empty success", async () => {
+    for (const value of [{ data: [child("ses_root")] }, { data: [child("ses_child")] }, { data: [child("ses_other", "ses_wrong")] }, { data: [child(), child()] }, { data: [{}] }, { data: [], cursor: null }, { data: [], cursor: { next: 9 } }, { data: [], cursor: { next: "x".repeat(1_025) } }, { data: [], cursor: { next: "same" } }]) {
+      const h = incidents(() => ({ status: "ok", value: { data: value } }))
+      await expect(h.client.fetchQuery(h.queries.childTeam(scope, true, "ses_root", "ses_child", "same"))).rejects.toThrow("unreadable or unrelated")
+      h.client.clear()
+    }
+    const unsupported = incidents(() => ({ status: "failed", error: { code: "unknown_operation", message: "unsupported" } }))
+    await expect(unsupported.client.fetchQuery(unsupported.queries.childTeam(scope, true, "ses_root", "ses_child"))).rejects.toThrow()
+    unsupported.client.clear()
+  })
+  test("late parent answers remain separate from a new parent, family, device and connection", async () => {
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const client = createRemoteQueryClient()
+    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false, request: async (_scope, _operation, request) => request?.sessionID === "ses_child" ? held.promise : { status: "ok", value: { data: { data: [child("ses_deep", "ses_grandchild")], cursor: {} } } } }, client)
+    const first = queries.childTeam(scope, true, "ses_root", "ses_child")
+    const current = queries.childTeam(scope, true, "ses_root", "ses_grandchild")
+    const old = client.fetchQuery(first)
+    await client.fetchQuery(current)
+    held.resolve({ status: "ok", value: { data: { data: [child()], cursor: {} } } })
+    await old
+    expect(client.getQueryData(current.queryKey)).toMatchObject({ tasks: [{ sessionID: "ses_deep" }] })
+    for (const key of [remoteKeys.childTeam(scope, "ses_other_family", "ses_child"), remoteKeys.childTeam({ ...scope, deviceID: "dev_other" }, "ses_root", "ses_child"), remoteKeys.childTeam({ ...scope, generation: 2 }, "ses_root", "ses_child")]) expect(client.getQueryData(key)).toBeUndefined()
+    client.clear()
+  })
+})
+
+test("Usage refresh starts its cached forecast without waiting for provider quota refresh", async () => {
+  const providerGate = Promise.withResolvers<RemoteRequestOutcome>()
+  const forecastStarted = Promise.withResolvers<void>()
+  let providerReads = 0
+  let forecastReads = 0
+  const summary = { logical: 0, physical: 0, helpers: 0, continued: 0, fallback: 0, tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } } }
+  const client = createRemoteQueryClient()
+  const queries = createRemoteQueries({
+    recoveries: () => 0,
+    recovered: async () => false,
+    request: async (_scope, operation) => {
+      if (operation === "providerUsage.list") {
+        providerReads++
+        if (providerReads > 1) return providerGate.promise
+        return { status: "ok", value: { data: [] } }
+      }
+      if (operation === "providerUsage.forecast") {
+        forecastReads++
+        if (forecastReads > 1) forecastStarted.resolve()
+        return { status: "ok", value: { data: { asOf: 1, localScope: "backend", localRates: [], quotas: [] } } }
+      }
+      return { status: "ok", value: { data: summary } }
+    },
+  }, client)
+  await Promise.all([client.fetchQuery(queries.usageProviders(scope, true)), client.fetchQuery(queries.usageSummary(scope, true)), client.fetchQuery(queries.usageForecast(scope, true))])
+  const refresh = queries.refreshUsage(scope)
+  const timeout = setTimeout(() => forecastStarted.reject(new Error("Forecast waited for the provider quota refresh")), 500)
+  try {
+    await forecastStarted.promise
+    expect(providerReads).toBe(2)
+    expect(forecastReads).toBe(2)
+  } finally {
+    clearTimeout(timeout)
+    providerGate.resolve({ status: "ok", value: { data: [] } })
+    await refresh
+    client.clear()
+  }
+})
+
+describe("incident queries", () => {
+  test("report reads forward the exact bounded input without a Session and key on every field", async () => {
+    const { calls, client, queries } = incidents()
+    const input = { group: "model", from: 1, to: 9, offset: 0, limit: 50 } as const
+    expect(await client.fetchQuery(queries.incidentReport(scope, true, input))).toEqual({ status: "ready", data: report })
+    expect(calls).toEqual([{ operation: "incident.report", request: { input }, scope }])
+    await client.fetchQuery(queries.incidentReport(scope, true, input))
+    expect(calls).toHaveLength(1)
+    for (const changed of [{ ...input, group: "agent" }, { ...input, from: 2 }, { ...input, to: 10 }, { ...input, offset: 1 }, { ...input, limit: 51 }] as const)
+      await client.fetchQuery(queries.incidentReport(scope, true, changed))
+    expect(calls).toHaveLength(6)
+    expect(new Set(calls.map((call) => JSON.stringify(remoteKeys.incidentReport(call.scope, call.request!.input as typeof input)))).size).toBe(6)
+    expect(calls.every((call) => call.request?.sessionID === undefined)).toBe(true)
+  })
+
+  test("report reads keep the grouped agent column and drop fields the contract does not carry", async () => {
+    const { client, queries } = incidents(() => ({ status: "ok", value: { data: { ...agentReport, rows: [{ ...agentReport.rows[0], directory: "/private", command: "rm" }] } } }))
+    expect(await client.fetchQuery(queries.incidentReport(scope, true, { group: "agent" }))).toEqual({ status: "ready", data: agentReport })
+  })
+
+  test("report and recent reads are disabled outside their bounds and unreadable answers fail", async () => {
+    const { calls, client, queries } = incidents()
+    for (const options of [
+      queries.incidentReport(scope, true, { group: "model", limit: 201 }), queries.incidentReport(scope, true, { group: "model", limit: 0 }),
+      queries.incidentReport(scope, true, { group: "model", offset: -1 }), queries.incidentReport(scope, true, { group: "model", from: 5, to: 4 }),
+      queries.incidentReport(undefined, true, { group: "model" }), queries.incidentReport(scope, false, { group: "model" }),
+      queries.incidentRecent(scope, true, { provider: "p", model: "m", limit: 51 }), queries.incidentRecent(scope, true, { provider: "p", model: "m", limit: 0 }),
+      queries.incidentRecent(scope, true, { provider: "", model: "m" }), queries.incidentRecent(undefined, true, { provider: "p", model: "m" }),
+      queries.incidentGuidance(scope, true, { provider: "p", model: "" }), queries.incidentGuidance(undefined, true, { provider: "p", model: "m" }),
+    ]) expect(options.enabled).toBe(false)
+    expect(calls).toEqual([])
+    const broken = incidents(() => ({ status: "ok", value: { data: { rows: [{ providerID: "p" }], groups: 1 } } }))
+    await expect(broken.client.fetchQuery(broken.queries.incidentReport(scope, true, { group: "model" }))).rejects.toThrow("unreadable")
+    const mismatched = incidents(() => ({ status: "ok", value: { data: agentReport } }))
+    await expect(mismatched.client.fetchQuery(mismatched.queries.incidentReport(scope, true, { group: "model" }))).rejects.toThrow("unreadable")
+  })
+
+  test("recent reads forward the model filter and failed incident reads stay errors", async () => {
+    const { calls, client, queries } = incidents()
+    const input = { provider: "p", model: "m", agent: "build", limit: 20 }
+    expect(await client.fetchQuery(queries.incidentRecent(scope, true, input))).toEqual({ status: "ready", data: recent })
+    expect(calls).toEqual([{ operation: "incident.recent", request: { input }, scope }])
+    const old = incidents(() => ({ status: "failed", error: { code: "invalid_message", message: "Unknown operation" } }))
+    await expect(old.client.fetchQuery(old.queries.incidentRecent(scope, true, { provider: "p", model: "m" }))).rejects.toThrow("Unknown operation")
+    await expect(old.client.fetchQuery(old.queries.incidentReport(scope, true, { group: "model" }))).rejects.toThrow("Unknown operation")
+    await expect(old.client.fetchQuery(old.queries.incidentGuidance(scope, true, { provider: "p", model: "m" }))).rejects.toThrow("Unknown operation")
+  })
+
+  test("only unknown incident read operations identify an older connector", async () => {
+    const old = incidents(() => ({ status: "failed", error: { code: "unknown_operation", message: "Unavailable" } }))
+    const model = { provider: "p", model: "m" }
+    expect(await old.client.fetchQuery(old.queries.incidentReport(scope, true, { group: "model" }))).toEqual({ status: "unsupported" })
+    expect(await old.client.fetchQuery(old.queries.incidentRecent(scope, true, model))).toEqual({ status: "unsupported" })
+    expect(await old.client.fetchQuery(old.queries.incidentGuidance(scope, true, model))).toEqual({ status: "unsupported" })
+    expect(old.calls.map((call) => call.operation)).toEqual(["incident.report", "incident.recent", "incident.guidance.get"])
+    old.client.clear()
+  })
+
+  test("guidance reads address the optional Session at the frame, never in the input, and key on it", async () => {
+    const { calls, client, queries } = incidents()
+    expect(await client.fetchQuery(queries.incidentGuidance(scope, true, { provider: "p", model: "m" }))).toEqual({ status: "ready", data: note })
+    expect(await client.fetchQuery(queries.incidentGuidance(scope, true, { provider: "p", model: "m", sessionID: "ses_1" }))).toEqual({ status: "ready", data: note })
+    expect(await client.fetchQuery(queries.incidentGuidance(scope, true, { provider: "p", model: "m", sessionID: "ses_2" }))).toEqual({ status: "ready", data: note })
+    expect(calls.map((call) => [call.operation, call.request])).toEqual([
+      ["incident.guidance.get", { input: { provider: "p", model: "m" } }],
+      ["incident.guidance.get", { input: { provider: "p", model: "m" }, sessionID: "ses_1" }],
+      ["incident.guidance.get", { input: { provider: "p", model: "m" }, sessionID: "ses_2" }],
+    ])
+  })
+
+  test("clearing guidance sends the mutation once, returns the new Guidance and refreshes only that model's guidance reads", async () => {
+    const cleared = { enabled: true, clearedAt: 12 }
+    const { calls, client, queries } = incidents((operation) => ({
+      status: "ok",
+      value: { data: operation === "incident.guidance.clear" ? cleared : operation === "incident.guidance.get" ? note : operation === "incident.report" ? report : recent },
+    }))
+    const model = { provider: "p", model: "m" }
+    const other = { provider: "p", model: "other" }
+    await client.fetchQuery(queries.incidentReport(scope, true, { group: "model" }))
+    await client.fetchQuery(queries.incidentRecent(scope, true, model))
+    await client.fetchQuery(queries.incidentGuidance(scope, true, model))
+    await client.fetchQuery(queries.incidentGuidance(scope, true, { ...model, sessionID: "ses_1" }))
+    await client.fetchQuery(queries.incidentGuidance(scope, true, other))
+    calls.length = 0
+    expect(await queries.clearIncidentGuidance(scope, { ...model, sessionID: "ses_1" })).toEqual(cleared)
+    expect(calls).toEqual([{ operation: "incident.guidance.clear", request: { input: model, sessionID: "ses_1" }, scope }])
+    const state = (options: { queryKey: readonly unknown[] }) => client.getQueryState(options.queryKey)?.isInvalidated
+    expect(state(queries.incidentGuidance(scope, true, model))).toBe(true)
+    expect(state(queries.incidentGuidance(scope, true, { ...model, sessionID: "ses_1" }))).toBe(true)
+    expect(state(queries.incidentGuidance(scope, true, other))).toBe(false)
+    expect(state(queries.incidentReport(scope, true, { group: "model" }))).toBe(false)
+    expect(state(queries.incidentRecent(scope, true, model))).toBe(false)
+  })
+
+  test("an unconfirmed, failed, unavailable or unreadable clear is neither replayed nor reported as done", async () => {
+    const unknown = incidents(() => ({ status: "unknown", error: { code: "outcome_unknown", message: "Socket closed" } }))
+    await expect(unknown.queries.clearIncidentGuidance(scope, { provider: "p", model: "m" })).rejects.toThrow("Socket closed")
+    expect(unknown.calls).toHaveLength(1)
+    const rejected = incidents(() => ({ status: "failed", error: { code: "invalid_message", message: "Input does not match" } }))
+    await expect(rejected.queries.clearIncidentGuidance(scope, { provider: "p", model: "m" })).rejects.toThrow("Input does not match")
+    const closed = incidents(() => ({ status: "unavailable", reason: "not-connected" }))
+    await expect(closed.queries.clearIncidentGuidance(scope, { provider: "p", model: "m" })).rejects.toThrow("unavailable")
+    const unreadable = incidents(() => ({ status: "ok", value: { data: { enabled: "yes" } } }))
+    await expect(unreadable.queries.clearIncidentGuidance(scope, { provider: "p", model: "m" })).rejects.toThrow("unreadable")
+    expect(unknown.calls.length + rejected.calls.length + closed.calls.length + unreadable.calls.length).toBe(4)
+  })
+
+  test("an exhausted incident read replays nothing until its explicit retry issues one fresh read and clears the exhaustion", async () => {
+    let lost = true
+    const unknown: RemoteRequestOutcome = { status: "unknown", error: { code: "outcome_unknown", message: "Socket closed" } }
+    const { calls, client, queries } = incidents((operation) => lost ? unknown : { status: "ok", value: { data: operation === "incident.report" ? report : operation === "incident.recent" ? recent : note } }, true)
+    const input = { group: "model", offset: 0, limit: 25 } as const
+    const recentInput = { provider: "p", model: "m", limit: 20 }
+    const guidanceInput = { provider: "p", model: "m" }
+    const reads = [
+      () => client.fetchQuery(queries.incidentReport(scope, true, input)),
+      () => client.fetchQuery(queries.incidentRecent(scope, true, recentInput)),
+      () => client.fetchQuery(queries.incidentGuidance(scope, true, guidanceInput)),
+    ]
+    for (const read of reads) await expect(read()).rejects.toThrow()
+    expect(calls).toHaveLength(6)
+    for (const read of reads) await expect(read()).rejects.toThrow("Socket closed")
+    expect(calls).toHaveLength(6)
+    lost = false
+    await queries.retryIncidentReport(scope, input)
+    expect(calls.slice(6)).toEqual([{ operation: "incident.report", request: { input }, scope }])
+    await queries.retryIncidentRecent(scope, recentInput)
+    await queries.retryIncidentGuidance(scope, guidanceInput)
+    expect(calls.slice(7).map((call) => call.operation)).toEqual(["incident.recent", "incident.guidance.get"])
+    expect(await client.fetchQuery(queries.incidentReport(scope, true, input))).toEqual({ status: "ready", data: report })
+    expect(await client.fetchQuery(queries.incidentRecent(scope, true, recentInput))).toEqual({ status: "ready", data: recent })
+    expect(await client.fetchQuery(queries.incidentGuidance(scope, true, guidanceInput))).toEqual({ status: "ready", data: note })
+    expect(calls).toHaveLength(9)
+  })
+
+  test("a retry reads only its own connection generation and keeps another exhausted read parked", async () => {
+    const next: QueryScope = { deviceID: "dev_1", generation: 2 }
+    let lost = true
+    const unknown: RemoteRequestOutcome = { status: "unknown", error: { code: "outcome_unknown", message: "Socket closed" } }
+    const { calls, client, queries } = incidents(() => lost ? unknown : { status: "ok", value: { data: report } }, true)
+    const input = { group: "model" } as const
+    for (const current of [scope, next]) await expect(client.fetchQuery(queries.incidentReport(current, true, input))).rejects.toThrow()
+    calls.length = 0
+    lost = false
+    await queries.retryIncidentReport(scope, input)
+    expect(calls.map((call) => call.scope)).toEqual([scope])
+    expect(client.getQueryState(queries.incidentReport(scope, true, input).queryKey)?.status).toBe("success")
+    expect(client.getQueryState(queries.incidentReport(next, true, input).queryKey)?.status).toBe("error")
+    await expect(client.fetchQuery(queries.incidentReport(next, true, input))).rejects.toThrow("Socket closed")
+    expect(calls).toHaveLength(1)
+  })
+
+  test("retrying a read never replays an unconfirmed clear", async () => {
+    const { calls, client, queries } = incidents((operation) => operation === "incident.guidance.clear"
+      ? { status: "unknown", error: { code: "outcome_unknown", message: "Socket closed" } }
+      : { status: "ok", value: { data: note } })
+    const model = { provider: "p", model: "m" }
+    await client.fetchQuery(queries.incidentGuidance(scope, true, model))
+    await expect(queries.clearIncidentGuidance(scope, model)).rejects.toThrow("Socket closed")
+    await queries.retryIncidentGuidance(scope, model)
+    expect(calls.map((call) => call.operation)).toEqual(["incident.guidance.get", "incident.guidance.clear", "incident.guidance.get"])
+  })
+
+  test("a replaced connection reads under its own generation and a late clear never invalidates the new one", async () => {
+    const next: QueryScope = { deviceID: "dev_1", generation: 2 }
+    const { client, queries } = incidents()
+    const model = { provider: "p", model: "m" }
+    await client.fetchQuery(queries.incidentGuidance(scope, true, model))
+    await client.fetchQuery(queries.incidentGuidance(next, true, model))
+    await queries.clearIncidentGuidance(scope, model)
+    expect(client.getQueryState(queries.incidentGuidance(scope, true, model).queryKey)?.isInvalidated).toBe(true)
+    expect(client.getQueryState(queries.incidentGuidance(next, true, model).queryKey)?.isInvalidated).toBe(false)
+    expect(queries.incidentGuidance(scope, true, model).queryKey).not.toEqual(queries.incidentGuidance(next, true, model).queryKey)
+  })
+})
+
+describe("Projects reads and changes", () => {
+  const participant = (id: string, state = "idle") => ({ sessionID: id, title: id, location: { directory: "/repo" }, state, lastActivity: 5, pending: [] })
+  const summary = { id: "cgrp_1", name: "Release", revision: 4, active: true, masterSessionID: "ses_lead", memberCount: 1, settings: { concurrency: 2 }, time: { created: 1, updated: 9 } }
+  const detail = { id: "cgrp_1", name: "Release", revision: 4, active: true, settings: { concurrency: 2 }, time: { created: 1, updated: 9 }, master: participant("ses_lead", "running"), members: [participant("ses_w1")] }
+  const central = { enabled: true, categories: ["question", "permission", "review"] as const }
+  const answers = (overrides: Record<string, RemoteRequestOutcome> = {}) => (operation: string): RemoteRequestOutcome => overrides[operation] ?? ({
+    "coordination.list": { status: "ok", value: { data: [summary] } },
+    "coordination.get": { status: "ok", value: { data: detail } },
+    "coordination.settings": { status: "ok", value: { data: central } },
+    "session.list": { status: "ok", value: { data: { data: [{ id: "ses_x", title: "Triage", location: { directory: "/work/web" }, time: { updated: 1, active: 2 } }], cursor: {} } } },
+  } as Record<string, RemoteRequestOutcome>)[operation] ?? { status: "ok", value: { data: {} } }
+
+  test("the overview reads each project's detail and the central policy once, with no lifecycle, capacity or receipt reads", async () => {
+    const { calls, client, queries } = incidents(answers())
+    const overview = await client.fetchQuery(queries.coordination(scope, true))
+    expect(overview.groups.map((group) => [group.summary.id, group.detail.master.sessionID, group.detail.members.length])).toEqual([["cgrp_1", "ses_lead", 1]])
+    expect(overview.central).toEqual(central)
+    expect(calls.map((call) => call.operation).sort()).toEqual(["coordination.get", "coordination.list", "coordination.settings"])
+    expect(calls.find((call) => call.operation === "coordination.get")?.request?.input).toEqual({ groupID: "cgrp_1" })
+  })
+
+  test("coordination overview never polls", () => {
+    const { queries } = incidents(answers())
+    expect(queries.coordination(scope, true).refetchInterval).toBeUndefined()
+  })
+
+  test("a failed project list read fails and an unreadable central policy stays unavailable", async () => {
+    const unknown: RemoteRequestOutcome = { status: "failed", error: { code: "invalid_message", message: "unknown" } }
+    const older = incidents(answers({ "coordination.list": unknown }))
+    await expect(older.client.fetchQuery(older.queries.coordination(scope, true))).rejects.toThrow("Projects: unknown")
+    const noSettings = incidents(answers({ "coordination.settings": unknown }))
+    expect(await noSettings.client.fetchQuery(noSettings.queries.coordination(scope, true))).toMatchObject({ central: undefined })
+    const garbled = incidents(answers({ "coordination.settings": { status: "ok", value: { data: { enabled: "maybe" } } } }))
+    expect(await garbled.client.fetchQuery(garbled.queries.coordination(scope, true))).toMatchObject({ central: undefined })
+  })
+
+  test("an unreadable project answer fails the read instead of showing a partial project", async () => {
+    const { client, queries } = incidents(answers({ "coordination.get": { status: "ok", value: { data: { name: "x" } } } }))
+    await expect(client.fetchQuery(queries.coordination(scope, true))).rejects.toThrow("The device returned an unreadable project answer.")
+  })
+
+  test("an empty list is ready with no projects and reads no detail", async () => {
+    const { calls, client, queries } = incidents(answers({ "coordination.list": { status: "ok", value: { data: [] } } }))
+    expect(await client.fetchQuery(queries.coordination(scope, true))).toMatchObject({ groups: [] })
+    expect(calls.some((call) => call.operation === "coordination.get")).toBe(false)
+  })
+
+  test("each change sends once with its operation name, keeps a refusal reason, and rereads the overview", async () => {
+    const { calls, client, queries } = incidents(answers())
+    await client.fetchQuery(queries.coordination(scope, true))
+    for (const operation of ["coordination.create", "coordination.update", "coordination.delete", "coordination.attach", "coordination.detach"] as const) {
+      expect(await queries.changeCoordination(scope, operation, { groupID: "cgrp_1", revision: 4 })).toEqual({ reached: true })
+      expect(calls.filter((call) => call.operation === operation)).toHaveLength(1)
+    }
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(6)
+    const refused = incidents(answers({ "coordination.update": { status: "failed", error: { code: "invalid_message", message: "Project revision changed" } } }))
+    await refused.client.fetchQuery(refused.queries.coordination(scope, true))
+    expect(await refused.queries.changeCoordination(scope, "coordination.update", { groupID: "cgrp_1", revision: 3 })).toEqual({ reached: false, message: "Projects: Project revision changed" })
+    expect(refused.calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+  })
+
+  test("an unconfirmed change is never sent again and says so after rereading", async () => {
+    const { calls, client, queries } = incidents(answers({ "coordination.create": { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } } }))
+    await client.fetchQuery(queries.coordination(scope, true))
+    const result = await queries.changeCoordination(scope, "coordination.create", { name: "x" })
+    expect(result).toEqual({ reached: false, unconfirmed: true, message: "Projects: Request timed out. The result is unconfirmed and was not sent again; the list below shows what the machine reports now." })
+    expect(calls.filter((call) => call.operation === "coordination.create")).toHaveLength(1)
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+  })
+
+  test("a failed project change reports the device answer after rereading", async () => {
+    const { client, queries } = incidents(answers({ "coordination.delete": { status: "failed", error: { code: "invalid_message", message: "unknown" } } }))
+    await client.fetchQuery(queries.coordination(scope, true))
+    expect(await queries.changeCoordination(scope, "coordination.delete", { groupID: "cgrp_1" })).toEqual({ reached: false, message: "Projects: unknown" })
+  })
+
+  test("deleting a Session sends the Session delete for that Session alone and rereads the projects", async () => {
+    const { calls, client, queries } = incidents(answers())
+    await client.fetchQuery(queries.coordination(scope, true))
+    expect(await queries.deleteProjectSession(scope, "ses_w1")).toEqual({ reached: true })
+    const sent = calls.filter((call) => call.operation === "session.remove")
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.request?.sessionID).toBe("ses_w1")
+    expect(calls.filter((call) => call.operation === "coordination.list")).toHaveLength(2)
+  })
+
+  test("a new Project Session is created once in the chosen workspace and confirmed by its echoed id", async () => {
+    const created = answers({ "session.create": { status: "ok", value: { data: { id: "ses_new", title: "New", location: { directory: "/work/web" }, time: { created: 1, updated: 1 } } } } })
+    const { calls, queries } = incidents(created)
+    expect(await queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: true, sessionID: "ses_new" })
+    expect(calls.filter((call) => call.operation === "session.create").map((call) => call.request)).toEqual([{ workspaceID: "wsp_web", input: { id: "ses_new" } }])
+    expect(await queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new", "Release train")).toEqual({ reached: true, sessionID: "ses_new" })
+    expect(calls.filter((call) => call.operation === "session.create").map((call) => call.request)).toEqual([{ workspaceID: "wsp_web", input: { id: "ses_new" } }, { workspaceID: "wsp_web", input: { id: "ses_new", title: "Release train" } }])
+    expect(await queries.createProjectSession(scope, { directory: "~/new/app" }, "ses_new", "Typed")).toEqual({ reached: true, sessionID: "ses_new" })
+    expect(calls.filter((call) => call.operation === "session.create").at(-1)?.request).toEqual({ input: { id: "ses_new", location: { directory: "~/new/app" }, title: "Typed" } })
+    const mismatch = incidents(answers({ "session.create": { status: "ok", value: { data: { id: "ses_other" } } } }))
+    expect(await mismatch.queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: false, message: "The device returned a different Session than the one requested. Check Sessions before trying again." })
+    const unknown = incidents(answers({ "session.create": { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } } }))
+    expect(await unknown.queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: false, unconfirmed: true, message: "Session creation: Request timed out. The Session may already exist; it was not created again." })
+    expect(unknown.calls.filter((call) => call.operation === "session.create")).toHaveLength(1)
+    const refused = incidents(answers({ "session.create": { status: "failed", error: { code: "invalid_message", message: "Workspace is unavailable" } } }))
+    expect(await refused.queries.createProjectSession(scope, { workspace: "wsp_web" }, "ses_new")).toEqual({ reached: false, message: "Session creation: Workspace is unavailable" })
+  })
+
+  test("Session candidates read root Sessions across directories with the search text", async () => {
+    const { calls, client, queries } = incidents(answers())
+    const found = await client.fetchQuery(queries.projectCandidates(scope, true, "triage"))
+    expect(found).toEqual([{ id: "ses_x", title: "Triage", directory: "/work/web", active: 2 }])
+    expect(calls.find((call) => call.operation === "session.list")?.request?.input).toEqual({ limit: 25, order: "active", parentID: null, searchFields: "summary", background: "exclude", search: "triage" })
+    await client.fetchQuery(queries.projectCandidates(scope, true, ""))
+    expect(calls.filter((call) => call.operation === "session.list").at(-1)?.request?.input).not.toHaveProperty("search")
+    expect(calls.filter((call) => call.operation === "session.list").at(-1)?.request?.input).toMatchObject({ background: "exclude" })
+  })
+
+  test("a replaced connection never reads or invalidates the new generation", async () => {
+    const next: QueryScope = { deviceID: "dev_1", generation: 2 }
+    const { client, queries } = incidents(answers())
+    await client.fetchQuery(queries.coordination(scope, true))
+    await client.fetchQuery(queries.coordination(next, true))
+    await queries.changeCoordination(scope, "coordination.update", { groupID: "cgrp_1", revision: 4 })
+    expect(client.getQueryState(queries.coordination(next, true).queryKey)?.isInvalidated).toBe(false)
+    expect(queries.coordination(scope, true).queryKey).not.toEqual(queries.coordination(next, true).queryKey)
+  })
+})
+
+describe("usage dashboard staging", () => {
+  const tokens = { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } }
+  const metrics = { logical: 1, physical: 1, helpers: 0, continued: 0, fallback: 0, tokens }
+  const reportOf = (group: RemoteUsageGroup) => ({ group, rows: [], total: metrics, rowCount: 0 })
+  const input = { daily: { group: "day", limit: 30 }, monthly: { group: "model", limit: 200 }, breakdown: { group: "provider-model", limit: 25 } } as const
+  const live = {
+    asOf: 7, active: 2, streaming: 1, outputTokensPerSecond: 41.5,
+    models: [{ model: { providerID: "openai", id: "gpt-6-sol", variant: "high" }, active: 2, streaming: 1, outputTokensPerSecond: 41.5 }],
+    history: [{ at: 1, active: 1 }, { at: 6, active: 2, outputTokensPerSecond: 40 }],
+  }
+  const ready = {
+    status: "ready", asOf: 5, revision: "r1", summary: metrics, live, quota: { status: "ready", providers: [], forecast: { asOf: 4, localScope: "backend" } },
+    daily: reportOf("day"), monthly: reportOf("model"), breakdown: reportOf("provider-model"),
+  } satisfies Extract<RemoteUsageDashboard, { readonly status: "ready" }>
+  const answer = (value: unknown): RemoteRequestOutcome => ({ status: "ok", value: { data: value } })
+  const dashboard = (respond: (call: number, request: RemoteTransportRequest | undefined) => RemoteRequestOutcome | Promise<RemoteRequestOutcome>) => {
+    const calls: { operation: string; request: RemoteTransportRequest | undefined; scope: QueryScope }[] = []
+    const client = createRemoteQueryClient()
+    const queries = createRemoteQueries({ recoveries: () => 0, recovered: async () => false,
+      request: async (owner, operation, request) => {
+        calls.push({ operation, request, scope: owner })
+        return respond(calls.length, request)
+      },
+    }, client)
+    const snapshot = (owner: QueryScope = scope) => client.getQueryData(queries.usageStage(owner).queryKey)
+    return { calls, client, queries, snapshot }
+  }
+  const daily = usageStageReportKey("daily", input.daily)
+  const monthly = usageStageReportKey("monthly", input.monthly)
+  const breakdown = usageStageReportKey("breakdown", input.breakdown)
+
+  test("each entry and main Refresh send one forced dashboard read; observing and invalidating the cache alone send nothing", async () => {
+    const { calls, client, queries, snapshot } = dashboard(() => answer(ready))
+    const observer = new QueryObserver(client, queries.usageStage(scope))
+    const stop = observer.subscribe(() => undefined)
+    expect(calls).toEqual([])
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await client.invalidateQueries({ queryKey: remoteKeys.usage(scope) })
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "refresh")
+    expect(calls.map((call) => [call.operation, call.request])).toEqual(
+      Array.from({ length: 3 }, () => ["usage.dashboard", { input: { ...input, refresh: true } }]),
+    )
+    expect(snapshot()).toMatchObject({ overview: { phase: "ready", data: { live } }, reports: { [daily]: { data: ready.daily }, [monthly]: { data: ready.monthly }, [breakdown]: { data: ready.breakdown } } })
+    stop()
+  })
+
+  test("entry, Refresh and a filter with the same pending report keys do not repeat work", async () => {
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const { calls, queries, snapshot } = dashboard(() => held.promise)
+    const first = queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "refresh")
+    await queries.loadUsageDashboard(scope, input, "filter")
+    expect(calls).toHaveLength(1)
+    expect(snapshot()?.reports[daily]?.phase).toBe("loading")
+    held.resolve(answer(ready))
+    await first
+    expect(snapshot()?.reports[daily]?.phase).toBe("ready")
+  })
+
+  test("settlement reads only preparing sections for the current report keys", async () => {
+    const filtered = { ...input, breakdown: { ...input.breakdown, sort: "steps" } } as const
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const { calls, queries, snapshot } = dashboard((n) => n === 1 || n === 2 ? answer({ status: "preparing" }) : held.promise)
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, { breakdown: filtered.breakdown }, "filter")
+    const settling = queries.loadUsageDashboard(scope, filtered, "settle")
+    await queries.loadUsageDashboard(scope, filtered, "settle")
+    await queries.loadUsageDashboard(scope, filtered, "filter")
+    expect(calls.map((call) => call.request?.input)).toEqual([
+      { ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: false }, { ...filtered, refresh: false },
+    ])
+    held.resolve(answer(ready))
+    await settling
+    const filteredBreakdown = usageStageReportKey("breakdown", filtered.breakdown)
+    expect(snapshot()).toMatchObject({ quota: { phase: "ready" }, reports: { [filteredBreakdown]: { phase: "ready" }, [breakdown]: { phase: "preparing" } } })
+    await queries.loadUsageDashboard(scope, filtered, "settle")
+    expect(calls).toHaveLength(3)
+  })
+
+  test("superseded quota-only settlements hold the request key across repeated input changes", async () => {
+    const filtered = { ...input, breakdown: { ...input.breakdown, sort: "steps" } } as const
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const currentQuota = { ...ready.quota, forecast: { ...ready.quota.forecast, asOf: 6 } }
+    const { calls, queries, snapshot } = dashboard((n) => n === 1 ? answer({ ...ready, quota: { status: "preparing" } })
+      : n === 2 ? held.promise : answer({ ...ready, asOf: 6, quota: currentQuota }))
+    queries.selectUsageDashboardInput(scope, input)
+    await queries.loadUsageDashboard(scope, input, "entry")
+    const first = queries.loadUsageDashboard(scope, input, "settle")
+    expect(queries.selectUsageDashboardInput(scope, filtered)).toBe(true)
+    const second = queries.loadUsageDashboard(scope, filtered, "settle")
+    expect(queries.selectUsageDashboardInput(scope, input)).toBe(true)
+    const third = queries.loadUsageDashboard(scope, input, "settle")
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }])
+    held.resolve(answer({ ...ready, asOf: 7 }))
+    await Promise.all([first, second, third])
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { refresh: false }, { refresh: false }])
+    expect(snapshot()?.quota?.data).toEqual(currentQuota)
+  })
+
+  test("malformed or preparing sections do not prevent valid sections from settling", async () => {
+    const { queries, snapshot } = dashboard((n) => answer(n === 1 ? { ...ready, quota: { status: "preparing" }, daily: reportOf("month"), monthly: undefined }
+      : { ...ready, quota: { status: "error" }, live: { ...live, active: -1 } }))
+    await queries.loadUsageDashboard(scope, input, "entry")
+    expect(snapshot()).toMatchObject({ quota: { phase: "preparing" }, overview: { phase: "ready" }, reports: { [daily]: { phase: "error" }, [monthly]: { phase: "error" }, [breakdown]: { phase: "ready" } } })
+    await queries.loadUsageDashboard(scope, input, "refresh")
+    expect(snapshot()).toMatchObject({ quota: { phase: "error" }, overview: { phase: "error", data: { live } }, reports: { [daily]: { phase: "ready" }, [monthly]: { phase: "ready" } } })
+  })
+
+  test("envelope, live activity, quota, and accounting checks do not accept malformed wire values", async () => {
+    const invalid = [
+      [{ ...ready, status: "stale" }, "all"], [{ ...ready, asOf: -1 }, "all"], [{ ...ready, revision: 1 }, "all"],
+      [{ status: "error" }, "all"],
+      [{ ...ready, live: undefined }, "overview"], [{ ...ready, live: { ...live, streaming: 1.5 } }, "overview"],
+      [{ ...ready, live: { ...live, outputTokensPerSecond: -1 } }, "overview"],
+      [{ ...ready, live: { ...live, models: Array(51).fill(live.models[0]) } }, "overview"],
+      [{ ...ready, live: { ...live, history: Array(121).fill(live.history[0]) } }, "overview"],
+      [{ ...ready, live: { ...live, models: [{ ...live.models[0], model: { providerID: "", id: "x" } }] } }, "overview"],
+      [{ ...ready, live: { ...live, history: [{ at: 0, active: 1, outputTokensPerSecond: Number.NaN }] } }, "overview"],
+      [{ ...ready, quota: undefined }, "quota"], [{ ...ready, quota: { status: "stale" } }, "quota"],
+      [{ ...ready, quota: { status: "ready", providers: [] } }, "quota"],
+      [{ ...ready, quota: { ...ready.quota, providers: "none" } }, "quota"],
+      [{ ...ready, daily: { ...ready.daily, total: { ...metrics, outcomes: { completed: 1, failed: -1, cancelled: 0 } } } }, "daily"],
+      [{ ...ready, daily: { ...ready.daily, rows: [{ ...metrics, key: "day", label: "Day", concurrency: -1 }] } }, "daily"],
+    ] as const
+    for (const [value, section] of invalid) {
+      const { queries, snapshot } = dashboard(() => answer(value))
+      await queries.loadUsageDashboard(scope, input, "entry")
+      if (section !== "quota") expect(snapshot()?.quota?.phase).toBe(section === "all" ? "error" : "ready")
+      if (section !== "overview") expect(snapshot()?.overview?.phase).toBe(section === "all" ? "error" : "ready")
+      if (section !== "daily") expect(snapshot()?.reports[daily]?.phase).toBe(section === "all" ? "error" : "ready")
+      if (section === "quota") expect(snapshot()?.quota?.phase).toBe("error")
+      if (section === "overview") expect(snapshot()?.overview?.phase).toBe("error")
+      if (section === "daily") expect(snapshot()?.reports[daily]?.phase).toBe("error")
+    }
+  })
+
+  test("a failed read stays inline per requested section and sends no compatibility fallback", async () => {
+    const { calls, queries, snapshot } = dashboard((n) => n === 1 ? answer(ready) : { status: "failed", error: { code: "internal_error", message: "Usage failed" } })
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, input, "entry")
+    expect(snapshot()).toMatchObject({ quota: { phase: "error", data: ready.quota }, reports: { [daily]: { phase: "error", data: ready.daily }, [breakdown]: { phase: "error", data: ready.breakdown } } })
+    await queries.loadUsageDashboard(scope, input, "retry", "breakdown")
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { ...input, refresh: true }, { breakdown: input.breakdown, refresh: false }])
+  })
+
+  test("a new filter reads missing reports only, and older connectors flag the affected report", async () => {
+    const { calls, queries, snapshot } = dashboard((n) => n === 1 ? answer(ready) : { status: "failed", error: { code: "invalid_message", message: "Unsupported filter" } })
+    const filtered = { ...input, breakdown: { ...input.breakdown, profile: "synthetic" } }
+    await queries.loadUsageDashboard(scope, input, "entry")
+    await queries.loadUsageDashboard(scope, filtered, "filter")
+    await queries.loadUsageDashboard(scope, input, "filter")
+    expect(calls.map((call) => call.request?.input)).toEqual([{ ...input, refresh: true }, { breakdown: filtered.breakdown, refresh: false }])
+    expect(snapshot()).toMatchObject({ quota: { phase: "ready" }, reports: { [usageStageReportKey("breakdown", filtered.breakdown)]: { phase: "unsupported", message: expect.stringContaining("Update YCoding") } } })
+  })
+
+  test("late scope results cannot recreate discarded data or overwrite the new machine", async () => {
+    const held = Promise.withResolvers<RemoteRequestOutcome>()
+    const { calls, client, queries, snapshot } = dashboard((n) => n === 1 ? held.promise : answer({ ...ready, asOf: 15 }))
+    const first = queries.loadUsageDashboard(scope, input, "entry")
+    client.removeQueries({ queryKey: remoteKeys.scope(scope) })
+    const other = { deviceID: "dev_other", generation: scope.generation + 1 }
+    await queries.loadUsageDashboard(other, input, "entry")
+    held.resolve(answer(ready))
+    await first
+    expect(calls.map((call) => call.scope)).toEqual([scope, other])
+    expect(snapshot()).toBeUndefined()
+    expect(snapshot(other)?.reports[daily]?.asOf).toBe(15)
+  })
+})
+
+test("monitoring preserves reported metric cohorts, absent sections, and recorded zeros", () => {
+  const header = { scope: "machine", live: { state: "healthy", observedAtMs: 100 } }
+  const older = readMonitoring({ ...header, historical: { availability: "unavailable" } })
+  expect(older?.tasks).toBeUndefined()
+  expect(older?.historical.rows).toEqual([])
+  const metric = { metric: "store_snapshot_lookup", unit: "microseconds", samples: 3, failures: 0, mean: 14 }
+  const rows = [{ ...metric, cohort: "warm", lastObservedAtMs: 30 }, { ...metric, cohort: "cold" }]
+  const historical = { availability: "stale", rows }
+  const report = readMonitoring({ ...header, historical, tasks: { availability: "fresh", samples: 0, lost: 0 } })
+  expect(report?.historical.rows).toEqual(rows)
+  expect(report?.tasks).toEqual({ availability: "fresh", samples: 0, lost: 0 })
+  expect(readMonitoring({ ...header, historical: { ...historical, rows: [{ ...metric, lastObservedAtMs: -1 }] } })).toBeUndefined()
+  expect(readMonitoring({ ...header, historical, tasks: { availability: "fresh", lost: Number.MAX_SAFE_INTEGER + 1 } })).toBeUndefined()
+})
+
+test("monitoring reads are scoped and unsupported operations settle without retry", async () => {
+  const fixture = incidents(() => ({ status: "failed", error: { code: "unknown_operation", message: "Unavailable" } }))
+  expect(await fixture.client.fetchQuery(fixture.queries.monitoring(scope, true))).toEqual({ status: "unsupported" })
+  expect(fixture.calls).toHaveLength(1)
+  expect(fixture.calls[0]?.operation).toBe("monitoring.get")
+  expect(remoteKeys.monitoring(scope)).not.toEqual(remoteKeys.monitoring({ ...scope, generation: 2 }))
+})

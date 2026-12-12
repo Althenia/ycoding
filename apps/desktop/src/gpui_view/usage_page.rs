@@ -1,0 +1,1825 @@
+use std::{cell::RefCell, rc::Rc};
+
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Role, SharedString, Stateful,
+    Window, div, prelude::*, px, rgb,
+};
+
+use crate::{
+    gpui_input::{Input, InputCommand, InputEvent},
+    ui::{Intent, Read, State},
+    usage::{
+        ActivityDay, Control, FILTER_LABELS, IncidentDetail, Ledger, QuotaSeverity, QuotaWindow,
+        Spend, View, incident_bounds, utc_iso_timestamp,
+    },
+    view::safe_text,
+};
+
+use super::{
+    action_button, action_button_with_context,
+    desk::{self, MONO, Tone},
+};
+
+fn view_button(
+    id: &str,
+    label: &str,
+    active: Option<bool>,
+    action: Control,
+    submit: &Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let submit = submit.clone();
+    let id = format!("usage-{id}");
+    let selector = id.clone();
+    let selected = active == Some(true);
+    action_button(
+        id,
+        label.to_owned(),
+        label.to_owned(),
+        active,
+        Rc::new(move || submit(Intent::Usage(action.clone()))),
+    )
+    .debug_selector(move || selector)
+    .flex()
+    .items_center()
+    .h(px(30.))
+    .px_0()
+    .py_0()
+    .rounded_none()
+    .border_b_2()
+    .border_color(if selected {
+        rgb(colors.accent_graphic).into()
+    } else {
+        gpui::transparent_black()
+    })
+    .text_size(px(13.))
+    .font_weight(if selected {
+        gpui::FontWeight::BOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    })
+    .text_color(rgb(if selected {
+        colors.current_ink
+    } else {
+        colors.secondary_ink
+    }))
+    .hover(move |style| style.text_color(rgb(colors.ink)))
+}
+
+#[derive(IntoElement)]
+pub(super) struct Page {
+    pub(super) state: State,
+    pub(super) submit: Rc<dyn Fn(Intent)>,
+    pub(super) palette: crate::presentation::ShellPalette,
+    pub(super) animate: bool,
+}
+
+impl RenderOnce for Page {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let width = (f32::from(window.viewport_size().width) - 80.).max(320.);
+        render(
+            &self.state,
+            self.submit,
+            self.palette,
+            px(width),
+            self.animate,
+            window,
+            cx,
+        )
+    }
+}
+
+fn editor(
+    label: &'static str,
+    initial: &str,
+    control: fn(String) -> Control,
+    submit: &Rc<dyn Fn(Intent)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let submit = submit.clone();
+    field(
+        format!("usage-input-{label}"),
+        label,
+        148.,
+        Rc::new(RefCell::new(initial.to_owned())),
+        Some(Rc::new(move |value| submit(Intent::Usage(control(value))))),
+        window,
+        cx,
+    )
+}
+
+pub(super) fn field(
+    id: String,
+    label: &'static str,
+    width: f32,
+    text: Rc<RefCell<String>>,
+    enter: Option<Rc<dyn Fn(String)>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let input = window.use_keyed_state(SharedString::from(id), cx, move |window, cx| {
+        let value = text.clone();
+        let input = Input::attach(
+            window,
+            cx,
+            label,
+            false,
+            Rc::new(move |event| match event {
+                InputEvent::Changed(text) => {
+                    *value.borrow_mut() = text;
+                    true
+                }
+                InputEvent::Command {
+                    command: InputCommand::Enter,
+                    ..
+                } => {
+                    if let Some(enter) = &enter {
+                        enter(value.borrow().clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }),
+        );
+        if let Ok(input) = &input {
+            let initial = text.borrow().clone();
+            input.set_text(&initial);
+        }
+        input
+    });
+    let input = match input.read(cx) {
+        Ok(input) => div()
+            .w_full()
+            .h(px(29.))
+            .child(input.view())
+            .into_any_element(),
+        Err(error) => div()
+            .id(format!("usage-input-error-{label}"))
+            .role(Role::Alert)
+            .child(safe_text(error))
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .child(label)
+        .child(input)
+        .into_any_element()
+}
+
+fn incident_report_fields(
+    state: &State,
+    submit: &Rc<dyn Fn(Intent)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let query = &state.usage_query;
+    let key = format!(
+        "usage-incident-{}-{:?}",
+        state.connection.generation,
+        state.connection.revision()
+    );
+    let initial = [query.incident_bounds.0, query.incident_bounds.1]
+        .map(|value| value.map(utc_iso_timestamp).unwrap_or_default());
+    let fields = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
+        initial.map(|value| Rc::new(RefCell::new(value)))
+    });
+    let fields = fields.read(cx).clone();
+    let inputs = fields.clone();
+    let submit = submit.clone();
+    let current = query.incident_bounds;
+    let on_first_page = query.offset == 0;
+    let has_selection = query.incident.is_some();
+    let read = Rc::new(move || {
+        let [from, through] = inputs.each_ref().map(|value| value.borrow().clone());
+        let control = if on_first_page
+            && !has_selection
+            && incident_bounds(&from, &through).is_ok_and(|bounds| bounds == current)
+        {
+            Control::Refresh
+        } else {
+            Control::ReadIncidentReport(from, through)
+        };
+        submit(Intent::Usage(control));
+    });
+
+    let mut panel = div().flex().flex_wrap().items_end().gap_2();
+    for (index, (label, value)) in ["From (UTC timestamp)", "Through (UTC timestamp)"]
+        .into_iter()
+        .zip(fields)
+        .enumerate()
+    {
+        panel = panel.child(field(
+            format!("{key}-{index}"),
+            label,
+            148.,
+            value,
+            None,
+            window,
+            cx,
+        ));
+    }
+    panel.child(action_button(
+        "usage-read-incident-report".into(),
+        "Read incident report".into(),
+        "Read incident report".into(),
+        None,
+        read,
+    ))
+}
+
+type IncidentFields = [Rc<RefCell<String>>; 3];
+
+fn incident_detail_fields(
+    state: &State,
+    submit: &Rc<dyn Fn(Intent)>,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Div, IncidentFields) {
+    let key = format!(
+        "usage-incident-detail-{}-{:?}",
+        state.connection.generation,
+        state.connection.revision()
+    );
+    let fields = window.use_keyed_state(SharedString::from(key.clone()), cx, |_, _| {
+        std::array::from_fn(|_| Rc::new(RefCell::new(String::new())))
+    });
+    let fields: IncidentFields = fields.read(cx).clone();
+    let mut panel = div().flex().flex_wrap().items_end().gap_2();
+    for (index, label) in ["Provider ID", "Model ID", "Agent filter"]
+        .into_iter()
+        .enumerate()
+    {
+        panel = panel.child(field(
+            format!("{key}-{index}"),
+            label,
+            148.,
+            fields[index].clone(),
+            None,
+            window,
+            cx,
+        ));
+    }
+    for (detail, title, id) in [
+        (
+            IncidentDetail::Recent,
+            "Read recent incidents",
+            "usage-read-recent-incidents",
+        ),
+        (
+            IncidentDetail::Guidance,
+            "Read incident guidance",
+            "usage-read-incident-guidance",
+        ),
+    ] {
+        let values = fields.clone();
+        let submit = submit.clone();
+        let current = state.usage_query.incident.clone();
+        let current_detail = state.usage_query.incident_detail;
+        panel = panel.child(action_button(
+            id.into(),
+            title.into(),
+            title.into(),
+            None,
+            Rc::new(move || {
+                let input = values.each_ref().map(|value| value.borrow().clone());
+                let control = if current_detail == Some(detail)
+                    && detail
+                        .target(&input)
+                        .is_ok_and(|target| current.as_ref() == Some(&target))
+                {
+                    Control::Refresh
+                } else {
+                    Control::ReadIncidentDetail(detail, input)
+                };
+                submit(Intent::Usage(control));
+            }),
+        ));
+    }
+    (panel, fields)
+}
+
+fn clear_incident_button(
+    id: &str,
+    label: &str,
+    control: Control,
+    typed_fields: Option<&IncidentFields>,
+    submit: &Rc<dyn Fn(Intent)>,
+) -> Stateful<Div> {
+    let typed_fields = typed_fields.cloned();
+    let submit = submit.clone();
+    action_button(
+        format!("usage-{id}"),
+        label.into(),
+        label.into(),
+        None,
+        Rc::new(move || {
+            let target = match &control {
+                Control::AskClear(target) | Control::ConfirmClear(target) => target,
+                _ => return,
+            };
+            if let Some(fields) = &typed_fields {
+                let input = fields.each_ref().map(|value| value.borrow().clone());
+                if IncidentDetail::Guidance.target(&input).as_ref() != Ok(target) {
+                    submit(Intent::Usage(Control::CancelClear));
+                    return;
+                }
+            }
+            submit(Intent::Usage(control.clone()));
+        }),
+    )
+}
+
+fn activity_grid(
+    days: &[ActivityDay],
+    palette: crate::presentation::ShellPalette,
+) -> impl IntoElement {
+    let colors = [0., 0.25, 0.5, 0.75, 1.]
+        .map(|level| crate::gpui_host::shell::alpha(palette.success_graphic, level));
+    div()
+        .id("usage-activity")
+        .role(Role::Group)
+        .aria_label("Activity graph")
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child("Activity graph · last 52 weeks")
+        .child(div().flex().gap_1().children(days.chunks(7).map(|week| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(week.iter().map(|day| {
+                    div()
+                        .id(day.date.clone())
+                        .size(px(6.))
+                        .role(Role::Group)
+                        .aria_label(day.token_label.as_ref().map_or_else(
+                            || format!("{} UTC", day.date),
+                            |tokens| format!("{} UTC, {tokens}", day.date),
+                        ))
+                        .bg(rgb(palette.hover))
+                        .child(div().size_full().bg(colors[day.level as usize]))
+                }))
+        })))
+        .child("Less to more · shade represents tokens per UTC day")
+}
+
+fn quota_windows(
+    provider: &str,
+    account: Option<&str>,
+    windows: &[QuotaWindow],
+    colors: crate::presentation::ShellPalette,
+    animate: bool,
+) -> Div {
+    let provider = safe_text(provider);
+    let identity = account.map_or_else(
+        || provider.clone(),
+        |account| format!("{provider} ({})", safe_text(account)),
+    );
+    let mut body = div().flex().flex_col().gap_3();
+    for (index, window) in windows.iter().enumerate() {
+        let group = window
+            .group
+            .as_deref()
+            .filter(|group| index == 0 || windows[index - 1].group.as_deref() != Some(group));
+        body = body
+            .when_some(group, |body, group| {
+                body.child(
+                    div()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(colors.ink))
+                        .child(safe_text(group)),
+                )
+            })
+            .child(
+                div()
+                    .id(format!("usage-quota-window-{index}"))
+                    .role(Role::Group)
+                    .aria_label(safe_text(&window.label))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .child(div().min_w_0().child(safe_text(&window.label)))
+                            .when_some(window.saturation(), |row, label| {
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child(label),
+                                )
+                            }),
+                    )
+                    .when_some(window.percent, |row, percent| {
+                        let fill = match QuotaSeverity::for_percent(percent) {
+                            QuotaSeverity::Normal => colors.accent_graphic,
+                            QuotaSeverity::Warning => colors.warning_graphic,
+                            QuotaSeverity::Danger => colors.danger_graphic,
+                        };
+                        row.child(
+                            div()
+                                .debug_selector(|| format!("usage-quota-track-{index}"))
+                                .id(format!("usage-quota-track-{index}"))
+                                .role(Role::ProgressIndicator)
+                                .aria_label(format!("{identity} {} used", safe_text(&window.label)))
+                                .aria_min_numeric_value(0.)
+                                .aria_max_numeric_value(100.)
+                                .aria_numeric_value(percent)
+                                .w_full()
+                                .h(px(6.))
+                                .rounded(px(2.))
+                                .overflow_hidden()
+                                .bg(rgb(colors.hover))
+                                .child({
+                                    let bar = div()
+                                        .debug_selector(|| format!("usage-quota-fill-{index}"))
+                                        .h_full()
+                                        .rounded(px(2.))
+                                        .bg(rgb(fill));
+                                    let fraction = percent as f32 / 100.;
+                                    if animate {
+                                        bar.w(gpui::relative(0.))
+                                            .with_animation(
+                                                ElementId::Name(
+                                                    format!("usage-quota-fill-motion-{index}")
+                                                        .into(),
+                                                ),
+                                                Animation::new(crate::gpui_host::motion::QUICK),
+                                                move |bar, delta| {
+                                                    bar.w(gpui::relative(
+                                                        fraction * desk::reveal(delta),
+                                                    ))
+                                                },
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        bar.w(gpui::relative(fraction)).into_any_element()
+                                    }
+                                }),
+                        )
+                    })
+                    .when(window.percent.is_none(), |row| {
+                        row.child(
+                            div()
+                                .debug_selector(|| format!("usage-quota-empty-track-{index}"))
+                                .w_full()
+                                .h(px(6.))
+                                .rounded(px(2.))
+                                .bg(rgb(colors.subtle))
+                                .opacity(0.5),
+                        )
+                    })
+                    .when(!window.details.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .font_family(MONO)
+                                .text_size(px(12.))
+                                .line_height(px(16.))
+                                .text_color(rgb(colors.secondary_ink))
+                                .child(safe_text(&window.details.join(" · "))),
+                        )
+                    }),
+            );
+    }
+    body
+}
+
+fn section_head(title: &str, colors: crate::presentation::ShellPalette) -> Div {
+    div()
+        .font_family(MONO)
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(rgb(colors.tertiary_ink))
+        .child(title.to_uppercase())
+}
+
+fn quota_cards(
+    rows: &[crate::usage::Row],
+    width: gpui::Pixels,
+    colors: crate::presentation::ShellPalette,
+    animate: bool,
+) -> Option<Div> {
+    let cards: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row.quota.as_ref().map(|quota| (row, quota)))
+        .collect();
+    if cards.is_empty() {
+        return None;
+    }
+    let columns =
+        (((f32::from(width) + 20.) / (384. + 20.)).floor() as usize).clamp(1, cards.len());
+    let grid = div()
+        .grid()
+        .grid_cols(columns as u16)
+        .gap(px(20.))
+        .children(cards.into_iter().enumerate().map(|(index, (row, quota))| {
+            let account = quota.account.as_deref();
+            let accessible_label = account.map_or_else(
+                || safe_text(&row.label),
+                |account| format!("{} · {}", safe_text(&row.label), safe_text(account)),
+            );
+            let status_graphic = match quota.status.as_deref() {
+                Some("available") => colors.success_ink,
+                Some("stale") => colors.warning_graphic,
+                Some("unauthorized" | "error") => colors.danger_graphic,
+                _ => colors.secondary_ink,
+            };
+            div()
+                .id(format!("usage-quota-card-{index}"))
+                .debug_selector(|| format!("usage-quota-card-{index}"))
+                .role(Role::Group)
+                .aria_label(accessible_label)
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .pl_4()
+                .border_l_2()
+                .border_color(rgb(colors.subtle))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(desk::dot(status_graphic, 8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(14.))
+                                .line_height(px(22.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(colors.ink))
+                                .child(safe_text(&row.label)),
+                        )
+                        .when_some(account, |head, account| {
+                            head.child(
+                                div()
+                                    .min_w_0()
+                                    .font_family(MONO)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.secondary_ink))
+                                    .child(safe_text(account)),
+                            )
+                        }),
+                )
+                .when_some(quota.status.as_deref(), |card, status| {
+                    card.child(
+                        div()
+                            .id("usage-quota-status")
+                            .role(Role::Status)
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .text_color(rgb(if status == "available" {
+                                colors.secondary_ink
+                            } else {
+                                colors.warning_ink
+                            }))
+                            .child(format!("Status · {}", safe_text(status))),
+                    )
+                })
+                .when(!quota.windows.is_empty(), |card| {
+                    card.child(quota_windows(
+                        &row.label,
+                        account,
+                        &quota.windows,
+                        colors,
+                        animate,
+                    ))
+                })
+                .when(!row.lines.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(rgb(colors.secondary_ink))
+                            .child(safe_text(&row.lines.join(" · "))),
+                    )
+                })
+        }));
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(section_head("Provider quota windows", colors))
+            .child(grid),
+    )
+}
+
+fn stat_split(line: &str) -> Option<(&str, &str)> {
+    let figure_first = line
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_ascii_digit() || matches!(first, '$' | '≥' | '<'));
+    if figure_first {
+        return Some(match line.split_once(' ') {
+            Some((value, label)) => (label, value),
+            None => ("Cost", line),
+        });
+    }
+    let (caption, figure) = line.rsplit_once(' ')?;
+    (!caption.is_empty() && figure.chars().any(|c| c.is_ascii_digit())).then_some((caption, figure))
+}
+
+fn stat_figure(line: &str, colors: crate::presentation::ShellPalette) -> Div {
+    let body = div().min_w_0().flex().flex_col().gap_1();
+    match stat_split(line) {
+        Some((caption, figure)) => body
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(18.))
+                    .line_height(px(26.))
+                    .text_color(rgb(colors.ink))
+                    .child(safe_text(figure)),
+            )
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child(safe_text(caption)),
+            ),
+        None => body.child(
+            div()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(rgb(colors.secondary_ink))
+                .child(safe_text(line)),
+        ),
+    }
+}
+
+fn stat_grid(lines: &[String], width: f32, colors: crate::presentation::ShellPalette) -> Div {
+    let gap = 24.;
+    let columns = (((width + gap) / (168. + gap)).floor() as usize).clamp(1, 6);
+    let cell = ((width - gap * (columns as f32 - 1.)) / columns as f32).floor();
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(gap))
+        .gap_y(px(20.))
+        .children(
+            lines
+                .iter()
+                .map(|line| stat_figure(line, colors).w(px(cell))),
+        )
+}
+
+const DAY_TRACK: f32 = 64.;
+
+fn ledger_figure(
+    id: &'static str,
+    caption: &str,
+    value: Option<String>,
+    colors: crate::presentation::ShellPalette,
+) -> Div {
+    let unreported = value.is_none();
+    div()
+        .flex_1()
+        .min_w(px(150.))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(section_head(caption, colors))
+        .child(
+            div()
+                .id(id)
+                .font_family(MONO)
+                .text_size(px(16.))
+                .line_height(px(24.))
+                .text_color(rgb(colors.ink))
+                .when(unreported, |figure| {
+                    figure
+                        .debug_selector(|| id.into())
+                        .text_color(rgb(colors.tertiary_ink))
+                })
+                .child(value.map_or_else(|| "unreported".into(), |value| safe_text(&value))),
+        )
+}
+
+fn spend_text(spend: &Spend, colors: crate::presentation::ShellPalette) -> Div {
+    let line = div().flex().items_center().gap_2().font_family(MONO);
+    match spend {
+        Spend::Unreported => line
+            .text_color(rgb(colors.tertiary_ink))
+            .child("unreported"),
+        Spend::Priced(_) => line.child(spend.label()),
+        Spend::Incomplete(cost) => line
+            .child(Spend::Priced(*cost).label())
+            .child("·")
+            .child(div().text_color(rgb(colors.danger_ink)).child("incomplete")),
+    }
+}
+
+/// The Overview ledger card. `ledger` is `None` while the dashboard loads or prepares; the
+/// chart and the table keep their geometry so the page does not jump when it arrives.
+fn ledger_card(
+    ledger: Option<&Ledger>,
+    quotas: Option<Div>,
+    colors: crate::presentation::ShellPalette,
+) -> Stateful<Div> {
+    let days = ledger.map_or(&[][..], |ledger| ledger.days.as_slice());
+    let peak = days
+        .iter()
+        .filter_map(|day| day.spend.as_ref()?.amount())
+        .fold(0_f64, f64::max);
+    let columns = (0..7).map(|index| {
+        let day = days.get(index);
+        let amount = day
+            .and_then(|day| day.spend.as_ref()?.amount())
+            .filter(|amount| *amount > 0. && peak > 0.);
+        let is_peak = amount.is_some_and(|amount| amount >= peak);
+        let label = day.map(|day| match &day.spend {
+            None => div().text_color(rgb(colors.tertiary_ink)).child("—"),
+            Some(Spend::Unreported) => div()
+                .text_color(rgb(colors.tertiary_ink))
+                .child("unreported"),
+            Some(spend @ (Spend::Priced(_) | Spend::Incomplete(_))) => {
+                let cost = Spend::Priced(spend.amount().unwrap_or_default()).label();
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_color(rgb(if is_peak {
+                        colors.ink
+                    } else {
+                        colors.secondary_ink
+                    }))
+                    .child(cost)
+                    .when(matches!(spend, Spend::Incomplete(_)), |label| {
+                        label.child(div().text_color(rgb(colors.danger_ink)).child("incomplete"))
+                    })
+            }
+        });
+        let track = div()
+            .id(format!("usage-day-track-{index}"))
+            .debug_selector(move || format!("usage-day-track-{index}"))
+            .relative()
+            .w(px(56.))
+            .h(px(DAY_TRACK))
+            .rounded(px(2.))
+            .bg(rgb(colors.canvas))
+            .when_some(amount, |track, amount| {
+                track.child(
+                    div()
+                        .id(format!("usage-day-fill-{index}"))
+                        .debug_selector(move || format!("usage-day-fill-{index}"))
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(DAY_TRACK * (amount / peak) as f32))
+                        .rounded(px(2.))
+                        .bg(rgb(colors.accent_graphic)),
+                )
+            });
+        let aria = day.map_or_else(
+            || "Loading".to_owned(),
+            |day| {
+                format!(
+                    "{} {}: {}",
+                    day.weekday,
+                    day.date,
+                    day.spend
+                        .as_ref()
+                        .map_or_else(|| "no usage recorded".into(), Spend::label)
+                )
+            },
+        );
+        div()
+            .id(format!("usage-day-{index}"))
+            .role(Role::Group)
+            .aria_label(aria)
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .font_family(MONO)
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .child(div().h(px(30.)).flex().items_end().children(label))
+            .child(track)
+            .child(
+                div()
+                    .h(px(16.))
+                    .text_color(rgb(if is_peak {
+                        colors.ink
+                    } else {
+                        colors.secondary_ink
+                    }))
+                    .when(is_peak, |label| {
+                        label.font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .children(day.map(|day| day.weekday)),
+            )
+    });
+    let header = |label: &'static str, right: bool| {
+        div()
+            .when(right, |cell| {
+                cell.w(px(if label == "Cost" { 180. } else { 96. }))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+            })
+            .when(!right, |cell| cell.flex_1().min_w_0())
+            .child(label)
+    };
+    let models = ledger.map_or(&[][..], |ledger| ledger.models.as_slice());
+    let table = div()
+        .id("usage-models")
+        .role(Role::Table)
+        .aria_label("Per-model breakdown")
+        .flex()
+        .flex_col()
+        .min_h(px(44. * 3. + 28.))
+        .child(
+            div()
+                .flex()
+                .gap_4()
+                .pb_2()
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .text_color(rgb(colors.secondary_ink))
+                .child(header("Model", false))
+                .child(header("Steps", true))
+                .child(header("Input", true))
+                .child(header("Output", true))
+                .child(header("Cost", true)),
+        )
+        .children(models.iter().enumerate().map(|(index, model)| {
+            let cell = |key: &'static str, value: &Option<String>| {
+                let id = format!("usage-model-{index}-{key}-unreported");
+                div()
+                    .id(id.clone())
+                    .w(px(96.))
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .text_color(rgb(colors.secondary_ink))
+                    .when(value.is_none(), |cell| {
+                        cell.debug_selector(move || id)
+                            .text_color(rgb(colors.tertiary_ink))
+                    })
+                    .child(
+                        value
+                            .as_deref()
+                            .map_or_else(|| "unreported".into(), safe_text),
+                    )
+            };
+            div()
+                .id(format!("usage-model-{index}"))
+                .debug_selector(move || format!("usage-model-{index}"))
+                .role(Role::Row)
+                .aria_label(format!(
+                    "{} · {}",
+                    safe_text(&model.name),
+                    model.cost.label()
+                ))
+                .flex()
+                .items_center()
+                .gap_4()
+                .h(px(44.))
+                .border_b_1()
+                .border_color(rgb(colors.divider))
+                .font_family(MONO)
+                .text_size(px(13.))
+                .text_color(rgb(colors.ink))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(safe_text(&model.name)),
+                )
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(model.steps.to_string()),
+                )
+                .child(cell("input", &model.input))
+                .child(cell("output", &model.output))
+                .child(
+                    div()
+                        .w(px(180.))
+                        .flex_none()
+                        .flex()
+                        .justify_end()
+                        .child(spend_text(&model.cost, colors)),
+                )
+        }))
+        .when(ledger.is_some() && models.is_empty(), |table| {
+            table.child(
+                div()
+                    .pt_3()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child("No model usage recorded in the last 7 days."),
+            )
+        });
+    let figures = div()
+        .flex()
+        .flex_wrap()
+        .gap_x(px(32.))
+        .gap_y_4()
+        .child(ledger_figure(
+            "usage-ledger-window",
+            "Window",
+            Some("Last 7 days".into()),
+            colors,
+        ))
+        .child(ledger_figure(
+            "usage-ledger-steps-unreported",
+            "Volume",
+            ledger.and_then(|ledger| ledger.steps.map(|steps| format!("{steps} steps"))),
+            colors,
+        ))
+        .child(ledger_figure(
+            "usage-ledger-tokens-unreported",
+            "Tokens",
+            ledger.and_then(|ledger| ledger.tokens.clone()),
+            colors,
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(section_head("Ledger total", colors))
+                .child(
+                    spend_text(
+                        ledger.map_or(&Spend::Unreported, |ledger| &ledger.cost),
+                        colors,
+                    )
+                    .text_size(px(16.))
+                    .line_height(px(24.))
+                    .text_color(rgb(colors.ink)),
+                ),
+        );
+    let divided = |section: Div| {
+        section
+            .pt_5()
+            .border_t_1()
+            .border_color(rgb(colors.divider))
+    };
+    desk::sheet_card(colors)
+        .id("usage-ledger")
+        .debug_selector(|| "usage-ledger".into())
+        .role(Role::Group)
+        .aria_label("Usage ledger, last 7 days")
+        .gap_5()
+        .px(px(28.))
+        .py(px(24.))
+        .child(figures)
+        .child(divided(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(section_head("Daily spend · 7-day cadence", colors))
+                        .child(section_head("USD / day", colors)),
+                )
+                .child(
+                    div()
+                        .id("usage-daily")
+                        .debug_selector(|| "usage-daily".into())
+                        .role(Role::Group)
+                        .aria_label("Daily spend")
+                        .flex()
+                        .gap_4()
+                        .children(columns),
+                ),
+        ))
+        .child(divided(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(section_head("Per-model breakdown", colors))
+                .child(table),
+        ))
+        .children(quotas.map(divided))
+}
+
+fn render(
+    state: &State,
+    submit: Rc<dyn Fn(Intent)>,
+    colors: crate::presentation::ShellPalette,
+    width: gpui::Pixels,
+    animate: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let query = &state.usage_query;
+    let button = |id: &str,
+                  label: &str,
+                  active: Option<bool>,
+                  action: Control,
+                  submit: &Rc<dyn Fn(Intent)>| {
+        view_button(id, label, active, action, submit, colors)
+    };
+    let selected = View::ALL
+        .iter()
+        .position(|view| *view == query.view)
+        .unwrap_or(0);
+    let keyboard = submit.clone();
+    let rail = width >= px(1080.);
+    let width = if rail { width - px(208.) } else { width };
+    let navigation = div()
+        .id("usage-navigation")
+        .role(Role::Group)
+        .aria_label("Usage views")
+        .flex()
+        .when(!rail, |items| items.flex_wrap().self_start())
+        .when(rail, |items| {
+            items
+                .flex_col()
+                .w(px(192.))
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex_none()
+                .p_3()
+                .bg(rgb(colors.chrome))
+                .border_r_1()
+                .border_color(rgb(colors.divider))
+        })
+        .gap_x(px(20.))
+        .gap_y_1()
+        .children(View::ALL.map(|view| {
+            button(
+                view.label(),
+                view.label(),
+                Some(query.view == view),
+                Control::Select(view),
+                &submit,
+            )
+            .when(rail, |item| {
+                item.flex_none()
+                    .px_2()
+                    .border_b_0()
+                    .when(query.view == view, |item| {
+                        item.border_l_2().bg(rgb(colors.selected))
+                    })
+            })
+        }))
+        .on_key_down(move |event, _, cx| {
+            let target = match event.keystroke.key.as_str() {
+                "left" => (selected + View::ALL.len() - 1) % View::ALL.len(),
+                "up" if rail => (selected + View::ALL.len() - 1) % View::ALL.len(),
+                "right" => (selected + 1) % View::ALL.len(),
+                "down" if rail => (selected + 1) % View::ALL.len(),
+                _ => return,
+            };
+            keyboard(Intent::Usage(Control::Select(View::ALL[target])));
+            cx.stop_propagation();
+        });
+
+    let report = crate::view::displayable(&state.usage, &state.connection);
+    let selected_detail = window.use_keyed_state(
+        SharedString::from(format!("usage-retained-detail-{query:?}")),
+        cx,
+        |_, _| None::<String>,
+    );
+    let current_detail = selected_detail.read(cx).clone();
+    let current_detail = current_detail.as_deref();
+    let shown_detail = report.and_then(|report| {
+        report.rows.iter().find_map(|row| {
+            row.detail
+                .as_ref()
+                .filter(|detail| current_detail == Some(detail.key.as_str()))
+                .map(|detail| (&row.label, detail))
+        })
+    });
+    let details_open = shown_detail.is_some();
+    let scroll = window
+        .use_keyed_state(
+            SharedString::from(format!("usage-report-scroll-{query:?}")),
+            cx,
+            |_, _| gpui::ScrollHandle::new(),
+        )
+        .read(cx)
+        .clone();
+    let row_offsets = report.map_or(0, |report| {
+        usize::from(report.status.is_some())
+            + usize::from(report.recorded_consumption.is_some())
+            + usize::from(report.rows.iter().any(|row| row.quota.is_some()))
+    }) + usize::from(shown_detail.is_some());
+    let row_focus = Rc::new(
+        report
+            .into_iter()
+            .flat_map(|report| {
+                report
+                    .rows
+                    .iter()
+                    .filter(|row| row.quota.is_none())
+                    .enumerate()
+            })
+            .filter_map(|(index, row)| {
+                let key = &row.detail.as_ref()?.key;
+                let focus = window
+                    .use_keyed_state(
+                        SharedString::from(format!("usage-retained-row-{query:?}-{key}")),
+                        cx,
+                        |_, cx| cx.focus_handle(),
+                    )
+                    .read(cx)
+                    .clone();
+                Some((index, focus))
+            })
+            .collect::<Vec<_>>(),
+    );
+    let refresh_label = if query.view == View::Incidents {
+        "Refresh incidents"
+    } else {
+        "Refresh"
+    };
+    let refresh = {
+        let submit = submit.clone();
+        desk::pill(
+            "usage-refresh".into(),
+            refresh_label,
+            Tone::Quiet,
+            36.,
+            colors,
+            Rc::new(move || submit(Intent::Usage(Control::Refresh))),
+        )
+    };
+    let range = query.controls().then(|| {
+        let ranges: [(&str, &str, Option<u64>); 4] = [
+            ("all", "All time", None),
+            ("1", "Today", Some(1)),
+            ("7", "7 days", Some(7)),
+            ("30", "30 days", Some(30)),
+        ];
+        desk::segmented(
+            "usage-range",
+            ranges
+                .into_iter()
+                .map(|(key, label, days)| {
+                    let submit = submit.clone();
+                    let selected = query.custom.is_none() && query.days == days;
+                    let activate: Rc<dyn Fn(&mut App)> =
+                        Rc::new(move |_| submit(Intent::Usage(Control::SetRange(days))));
+                    (key, label.to_owned(), selected, activate)
+                })
+                .collect(),
+            36.,
+            colors,
+        )
+    });
+    let custom_range =
+        (query.custom.is_some()).then(|| desk::chip("Custom UTC range", Tone::Primary, colors));
+    let control = |id: &str,
+                   label: &str,
+                   active: Option<bool>,
+                   action: Control,
+                   submit: &Rc<dyn Fn(Intent)>| {
+        view_button(id, label, active, action, submit, colors)
+            .h(px(32.))
+            .px_2()
+            .rounded(px(6.))
+            .border_b_0()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(colors.current_ink))
+    };
+    let controls = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_3()
+        .ml(px(-8.))
+        .when(query.report_controls(), |controls| {
+            let group = format!("Group by {}", query.group_key().unwrap_or("model"));
+            controls.child(control("group", &group, None, Control::CycleGroup, &submit))
+        })
+        .when(query.sort_controls(), |controls| {
+            let order = format!("Sort by {}", query.sort_key());
+            controls
+                .child(control("sort", &order, None, Control::CycleSort, &submit))
+                .child(control(
+                    "order",
+                    "Reverse sort",
+                    None,
+                    Control::ToggleOrder,
+                    &submit,
+                ))
+        })
+        .when(query.view == View::Incidents, |controls| {
+            let label = if query.group_incidents_by_agent {
+                "Group by model and agent"
+            } else {
+                "Group by model"
+            };
+            controls.child(control(
+                "group",
+                label,
+                None,
+                Control::ToggleIncidentGroup,
+                &submit,
+            ))
+        })
+        .when(
+            query.offset > 0 && query.incident_detail.is_none(),
+            |controls| {
+                controls.child(control(
+                    "previous",
+                    "Previous page",
+                    None,
+                    Control::Previous,
+                    &submit,
+                ))
+            },
+        )
+        .when(
+            report.is_some_and(|report| report.next.is_some()),
+            |controls| controls.child(control("next", "Next page", None, Control::Next, &submit)),
+        );
+    let mut filters = div().flex().flex_wrap().gap_2();
+    if query.scope_filters() {
+        let set_filter: [fn(String) -> Control; 4] = [
+            |text| Control::Filter(0, text),
+            |text| Control::Filter(1, text),
+            |text| Control::Filter(2, text),
+            |text| Control::Filter(3, text),
+        ];
+        for (index, label) in FILTER_LABELS.into_iter().enumerate() {
+            let initial = query.filters[index].as_deref().unwrap_or("");
+            filters = filters.child(editor(
+                label,
+                initial,
+                set_filter[index],
+                &submit,
+                window,
+                cx,
+            ));
+        }
+    }
+    let mut incident_fields = None;
+    if query.view == View::Incidents {
+        let report_fields = incident_report_fields(state, &submit, window, cx);
+        let (detail_fields, fields) = incident_detail_fields(state, &submit, window, cx);
+        incident_fields = Some(fields);
+        filters = filters.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(report_fields)
+                .child(detail_fields),
+        );
+    } else if query.controls() {
+        filters = filters.child(editor(
+            "UTC From..To",
+            "",
+            Control::CustomRange,
+            &submit,
+            window,
+            cx,
+        ));
+    }
+    let scroll_id = format!("usage-report-{}-{}", query.view.label(), query.offset);
+    let mut body = div()
+        .id(scroll_id)
+        .role(Role::Group)
+        .aria_label(format!("{} report", query.view.label()))
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&scroll)
+        .gap_6()
+        .pb_8();
+    if let Some(report) = report {
+        if matches!(query.view, View::Prompts | View::Tasks) {
+            body = body.child(
+                div()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child("Based on retained request records."),
+            );
+        }
+        if !report.activity.is_empty() {
+            body = body.child(activity_grid(&report.activity, colors));
+        }
+        if let Some(status) = &report.status {
+            body = body.child(
+                div()
+                    .id("usage-status")
+                    .role(Role::Status)
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .text_color(rgb(colors.secondary_ink))
+                    .child(safe_text(status)),
+            );
+        }
+        if let Some((label, detail)) = shown_detail {
+            let selection = selected_detail.clone();
+            body = body.child(
+                div()
+                    .id("usage-retained-details")
+                    .role(Role::Group)
+                    .aria_label("Usage details")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Usage details"),
+                    )
+                    .child(safe_text(label))
+                    .children(detail.lines.iter().map(|line| div().child(safe_text(line))))
+                    .child(action_button_with_context(
+                        "usage-close-retained-details".into(),
+                        "Close Usage details",
+                        "Close Usage details".into(),
+                        None,
+                        Rc::new(move |cx| {
+                            selection.update(cx, |selection, cx| {
+                                *selection = None;
+                                cx.notify();
+                            })
+                        }),
+                    )),
+            );
+        }
+        if let Some(detail) = &report.accounting {
+            body = body.child(
+                div()
+                    .id("usage-accounting-details")
+                    .role(Role::Group)
+                    .aria_label(safe_text(&detail.label))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe_text(&detail.label)),
+                    )
+                    .children(detail.lines.iter().map(|line| div().child(safe_text(line))))
+                    .child(button(
+                        "close-accounting",
+                        "Close cost details",
+                        None,
+                        Control::CloseAccounting,
+                        &submit,
+                    )),
+            );
+        }
+        if !report.incident_details.is_empty() {
+            body = body.child(
+                div()
+                    .id("usage-incident-details")
+                    .role(Role::Group)
+                    .aria_label("Incident details")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
+                    .children(report.incident_details.iter().map(|row| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(safe_text(&row.label)),
+                            )
+                            .children(row.lines.iter().map(|line| div().child(safe_text(line))))
+                    })),
+            );
+        }
+        if state.usage_clear_pending {
+            body = body.child(
+                div()
+                    .id("usage-clearing-guidance")
+                    .role(Role::Status)
+                    .child("Clearing guidance…"),
+            );
+        } else if let Some(clear) = &report.guidance_clear {
+            let target = &clear.target;
+            let typed = (query.incident_detail == Some(IncidentDetail::Guidance))
+                .then_some(incident_fields.as_ref())
+                .flatten();
+            if state.usage_clear_confirm.as_ref() == Some(clear) {
+                body = body
+                    .child(
+                        div()
+                            .id("usage-clear-confirmation")
+                            .role(Role::Alert)
+                            .child(format!(
+                                "Clear model guidance for {} at {}?",
+                                safe_text(&target.label()),
+                                safe_text(&clear.location_label()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(clear_incident_button(
+                                "confirm-clear",
+                                "Confirm clear",
+                                Control::ConfirmClear(target.clone()),
+                                typed,
+                                &submit,
+                            ))
+                            .child(button(
+                                "cancel-clear",
+                                "Cancel",
+                                None,
+                                Control::CancelClear,
+                                &submit,
+                            )),
+                    );
+            } else {
+                body = body.child(clear_incident_button(
+                    "clear",
+                    "Clear model guidance",
+                    Control::AskClear(target.clone()),
+                    typed,
+                    &submit,
+                ));
+            }
+        }
+        let quotas = quota_cards(&report.rows, width, colors, animate);
+        if query.view == View::Overview {
+            body = body.child(ledger_card(report.ledger.as_ref(), quotas, colors));
+        } else if let Some(cards) = quotas {
+            body = body.child(cards);
+        }
+        if let Some(section) = &report.recorded_consumption {
+            body = body.child(
+                div()
+                    .id("usage-recorded-consumption")
+                    .role(Role::Group)
+                    .aria_label(safe_text(&section.label))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(colors.divider))
+                    .bg(rgb(colors.sheet))
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe_text(&section.label)),
+                    )
+                    .children(
+                        section
+                            .lines
+                            .iter()
+                            .map(|line| div().child(safe_text(line))),
+                    ),
+            );
+        }
+        body = body.children(
+            report
+                .rows
+                .iter()
+                .filter(|row| row.quota.is_none())
+                .enumerate()
+                .map(|(index, row)| {
+                    let heading = if let Some(target) = &row.incident {
+                        let selected = query
+                            .incident
+                            .as_ref()
+                            .map_or(index == 0, |selected| selected == target);
+                        button(
+                            &format!("incident-{index}"),
+                            &safe_text(&row.label),
+                            Some(selected),
+                            Control::SelectIncident(target.clone()),
+                            &submit,
+                        )
+                        .into_any_element()
+                    } else if let Some(target) = &row.accounting {
+                        button(
+                            &format!("accounting-{index}"),
+                            &format!("View costs · {}", safe_text(&row.label)),
+                            Some(query.accounting.as_ref() == Some(target)),
+                            Control::ReadAccounting(target.clone()),
+                            &submit,
+                        )
+                        .into_any_element()
+                    } else if let Some(detail) = &row.detail {
+                        let key = detail.key.clone();
+                        let selection = selected_detail.clone();
+                        let row_focus = row_focus.clone();
+                        let scroll = scroll.clone();
+                        let position = row_focus
+                            .iter()
+                            .position(|(row, _)| *row == index)
+                            .expect("retained rows have a focus handle");
+                        let focus = row_focus[position].1.clone();
+                        action_button_with_context(
+                            format!("usage-retained-details-{index}"),
+                            safe_text(&row.label),
+                            format!("Usage details · {}", safe_text(&row.label)),
+                            Some(current_detail == Some(detail.key.as_str())),
+                            Rc::new(move |cx| {
+                                selection.update(cx, |selection, cx| {
+                                    *selection = Some(key.clone());
+                                    cx.notify();
+                                })
+                            }),
+                        )
+                        .track_focus(&focus)
+                        .on_key_down(move |event, window, cx| {
+                            if details_open || event.keystroke.modifiers.modified() {
+                                return;
+                            }
+                            let page =
+                                scroll
+                                    .bounds_for_item(row_offsets + index)
+                                    .map_or(1, |item| {
+                                        (f32::from(scroll.bounds().size.height)
+                                            / f32::from(item.size.height).max(1.))
+                                            as usize
+                                    });
+                            if let Some(target) = crate::usage::retained_row_target(
+                                position,
+                                row_focus.len(),
+                                page,
+                                &event.keystroke.key,
+                            ) {
+                                let (index, focus) = &row_focus[target];
+                                window.focus(focus, cx);
+                                scroll.scroll_to_item(row_offsets + *index);
+                                window.refresh();
+                                cx.stop_propagation();
+                            }
+                        })
+                        .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .font_family(MONO)
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .text_color(rgb(colors.tertiary_ink))
+                            .child(safe_text(&row.label).to_uppercase())
+                            .into_any_element()
+                    };
+                    let lines = &row.lines;
+                    desk::sheet_card(colors)
+                        .id(format!("usage-row-{index}"))
+                        .role(Role::Group)
+                        .aria_label(safe_text(&row.label))
+                        .gap_4()
+                        .p_5()
+                        .hover(move |style| style.shadow(desk::lifted(colors)))
+                        .child(heading)
+                        .when(!lines.is_empty(), |element| {
+                            element.child(stat_grid(lines, f32::from(width) - 42., colors))
+                        })
+                }),
+        );
+    } else {
+        let label = match &state.usage {
+            Read::Loading => "Loading usage…".into(),
+            Read::Failed(error) => safe_text(error),
+            _ => "Usage unavailable.".into(),
+        };
+        body = body.child(div().id("usage-status").role(Role::Status).child(label));
+        if query.view == View::Overview {
+            body = body.child(ledger_card(None, None, colors));
+        }
+    }
+
+    let freshness = match &state.usage {
+        Read::Loading => ("Updating…", colors.warning_graphic),
+        Read::Failed(_) => ("Read failed", colors.danger_graphic),
+        Read::Ready(_) => ("Up to date", colors.secondary_ink),
+        Read::Unavailable => ("Unavailable", colors.secondary_ink),
+    };
+    let head = div()
+        .flex()
+        .flex_wrap()
+        .items_end()
+        .justify_between()
+        .gap_4()
+        .pb_4()
+        .border_b_1()
+        .border_color(rgb(colors.divider))
+        .child(div().flex_1().min_w_0().child(desk::page_title(
+            "Usage · Ledger & quota",
+            "Usage",
+            colors,
+        )))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .flex_none()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id("usage-freshness")
+                        .role(Role::Status)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .font_family(MONO)
+                        .text_size(px(12.))
+                        .text_color(rgb(colors.secondary_ink))
+                        .child(desk::dot(freshness.1, 7.))
+                        .child(freshness.0),
+                )
+                .children(range)
+                .children(custom_range)
+                .child(desk::chip("UTC", Tone::Quiet, colors))
+                .child(refresh),
+        );
+    let mut navigation = Some(navigation);
+    let page = div()
+        .id("usage-page")
+        .role(Role::Group)
+        .aria_label("Usage")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .gap_3()
+        .pt_6()
+        .child(head)
+        .when(!rail, |page| page.children(navigation.take()))
+        .child(controls)
+        .child(filters)
+        .when_some(state.usage_error.as_deref(), |panel, error| {
+            panel.child(
+                div()
+                    .id("usage-filter-error")
+                    .role(Role::Alert)
+                    .text_color(rgb(colors.danger_ink))
+                    .child(safe_text(error)),
+            )
+        })
+        .when(details_open, |page| {
+            page.on_key_down(move |event, _, cx| {
+                if event.keystroke.key == "escape" {
+                    selected_detail.update(cx, |selection, cx| {
+                        *selection = None;
+                        cx.notify();
+                    });
+                    cx.stop_propagation();
+                }
+            })
+        })
+        .child(body);
+    div()
+        .flex()
+        .min_h_0()
+        .min_w_0()
+        .flex_1()
+        .gap_4()
+        .children(navigation)
+        .child(page.min_w_0())
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn quota_cards_stack_on_narrow_tracks_and_share_columns_on_wide_tracks(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct Cards;
+        impl Render for Cards {
+            fn render(
+                &mut self,
+                window: &mut Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let width = window.viewport_size().width;
+                let rows = ["First", "Second"].map(|provider| crate::usage::Row {
+                    label: provider.into(),
+                    lines: vec![],
+                    incident: None,
+                    accounting: None,
+                    detail: None,
+                    quota: Some(crate::usage::QuotaProvider {
+                        account: Some("Team".into()),
+                        status: Some("available".into()),
+                        windows: vec![],
+                    }),
+                });
+                div().w(width).child(
+                    quota_cards(
+                        &rows,
+                        width,
+                        crate::presentation::shell_palette("light", false),
+                        false,
+                    )
+                    .unwrap(),
+                )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Cards);
+        cx.simulate_resize(gpui::size(px(600.), px(600.)));
+        let first = cx.debug_bounds("usage-quota-card-0").unwrap();
+        let second = cx.debug_bounds("usage-quota-card-1").unwrap();
+        assert_eq!(first.left(), second.left());
+        assert!(second.top() >= first.bottom());
+
+        cx.simulate_resize(gpui::size(px(900.), px(600.)));
+        let first = cx.debug_bounds("usage-quota-card-0").unwrap();
+        let second = cx.debug_bounds("usage-quota-card-1").unwrap();
+        assert_eq!(first.top(), second.top());
+        assert_eq!(first.size.width, second.size.width);
+        assert!(second.left() >= first.right());
+    }
+
+    #[gpui::test]
+    fn quota_track_uses_reported_fraction_and_omits_unreported_fill(cx: &mut gpui::TestAppContext) {
+        struct Quotas;
+        impl Render for Quotas {
+            fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+                let windows = [
+                    QuotaWindow {
+                        label: "Week".into(),
+                        group: None,
+                        details: vec![],
+                        percent: Some(60.),
+                    },
+                    QuotaWindow {
+                        label: "Month".into(),
+                        group: None,
+                        details: vec!["Unlimited".into()],
+                        percent: None,
+                    },
+                ];
+                div().w(px(200.)).child(quota_windows(
+                    "Provider",
+                    Some("Team"),
+                    &windows,
+                    crate::presentation::shell_palette("light", false),
+                    false,
+                ))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Quotas);
+        let track = cx.debug_bounds("usage-quota-track-0").unwrap();
+        let fill = cx.debug_bounds("usage-quota-fill-0").unwrap();
+        assert_eq!(track.size.width, px(200.));
+        assert!((f32::from(fill.size.width) - 120.).abs() < 1.);
+        let empty = cx.debug_bounds("usage-quota-empty-track-1").unwrap();
+        assert_eq!(empty.size, track.size);
+        assert!(cx.debug_bounds("usage-quota-fill-1").is_none());
+    }
+}

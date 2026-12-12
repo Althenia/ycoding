@@ -1,0 +1,14 @@
+{
+  "asOf": 600000,
+  "snapshots": [
+    {"providerID":"anthropic","label":"Claude","profile":"Limited","status":"available","updatedAt":600000,"windows":[{"id":"seven-day","label":"Sonnet weekly","unit":"percent","used":100}]},
+    {"providerID":"anthropic","label":"Claude","profile":"Healthy","status":"available","updatedAt":600000,"windows":[{"id":"seven-day","label":"Sonnet weekly","unit":"percent","used":5}]}
+  ],
+  "estimates": [
+    {"providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"percent","updatedAt":599999,"state":"exhausted"},
+    {"providerID":"anthropic","profile":"Healthy","windowID":"seven-day","unit":"tokens","updatedAt":600000,"state":"exhausted"},
+    {"providerID":"anthropic","profile":"Healthy","windowID":"other","unit":"percent","updatedAt":600000,"state":"exhausted"},
+    {"providerID":"other","profile":"Healthy","windowID":"seven-day","unit":"percent","updatedAt":600000,"state":"exhausted"},
+    {"providerID":"anthropic","profile":"Limited","windowID":"seven-day","unit":"percent","updatedAt":600000,"state":"exhausted"}
+  ]
+}

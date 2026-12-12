@@ -1,0 +1,491 @@
+import { For, Show, createComputed, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
+import { TranscriptActivityRow } from "./conversation"
+import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
+import { useRemote } from "../context"
+import { dotSteerDisplay, hasCompactionCheckpoint, toolTone, type RemoteMessageView } from "../projection"
+import type { GuardrailDecisionView } from "../decision-grades"
+import { MessageRow } from "./conversation"
+import { GuardrailDecisionRows } from "./decision-grades"
+import { transcriptRows, type TranscriptRow } from "./transcript-rows"
+import { outputFirstMessages, promptUnits, type UnitDetails } from "./prompt-units"
+import { outputFirst, stepsLabel } from "./output-first"
+import { Icon } from "../../ui/icon"
+export { rowKey } from "./transcript-rows"
+import { LoadingPlaceholder } from "./loading"
+import { createRowVirtualizer, sameKeys } from "./virtual-rows"
+import { transcriptSelectionText } from "./transcript-copy"
+import { JumpControls, PromptRail, followState, type FolioDot, jumpBehavior, navigationTargets, pillClearance, promptTicks, promptsInView, sameSet } from "./transcript-rail"
+import { spineLive, spineMarks } from "./focus-spine"
+import { SpineNode } from "./spine-node"
+import { createDocumentVisibility } from "./visibility"
+import "./transcript-nav.css"
+
+export function estimateRowHeight(message: RemoteMessageView | undefined): number {
+  if (message === undefined) return 136
+  if (message.kind === "compaction") return 212
+  if (message.kind === "user" || dotSteerDisplay(message) !== undefined) return 144
+  return 192
+}
+
+export type TranscriptPosition = { readonly top: number; readonly key?: string; readonly offset?: number }
+
+export function TranscriptNavigation(props: { readonly messages: () => readonly RemoteMessageView[]; readonly decisions?: readonly GuardrailDecisionView[]; readonly active?: boolean; readonly waiting?: boolean; readonly position?: TranscriptPosition; readonly onPositioned?: () => void }): JSX.Element {
+  const remote = useRemote()
+  const [intent, setIntent] = createSignal<"following" | "leaving" | "reading">("following")
+  const following = () => intent() === "following"
+  const setFollowing = (value: boolean) => setIntent(value ? "following" : "reading")
+  const away = () => !following()
+  const [scrollTop, setScrollTop] = createSignal(0)
+  const [visible, setVisible] = createSignal<ReadonlySet<string>>(new Set())
+  const [jumpSlot, setJumpSlot] = createSignal<HTMLElement>()
+  const [clearance, setClearance] = createSignal(0)
+  const targets = () => navigationTargets(scrollTop(), !away())
+  const units = createMemo(() => promptUnits(props.messages(), remote.state().view?.status))
+  const shaped = createMemo(() => outputFirstMessages(props.messages(), units(), outputFirst.expanded))
+  const rows = createMemo(() => transcriptRows(shaped().messages, props.decisions ?? [], shaped().details))
+  const marks = createMemo(() => spineMarks(rows()))
+  const visibleDocument = createDocumentVisibility()
+  const live = () => spineLive({ active: props.active !== false, visible: visibleDocument(), running: remote.state().view?.status === "running", waiting: props.waiting === true })
+  const checkpoint = createMemo(() => hasCompactionCheckpoint(props.messages()))
+  const ids = createMemo(() => rows().map((row) => row.id), [], { equals: sameKeys })
+  const byKey = createMemo(() => new Map(rows().map((entry) => [entry.id, entry])))
+  const ticks = createMemo(() => promptTicks(rows(), (row) => {
+    if (row.kind !== "message") return undefined
+    if (row.message.kind === "user") return { id: row.id, text: row.message.text }
+    const steer = dotSteerDisplay(row.message)
+    return steer === undefined ? undefined : { id: row.id, text: steer.text }
+  }, (row): readonly FolioDot[] => {
+    if (row.kind === "decision") return ["failed"]
+    if (row.kind !== "message" || row.message.kind !== "assistant") return []
+    return row.message.parts.flatMap((part): readonly FolioDot[] => {
+      if (part.kind !== "tool") return []
+      const tone = toolTone(part)
+      return [tone === "success" ? "done" : tone === "running" ? "running" : "failed"]
+    })
+  }))
+  let wrapper: HTMLDivElement | undefined
+  let list: HTMLOListElement | undefined
+  let scrollRoot: HTMLElement | undefined
+  let jumping = false
+  let jumpingTop = false
+  let selecting = false
+  let draggingSelection = false
+  let dragOrigin: { readonly x: number; readonly y: number } | undefined
+  let dragPointerY: number | undefined
+  let dragScrollFrame: number | undefined
+  let touchY: number | undefined
+  let contentUpdate = false
+  const [loadingOlder, setLoadingOlder] = createSignal(false)
+  let sessionID: string | undefined
+  let pendingFocus: string | undefined
+  let mounted = false
+  let pinnedTop: number | undefined
+  let entered = new Set<string>()
+  let enteredSession: string | undefined
+  let arrivals = new Set<string>()
+  let settling: number | undefined
+  const active = () => props.active !== false
+
+  const distance = () => scrollRoot ? Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight - scrollRoot.scrollTop) : 0
+  const showPromptsInView = () => {
+    if (!active() || !wrapper || !scrollRoot) return
+    const viewport = scrollRoot.getBoundingClientRect()
+    const next = promptsInView(viewport, [...wrapper.querySelectorAll<HTMLElement>("[data-prompt-id]")].map((row) => {
+      const bounds = row.getBoundingClientRect()
+      return { id: row.dataset.promptId!, top: bounds.top, bottom: bounds.bottom }
+    }))
+    setVisible((previous) => sameSet(previous, next) ? previous : next)
+    const slot = jumpSlot()
+    const controls = slot?.querySelector<HTMLElement>(".transcript-navigation__controls")
+    if (!slot || !controls) return
+    const bounds = slot.getBoundingClientRect()
+    if (bounds.height > 0 && bounds.top >= viewport.bottom) { setClearance(0); return }
+    const bottom = bounds.top + controls.offsetTop + controls.offsetHeight + clearance()
+    const left = bounds.left + controls.offsetLeft
+    const gap = Number.parseFloat(getComputedStyle(controls).bottom)
+    setClearance(pillClearance({ left, width: controls.offsetWidth, bottom, height: controls.offsetHeight, gap }, [...scrollRoot.querySelectorAll<HTMLElement>(".request__actions, .transcript-message__prompt, .transcript-message__receipt")].map((row) => row.getBoundingClientRect())))
+  }
+  const visibility = createThrottler(showPromptsInView, { wait: 100 })
+  const settle = createDebouncer(() => {
+    if (!jumping && !jumpingTop && !selecting) return
+    const landed = selecting
+    jumping = false
+    jumpingTop = false
+    selecting = false
+    if (landed && scrollRoot) setFollowing(followState(following(), { kind: "scroll", distance: distance() }))
+    pin()
+  }, { wait: 120 })
+  const endContentUpdate = createDebouncer(() => { contentUpdate = false }, { wait: 0 })
+  const hasActiveSelection = () => {
+    if (!wrapper || typeof window === "undefined") return false
+    const selection = window.getSelection()
+    if (!selection || selection.isCollapsed) return false
+    return (selection.anchorNode !== null && wrapper.contains(selection.anchorNode))
+      || (selection.focusNode !== null && wrapper.contains(selection.focusNode))
+  }
+  const selectionLocked = () => draggingSelection || hasActiveSelection()
+  const stopDragScroll = () => {
+    if (dragScrollFrame !== undefined) {
+      cancelAnimationFrame(dragScrollFrame)
+      dragScrollFrame = undefined
+    }
+  }
+  const stepDragScroll = () => {
+    dragScrollFrame = undefined
+    if (!draggingSelection || !scrollRoot || dragPointerY === undefined) return
+    const rect = scrollRoot.getBoundingClientRect()
+    const bottom = rect.bottom - (Number.parseFloat(getComputedStyle(scrollRoot).paddingBottom) || 0)
+    const edge = 48
+    const delta = dragPointerY < rect.top + edge
+      ? -Math.max(2, Math.ceil(((rect.top + edge - dragPointerY) / edge) * 14))
+      : dragPointerY > bottom - edge
+        ? Math.max(2, Math.ceil(((dragPointerY - (bottom - edge)) / edge) * 14))
+        : 0
+    if (delta !== 0) {
+      scrollRoot.scrollTop += delta
+      setScrollTop(scrollRoot.scrollTop)
+      dragScrollFrame = requestAnimationFrame(stepDragScroll)
+    }
+  }
+  const pin = () => {
+    if (!active() || !scrollRoot || !following() || selectionLocked()) return
+    virtual.write(scrollRoot, scrollRoot.scrollHeight - scrollRoot.clientHeight)
+    pinnedTop = scrollRoot.scrollTop
+    setScrollTop(scrollRoot.scrollTop)
+    visibility.maybeExecute()
+  }
+  const historyHeader = createMemo(() => {
+    if (checkpoint()) return "none"
+    const history = remote.state().history
+    if (history?.status === "loading" && (loadingOlder() || props.messages().length === 0)) return "loading"
+    if (history?.status === "error") return "error"
+    return !history?.before && props.messages().length > 0 ? "beginning" : "none"
+  })
+  const virtual = createRowVirtualizer({
+    list: () => list,
+    scroller: () => scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined,
+    keys: ids,
+    estimate: (index) => { const row = rows()[index]; return row?.kind === "decision" ? 56 : row?.kind === "details" ? 60 : estimateRowHeight(row?.message) },
+    overscan: 8,
+    scrollPaddingStart: 12,
+    scrollEndThreshold: 48,
+    layout: historyHeader,
+    compensate: () => !following(),
+    retainWindow: () => !active() || props.position !== undefined,
+    onChange: () => { if (mounted && following() && !jumping && !jumpingTop) pin() },
+  })
+  const restorePosition = () => {
+    const position = props.position
+    if (!position || !mounted || !active() || !scrollRoot) return
+    if (position.key && !virtual.indexByKey().has(position.key)) {
+      setFollowing(true)
+      pin()
+      props.onPositioned?.()
+      return
+    }
+    virtual.measureLayout()
+    const row = position.key ? list?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(position.key)}"]`) : undefined
+    if (position.key && !row) { virtual.reveal(position.key); return }
+    setFollowing(false)
+    sessionID = remote.state().activeSessionID
+    contentUpdate = false
+    const root = scrollRoot
+    const drift = () => row ? row.getBoundingClientRect().top - root.getBoundingClientRect().top - (position.offset ?? 0) : position.top - root.scrollTop
+    virtual.write(root, root.scrollTop + drift())
+    setScrollTop(root.scrollTop)
+    if (settling !== undefined) cancelAnimationFrame(settling)
+    const settle = (frames: number) => {
+      settling = requestAnimationFrame(() => {
+        settling = undefined
+        if (props.position !== position || !mounted) return
+        if (Math.abs(drift()) > 1) virtual.write(root, root.scrollTop + drift())
+        if (frames > 1) settle(frames - 1)
+        else props.onPositioned?.()
+      })
+    }
+    settle(6)
+  }
+  createEffect(() => {
+    props.position
+    virtual.rendered()
+    queueMicrotask(restorePosition)
+  })
+  const olderCheck = createThrottler(() => {
+    if (scrollRoot && scrollRoot.scrollTop < 120 && remote.state().history?.status === "idle") void loadOlder()
+  }, { wait: 100, leading: false })
+  const loadOlder = async () => {
+    if (!active() || loadingOlder() || checkpoint() || remote.state().history?.status === "loading" || !remote.state().history?.before) return
+    setLoadingOlder(true)
+    try { await remote.store.loadOlderMessages() } finally { setLoadingOlder(false) }
+  }
+  const onScroll = () => {
+    if (!active() || !scrollRoot || virtual.writing()) return
+    if (intent() === "leaving" && distance() <= 1) return
+    if (contentUpdate && following()) {
+      pin()
+      return
+    }
+    settle.maybeExecute()
+    if (pinnedTop !== undefined && Math.abs(scrollRoot.scrollTop - pinnedTop) < 1) return
+    pinnedTop = undefined
+    if (selecting) {
+      setScrollTop(scrollRoot.scrollTop)
+      visibility.maybeExecute()
+      return
+    }
+    if (jumpingTop) {
+      setScrollTop(scrollRoot.scrollTop)
+      if (scrollRoot.scrollTop <= 8) jumpingTop = false
+      visibility.maybeExecute()
+      return
+    }
+    if (jumping && distance() > 48) return
+    if (distance() <= 48) jumping = false
+    setFollowing(followState(following(), { kind: "scroll", distance: distance() }))
+    setScrollTop(scrollRoot.scrollTop)
+    visibility.maybeExecute()
+    olderCheck.maybeExecute()
+  }
+  const onUserScroll = (event: Event) => {
+    if (!active()) return
+    jumping = false
+    jumpingTop = false
+    selecting = false
+    pinnedTop = undefined
+    if (settling !== undefined) {
+      cancelAnimationFrame(settling)
+      settling = undefined
+      props.onPositioned?.()
+    }
+    if (event instanceof WheelEvent && event.deltaY < 0 && !event.ctrlKey && !event.metaKey) setIntent("leaving")
+    if (event.type === "touchstart" && event instanceof TouchEvent) touchY = event.touches.length === 1 ? event.touches[0]?.clientY : undefined
+    if (event instanceof KeyboardEvent && ["ArrowUp", "PageUp", "Home"].includes(event.key) && event.target instanceof HTMLElement && !event.target.closest("input, textarea, select, [contenteditable='true'], [role='slider'], [role='combobox'], [role='listbox'], [role='menu']")) setIntent("leaving")
+  }
+  const onTouchMove = (event: TouchEvent) => {
+    if (!active() || touchY === undefined || event.touches.length !== 1) return
+    const next = event.touches[0]?.clientY
+    if (next === undefined) return
+    if (next > touchY) setIntent("leaving")
+    touchY = next
+  }
+  const jumpToBottom = () => {
+    if (!scrollRoot) return
+    setFollowing(followState(following(), { kind: "jump", distance: distance() }))
+    jumping = true
+    jumpingTop = false
+    scrollRoot.scrollTo({ top: scrollRoot.scrollHeight, behavior: jumpBehavior() })
+  }
+  const jumpToTop = () => {
+    if (!scrollRoot) return
+    setFollowing(followState(following(), { kind: "top", distance: distance() }))
+    jumping = false
+    jumpingTop = true
+    virtual.virtualizer.scrollToOffset(0, { behavior: jumpBehavior() })
+    void loadOlder().then(() => { if (jumpingTop) virtual.virtualizer.scrollToOffset(0) })
+  }
+  const selectPrompt = (id: string) => {
+    const index = virtual.indexByKey().get(id)
+    if (!scrollRoot || index === undefined) return
+    jumping = false
+    jumpingTop = false
+    selecting = true
+    setFollowing(false)
+    const row = list?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
+    pendingFocus = row ? undefined : id
+    if (!row) virtual.reveal(id)
+    row?.focus({ preventScroll: true })
+    virtual.virtualizer.scrollToIndex(index, { align: "start", behavior: jumpBehavior() })
+  }
+  onMount(() => {
+    mounted = true
+    const root = scrollRoot ??= wrapper?.closest<HTMLElement>(".workspace__scroll") ?? undefined
+    const container = wrapper?.closest<HTMLElement>(".workspace__main")
+    if (!root || !container || !wrapper) return
+    const content = wrapper
+    setJumpSlot(container.querySelector<HTMLElement>(".conversation-jump-slot") ?? undefined)
+    const observer = new ResizeObserver(() => {
+      if (!active()) return
+      if (following() && !jumping) pin()
+      visibility.maybeExecute()
+    })
+    let observing = false
+    const onReserve = () => {
+      if (following() && !jumping) pin()
+      visibility.maybeExecute()
+    }
+    const onSelectionPointerDown = (event: PointerEvent) => {
+      if (!active() || event.button !== 0) return
+      const target = event.target instanceof HTMLElement ? event.target : undefined
+      if (!target || !content.contains(target) || target.closest("button, a, input, textarea, select, summary")) return
+      dragOrigin = { x: event.clientX, y: event.clientY }
+      dragPointerY = event.clientY
+    }
+    const onSelectionPointerMove = (event: PointerEvent) => {
+      if (!dragOrigin) return
+      if ((event.buttons & 1) === 0) {
+        dragOrigin = undefined
+        draggingSelection = false
+        dragPointerY = undefined
+        stopDragScroll()
+        return
+      }
+      dragPointerY = event.clientY
+      if (!draggingSelection && Math.hypot(event.clientX - dragOrigin.x, event.clientY - dragOrigin.y) > 4) {
+        draggingSelection = true
+        setIntent("reading")
+      }
+      if (draggingSelection && dragScrollFrame === undefined) dragScrollFrame = requestAnimationFrame(stepDragScroll)
+    }
+    const onSelectionPointerUp = () => {
+      dragOrigin = undefined
+      draggingSelection = false
+      dragPointerY = undefined
+      stopDragScroll()
+    }
+    const onCopy = (event: ClipboardEvent) => {
+      const selection = window.getSelection()
+      if (event.defaultPrevented || !selection || selection.isCollapsed || selection.rangeCount === 0 || !event.clipboardData) return
+      const range = selection.getRangeAt(0)
+      if (!content.contains(range.commonAncestorContainer)) return
+      const text = transcriptSelectionText(range, content)
+      if (text === undefined) return
+      event.preventDefault()
+      event.clipboardData.setData("text/plain", text)
+    }
+    const onSelectionChange = () => {
+      if (hasActiveSelection() && following()) setIntent("reading")
+    }
+    const stop = () => {
+      if (!observing) return
+      observing = false
+      touchY = undefined
+      dragOrigin = undefined
+      draggingSelection = false
+      dragPointerY = undefined
+      stopDragScroll()
+      observer.disconnect()
+      root.removeEventListener("scroll", onScroll, { capture: true })
+      root.removeEventListener("wheel", onUserScroll)
+      root.removeEventListener("touchstart", onUserScroll)
+      root.removeEventListener("touchmove", onTouchMove)
+      root.removeEventListener("pointerdown", onUserScroll)
+      root.removeEventListener("pointerdown", onSelectionPointerDown)
+      window.removeEventListener("pointermove", onSelectionPointerMove)
+      window.removeEventListener("pointerup", onSelectionPointerUp)
+      window.removeEventListener("pointercancel", onSelectionPointerUp)
+      document.removeEventListener("selectionchange", onSelectionChange)
+      document.removeEventListener("copy", onCopy)
+      root.removeEventListener("keydown", onUserScroll)
+      window.removeEventListener("ycoding:composer-reserve", onReserve)
+      visibility.cancel()
+      settle.cancel()
+    }
+    const start = () => {
+      if (!active() || observing) return
+      observing = true
+      observer.observe(content)
+      observer.observe(root)
+      observer.observe(container)
+      root.addEventListener("scroll", onScroll, { passive: true, capture: true })
+      root.addEventListener("wheel", onUserScroll, { passive: true })
+      root.addEventListener("touchstart", onUserScroll, { passive: true })
+      root.addEventListener("touchmove", onTouchMove, { passive: true })
+      root.addEventListener("pointerdown", onUserScroll, { passive: true })
+      root.addEventListener("pointerdown", onSelectionPointerDown, { passive: true })
+      window.addEventListener("pointermove", onSelectionPointerMove, { passive: true })
+      window.addEventListener("pointerup", onSelectionPointerUp, { passive: true })
+      window.addEventListener("pointercancel", onSelectionPointerUp, { passive: true })
+      document.addEventListener("selectionchange", onSelectionChange)
+      document.addEventListener("copy", onCopy)
+      root.addEventListener("keydown", onUserScroll)
+      window.addEventListener("ycoding:composer-reserve", onReserve)
+      setFollowing(props.position === undefined)
+      jumping = false
+      jumpingTop = false
+      setScrollTop(root.scrollTop)
+      if (props.position) virtual.write(root, props.position.top)
+      else pin()
+      restorePosition()
+      visibility.maybeExecute()
+    }
+    start()
+    createEffect(() => { if (active()) start(); else stop() })
+    onCleanup(() => { mounted = false; stop(); if (settling !== undefined) cancelAnimationFrame(settling) })
+  })
+
+  createComputed(() => {
+    const current = ids()
+    const session = remote.state().activeSessionID
+    if (session !== enteredSession) {
+      enteredSession = session
+      entered = new Set(current)
+      arrivals.clear()
+      return
+    }
+    const arrived = new Set(current.filter((id) => !entered.has(id)))
+    for (const id of arrived) entered.add(id)
+    arrivals = arrived
+    queueMicrotask(() => { if (arrivals === arrived) arrivals = new Set() })
+  })
+
+  createEffect(() => {
+    const activeNow = active()
+    const current = remote.state().activeSessionID
+    rows()
+    if (current !== sessionID) {
+      sessionID = current
+      setFollowing(props.position === undefined)
+      jumping = false
+      jumpingTop = false
+    }
+    contentUpdate = activeNow && following()
+    endContentUpdate.maybeExecute()
+    if (activeNow) pin()
+  })
+
+  return <div class="transcript-navigation" classList={{ "transcript-navigation--empty": rows().length === 0 }} ref={wrapper} data-running={remote.state().view?.status === "running" ? "" : undefined} data-waiting={props.waiting ? "" : undefined} data-live={live() ? "" : undefined}>
+    <PromptRail prompts={ticks()} visible={visible()} onSelect={selectPrompt} />
+    <Show when={historyHeader() === "loading"}><div class="transcript-navigation__history-loading"><LoadingPlaceholder kind="history" label="Loading older messages…" /></div></Show>
+    <Show when={historyHeader() === "beginning"}><p class="transcript-navigation__beginning">Beginning of conversation</p></Show>
+    <Show when={historyHeader() === "error"}><p class="transcript-navigation__history-error" role="alert">{remote.state().history?.error} <button type="button" onClick={() => void loadOlder()}>Retry older history</button></p></Show>
+    <ol class="transcript" ref={list} style={{ "block-size": `${virtual.virtualizer.getTotalSize()}px` }}>
+      <For each={virtual.rendered()}>{(id) => {
+        const row = virtual.row(id)
+        const settled = !arrivals.has(id)
+        const step = settled ? 0 : Math.min(6, Math.max(0, virtual.rendered().filter((key) => arrivals.has(key)).indexOf(id)))
+        const item = createMemo<TranscriptRow>((previous) => byKey().get(id) ?? previous, byKey().get(id)!)
+        const message = () => { const current = item(); return current.kind === "message" ? current.message : undefined }
+        const decision = () => { const current = item(); return current.kind === "decision" ? current.decision : undefined }
+        const details = () => { const current = item(); return current.kind === "details" ? current.details : undefined }
+        const continued = () => { const current = item(); return current.kind === "message" && current.continued }
+        const first = () => { const current = message(); return current !== undefined && current.id === id }
+        const prompt = () => { const current = message(); return current !== undefined && (current.kind === "user" || dotSteerDisplay(current) !== undefined) }
+        return <li class="transcript-navigation__item" classList={{ "motion-enter": !settled && message()?.kind !== "compaction" }} data-message-id={id} data-index={row.index()} data-settled={settled ? "" : undefined} data-prompt-id={prompt() ? id : undefined} data-spine={marks().get(id)?.kind} data-last={row.index() === ids().length - 1 ? "" : undefined} tabindex={prompt() ? -1 : undefined} style={{ "inset-block-start": `${row.top()}px`, "--yc-enter-step": String(step) }}
+          onFocusOut={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) virtual.release(id) }}
+          ref={(element) => {
+            row.measure(element)
+            onMount(() => {
+              if (pendingFocus !== id) return
+              pendingFocus = undefined
+              element.focus({ preventScroll: true })
+            })
+          }}><Show when={marks().get(id)}>{(mark) => <SpineNode mark={mark()} />}</Show><Show when={row.index() === ids().length - 1}><span class="spine-tail" aria-hidden="true" /></Show><Show when={decision()}>{(value) => <GuardrailDecisionRows decisions={[value()]} />}</Show><Show when={details()}>{(value) => <UnitDetailsToggle details={value()} onToggle={() => { setFollowing(false); outputFirst.toggle(value().unit.id) }} />}</Show><Show when={message()}><MessageRow message={() => message()!} continued={continued()} head={first()} /></Show></li>
+      }}</For>
+    </ol>
+    <TranscriptActivityRow />
+    <Show when={jumpSlot()}>{(slot) => <Portal mount={slot()}><JumpControls hidden={!active()} clearance={clearance()} onTop={targets().top ? jumpToTop : undefined} onBottom={targets().bottom ? jumpToBottom : undefined} /></Portal>}</Show>
+  </div>
+}
+
+/** The per-unit disclosure that folds a unit's process behind its outcomes (output-first). Opening it leaves latest-follow so the reader stays on the clicked unit. */
+function UnitDetailsToggle(props: { readonly details: UnitDetails; readonly onToggle: () => void }): JSX.Element {
+  const unit = () => props.details.unit
+  const label = () => unit().steps > 0 ? `Details · ${stepsLabel(unit().steps)}` : "Details"
+  return <div class="unit-details" data-unit-id={unit().id} data-status={unit().status}>
+    <button type="button" class="unit-details__toggle" aria-expanded={props.details.expanded} onClick={() => props.onToggle()}>
+      <Icon name={props.details.expanded ? "chevron-down" : "chevron-right"} size={14} />
+      <span>{label()}</span>
+    </button>
+  </div>
+}

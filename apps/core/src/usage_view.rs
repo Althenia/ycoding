@@ -1,0 +1,1152 @@
+use crate::session::{
+    store,
+    usage_read::{self, Pricing, PricingRef},
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Bound,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use ycoding_schema::{
+    LosslessString, location, provider_request, session, session_message_id, usage_anchor,
+};
+use ycoding_store::Decimal;
+use ycoding_store::{
+    Error, KeyPart, Snapshot, TableSpec,
+    analytics::{
+        self, UsageFamily, UsageHint, UsagePrice, UsageRepresentative, UsageSession,
+        UsageStageFence, UsageStagePage, UsageTask,
+    },
+    resources::{RequestTable, UsageAnalyticsRequestTable},
+    session::{AdmissionReceiptTable, MessageTable, SessionTable, TaskTable},
+    tuple_key,
+    usage_cells::UnpricedTable,
+};
+
+pub const USAGE_SOURCE_TABLES: &[&str] = &[
+    RequestTable::NAME,
+    UsageAnalyticsRequestTable::NAME,
+    ycoding_store::usage_cells::CellTable::NAME,
+    ycoding_store::usage_cells::SampleTable::NAME,
+    UnpricedTable::NAME,
+    ycoding_store::usage_cells::BackfillTable::NAME,
+    ycoding_store::project::ProjectTable::NAME,
+    SessionTable::NAME,
+    TaskTable::NAME,
+    AdmissionReceiptTable::NAME,
+];
+
+pub type PricingReader = Arc<dyn Fn(&PricingRef) -> Result<Option<Pricing>, Error> + Send + Sync>;
+type PriceCache = BTreeMap<PricingRef, (Instant, Option<Pricing>)>;
+
+#[derive(Clone)]
+pub struct Service {
+    sessions: store::Service,
+    pricing: Option<PricingReader>,
+    epoch: Arc<Mutex<u64>>,
+    prices: Arc<Mutex<PriceCache>>,
+    price_epochs: Arc<Mutex<BTreeMap<analytics::UsagePriceKey, u64>>>,
+    canonical_capacity_blocked: Arc<AtomicBool>,
+    last_standard_now: Arc<Mutex<Option<i64>>>,
+}
+
+#[derive(Clone)]
+pub struct Prepared {
+    pub summary: provider_request::Summary,
+    pub reports: Vec<provider_request::Report>,
+    pub revision: LosslessString,
+    pub as_of: ycoding_schema::schema::NonNegativeInt,
+    pub backfilling: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct PreparedDashboard {
+    pub summary: provider_request::Summary,
+    pub reports: Vec<Option<provider_request::Report>>,
+    pub revision: LosslessString,
+    pub as_of: ycoding_schema::schema::NonNegativeInt,
+    pub backfilling: bool,
+}
+
+impl Service {
+    pub fn new(sessions: store::Service, pricing: Option<PricingReader>) -> Self {
+        Self {
+            sessions,
+            pricing,
+            epoch: Arc::new(Mutex::new(0)),
+            prices: Arc::default(),
+            price_epochs: Arc::default(),
+            canonical_capacity_blocked: Arc::default(),
+            last_standard_now: Arc::default(),
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.catalog_changed(None, || {});
+    }
+
+    pub fn catalog_changed<T>(
+        &self,
+        location: Option<&location::Ref>,
+        change: impl FnOnce() -> T,
+    ) -> T {
+        let mut epoch = self.epoch.lock().unwrap_or_else(PoisonError::into_inner);
+        let result = change();
+        *epoch = epoch.wrapping_add(1);
+        let mut prices = self.prices.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut epochs = self
+            .price_epochs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        prices.retain(|reference, _| {
+            let matches = location.is_none_or(|location| {
+                reference.directory == *location.directory.as_lossless()
+                    && reference.workspace_id.as_ref()
+                        == location.workspace_id.as_ref().map(|id| id.as_lossless())
+            });
+            if matches {
+                epochs.insert(reference.key(), *epoch);
+            }
+            !matches
+        });
+        result
+    }
+
+    pub fn location_changed(&self, location: &location::Ref) {
+        let cached = self
+            .prices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(reference, _)| {
+                reference.directory == *location.directory.as_lossless()
+                    && reference.workspace_id.as_ref()
+                        == location.workspace_id.as_ref().map(|id| id.as_lossless())
+            })
+            .map(|(reference, (_, value))| (reference.clone(), value.clone()))
+            .collect::<Vec<_>>();
+        let unchanged = self.pricing.as_ref().is_some_and(|reader| {
+            cached
+                .iter()
+                .all(|(reference, value)| reader(reference).is_ok_and(|current| current == *value))
+        });
+        if !unchanged {
+            self.catalog_changed(Some(location), || {});
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        *self.epoch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn epoch_handle(&self) -> Arc<Mutex<u64>> {
+        self.epoch.clone()
+    }
+
+    pub fn read_prepared(
+        &self,
+        inputs: &[provider_request::ReportInput],
+    ) -> Result<Option<Prepared>, Error> {
+        match usage_read::prepared(&self.sessions.client, inputs) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn refresh_prepared(&self, inputs: &[provider_request::ReportInput]) -> Result<(), Error> {
+        self.dashboard(inputs, true).map(|_| ())
+    }
+
+    pub fn dashboard(
+        &self,
+        inputs: &[provider_request::ReportInput],
+        refresh: bool,
+    ) -> Result<Option<Prepared>, Error> {
+        match usage_read::presentation(&self.sessions.client, None, None, inputs, refresh) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            }) => {
+                if self.canonical_capacity_blocked.load(Ordering::Acquire)
+                    && self
+                        .sessions
+                        .client
+                        .analytics()
+                        .map_err(usage_read::analytics_error)?
+                        .prepared_revision_latest()
+                        .map_err(usage_read::analytics_error)?
+                        .is_none()
+                {
+                    return Err(Error::StorageBudgetExceeded);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn dashboard_isolated(
+        &self,
+        inputs: &[provider_request::ReportInput],
+        refresh: bool,
+    ) -> Result<Option<PreparedDashboard>, Error> {
+        match usage_read::presentation_isolated(&self.sessions.client, None, inputs, refresh) {
+            Ok(value) => Ok(Some(value)),
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            }) => {
+                if self.canonical_capacity_blocked.load(Ordering::Acquire)
+                    && self
+                        .sessions
+                        .client
+                        .analytics()
+                        .map_err(usage_read::analytics_error)?
+                        .prepared_revision_latest()
+                        .map_err(usage_read::analytics_error)?
+                        .is_none()
+                {
+                    return Err(Error::StorageBudgetExceeded);
+                }
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn canonical_capacity_blocked(&self, blocked: bool) {
+        self.canonical_capacity_blocked
+            .store(blocked, Ordering::Release);
+    }
+
+    pub fn publish(&self) -> Result<bool, Error> {
+        let result = self.publish_inner();
+        if result.is_err() {
+            self.sessions
+                .client
+                .analytics()
+                .map_err(usage_read::analytics_error)?
+                .fail_usage()
+                .map_err(usage_read::analytics_error)?;
+        }
+        result
+    }
+
+    pub fn register_standard(&self, now: i64) -> Result<(), Error> {
+        let mut configured_now = self
+            .last_standard_now
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *configured_now = Some(now);
+        self.warm_standard_presentations(*configured_now)
+    }
+
+    fn warm_standard_presentations(&self, now: Option<i64>) -> Result<(), Error> {
+        let client = &self.sessions.client;
+        let mut active = BTreeSet::from([usage_read::register_standard_summary(client)?]);
+        if let Some(now) = now {
+            let environment = std::env::var("TZ").ok().filter(|value| !value.is_empty());
+            let local = std::fs::read_link("/etc/localtime").ok().and_then(|path| {
+                path.to_str().and_then(|path| {
+                    path.split_once("zoneinfo/")
+                        .map(|(_, zone)| zone.to_owned())
+                })
+            });
+            let server = environment.or(local).or_else(|| {
+                std::fs::read_to_string("/etc/timezone")
+                    .ok()
+                    .map(|zone| zone.trim().to_owned())
+                    .filter(|zone| !zone.is_empty())
+            });
+            let zones = standard_zones(server.as_deref());
+            for time in [now, now.saturating_add(3_600_000)] {
+                for zone in &zones {
+                    for input in usage_read::standard(time, zone.clone())? {
+                        active.insert(usage_read::register_standard_report(client, &input)?);
+                    }
+                }
+            }
+        }
+        usage_read::retain_standard_presentations(client, &active)
+    }
+
+    fn publish_inner(&self) -> Result<bool, Error> {
+        let handle = self
+            .sessions
+            .client
+            .analytics()
+            .map_err(usage_read::analytics_error)?;
+        let published = match handle.usage_data() {
+            Ok(value) => value,
+            Err(analytics::Error::Preparation | analytics::Error::StorageBudgetExceeded) => None,
+            Err(error) => return Err(usage_read::analytics_error(error)),
+        };
+        if published.is_some() {
+            if !self
+                .prices
+                .lock()
+                .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+                .values()
+                .any(|(at, value)| value.is_none() && at.elapsed() >= Duration::from_secs(60))
+            {
+                let _ = usage_read::register_standard_summary(&self.sessions.client);
+                return Ok(true);
+            }
+            let mut epoch = self
+                .epoch
+                .lock()
+                .map_err(|_| Error::Rejected("Usage epoch unavailable"))?;
+            *epoch = epoch.wrapping_add(1);
+        }
+        let fence = {
+            let snapshot = self.sessions.client.snapshot()?;
+            if !ycoding_store::usage_cells::ready(&snapshot)? {
+                return Ok(false);
+            }
+            let Some(delivery) =
+                UsageStageFence::capture_delivery(&snapshot, &self.sessions.client)?
+            else {
+                return Ok(false);
+            };
+            let Some(versions) = UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES) else {
+                return Ok(false);
+            };
+            UsageStageFence {
+                delivery,
+                source_versions: versions,
+                epoch: self.epoch_handle(),
+                expected_epoch: self.epoch(),
+                price_epochs: self.price_epochs.clone(),
+            }
+        };
+        let build = match handle.begin_usage(fence) {
+            Ok(build) => build,
+            Err(analytics::Error::Unavailable) => return Ok(false),
+            Err(error) => return Err(usage_read::analytics_error(error)),
+        };
+        let result = self
+            .prepare(&handle, &build)
+            .and_then(|()| self.prepare_prices(&handle, &build))
+            .and_then(|()| self.prepare_buckets(&handle, &build))
+            .and_then(|()| prepare_costs(&self.sessions.client, &handle, &build))
+            .and_then(|()| {
+                let versions = {
+                    let snapshot = self.sessions.client.snapshot()?;
+                    UsageStageFence::versions(&snapshot, USAGE_SOURCE_TABLES)
+                        .ok_or(Error::Rejected("Usage snapshot retired"))?
+                };
+                handle
+                    .publish_usage(build, versions)
+                    .map_err(usage_read::analytics_error)
+            });
+        match result {
+            Ok(()) => {
+                let now = self
+                    .last_standard_now
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = self.warm_standard_presentations(*now) {
+                    tracing::warn!(%error, "Usage standard presentations could not be registered");
+                }
+                Ok(true)
+            }
+            Err(Error::Domain {
+                kind: "Usage.PreparedUnavailable",
+                ..
+            }) => {
+                handle
+                    .abort_usage(build, false)
+                    .map_err(usage_read::analytics_error)?;
+                Ok(false)
+            }
+            Err(error) => {
+                handle
+                    .abort_usage(build, true)
+                    .map_err(usage_read::analytics_error)?;
+                Err(error)
+            }
+        }
+    }
+
+    fn prepare(
+        &self,
+        handle: &analytics::Handle,
+        build: &analytics::UsageBuild,
+    ) -> Result<(), Error> {
+        let mut after = None;
+        loop {
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<UsageAnalyticsRequestTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows.last().map(UsageAnalyticsRequestTable::primary_key);
+                (rows, next)
+            };
+            if rows.is_empty() {
+                break;
+            }
+            after = next;
+            let range = rows.iter().fold(None, |range, row| {
+                let time = row.time_created;
+                Some(range.map_or((time, time), |(first, last): (i64, i64)| {
+                    (first.min(time), last.max(time))
+                }))
+            });
+            let page = UsageStagePage {
+                range,
+                representatives: rows
+                    .into_iter()
+                    .map(|row| {
+                        for value in [&row.session_id, &row.project_id, &row.directory, &row.agent]
+                        {
+                            usage_read::identity(value)?;
+                        }
+                        if let Some(workspace) = &row.workspace_id {
+                            usage_read::identity(workspace)?;
+                        }
+                        validate_model(&row.model.domain()?)?;
+                        if let Some(anchor) = &row.usage_anchor {
+                            validate_anchor(&anchor.domain()?)?;
+                        }
+                        let key = UsageAnalyticsRequestTable::primary_key(&row);
+                        Ok(UsageRepresentative {
+                            family: UsageFamily::Backend,
+                            source_key: key,
+                            session_id: row.session_id,
+                            session_updated: row.session_updated,
+                            request: row.request,
+                            time_created: row.time_created,
+                            invalidation: row.invalidation,
+                            namespace: namespace(&row.prompt_cache_key),
+                            timing: row.timing.map(|value| value.domain()).transpose()?,
+                        })
+                    })
+                    .collect::<Result<_, Error>>()?,
+                ..Default::default()
+            };
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<RequestTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(RequestTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        let Some(session) =
+                            snapshot.get::<SessionTable>(&super::session::key(&row.session_id))?
+                        else {
+                            continue;
+                        };
+                        usage_read::identity(&row.session_id)?;
+                        usage_read::identity(&row.agent)?;
+                        validate_model(&row.model.domain()?)?;
+                        if let Some(anchor) = &row.usage_anchor {
+                            validate_anchor(&anchor.domain()?)?;
+                        }
+                        if row.usage_anchor.is_none()
+                            && let Some(input) = &row.input_id
+                        {
+                            page.hints
+                                .push(hint(&mut snapshot, &row.session_id, input)?);
+                        }
+                        page.representatives.push(UsageRepresentative {
+                            family: UsageFamily::Session,
+                            source_key: RequestTable::primary_key(&row),
+                            session_id: row.session_id,
+                            session_updated: session.time_updated,
+                            request: row.request,
+                            time_created: row.time_created,
+                            invalidation: row.invalidation,
+                            namespace: namespace(&row.prompt_cache_key),
+                            timing: row.timing.map(|value| value.domain()).transpose()?,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
+                break;
+            }
+            after = next;
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<SessionTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(SessionTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        for value in [&row.id, &row.project_id, &row.directory] {
+                            usage_read::identity(value)?;
+                        }
+                        if let Some(workspace) = &row.workspace_id {
+                            usage_read::identity(workspace)?;
+                        }
+                        if let Some(parent) = &row.parent_id {
+                            usage_read::identity(parent)?;
+                        }
+                        let current_anchor =
+                            crate::session::usage_attribution::current(&mut snapshot, &row.id)?;
+                        page.sessions.push(UsageSession {
+                            id: row.id,
+                            parent: row.parent_id,
+                            time_created: row.time_created,
+                            directory: row.directory,
+                            workspace_id: row.workspace_id,
+                            pruned_through: row.usage_pruned_through,
+                            current_anchor,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
+                break;
+            }
+            after = next;
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<ycoding_store::project::ProjectTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows
+                    .last()
+                    .map(ycoding_store::project::ProjectTable::primary_key);
+                (rows, next)
+            };
+            if rows.is_empty() {
+                break;
+            }
+            after = next;
+            let page = UsageStagePage {
+                projects: rows
+                    .into_iter()
+                    .map(|row| (row.id, row.name, row.worktree))
+                    .collect(),
+                ..UsageStagePage::default()
+            };
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<TaskTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(TaskTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        let hint = hint(&mut snapshot, &row.session_id, &row.input_id)?;
+                        let anchor = match row.usage_anchor {
+                            Some(anchor) => Some(anchor.domain()?),
+                            None => hint.resolved.clone(),
+                        };
+                        page.hints.push(hint);
+                        page.tasks.push(UsageTask {
+                            id: row.session_id,
+                            time_created: row.time_created,
+                            state: row.state,
+                            anchor,
+                        });
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
+                break;
+            }
+            after = next;
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<MessageTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(MessageTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        page.hints
+                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
+                break;
+            }
+            after = next;
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        after = None;
+        loop {
+            let (page, next, empty) = {
+                let mut snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<AdmissionReceiptTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                if rows.is_empty() {
+                    (UsageStagePage::default(), None, true)
+                } else {
+                    let next = rows.last().map(AdmissionReceiptTable::primary_key);
+                    let mut page = UsageStagePage::default();
+                    for row in rows {
+                        page.hints
+                            .push(hint(&mut snapshot, &row.session_id, &row.id)?);
+                    }
+                    (page, next, false)
+                }
+            };
+            if empty {
+                break;
+            }
+            after = next;
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    fn prepare_prices(
+        &self,
+        handle: &analytics::Handle,
+        build: &analytics::UsageBuild,
+    ) -> Result<(), Error> {
+        let mut after = None;
+        let mut prices = BTreeMap::<PricingRef, Option<Pricing>>::new();
+        loop {
+            let (rows, next, complete) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<UnpricedTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    analytics::BATCH_SIZE,
+                )?;
+                let complete = rows.is_empty();
+                let next = rows.last().map(UnpricedTable::primary_key);
+                let rows = rows
+                    .into_iter()
+                    .filter(|row| {
+                        row.usage_reported()
+                            && row.cell.dimensions.source.as_str() != Some("decision")
+                    })
+                    .map(|row| {
+                        let dimensions = &row.cell.dimensions;
+                        let model = dimensions.model.domain()?;
+                        let (directory, workspace_id) = if row.cell.family.as_str()
+                            == Some("session")
+                        {
+                            let session = snapshot
+                                .get::<SessionTable>(&crate::session::key(&dimensions.session_id))?
+                                .ok_or(Error::Rejected("Usage Session is missing"))?;
+                            (session.directory, session.workspace_id)
+                        } else {
+                            (
+                                dimensions.directory.clone(),
+                                dimensions.workspace_id.clone(),
+                            )
+                        };
+                        Ok((
+                            row,
+                            PricingRef {
+                                directory,
+                                workspace_id,
+                                provider: model.provider_id.0,
+                                model: model.id,
+                                profile: model.profile.map(|value| value.0),
+                            },
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                (rows, next, complete)
+            };
+            if complete {
+                break;
+            }
+            after = next;
+            let mut page = UsageStagePage::default();
+            let mut totals = BTreeMap::<Vec<u8>, analytics::UsageCorrection>::new();
+            for (row, reference) in rows {
+                if reference.provider.as_str() == Some("google")
+                    && reference.model.as_str().is_some_and(|model| {
+                        crate::session::usage::gemini_write_schedule(model, row.cell.bucket)
+                    })
+                    && row.tokens[0] > Decimal::default()
+                {
+                    continue;
+                }
+                let key = row.cell.key();
+                if !prices.contains_key(&reference) {
+                    let cached = self
+                        .prices
+                        .lock()
+                        .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+                        .get(&reference)
+                        .filter(|(at, value)| {
+                            value.is_some() || at.elapsed() < Duration::from_secs(60)
+                        })
+                        .map(|(_, value)| value.clone());
+                    let pricing = if let Some(value) = cached {
+                        value
+                    } else {
+                        let before = self.epoch();
+                        let value = match self
+                            .pricing
+                            .as_ref()
+                            .map(|reader| reader(&reference))
+                            .transpose()
+                        {
+                            Ok(value) => value.flatten(),
+                            Err(_) => {
+                                tracing::warn!("Usage catalog pricing is unavailable");
+                                None
+                            }
+                        };
+                        let epoch = self
+                            .epoch
+                            .lock()
+                            .map_err(|_| Error::Rejected("Usage epoch unavailable"))?;
+                        if *epoch == before {
+                            self.prices
+                                .lock()
+                                .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+                                .insert(reference.clone(), (Instant::now(), value.clone()));
+                        }
+                        value
+                    };
+                    page.prices.push(UsagePrice {
+                        directory: reference.directory.clone(),
+                        workspace_id: reference.workspace_id.clone(),
+                        provider: reference.provider.clone(),
+                        model: reference.model.clone(),
+                        profile: reference.profile.clone(),
+                        costs: pricing.as_ref().map(|pricing| analytics::UsageCosts {
+                            provider: pricing.provider.clone(),
+                            router: pricing.router.clone(),
+                        }),
+                    });
+                    prices.insert(reference.clone(), pricing);
+                }
+                let choose = |costs: &[ycoding_schema::model::Cost]| {
+                    costs
+                        .iter()
+                        .filter(|cost| {
+                            cost.tier.as_ref().is_some_and(|tier| {
+                                row.context > Decimal::from_i64(tier.size.get())
+                            })
+                        })
+                        .min_by_key(|cost| {
+                            std::cmp::Reverse(cost.tier.as_ref().map(|tier| tier.size.get()))
+                        })
+                        .or_else(|| costs.iter().find(|cost| cost.tier.is_none()))
+                        .cloned()
+                };
+                let price = prices
+                    .get(&reference)
+                    .and_then(Option::as_ref)
+                    .and_then(|pricing| {
+                        choose(&pricing.provider).or_else(|| choose(&pricing.router))
+                    });
+                let (amount, requests) = if let Some(price) = price {
+                    price_unpriced_row(&price, &row.tokens, row.requests)?
+                } else {
+                    (Decimal::default(), 0)
+                };
+                if row.cell.family.as_str() == Some("session") && row.cell.span == 900_000 {
+                    let total = totals
+                        .entry(row.cell.session_total().key())
+                        .or_insert_with(|| analytics::UsageCorrection {
+                            amount: Decimal::default(),
+                            requests: 0,
+                            price_ref: reference.key(),
+                        });
+                    total.amount = total.amount.checked_add(&amount)?;
+                    total.requests = total
+                        .requests
+                        .checked_add(requests)
+                        .ok_or(Error::Rejected("Usage count overflow"))?;
+                }
+                page.corrections.push((
+                    key,
+                    analytics::UsageCorrection {
+                        amount,
+                        requests,
+                        price_ref: reference.key(),
+                    },
+                ));
+            }
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            let mut totals = totals.into_iter();
+            loop {
+                let corrections = totals
+                    .by_ref()
+                    .take(analytics::BATCH_SIZE)
+                    .collect::<Vec<_>>();
+                if corrections.is_empty() {
+                    break;
+                }
+                handle
+                    .append_usage(
+                        build,
+                        UsageStagePage {
+                            corrections,
+                            ..UsageStagePage::default()
+                        },
+                    )
+                    .map_err(usage_read::analytics_error)?;
+            }
+            std::thread::yield_now();
+        }
+        let _epoch = self
+            .epoch
+            .lock()
+            .map_err(|_| Error::Rejected("Usage epoch unavailable"))?;
+        self.prices
+            .lock()
+            .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+            .retain(|reference, _| prices.contains_key(reference));
+        let keys = prices.keys().map(PricingRef::key).collect::<BTreeSet<_>>();
+        self.price_epochs
+            .lock()
+            .map_err(|_| Error::Rejected("Usage prices unavailable"))?
+            .retain(|key, _| keys.contains(key));
+        drop(_epoch);
+        Ok(())
+    }
+
+    fn prepare_buckets(
+        &self,
+        handle: &analytics::Handle,
+        build: &analytics::UsageBuild,
+    ) -> Result<(), Error> {
+        let session = "session".into();
+        let start = tuple_key(&[KeyPart::String(&session), KeyPart::I64(1)]);
+        let end = usage_read::upper(&tuple_key(&[KeyPart::String(&session)]));
+        let mut after = None;
+        loop {
+            let (rows, next) = {
+                let snapshot = self.sessions.client.snapshot()?;
+                let rows = snapshot.scan::<ycoding_store::usage_cells::CellTable>(
+                    after
+                        .as_deref()
+                        .map_or(Bound::Included(start.as_slice()), Bound::Excluded),
+                    Bound::Excluded(&end),
+                    analytics::BATCH_SIZE,
+                )?;
+                let next = rows
+                    .last()
+                    .map(ycoding_store::usage_cells::CellTable::primary_key);
+                (rows, next)
+            };
+            if rows.is_empty() {
+                break;
+            }
+            after = next;
+            let mut page = UsageStagePage::default();
+            for row in rows {
+                page.buckets
+                    .push((row.family, row.span, row.dimensions.session_id, row.bucket));
+            }
+            handle
+                .append_usage(build, page)
+                .map_err(usage_read::analytics_error)?;
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+}
+
+fn prepare_costs(
+    client: &ycoding_store::Client,
+    handle: &analytics::Handle,
+    build: &analytics::UsageBuild,
+) -> Result<(), Error> {
+    let (scopes, prompts) = handle
+        .read_usage_candidate(build, |data| {
+            let snapshot = client.snapshot()?;
+            crate::session::usage_accounting::stage(&snapshot, data)
+        })
+        .map_err(usage_read::analytics_error)??;
+    let mut scopes = scopes.into_iter();
+    let mut prompts = prompts.into_iter();
+    loop {
+        let page = UsageStagePage {
+            cost_scopes: scopes.by_ref().take(analytics::BATCH_SIZE).collect(),
+            cost_prompts: prompts.by_ref().take(analytics::BATCH_SIZE).collect(),
+            ..UsageStagePage::default()
+        };
+        if page.cost_scopes.is_empty() && page.cost_prompts.is_empty() {
+            return Ok(());
+        }
+        handle
+            .append_usage(build, page)
+            .map_err(usage_read::analytics_error)?;
+        std::thread::yield_now();
+    }
+}
+
+fn hint(
+    snapshot: &mut Snapshot,
+    session: &LosslessString,
+    input: &LosslessString,
+) -> Result<UsageHint, Error> {
+    usage_read::identity(session)?;
+    usage_read::identity(input)?;
+    let input = usage_anchor::Ref {
+        session_id: session::Id::new(session.clone())
+            .map_err(|error| Error::Record(Box::new(error)))?,
+        input_id: session_message_id::Id::new(input.clone())
+            .map_err(|error| Error::Record(Box::new(error)))?,
+    };
+    let resolved = crate::session::usage_attribution::resolve(snapshot, &input)?;
+    if let Some(anchor) = &resolved {
+        validate_anchor(anchor)?;
+    }
+    let started = crate::session::usage_attribution::started(snapshot, &input)?;
+    Ok(UsageHint {
+        input,
+        resolved,
+        started,
+    })
+}
+
+fn validate_model(model: &ycoding_schema::model::Ref) -> Result<(), Error> {
+    usage_read::identity(&model.provider_id.0)?;
+    usage_read::identity(&model.id)?;
+    if let Some(profile) = &model.profile {
+        usage_read::identity(&profile.0)?;
+    }
+    if let Some(variant) = &model.variant {
+        usage_read::identity(variant)?;
+    }
+    Ok(())
+}
+
+fn validate_anchor(anchor: &usage_anchor::Ref) -> Result<(), Error> {
+    usage_read::identity(anchor.session_id.as_lossless())?;
+    usage_read::identity(anchor.input_id.as_lossless())?;
+    Ok(())
+}
+
+fn price_unpriced_row(
+    price: &ycoding_schema::model::Cost,
+    tokens: &[Decimal],
+    requests: i64,
+) -> Result<(Decimal, i64), Error> {
+    let amount = tokens[0]
+        .checked_mul(&Decimal::from_f64(price.input.get())?)?
+        .checked_add(
+            &tokens[1]
+                .checked_add(&tokens[2])?
+                .checked_mul(&Decimal::from_f64(price.output.get())?)?,
+        )?
+        .checked_add(&tokens[3].checked_mul(&Decimal::from_f64(price.cache.read.get())?)?)?
+        .checked_add(&tokens[4].checked_mul(&Decimal::from_f64(price.cache.write.get())?)?)?
+        .scale10(6)?;
+    Ok((amount, requests))
+}
+
+fn standard_zones(server: Option<&str>) -> Vec<Option<LosslessString>> {
+    let mut zones = vec![None];
+    if let Some(zone) = server
+        .map(|zone| zone.trim().trim_start_matches(':'))
+        .filter(|zone| !zone.is_empty())
+    {
+        zones.push(Some(LosslessString::from(zone)));
+    }
+    zones
+}
+
+fn namespace(value: &LosslessString) -> LosslessString {
+    value
+        .to_utf8()
+        .unwrap_or_else(|_| String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>()))
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .into()
+}
+
+#[cfg(test)]
+pub(crate) static ANALYTICS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ycoding_schema::{DomainDecode, model, parse_json};
+
+    #[test]
+    fn reported_zero_token_rows_can_be_priced_at_paid_and_free_rates() {
+        let paid = model::Cost::decode(
+            &parse_json(r#"{"input":2,"output":6,"cache":{"read":0.5,"write":2.5}}"#).unwrap(),
+        )
+        .unwrap();
+        let free = model::Cost::decode(
+            &parse_json(r#"{"input":0,"output":0,"cache":{"read":0,"write":0}}"#).unwrap(),
+        )
+        .unwrap();
+        let zero_tokens = vec![Decimal::default(); 5];
+        assert_eq!(
+            price_unpriced_row(&paid, &zero_tokens, 3).unwrap(),
+            (Decimal::default(), 3)
+        );
+        assert_eq!(
+            price_unpriced_row(&free, &zero_tokens, 3).unwrap(),
+            (Decimal::default(), 3)
+        );
+        let reported_tokens = vec![
+            Decimal::from_i64(1_000_000),
+            Decimal::from_i64(500_000),
+            Decimal::default(),
+            Decimal::default(),
+            Decimal::default(),
+        ];
+        let (amount, requests) = price_unpriced_row(&paid, &reported_tokens, 2).unwrap();
+        assert_eq!(requests, 2);
+        assert!((amount.to_f64().unwrap() - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn usage_source_tables_fence_receipts_but_not_event_message_or_credential_tables() {
+        assert!(
+            USAGE_SOURCE_TABLES.contains(&AdmissionReceiptTable::NAME),
+            "restored or replaced admission receipts change request attribution"
+        );
+        for excluded in [
+            ycoding_store::session::EventTable::NAME,
+            MessageTable::NAME,
+            ycoding_store::resources::CredentialTable::NAME,
+        ] {
+            assert!(
+                !USAGE_SOURCE_TABLES.contains(&excluded),
+                "{excluded} should not invalidate UsageData"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_zones_registers_utc_once_without_duplicating_missing_server_zone() {
+        assert_eq!(standard_zones(None), vec![None]);
+        assert_eq!(standard_zones(Some("")), vec![None]);
+        assert_eq!(standard_zones(Some(":")), vec![None]);
+        assert_eq!(
+            standard_zones(Some(":Asia/Bangkok")),
+            vec![None, Some("Asia/Bangkok".into())]
+        );
+    }
+
+    #[test]
+    fn register_standard_prunes_expired_day_rollover_keys() {
+        use ycoding_store::{Metadata, Options, Store, analytics, native};
+
+        let _serial = ANALYTICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let store = Store::disposable(
+            Options::core(),
+            native::catalog(native::DatabaseKind::Core),
+            Metadata::new([77; 16], 1),
+        )
+        .unwrap();
+        let client = store.client();
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-register-standard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let engine = analytics::reports::start(client.clone(), &root).unwrap();
+        while !ycoding_store::usage_cells::maintain(&client).unwrap() {}
+        let views = Service::new(store::Service::new(client.clone()), None);
+        assert!(views.publish().unwrap());
+
+        let day_one = 1_789_000_000_000_i64;
+        let day_three = day_one + 2 * 86_400_000_i64;
+        views.register_standard(day_one).unwrap();
+        let old_input = usage_read::standard(day_one, None).unwrap().remove(0);
+        let old_key = usage_read::presentation_key(None, Some(&old_input)).unwrap();
+        assert!(engine.is_standard_presentation(&old_key).unwrap());
+
+        views.register_standard(day_three).unwrap();
+        assert!(!engine.is_standard_presentation(&old_key).unwrap());
+
+        engine.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        store.shutdown().unwrap();
+    }
+}

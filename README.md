@@ -1,0 +1,159 @@
+# YCoding
+
+[![Releases](https://img.shields.io/github/v/release/Althenia/ycoding?style=flat&color=67D7A4)](https://github.com/Althenia/ycoding/releases)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue)](./LICENSE)
+[![Docs](https://img.shields.io/badge/docs-ycoding.althenia.app-67D7A4)](https://ycoding.althenia.app/docs)
+
+**A terminal-first coding agent that runs on your own machine.** One local runtime owns your Sessions, your repository access, your tools and every model request. The terminal, the macOS app and the browser are clients of that runtime.
+
+<p align="center">
+  <img src="./assets/showcase/ycoding-showcase.png" alt="YCoding Atelier on four screens: terminal Board, native macOS Board, web Focus with the processing glow, and Focus on a phone" width="900">
+</p>
+
+## Principles
+
+Five rules hold YCoding together:
+
+1. One authoritative runtime. Clients and the relay hold no canonical state and execute nothing.
+2. Event-driven clients. A client sends an operation and renders what the runtime's event feed returns.
+3. Durable evidence and explicit recovery. Outcomes are stored events. After a restart the runtime settles interrupted work as failed or lost; it never replays a provider request or a tool call.
+4. Least authority. Guidance, recalled text and prompt wording grant nothing. Only permission rules, guardrail decisions and explicit replies do.
+5. Four separate records: what happened (Session history), what was learned (OKF memory), what belongs in this request (Recall), and what guidance should improve (Harness²). Each has its own owner and storage, and none writes into another.
+
+## Who it is for
+
+YCoding is for developers who want an agent that works in their own checkout with their own provider accounts, and who want to decide what it may do without asking.
+
+- Sessions are durable. History, pending prompts, todos and subagents survive a restart, and any client can reopen them.
+- Authority is explicit. Permissions, guardrails and automatic answers are three separate settings, and a configured permission deny wins in every permission mode.
+- Work can be delegated. Subagents run as background child Sessions, and Projects coordinate several root Sessions under one Master.
+- Knowledge is kept apart from transcripts. Repository memory is linked Markdown that the agent writes on purpose and the runtime recalls with a receipt.
+- Customization lives next to your code: agents, commands, skills, guardrail rules, process extensions and MCP servers.
+
+## Quick start
+
+The installer ships Apple Silicon builds. It needs `curl`, `tar`, and `shasum` or `sha256sum`.
+
+```sh
+curl -fsSL https://ycoding.althenia.app/install.sh | sh
+```
+
+The installer verifies both archives from one release. It puts `YCoding Desktop.app` in `~/Applications` and `ycoding` and `ycoding-runtime` in `~/.ycoding/bin`. To skip Desktop, use `curl -fsSL https://ycoding.althenia.app/install.sh | sh -s -- --cli-only`. Follow the PATH instructions it prints, then open a new terminal in your project:
+
+```sh
+ycoding
+```
+
+Type `/connect` in the composer to add a provider profile, then describe your task. Useful next steps:
+
+| Do this | With |
+| --- | --- |
+| Reopen the most recent Session in this folder | `ycoding --continue` |
+| Choose how much the agent may do on its own | `/always-ask`, `/approve-for-me`, `/auto`, `/sandbox` |
+| Give the Session a goal to keep working toward | `/goal <objective>` |
+| See what is waiting for a decision, from any shell | `ycoding decision list` |
+| Start, stop or inspect the background runtime | `ycoding service status` |
+
+`ycoding --help` lists every option. See [installation](https://ycoding.althenia.app/docs/installation) for version selection and signature checks.
+
+Desktop starts its own private runtime or attaches to the shared one. Use **Settings → Updates** in Desktop to update Desktop, the terminal and the runtime together. Both archives are also available from [GitHub Releases](https://github.com/Althenia/ycoding/releases). To use a browser or phone, sign in to the [remote workspace](https://ycoding.althenia.app/remote/) and turn on **Remote connection** in the terminal's command palette on an enrolled machine.
+
+> [!WARNING]
+> While a machine's remote connection is on, the signed-in owner can reach every existing and future Session on that machine. Connect only machines and accounts you trust.
+
+## How it fits together
+
+```text
+ terminal (TUI)   macOS app   ycoding api / decision / mcp     browser / phone
+        \             |                 /                            |
+         \            |                /                     relay (forwards frames,
+          v           v               v                      runs nothing)
+        +-----------------------------------+                       |
+        |          ycoding-runtime          | <---------------------+
+        |   admit prompt -> run Session     |
+        |   assemble request -> provider    |----> model provider (inference)
+        |   check permission + guardrail    |
+        |   run tool -> record outcome      |
+        +-----------------+-----------------+
+                          |
+                  core.redb (durable events and messages)
+                          |
+                event feed -> every client
+```
+
+- The runtime is Rust on `compio` (thread-per-core `CorePool` with `io_uring`/epoll fusion on Linux, `kqueue` on macOS, and IOCP on Windows) with incrementally maintained projections (`SessionIndex`, staged usage/analytics views) backed by `core.redb`. The terminal client renders through iocraft on its own terminal backend (Kitty graphics for images, native clipboard through arboard), the macOS app uses GPUI, and the browser workspace is SolidJS built with Vite. All of them speak the same v5 protocol through `ycoding-client` or the browser bindings in `apps/shared`.
+- Local clients reach the runtime over MoQ on WebTransport. The browser reaches it through the relay, over MoQ on a WebSocket in both legs. The relay forwards requests and events and holds no repository, tool or model authority.
+- Bun builds, tests and bundles the TypeScript parts (web, relay Worker, extensions, release scripts). It runs no Session, tool or model request.
+- A ChatGPT Dot reaches the same runtime through the native Dots connector, a path separate from the local client connection and the relay.
+
+[Architecture](./docs/architecture.md) has the component map, the ownership table and step-by-step traces of a prompt, a tool approval, a recall receipt and a reconnect.
+
+## Documentation
+
+For users, on the public site:
+
+- [Getting started](https://ycoding.althenia.app/docs/getting-started) and [quickstart](https://ycoding.althenia.app/docs/quickstart)
+- [Working in the terminal](https://ycoding.althenia.app/docs/usage/tui) and the [remote workspace](https://ycoding.althenia.app/docs/usage/remote)
+- [Troubleshooting](https://ycoding.althenia.app/docs/troubleshooting) and the [changelog](https://ycoding.althenia.app/changelog)
+
+For contributors and operators, in this repository:
+
+| Page | Covers |
+| --- | --- |
+| [Architecture](./docs/architecture.md) | Components, transports, events, storage, recovery, execution ownership, and the four traces |
+| [Runtime](./docs/runtime.md) | Session, autonomy, subagent, Project and transcript behavior |
+| [Configuration](./docs/configuration.md) | Runtime, terminal, provider, MCP and permission settings |
+| [Guardrails](./docs/guardrails-and-provider-usage.md) | Permission rules, custom guardrail files, provider quota sources |
+| [Memory](./docs/memory.md) | OKF v0.3 repository memory and shared knowledge |
+| [Cue & Recall](./docs/cue-retrieval.md) | How skills and memories are selected for a request, and recall receipts |
+| [Harness](./docs/harness.md) | Harness² guidance revisions and experiences |
+| [Glossary](./docs/glossary.md) | One definition per term |
+| [Documentation index](./docs/README.md) | Every page and its job |
+
+To change the code, read [CONTRIBUTING.md](./CONTRIBUTING.md). Coding agents also read [AGENTS.md](./AGENTS.md). Report vulnerabilities as described in [SECURITY.md](./SECURITY.md).
+
+## Build from source
+
+With the Rust toolchain named in [`Cargo.toml`](./Cargo.toml) and `protoc` installed:
+
+```sh
+cargo build --locked -p ycoding-tui -p ycoding-runtime
+```
+
+The two executables land in `target/debug`. `ycoding-tui` starts the `ycoding-runtime` next to it. Build the web app with `bun run build:web`.
+
+## Shared Rust compile cache
+
+Local builds and GitHub Actions share compiled crates through [`sccache`](https://github.com/mozilla/sccache) 0.21.0 and the private Cloudflare R2 bucket `ycoding-rust-cache`. Objects expire 30 days after creation. Entries are keyed by compiler version, target, flags and sources, so only macOS ARM64 builds with the same Rust `1.100.1` toolchain reuse each other's output.
+
+### Local setup
+
+Ask the repository owner for the R2 endpoint and a read-write access key pair. Credentials stay in `~/.aws/credentials` (profile `ycoding-r2`, mode `0600`) and never enter the repository.
+
+```sh
+export SCCACHE_R2_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+export SCCACHE_R2_ACCESS_KEY_ID=<access key id>
+bash script/sccache-setup.sh   # prompts for the secret access key
+```
+
+The script is idempotent. It installs `sccache` with Homebrew when missing, writes the `sccache` configuration, replaces the `ycoding-r2` credentials profile, writes `~/.cargo/sccache.toml` (`rustc-wrapper = "sccache"`, `incremental = false`, `SCCACHE_SKIP_CACHE_CHECK=1`) and adds `include = ["sccache.toml"]` to `~/.cargo/config.toml`. Incremental compilation is off because `sccache` cannot cache it. To stop using the cache, remove that `include` line. Every local build then writes its compiled crates to R2, and the macOS runners read them.
+
+### Warm the cache before a release
+
+`sccache` hashes the compile's working directory and every `CARGO_*` variable, so a cache hit across machines needs the same release profile, `CARGO_INCREMENTAL`, `CARGO_HOME` and base directories. The checkout is deliberately not a base directory: the vendored `openssl-src` builder compiles its checkout path into the build, so an entry built in one checkout would point another checkout's OpenSSL build at a missing source tree. Third-party crates are shared across machines; workspace crates are reused only within one checkout path. `bash script/sccache-warm.sh` builds the release runtime, Chrome host and TUI with the settings `release.yml` uses for packaging (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, `CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`, `SCCACHE_BASEDIRS` set to the Cargo registry sources and the rustup home) and prints the hit and miss counts. It writes to the shared Cargo target directory and installs nothing, so it never touches `~/.ycoding/bin` or a running Session. Pass `--desktop` to also build the Desktop launcher. Run it on the commit you are about to tag, then push the tag. Rust hits in the release job's "Report sccache statistics" step confirm the keys match.
+
+### CI behavior
+
+`.github/actions/setup-rust` enables `sccache` only when the job passes the R2 endpoint and a key pair, so forks and runs without secrets compile normally. Jobs that run test code (`test.yml`, release verification) use a bucket-scoped read-only token and `SCCACHE_S3_RW_MODE=READ_ONLY`. The Apple Silicon release build uses the read-write token. Actions caches hold only the Cargo registry, never `target`. A missing or unreachable bucket costs cache misses, not failed builds.
+
+### Statistics and troubleshooting
+
+- `sccache --show-stats` prints requests, hits, misses, read and write errors, and the cache location (`s3, name: ycoding-rust-cache`). Each CI job appends the same output to its summary.
+- A `Cache location` of `Local disk` means the S3 configuration was not read. Check the `sccache` config path (`~/Library/Application Support/Mozilla.sccache/config`) and restart with `sccache --stop-server`.
+- Read and write errors that equal the miss count mean invalid credentials or an unreachable endpoint. Builds still succeed. Re-run the setup script with valid values.
+- Use `SCCACHE_LOG=debug SCCACHE_NO_DAEMON=1 sccache --start-server` for server diagnostics.
+- `cf r2 buckets metrics ycoding-rust-cache` reports stored bytes and operations. R2 Standard storage costs $0.015 per GB-month after the first 10 GB, and reads and writes within the free tier cost nothing.
+
+## License
+
+YCoding is licensed under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See [LICENSE](./LICENSE) for the full text and [NOTICE](./NOTICE) for the upstream MIT notice it retains.

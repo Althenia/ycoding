@@ -1,0 +1,1925 @@
+import type { DocBlock, DocPage } from "../types"
+
+const surfaces: DocBlock = {
+  kind: "table",
+  head: ["Surface", "Files", "Scope"],
+  rows: [
+    [
+      "Runtime",
+      "`ycoding.json`, `ycoding.jsonc`, `.ycoding/ycoding.json`, `.ycoding/ycoding.jsonc`",
+      "Models, agents, permissions, providers, plugins, MCP, commands, references, guardrails, compaction, formatters, LSP.",
+    ],
+    ["Terminal", "`cli.json` in the global YCoding config directory", "Theme, keybindings, notifications, prompt behavior, transcript presentation, mouse."],
+    ["Managed service", "`service.json`, `service-local.json`, or `service-<SHA-1-of-channel>.json`", "Background server hostname, port, and private password."],
+  ],
+}
+
+const domainCards: DocBlock = {
+  kind: "cards",
+  items: [
+    { title: "Agents", text: "Specialized behavior, availability, and step limits.", href: "/docs/configuration/agents" },
+    { title: "Models", text: "Model entries, variants, capabilities, and limits.", href: "/docs/configuration/models" },
+    { title: "Providers", text: "Provider entries, credentials, and profiles.", href: "/docs/configuration/providers" },
+    { title: "Plugins", text: "Built-in plugin selection and native process extensions.", href: "/docs/configuration/plugins" },
+    { title: "MCP", text: "Local and remote servers, timeouts, and OAuth.", href: "/docs/configuration/mcp" },
+    { title: "Goal", text: "Objectives and automatic continuation.", href: "/docs/configuration/goal" },
+    { title: "Autonomous mode", text: "Manual, Approve for me, or Auto for permissions, guardrails, and answers.", href: "/docs/configuration/autonomous" },
+    { title: "Guardrails", text: "Session-family reviews and custom rules.", href: "/docs/configuration/guardrails" },
+    { title: "Notifications", text: "Desktop attention alerts and sounds.", href: "/docs/configuration/notifications" },
+    { title: "Permissions", text: "Ordered tool rules and inheritance.", href: "/docs/configuration/permissions" },
+    { title: "Tools", text: "Tool permissions, structured decisions, and resource limits.", href: "/docs/configuration/tools" },
+    { title: "Appearance", text: "Theme, keybindings, and terminal behavior.", href: "/docs/configuration/appearance" },
+  ],
+}
+
+export const configurationPages: readonly DocPage[] = [
+  {
+    slug: "configuration",
+    title: "Configuration",
+    group: "Configuration",
+    description: "Where YCoding configuration lives, which file wins, how values merge, and the keys that are rejected.",
+    sections: [
+      {
+        heading: "Configuration surfaces",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "YCoding reads three independent configuration surfaces. A key placed in the wrong surface has no effect: terminal preferences in `ycoding.jsonc` are ignored, and runtime settings in `cli.json` are ignored.",
+          },
+          {
+            kind: "paragraph",
+            text: "On macOS, set Keep machine awake from the TUI status dialog or Remote Settings → Machine. The manual preference defaults to Off and stays on until you turn it off. There is no manual hold while YCoding is stopped. YCoding restores the manual choice at startup, and deferred Session families restore their separate holds. Ending defer releases that family's hold without changing the manual preference. Check the reported idle and lid status; on battery this drains the battery, and a closed lid traps heat. Linux and Windows report Unsupported.",
+          },
+          surfaces,
+        ],
+      },
+      {
+        heading: "File locations",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Location", "Path", "Notes"],
+            rows: [
+              ["Global config directory", "`$XDG_CONFIG_HOME/ycoding`, usually `~/.ycoding/config`", "Holds global `ycoding.json`, `ycoding.jsonc`, `cli.json`, `AGENTS.md`, and the `agents/`, `commands/`, `guardrails/`, and `themes/` directories. `YCODING_CONFIG_DIR` replaces this path."],
+              ["Project file", "`ycoding.json` or `ycoding.jsonc` in the current directory or any ancestor", "Every ancestor is scanned, not only the Git root."],
+              ["Project directory", "`.ycoding/` in the current directory or any ancestor", "Holds `ycoding.json`, `ycoding.jsonc`, and the same resource directories as the global config directory."],
+              ["Explicit file", "The path in `YCODING_CONFIG`", "Loaded after the global files and before project files."],
+              ["Inline document", "The JSON text in `YCODING_CONFIG_CONTENT`", "Loaded last, so it overrides every file."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Discovery and precedence",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Runtime configuration documents are loaded from lowest to highest priority. A higher-priority document overrides a lower one only for the fields it defines.",
+          },
+          {
+            kind: "list",
+            ordered: true,
+            items: [
+              "Global `ycoding.json`.",
+              "Global `ycoding.jsonc`.",
+              "The file named by `YCODING_CONFIG`, when set.",
+              "Project `ycoding.json` and `ycoding.jsonc` files, from the broadest ancestor toward the current directory.",
+              "`ycoding.json` and `ycoding.jsonc` inside ancestor `.ycoding` directories, from the broadest ancestor toward the current directory.",
+              "Authenticated well-known integration configuration.",
+              "`YCODING_CONFIG_CONTENT`.",
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "Within one directory, `ycoding.jsonc` loads after `ycoding.json` and wins for the fields it defines. Set `YCODING_CONFIG_PROJECT_DISABLE=1` (or `true`), or the alias `YCODING_DISABLE_PROJECT_CONFIG`, to skip steps 4 and 5.",
+          },
+          {
+            kind: "table",
+            head: ["Field", "How documents combine"],
+            rows: [
+              ["Scalar fields such as `model`, `default_agent`, `shell`", "The highest-priority document that defines the field wins."],
+              ["`permissions`", "Rules from every document are concatenated in load order and appended to every agent. The last matching rule decides, so later documents override earlier ones."],
+              ["`agents.<id>`", "Each defined field replaces the earlier value; `request.headers` and `request.body` merge; `permissions` append; `disabled: true` removes the agent."],
+              ["`providers.<id>`", "`name` and `package` replace; `settings` and `body` merge deeply; `headers` merge; each model field replaces; variants merge by `id`."],
+              ["`mcp.servers.<name>`", "A later document replaces the whole server entry. `mcp.timeout` fields merge individually."],
+              ["`plugins`", "Built-in selectors apply in configuration load order."],
+              ["`memory`, `tool_output`, `attachments.image`", "Each nested field merges independently."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Complete example",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "A global file holds personal defaults; a project file holds settings the repository shares. Both are valid on their own.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "~/.ycoding/config/ycoding.jsonc",
+            code: `{
+  "$schema": "https://ycoding.althenia.app/ycoding.schema.json",
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "default_agent": "god",
+  "shell": "/bin/zsh",
+  "shell_memory_limit_mb": 4096,
+}`,
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "<project>/.ycoding/ycoding.jsonc",
+            code: `{
+  // Project rules are appended after global rules; the last match wins.
+  "permissions": [
+    { "action": "edit", "resource": "src/**", "effect": "allow" },
+    { "action": "shell", "resource": "bun test *", "effect": "allow" },
+  ],
+  "agents": {
+    "reviewer": {
+      "description": "Review changes without editing files",
+      "mode": "subagent",
+      "permissions": [{ "action": "edit", "resource": "*", "effect": "deny" }],
+    },
+  },
+  "mcp": {
+    "servers": {
+      "docs": { "type": "local", "command": ["bun", "run", "./tools/mcp.ts"] },
+    },
+  },
+}`,
+          },
+        ],
+      },
+      {
+        heading: "JSON and JSONC behavior",
+        blocks: [
+          {
+            kind: "list",
+            items: [
+              "Both file names accept `//` comments and trailing commas.",
+              "`$schema` is editor metadata. The generated schema is published at `https://ycoding.althenia.app/ycoding.schema.json`.",
+              "`{env:NAME}` is replaced with the value of environment variable `NAME`; an unset variable becomes an empty string.",
+              "`{file:path}` is replaced with the trimmed contents of a file, escaped as a JSON string fragment. Relative paths resolve from the directory of the containing file; `~/` and absolute paths are supported. A `{file:...}` token on a line that starts with `//` is not resolved.",
+              "Unknown properties are ignored.",
+            ],
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Substitution",
+            code: `{
+  "username": "{env:USER}",
+  "mcp": {
+    "servers": {
+      "private": {
+        "type": "remote",
+        "url": "https://mcp.example.com",
+        "headers": { "Authorization": "Bearer {file:./secrets/mcp-token.txt}" },
+      },
+    },
+  },
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Rejected configuration keys",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "A rejected top-level key is dropped on its own; every other setting in that file still loads. The runtime logs one `recovered config item` warning per dropped key, and the TUI Status dialog lists it with the file path and JSON path.",
+          },
+          {
+            kind: "code",
+            language: "text",
+            label: "Rejected keys",
+            code: "logLevel, server, command, reference, snapshot, plugin, autoshare,\ndisabled_providers, enabled_providers, small_model, mode, agent,\nprovider, permission, tools, attachment, layout, decisions",
+          },
+          {
+            kind: "table",
+            head: ["Rejected key", "Use instead"],
+            rows: [
+              ["`agent`, `command`, `provider`, `permission`, `plugin`, `reference`, `snapshot`, `attachment`", "`agents`, `commands`, `providers`, `permissions`, `plugins`, `references`, `snapshots`, `attachments`"],
+              ["`tools`", "`permissions` rules, or remove a tool plugin with `plugins`"],
+              ["MCP servers directly under `mcp`", "`mcp.servers.<name>`"],
+            ],
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "MCP shape",
+            text: "An `mcp` object without a `servers` key whose values contain `type` is rejected like a removed key. Nest every server under `mcp.servers`.",
+          },
+        ],
+      },
+      {
+        heading: "Top-level fields",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Default", "Description"],
+            rows: [
+              ["`$schema`", "string", "unset", "Editor schema metadata only."],
+              ["`model`", "model selector", "unset", "Default `[profile#]provider/model[#variant]` when no Session or agent model is selected; an omitted profile uses the provider default."],
+              ["`default_agent`", "string", "`god`", "Primary agent for a new Session."],
+              ["`username`", "string", "unset", "Display and telemetry identity."],
+              ["`shell`", "string", "unset", "Shell for terminal and shell-tool execution."],
+              ["`sandbox`", "`{ writable_paths?, network? }`", "`network: \"deny\"`", "OS sandbox configuration for Sandboxed execution mode: extra writable paths (absolute or `~/`) and outbound network policy (`deny` or `allow`)."],
+              ["`shell_memory_limit_mb`", "integer 0–1048576", "unset (unlimited)", "Default shell process-tree memory ceiling in MiB; `0` means unlimited."],
+              ["`autoupdate`", "boolean | `notify`", "unset (checks enabled)", "Omitted, `true`, and `notify` announce new releases; `false` disables the check. Use `/update` to review an available update before installing it."],
+              ["`share`", "`manual` | `auto` | `disabled`", "unset", "Session sharing policy."],
+              ["`enterprise.url`", "string", "unset", "Enterprise sharing endpoint."],
+              ["`permissions`", "array of `{ action, resource, effect }`", "unset", "Global ordered tool permission rules."],
+              ["`agents`", "record of agent objects", "unset", "Built-in agent overrides and custom agents."],
+              ["`snapshots`", "boolean", "unset", "Undo and revert snapshot behavior."],
+              ["`watcher.ignore`", "string[]", "unset", "Filesystem watcher ignore patterns."],
+              ["`formatter`", "boolean | record", "unset", "Formatter enablement and overrides."],
+              ["`lsp`", "boolean | record", "unset", "Language-server enablement and overrides."],
+              ["`attachments.image`", "object", "see Tools", "Image resize and size limits."],
+              ["`tool_output`", "`{ max_lines?, max_bytes? }`", "2000 lines, 51200 bytes", "Tool-output truncation thresholds."],
+              ["`mcp`", "`{ timeout?, servers? }`", "unset", "MCP timeout defaults and named servers."],
+              ["`compaction`", "object", "see below", "Selective compaction limits and advisory thresholds."],
+              ["`memory`", "object", "`enabled: true`", "Explicit workspace knowledge storage."],
+              ["`guardrails`", "object", "`enabled: true`, caps 8/8/16", "Session-family review service and concurrency caps."],
+              ["`skills`", "string[]", "unset", "Extra skill directories, `~/` paths, or HTTP(S) sources."],
+              ["`commands`", "record of command objects", "unset", "Named slash commands."],
+              ["`instructions`", "string[]", "unset", "Accepted but not read by instruction discovery. Use `AGENTS.md` or skills."],
+              ["`instruction_max_bytes`", "positive integer ≤ 1048576", "`51200`", "Per-file UTF-8 byte cap for ambient `AGENTS.md` instructions."],
+              ["`references`", "record", "unset", "Named local directories or Git repositories used as context."],
+              ["`plugins`", "array of strings", "unset", "Enable or disable native built-ins by ID or pattern."],
+              ["`extensions`", "array of process definitions", "unset", "Launch explicitly configured native process extensions."],
+              ["`providers`", "record of provider objects", "unset", "Provider and model metadata and request overlays."],
+              ["`provider_usage.codex_app_server`", "object", "unset", "Optional local Codex app-server quota source, displayed separately with unknown account attribution rather than as a stored profile."],
+              ["`efficiency`", "object", "runtime-derived", "Helper models, title policy, prompt caching, Responses continuation."],
+              ["`image_analyzer`", "object", "unset", "Image-to-text fallback for text-only models."],
+              ["`capabilities`", "object", "unset", "Turn off `AGENTS.md` files, built-in instruction blocks, skills, tools, MCP servers, external plugins, or `~/.agents` and `~/.claude` roots, and pin the `websearch` provider. Set `no_question_ask: true` to hide the built-in `question` tool and its instruction block; it defaults to false and does not affect pending questions, Forms, child questions, recovery, permissions, or guardrail reviews. Each field is last-wins across layers."],
+              ["`experimental.subagent_depth`", "integer ≥ 0", "`1`", "Maximum subagent nesting depth."],
+              ["`experimental.policies`", "array", "unset", "Ordered configured-resource policies."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "Required-answer questions and Forms have no elapsed-time expiry. They wait for an answer, explicit cancellation, or lifecycle invalidation. Ordinary pending Forms and questions are process-local and are not restored after a server restart; task-backed child questions retain their durable waiting state. Automatic answers require Answers set to Auto, and permission and guardrail approvals keep their own safety gates.",
+          },
+          {
+            kind: "table",
+            head: ["`compaction` field", "Type", "Default"],
+            rows: [
+              ["`keep_recent_messages`", "integer ≥ 0", "`20`"],
+              ["`reserved_output_tokens`", "integer ≥ 0", "`0`"],
+              ["`context_safety_margin_tokens`", "integer ≥ 0", "`4096`"],
+              ["`timeout_seconds`", "integer ≥ 0; `0` disables the budget", "`60`"],
+              ["`max_output_tokens`", "integer ≥ 0; `0` uses the model cap", "`0`"],
+              ["`max_manifest_bytes`", "integer ≥ 0", "`65536`"],
+              ["`max_internal_passes`", "integer ≥ 0", "`8`"],
+              ["`advisory`", "`false` | `{ consider_percent, strongly_advised_percent }` (integers 1–99)", "`{ 70, 90 }`"],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Environment variables",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "The YCoding server process reads these variables when it starts. A switch is on when its value is `1` or `true` (case-insensitive).",
+          },
+          {
+            kind: "table",
+            head: ["Variable", "Effect"],
+            rows: [
+              ["`YCODING_CONFIG`", "Path of one extra runtime config file."],
+              ["`YCODING_CONFIG_CONTENT`", "Highest-priority inline runtime config as JSON text."],
+              ["`YCODING_CONFIG_DIR`", "Replaces the global config directory."],
+              ["`YCODING_CONFIG_PROJECT_DISABLE`, `YCODING_DISABLE_PROJECT_CONFIG`", "Disable project config discovery."],
+              ["`YCODING_PRINT_LOGS`", "Print logs, including configuration warnings, to the terminal."],
+              ["`YCODING_LOG_LEVEL`", "Logging threshold."],
+            ],
+          },
+          {
+            kind: "code",
+            language: "sh",
+            label: "One-off override",
+            code: `YCODING_CONFIG_CONTENT='{"model":"openai/gpt-5"}' ycoding run "Summarize the README"`,
+          },
+          {
+            kind: "paragraph",
+            text: "For a reproducible run, `ycoding run --config <file>` applies a JSON/JSONC document as the highest-priority layer of a private server, the same way as `YCODING_CONFIG_CONTENT`. `ycoding run --isolated` gives that private server a temporary data directory and database that are removed afterwards. Stored credentials are unavailable in an isolated run, so provide provider keys through environment variables or configuration. Neither flag combines with `--server`.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "eval.jsonc",
+            code: `{
+  "capabilities": {
+    "instructions": { "global": false, "project": false },
+    "builtin_instructions": { "deny": ["environment", "date"] },
+    "skills": { "allow": ["review"] },
+    "mcp": { "enabled": false },
+    "websearch_provider": "exa"
+  }
+}`,
+          },
+          {
+            kind: "code",
+            language: "sh",
+            label: "Isolated evaluation run",
+            code: `ycoding run --isolated --config eval.jsonc --model openai/gpt-5 "Fix the failing test"`,
+          },
+        ],
+      },
+      {
+        heading: "Validation errors",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Problem", "Result"],
+            rows: [
+              ["JSON or JSONC syntax error", "The document is skipped."],
+              ["A rejected key", "The document is skipped and a warning names the keys."],
+              ["A known field with a wrong type or out-of-range value, for example `\"sandbox\": { \"network\": \"strict\" }`", "The document fails validation and is skipped entirely; no field from it is applied. No warning is logged."],
+              ["An unknown field", "The field is ignored; the rest of the document applies."],
+              ["An invalid Markdown agent, command, or guardrail file", "Agents and commands are skipped. An enabled invalid guardrail file turns mutation actions into reviews."],
+            ],
+          },
+          {
+            kind: "callout",
+            tone: "tip",
+            title: "Catch errors in the editor",
+            text: "Add `\"$schema\": \"https://ycoding.althenia.app/ycoding.schema.json\"` so the editor flags wrong types before YCoding silently skips the file.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "steps",
+            items: [
+              { title: "Save the file", text: "Runtime config files are watched. A change is picked up after a 100 ms debounce without restarting." },
+              { title: "Inspect resolved state", text: "Run `ycoding debug agents` for agents, models, and permissions; `ycoding mcp list` for MCP servers; `ycoding plugin list` for active plugins." },
+              { title: "Check for skipped files", text: "Open the Configuration section of the TUI Status dialog, or start with `YCODING_PRINT_LOGS=1` and look for `ignored config file with invalid JSON` and `recovered config item`. A dropped item is listed with its file and JSON path; only a file that is not valid JSON or JSONC is skipped entirely. An invalid permission rule becomes a deny and an invalid `guardrails` value keeps guardrails on, both marked `fails closed`." },
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Configuration domains",
+        blocks: [domainCards, { kind: "related", slugs: ["configuration/permissions", "configuration/appearance", "troubleshooting"] }],
+      },
+    ],
+  },
+  {
+    slug: "configuration/agents",
+    title: "Agents",
+    group: "Configuration",
+    description: "Define and override primary agents and background subagents, their models, permissions, and limits.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "An agent is a system prompt, a model choice, and a permission rule list. Primary agents run the foreground Session. Subagents run as durable background child Sessions. Configure agents under `agents` in `ycoding.jsonc` or as Markdown files.",
+          },
+          {
+            kind: "table",
+            head: ["Built-in", "Mode", "Notes"],
+            rows: [
+              ["`god`", "primary", "Default when `default_agent` is unset."],
+              ["`GSD`, `architech`, `yangi`", "primary", "Selectable primary agents."],
+              ["`occam`, `omoikane`, `wittgenstein`, `zeus`", "subagent", "Maintained task subagents."],
+              ["`btw`", "subagent", "Visible read-only advisor; shell, edit, write, and patch ask."],
+              ["`compaction`, `title`, `goal`, `decision`, `summary`", "primary, hidden", "Internal helpers with every tool denied; `decision` serves structured judgments."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Fields",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Default", "Description"],
+            rows: [
+              ["`model`", "model selector", "Session or `model` fallback", "Agent-specific `[profile#]provider/model[#variant]`."],
+              ["`description`", "string", "unset", "Text shown in pickers and status."],
+              ["`mode`", "`primary` | `subagent` | `all`", "built-in mode, or runtime default for a new agent", "`primary` is selectable for the foreground Session; `subagent` only runs as a child; `all` is both."],
+              ["`hidden`", "boolean", "unset", "Hide from normal selection."],
+              ["`color`", "`#RRGGBB` | `primary` | `secondary` | `accent` | `success` | `warning` | `error` | `info`", "unset", "Terminal color."],
+              ["`steps`", "positive integer", "unset", "Step allowance per promoted user input."],
+              ["`disabled`", "boolean", "unset", "`true` removes the agent, including a built-in."],
+              ["`permissions`", "array of `{ action, resource, effect }`", "unset", "Appended after built-in and global rules."],
+              ["`system`", "string", "built-in prompt", "System instruction. In Markdown agents it is the file body."],
+              ["`request.headers`", "record of strings", "unset", "Extra provider request headers."],
+              ["`request.body`", "JSON record", "unset", "Provider request body overlay."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "`default_agent` is a top-level field, not an agent field. Any other key inside an agent object is ignored.",
+          },
+        ],
+      },
+      {
+        heading: "Examples",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Read-only review subagent",
+            code: `{
+  "agents": {
+    "reviewer": {
+      "description": "Review changes without editing files",
+      "mode": "subagent",
+      "model": "openrouter/anthropic/claude-sonnet-4",
+      "color": "info",
+      "steps": 20,
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "write", "resource": "*", "effect": "deny" },
+        { "action": "patch", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "ask" },
+        { "action": "shell", "resource": "git diff *", "effect": "allow" },
+      ],
+    },
+  },
+}`,
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Change the default and override a built-in",
+            code: `{
+  "default_agent": "GSD",
+  "agents": {
+    "GSD": { "model": "openai/gpt-5#high" },
+    "yangi": { "disabled": true },
+    "goal": { "model": "openai/gpt-5-mini" },
+  },
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Markdown agents",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Markdown agents are discovered recursively under `agent/` or `agents/` in the global config directory and in every ancestor `.ycoding/` directory. The agent ID is the path below that directory without `.md`. YAML frontmatter holds the agent fields; the body becomes `system`.",
+          },
+          { kind: "code", language: "text", label: "Location and ID", code: ".ycoding/agents/backend/reviewer.md  ->  backend/reviewer" },
+          {
+            kind: "code",
+            language: "markdown",
+            label: ".ycoding/agents/backend/reviewer.md",
+            code: `---
+description: Reviews backend changes
+mode: subagent
+model: openrouter/anthropic/claude-sonnet-4
+color: "#e67e22"
+steps: 20
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+---
+
+Review the current change against repository contracts.
+Report concrete defects with file and symbol evidence.`,
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "Invalid files are skipped",
+            text: "A Markdown agent with invalid frontmatter, such as `mode: reviewer` or `steps: 0`, is skipped without a warning. `AGENTS.md` is instruction text, not an agent definition.",
+          },
+        ],
+      },
+      {
+        heading: "Merge and inheritance",
+        blocks: [
+          {
+            kind: "list",
+            items: [
+              "An agent ID that already exists, built-in or earlier, is updated field by field; request headers and body merge.",
+              "Permission order for one agent is: built-in defaults, then global `permissions` from every document, then that agent's own `permissions`. The last matching rule wins.",
+              "A subagent also receives its parent's permission ceiling and cannot widen a parent denial. Subagents always get final `deny` rules for `subagent` and `subagent_control`.",
+              "`experimental.subagent_depth` (default `1`) bounds nesting.",
+              "Promoting any new user input resets the selected agent's step allowance.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Run `ycoding debug agents` in the project directory. It prints every resolved agent as JSON, including its mode, model, and final permission list. A missing custom agent means its file is not valid JSON or JSONC or the agent entry was dropped; the Configuration section of the Status dialog names the reason.",
+          },
+          { kind: "related", slugs: ["configuration/permissions", "configuration/models", "configuration/plugins"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/models",
+    title: "Models",
+    group: "Configuration",
+    description: "Model selector syntax, variants, declared capabilities, cost, context limits, and switching.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "A model selector names the model a Session, agent, command, or helper uses. Model entries under `providers.<id>.models` add or adjust identity, request overlays, capabilities, cost, and limits.",
+          },
+        ],
+      },
+      {
+        heading: "Selector syntax",
+        blocks: [
+          {
+            kind: "code",
+            language: "text",
+            label: "Grammar",
+            code: "<providerID>/<modelID>[#<variant>]\n\nopenai/gpt-5\nopenrouter/anthropic/claude-sonnet-4\nopenrouter/openai/gpt-5#high",
+          },
+          {
+            kind: "list",
+            items: [
+              "`providerID` is everything before the first `/` and cannot contain `/` or `#`.",
+              "`modelID` is everything after the first `/` up to `#`; it may contain `/`.",
+              "`variant` is optional. `default` selects the base model. `none` selects the model's `none` variant when it has one, otherwise the base model.",
+              "The object form `{ \"providerID\": \"openrouter\", \"model\": \"openai/gpt-5\", \"variant\": \"high\" }` is equivalent.",
+            ],
+          },
+          {
+            kind: "table",
+            head: ["Field", "Accepts"],
+            rows: [
+              ["`model`", "selector"],
+              ["`agents.<id>.model`", "selector"],
+              ["`commands.<name>.model`", "selector"],
+              ["`efficiency.helper_models.title`, `.goal`, `.decision`, `.compaction.main`, `.compaction.subagent`", "selector or `session` (default)"],
+              ["`image_analyzer.model`", "selector string"],
+            ],
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "model": "openrouter/anthropic/claude-sonnet-4",
+  "agents": { "reviewer": { "model": "openai/gpt-5#high" } },
+  "commands": {
+    "review": { "template": "Review the current diff.", "model": "openai/gpt-5-mini" },
+  },
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Default context window",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "`model_context_window_tokens` is a global setting that defaults to `500000`. It caps larger catalog and discovered context windows, including Antigravity ACP capacity, before YCoding budgets a Session or displays the model limit. Smaller model windows stay unchanged. Project configuration cannot change this value, while an explicit `providers.<id>.models.<id>.limit.context` remains the final per-model override.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Global ycoding.jsonc",
+            code: `{
+  "model_context_window_tokens": 1000000,
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Model entry fields",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Description"],
+            rows: [
+              ["`modelID`", "string", "Identifier sent to the provider when it differs from the entry key."],
+              ["`name`", "string", "Display name."],
+              ["`family`", "string", "Model family label."],
+              ["`package`", "string", "Provider implementation override for this model."],
+              ["`api`", "`chat` | `responses`", "OpenAI-compatible request surface. Overrides the provider `settings.api` and the catalog value."],
+              ["`settings`, `body`", "JSON record", "Request overlays, merged deeply."],
+              ["`headers`", "record of strings", "Request header overlay."],
+              ["`capabilities.tools`", "boolean", "Whether the model accepts tool calls."],
+              ["`capabilities.input`, `capabilities.output`", "string[]", "Modalities, for example `[\"text\", \"image\"]`."],
+              ["`variants`", "array of `{ id, settings?, headers?, body? }`", "Named request variants; an existing `id` is merged."],
+              ["`cost`", "object | object[]", "`input` and `output` in USD per million tokens (required), optional `cache.read`, `cache.write`, and `tier: { type: \"context\", size }`."],
+              ["`limit.context`, `limit.input`, `limit.output`", "integer", "Token limits used for context budgeting."],
+              ["`disabled`", "boolean", "`true` disables the model."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Examples",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Add a variant to a catalog model",
+            code: `{
+  "providers": {
+    "openrouter": {
+      "models": {
+        "openai/gpt-5": {
+          "variants": [{ "id": "deep", "settings": { "reasoning": { "effort": "high" } } }],
+        },
+      },
+    },
+  },
+  "model": "openrouter/openai/gpt-5#deep",
+}`,
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Declare a model on a custom endpoint",
+            code: `{
+  "providers": {
+    "local-llm": {
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:8000/v1", "api": "chat" },
+      "models": {
+        "qwen-coder": {
+          "modelID": "Qwen/Qwen2.5-Coder-32B-Instruct",
+          "name": "Qwen Coder 32B",
+          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] },
+          "limit": { "context": 131072, "output": 8192 },
+          "cost": { "input": 0, "output": 0 },
+        },
+      },
+    },
+  },
+  "model": "local-llm/qwen-coder",
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Switching models in a session",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Selecting another model validates the target, interrupts active requests and tools, waits for settlement, and checks that context fits the target's context window minus `compaction.context_safety_margin_tokens` (default `4096`). If it does not fit, the switch joins running compaction or admits one additional compaction. Interrupted work is not replayed, and raw history is kept.",
+          },
+          {
+            kind: "callout",
+            tone: "info",
+            title: "Refused switches",
+            text: "If context still cannot fit, or the target has no resolvable context limit, the switch is refused and the previous model stays selected.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Open the model picker in the TUI: a declared model appears under its provider, and a variant appears in the variant cycle. The Session header shows the active `provider/model` and, for a named profile, the profile. A selector that fails the grammar, such as `gpt-5` without a provider, makes the whole file fail validation.",
+          },
+          { kind: "related", slugs: ["configuration/providers", "configuration/agents", "usage/sessions"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/providers",
+    title: "Providers",
+    group: "Configuration",
+    description: "Provider entries, credential variable names, request overlays, custom endpoints, and named profiles.",
+    sections: [
+      {
+        heading: "Provider choices",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Connect providers lists OpenAI, Claude, OpenRouter, and Custom OpenAI-compatible Endpoint in that order. Add a custom endpoint in the connected machine’s configuration or terminal /connect before connecting its profile here. Providers that can no longer be selected for new work remain in stored credentials and Session history.",
+          },
+        ],
+      },
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "`providers.<id>` adjusts a catalog provider or adds a new one: its display name, implementation package, request overlays, credential variable names, model catalog source, and models. Credential values are stored as profiles by `/connect`, never in configuration files.",
+          },
+        ],
+      },
+      {
+        heading: "Fields",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Description"],
+            rows: [
+              ["`name`", "string", "Display name."],
+              ["`env`", "string[]", "Names of environment variables that hold the credential. Never put the credential value here."],
+              ["`package`", "string", "Implementation. `aisdk:@ai-sdk/openai-compatible` selects an OpenAI-compatible endpoint."],
+              ["`settings`", "JSON record", "Provider settings overlay, merged deeply. OpenAI-compatible endpoints read `baseURL` and `api` (`chat` or `responses`)."],
+              ["`headers`", "record of strings", "Request header overlay."],
+              ["`body`", "JSON record", "Request body overlay."],
+              ["`catalog.source`", "`openai-models`", "Discover models from `GET <baseURL>/models`."],
+              ["`models`", "record of model entries", "See Models."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Examples",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Custom OpenAI-compatible endpoint",
+            code: `{
+  "providers": {
+    "custom-openai": {
+      "name": "Team gateway",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": { "baseURL": "https://llm.example.com/v1", "api": "chat" },
+      "catalog": { "source": "openai-models" },
+      "models": {
+        "team-large": { "name": "Team Large", "capabilities": { "tools": true } },
+      },
+    },
+  },
+  "model": "custom-openai/team-large",
+}`,
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Credential from an environment variable",
+            code: `{
+  "providers": {
+    "custom-openai": {
+      "env": ["TEAM_GATEWAY_API_KEY"],
+    },
+  },
+}`,
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Select the Codex WebSocket route for ChatGPT sign-in",
+            code: `{
+  "providers": {
+    "openai": { "settings": { "transport": "websocket" } },
+  },
+}`,
+          },
+          {
+            kind: "paragraph",
+            text: "For `transport`, `\"http\"` or omission selects HTTP/SSE, and neither route falls back to the other. `/connect` → Custom OpenAI-compatible Endpoint writes the first example into the global `ycoding.json` (or existing `ycoding.jsonc`) and stores the API key as a profile.",
+          },
+        ],
+      },
+      {
+        heading: "Model discovery",
+        blocks: [
+          {
+            kind: "list",
+            items: [
+              "With `catalog.source: \"openai-models\"`, YCoding requests `GET <settings.baseURL>/models` with `Authorization: Bearer <key>` from each stored profile, with a 5-second timeout.",
+              "The response must be `{ \"object\": \"list\", \"data\": [{ \"id\": \"...\" }] }`; each record may add `name`, `capabilities`, `limit`, and `variants`, which override catalog metadata.",
+              "With a stored profile, the URL must use HTTPS or loopback HTTP (`localhost`, `127.0.0.1`, `[::1]`), contain no embedded credentials, and must not redirect.",
+              "A failure logs `OpenAI model discovery failed` and keeps configured models usable.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Profiles",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "One provider can hold several named profiles: multiple accounts or API keys. A profile is the user-facing name of a stored credential. The TUI's `/connect`, Connect integration, and model selector's connect action, or the web palette's Connect provider, ask for that name; reusing a name replaces that profile's credential only after the new sign-in or key succeeds. Connecting makes that profile the machine's provider default. The web sends keys and manual authorization codes through the authenticated relay and keeps credential storage on the selected machine.",
+          },
+          {
+            kind: "list",
+            items: [
+              "One profile per provider is its default profile, used by any model reference without a profile; set it with Make <name> the default in the provider's connection dialog. Choose an eligible named profile in a Session's model control to use that account independently; other Sessions and subagents can use different profiles for the same provider and model at the same time.",
+              "Available models, effort variants, and Daybreak access follow the selected profile. A model offered only to a named profile remains selectable with that profile, but cannot use an ineligible provider default. Authenticated custom-provider discovery keeps each profile's inventory separate.",
+              "Selecting a Session profile does not change the default profile. Use provider default clears explicit selection. Changing or removing the default profile does not redirect an explicitly selected Session. Usage reports supported stored profiles; local Today spend remains provider-wide.",
+              "The model control and Session header show the selected profile. A missing, renamed, removed, or replaced profile blocks provider work instead of silently selecting another account. Re-select the named profile explicitly after reconnecting or replacing it; failed switches preserve your draft.",
+              'Structured model configuration can include a profile name, for example { "providerID": "openai", "model": "gpt-6-luna", "profile": "Work" }. String shorthand uses [profile#]provider/model[#variant], for example Work#openai/gpt-6-luna#high. An explicitly chosen model without a profile uses its provider’s global default, including for helpers and subagents; selecting the whole Session model retains the profile already in that reference.',
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Open the model picker: the provider appears with its models, and discovered models appear after discovery succeeds. Send one prompt with the new model selected; an authentication error means no default profile or unset `env` variable.",
+          },
+          { kind: "related", slugs: ["configuration/models", "usage/cli", "troubleshooting"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/plugins",
+    title: "Plugins",
+    group: "Configuration",
+    description: "Select native built-ins or configure a trusted process extension in the Rust runtime.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Built-in tools, providers, and other integrations run inside the Rust runtime. Set `plugins` in `ycoding.jsonc` to enable or disable built-ins. JavaScript and TypeScript plugin files and npm packages are supported by the Bun 0.12.x edition; the Rust runtime does not load them.",
+          },
+        ],
+      },
+      {
+        heading: "Select built-in plugins",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Entry", "Meaning"],
+            rows: [
+              ["`\"ycoding.tool.websearch\"`", "Enable a plugin by exact ID."],
+              ["`\"-ycoding.tool.websearch\"`", "Disable the plugin with that ID."],
+              ["`\"*\"`, `\"ycoding.provider.*\"`", "Enable all built-ins or all built-ins in a namespace. Prefix the selector with `-` to disable its matches."],
+            ],
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "plugins": [
+    "-ycoding.tool.websearch",
+    "-ycoding.provider.openrouter",
+  ],
+}`,
+          },
+          {
+            kind: "paragraph",
+            text: "Selectors apply in configuration load order. A later positive selector can re-enable its matches. Required built-ins stay enabled and produce a configuration warning if you try to disable them.",
+          },
+        ],
+      },
+      {
+        heading: "Run a process extension",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Configure native process extensions under `extensions`. Each entry names an `identity` and `executable`, and can supply `args` and `grants`. Use an executable that implements the YCoding v5 extension protocol and grant only the capabilities it needs. JavaScript launchers such as Node, Bun, npm, and npx are not extension executables.",
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "Use trusted executables",
+            text: "An extension process runs with your OS account's access. YCoding grants control which YCoding operations it can register or call; they do not sandbox the process.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Run `ycoding api plugin.list` from your project to see its active built-ins and process extensions. A disabled built-in is absent. If an extension did not start, check its executable and grants.",
+          },
+          { kind: "related", slugs: ["configuration/mcp", "configuration/agents", "configuration/tools"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/mcp",
+    title: "MCP",
+    group: "Configuration",
+    description: "Configure local and remote Model Context Protocol servers, timeouts, OAuth, and Code Mode.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "MCP servers add external tools, prompts, and resources to a Session. A `local` server runs a process over stdio; a `remote` server connects to a URL. Every server lives under `mcp.servers.<name>`.",
+          },
+        ],
+      },
+      {
+        heading: "Examples",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Local and remote servers",
+            code: `{
+  "mcp": {
+    "timeout": { "startup": 60000, "catalog": 30000 },
+    "servers": {
+      "docs": {
+        "type": "local",
+        "command": ["bunx", "@example/docs-mcp"],
+        "cwd": ".",
+        "environment": { "DOCS_ROOT": "./docs" },
+      },
+      "tracker": {
+        "type": "remote",
+        "url": "https://mcp.example.com",
+        "headers": { "Authorization": "Bearer {env:TRACKER_TOKEN}" },
+        "oauth": false,
+      },
+      "old-server": { "type": "local", "command": ["old-mcp"], "disabled": true },
+    },
+  },
+}`,
+          },
+          {
+            kind: "code",
+            language: "sh",
+            label: "Add from the command line",
+            code: `ycoding mcp add docs -- bunx @example/docs-mcp
+ycoding mcp add tracker --url https://mcp.example.com --header Authorization="Bearer $TRACKER_TOKEN"
+ycoding mcp add docs --global -- bunx @example/docs-mcp`,
+          },
+          {
+            kind: "paragraph",
+            text: "`ycoding mcp add` writes to the first existing `ycoding.json`, `ycoding.jsonc`, `.ycoding/ycoding.json`, or `.ycoding/ycoding.jsonc` in the current directory (or the global config directory with `--global`), creating `ycoding.json` when none exists. `--env name=value` is local-only; `--header name=value` is remote-only.",
+          },
+        ],
+      },
+      {
+        heading: "Fields",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Server type", "Type", "Default", "Description"],
+            rows: [
+              ["`type`", "both", "`local` | `remote`", "required", "Selects the server shape."],
+              ["`command`", "local", "string[]", "required", "Executable and arguments."],
+              ["`cwd`", "local", "string", "unset", "Working directory; relative paths resolve from the workspace directory."],
+              ["`environment`", "local", "record of strings", "unset", "Extra environment variables."],
+              ["`url`", "remote", "string", "required", "Endpoint."],
+              ["`headers`", "remote", "record of strings", "unset", "Request headers."],
+              ["`oauth`", "remote", "`false` | object", "unset (OAuth available)", "`false` disables OAuth registration."],
+              ["`oauth.client_id`, `.client_secret`, `.scope`, `.redirect_uri`", "remote", "string", "unset", "Pre-registered OAuth client."],
+              ["`oauth.callback_port`", "remote", "integer 1–65535", "unset", "Local callback port."],
+              ["`codemode`", "both", "boolean", "`true`", "Set `false` to also advertise direct tool definitions; visible tools remain available through Code Mode. Permissions apply to both."],
+              ["`disabled`", "both", "boolean", "unset", "Keep the entry but do not start it."],
+              ["`timeout.startup`, `.catalog`, `.execution`", "both", "positive integer (ms)", "see below", "Per-server overrides."],
+            ],
+          },
+          {
+            kind: "table",
+            head: ["Phase", "Key", "Default"],
+            rows: [
+              ["Transport startup and initialization", "`startup`", "30 seconds"],
+              ["Catalog discovery such as `tools/list` and `prompts/list`", "`catalog`", "30 seconds"],
+              ["Tool and prompt execution", "`execution`", "12 hours"],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "`mcp.timeout` sets defaults for every server; a server's own `timeout` fields override them. If two documents define the same server name, the later document replaces the whole entry.",
+          },
+        ],
+      },
+      {
+        heading: "OAuth",
+        blocks: [
+          {
+            kind: "code",
+            language: "sh",
+            label: "Authenticate",
+            code: "ycoding mcp auth tracker\nycoding mcp logout tracker",
+          },
+          {
+            kind: "paragraph",
+            text: "OAuth credentials are stored in the global credential store, keyed by server name and URL, not in the config file.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Run `ycoding mcp list`, or open `/mcps` in the TUI. The footer shows `connected/configured` counts.",
+          },
+          {
+            kind: "table",
+            head: ["Status", "Meaning"],
+            rows: [
+              ["`pending`", "The transport is starting or the catalog is still loading."],
+              ["`connected`", "Initialization and the first `tools/list` completed."],
+              ["`disabled`", "Disabled by configuration or disconnected for this run."],
+              ["`needs_auth`", "Run `ycoding mcp auth <name>`."],
+              ["`needs_client_registration`", "Set `oauth.client_id` (and `client_secret` if required)."],
+              ["`failed`", "Startup, initialization, or catalog discovery failed; open the MCP dialog for the error."],
+            ],
+          },
+          {
+            kind: "callout",
+            tone: "tip",
+            title: "Slow package launchers",
+            text: "A first run through `npx -y` or `bunx` may exceed 30 seconds while downloading. Raise `timeout.startup` and `timeout.catalog` for that server.",
+          },
+          { kind: "related", slugs: ["configuration/plugins", "configuration/tools", "troubleshooting"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/goal",
+    title: "Goal",
+    group: "Configuration",
+    description: "Set one objective, choose the goal model, and understand continuation and terminal states.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "A goal is a durable Session objective that keeps work continuing until it completes, you stop it, or it exhausts its no-progress budget. You own the objective text: ordinary prompts and agent tools cannot replace it. Goal state is Session state, not a configuration key.",
+          },
+          {
+            kind: "table",
+            head: ["Command", "Effect"],
+            rows: [
+              ["`/goal <text>`", "Calculate an objective from the text with a model and create or replace the goal, even while one is active."],
+              ["`/goal`", "Stop an active goal, resume a retained goal verbatim without recalculation, or ask for text when none exists."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Configuration",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Default", "Description"],
+            rows: [
+              ["`agents.goal.model`", "model selector", "unset", "Model for goal calculation and continuation steers. Wins over the helper selection."],
+              ["`efficiency.helper_models.goal`", "model selector | `session`", "`session`", "Used when `agents.goal.model` is unset. `session` means the current Session model."],
+              ["`agents.goal.system`", "string", "built-in prompt", "Instructions for the hidden goal helper."],
+            ],
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "agents": {
+    "goal": {
+      "system": "Derive one concise, verifiable objective from the user's explicit request and conversation. Return only the objective.",
+    },
+  },
+  "efficiency": {
+    "helper_models": { "goal": "openai/gpt-5-mini#low" },
+  },
+}`,
+          },
+          {
+            kind: "callout",
+            tone: "info",
+            title: "Failed calculation changes nothing",
+            text: "If the configured model is unavailable, the request fails, or the result is empty, the previous goal and your draft are kept. Raw text is never activated, and no other model is tried.",
+          },
+        ],
+      },
+      {
+        heading: "Continuation and terminal states",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Continuation uses the hidden goal agent's text steer and explicit goal state/tool rules. A running child or shell pauses it, a stale autonomy revision cannot advance it, and a helper failure admits no fallback. Goal completion and stopping require explicit goal actions; decision judgments do not terminate the goal.",
+          },
+          {
+            kind: "list",
+            items: [
+              "An active goal may resolve pending routine questions and Forms using defaults or the Goal agent in any Answers mode. It approves no `ask` permissions and settles no guardrail reviews. Guardrail reviews still need Guardrails set to Auto on the root Session, or a human.",
+              "Each successful settled step sequence advances the iteration and admits the next continuation, steered by the hidden goal agent.",
+              "The agent calls `report` only for an unresolved blocker. Each report consumes one no-progress attempt; the default budget is `3`, and progress does not reset consumed attempts.",
+              "A running subagent or background shell pauses continuation without consuming an attempt; its completion wakes the goal.",
+            ],
+          },
+          {
+            kind: "table",
+            head: ["State", "Reached when"],
+            rows: [
+              ["`completed`", "The agent calls the goal tool's `complete` action after verification."],
+              ["`stopped`", "You or the runtime leave goal mode."],
+              ["`exhausted`", "Accepted reports consume the no-progress budget."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "The rail's `GOAL` section shows the objective and status, and the top-right Session status includes goal mode while active.",
+          },
+          { kind: "related", slugs: ["configuration/autonomous", "configuration/guardrails", "usage/sessions"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/autonomous",
+    title: "Autonomous mode",
+    group: "Configuration",
+    description: "What Manual, Approve for me, and Auto decide for permissions, guardrails, and answers, how to set them, how descendants inherit them, and what stays manual.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Autonomous mode is durable per-Session state with three independent categories: `permissions`, `guardrails`, and `answers`. Each is Manual (the default), Approve for me (`approve_for_me`), or Auto, and any other value is rejected. A new root Session starts from the saved defaults described under Default modes for new Sessions; the modes themselves are Session state, not configuration.",
+          },
+          {
+            kind: "table",
+            head: ["Mode", "Settles automatically"],
+            rows: [
+              ["Manual", "At ask time, humans decide and no helper model is called. An active goal may use the Goal agent for pending routine questions; permissions and reviews keep their human gates."],
+              ["Approve for me", "Fail-closed model assessment (`approve_for_me`): a configured decision helper evaluates each pending permission, guardrail review, or question and settles only when confident; uncertain, unsupported, or failed assessments stay with you for manual review (or wait in the review box while deferred)."],
+              ["Auto", "Permissions settle every `ask` request once (only configured `deny` rules, permission ceilings, Project coordinator denies, and native spending remain). Guardrails approve every `ask` review regardless of defer; `deny` always blocks. Answers use a valid explicit default or the unique `Recommended` option first, then the tool-less Auto agent for eligible ordinary questions. It uses the Session model, profile and variant unless `agents.auto.model` overrides them. If it cannot answer, the question stays open."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "An active goal may resolve pending routine questions and Forms using defaults or the Goal agent; it approves no `ask` permissions and settles no guardrail reviews. Switching a category to Auto settles that category's pending requests once under Auto rules, and withdraws the open review-box items Auto settles; no action is replayed. Native spending, physical external sign-in redirects, and Forms whose constraints no valid answer satisfies stay with you. Unresolved manual or Approve for me decisions wait in the review box while deferred.",
+          },
+        ],
+      },
+      {
+        heading: "Setting the modes",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Surface", "Input", "Result"],
+            rows: [
+              ["TUI, Desktop", "Approval chip", "Shows Always Ask, Approve for me, Auto, Mixed, or Unknown from the effective modes. Open it to inspect or change Permissions, Guardrails, and Answers separately or manage defaults. In the TUI, Up and Down select a row, Left and Right cycle its mode, and `1`, `2`, `3` set all three to Manual, Approve for me, or Auto."],
+              ["Web", "Approval and execution pills", "Shows Always Ask, Approve for me, Auto, Mixed, or Unknown from the effective modes, plus Sandboxed or Full Access for the root family's execution mode. Clicking the approval pill cycles all three local categories through Always Ask, Approve for me, and Auto; clicking the execution pill toggles Sandboxed and Full Access."],
+              ["TUI, Desktop, Web", "`/always-ask`, `/approve-for-me`, `/auto`, `/sandbox`", "Use the composer or the matching action in the command palette. Approval commands set all three local categories; `/sandbox` toggles the Session family between Sandboxed and Full Access without sending a prompt."],
+              ["API", "`ycoding api session.autonomy.set`", "Set per-category modes (`permissions`, `guardrails`, `answers`, each `manual`, `approve_for_me`, or `auto`) or execution mode (`execution`: `sandboxed` or `full_access`) directly on a Session."],
+            ],
+          },
+          { kind: "code", language: "sh", label: "Set autonomy or execution mode", code: 'ycoding api session.autonomy.set --session ses_123 --input \'{"execution":"full_access"}\'' },
+          {
+            kind: "list",
+            items: [
+              "Omitting a category keeps an adopted Session's stored value for it.",
+              "A failed autonomy update prevents prompt admission instead of running with the wrong settings.",
+              "Inheritance precedence is Auto over Approve for me over Manual (`auto > approve_for_me > manual`): a child Session's effective Permissions and Answers take the strongest mode across itself and its managed-task ancestors, and Guardrails read the root Session.",
+              "A local Manual never cancels inherited authority. The TUI and Desktop Autonomous control shows each row's effective mode with the Session it comes from, and the Session's own setting beneath it. The web approval chip names each effective category mode in its accessible details.",
+              "A change that is still sending locks the control. A failed or unconfirmed change stays visible beside it and is never resent automatically; read the modes before changing them again.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Default modes for new Sessions",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Each category has one saved default mode that new root Sessions start in. Every surface reads and writes the same value in the global `ycoding.json` or `ycoding.jsonc`. Project configuration files never set it. When a category has no saved default, new Sessions start in Manual.",
+          },
+          {
+            kind: "table",
+            head: ["Key", "Type", "Meaning"],
+            rows: [
+              ["`autonomy.defaults.permissions`, `.guardrails`, `.answers`", "`manual`, `approve_for_me`, or `auto`", "The mode a new root Session starts in for that category. An omitted category is Manual; any other value is a validation error."],
+            ],
+          },
+          { kind: "code", language: "jsonc", label: "ycoding.jsonc (global)", code: '{\n  "autonomy": {\n    "defaults": {\n      "permissions": "auto",\n      "guardrails": "manual",\n      "answers": "manual"\n    }\n  }\n}' },
+          {
+            kind: "list",
+            items: [
+              "In the Autonomous control on the TUI and Desktop, Save as default stores the selected row's own Session mode as that category's default, and Reset default sets it back to Manual. Each row shows its saved default. In the TUI, `s` saves and `r` resets the selected row.",
+              "Defaults apply only when a root Session is created. Existing Sessions, child Sessions, inheritance, Defer, permission ceilings and deny rules are unchanged, and the Autonomous badges keep showing the Session's actual mode.",
+              "If the global configuration has any validation diagnostic, new Sessions start in Manual.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "What stays manual",
+        blocks: [
+          {
+            kind: "list",
+            items: [
+              "Unresolved Manual decisions, and anything Auto cannot settle (configured denies, ceilings, Project coordinator denies, native spending, and unsatisfiable forms), require your decision or wait in the review box while deferred.",
+              "Non-interactive runs never approve locally: a remaining permission, question, form, or guardrail request is rejected and the run exits unsuccessfully.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "The composer footer shows `Autonomous Manual`, `Autonomous Approve for me`, or `Autonomous Auto` when all three categories match, and `Autonomous` with a chip for each category otherwise. The Autonomous control explains each category.",
+          },
+          { kind: "related", slugs: ["configuration/guardrails", "configuration/permissions", "configuration/goal"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/guardrails",
+    title: "Guardrails",
+    group: "Configuration",
+    description: "Session-family rules from configuration files, the default rules, caps, and review replies.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Guardrails apply the rules in your guardrail configuration files to a root Session and all of its subagents, independently of tool permissions. Shell commands, direct Session shell, edits, writes, patches, subagent launches, and mutation-capable MCP tools pass through the same service. A matching `allow` rule lets the action run, `ask` opens a review, and `deny` blocks it. An action that no rule matches runs without a review. A pending review blocks the whole Session family and appears in every Session view it blocks.",
+          },
+          {
+            kind: "paragraph",
+            text: "Manual leaves reviews for your decision, or in the review box while deferred. Guardrails Auto approves every review regardless of defer; `deny` always blocks. Project coordinators still delegate mutations to members.",
+          },
+          {
+            kind: "paragraph",
+            text: "An explicit decision-tool grade does not grant permission or prove completion. `/defer` toggles persistent family deferral and holds macOS keep-awake; prompts and commands do not end it. Unresolved manual decisions wait in the review box.",
+          },
+        ],
+      },
+      {
+        heading: "Options and defaults",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "guardrails": {
+    "enabled": true,
+    "max_concurrent_shells": 8,
+    "shell_wait_seconds": 60,
+    "max_concurrent_subagents": 8,
+    "max_pending_reviews": 16,
+  },
+}`,
+          },
+          {
+            kind: "table",
+            head: ["Field", "Type", "Default", "Description"],
+            rows: [
+              ["`guardrails.enabled`", "boolean", "`true`", "`false` turns off rule evaluation. The family caps below still apply."],
+              ["`guardrails.max_concurrent_shells`", "positive integer", "`8`", "Running shells, including background shells, per root Session family."],
+              ["`guardrails.shell_wait_seconds`", "positive integer", "`60`", "Seconds a shell command over the family concurrency limit waits before failing."],
+              ["`guardrails.max_concurrent_subagents`", "positive integer", "`8`", "Running subagents per root Session family."],
+              ["`guardrails.max_pending_reviews`", "positive integer", "`16`", "Pending reviews per root Session family."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "Guardrail settings are read when a Location's services start, so a configuration reload does not change a running Location: changes apply after the backend restarts or that Location's services are rebuilt. The modes in Autonomous settings are durable Session state and apply immediately within their scopes; only the defaults for new Sessions live in configuration (`autonomy.defaults`).",
+          },
+        ],
+      },
+      {
+        heading: "Default rules",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "When YCoding starts, it creates each default rule file in the global `~/.ycoding/config/guardrails/` directory if that file is missing. It never changes an existing file. To turn a default off, set `enabled: false` in its file; a deleted default file is created again on the next start.",
+          },
+          {
+            kind: "table",
+            head: ["File", "Rule ID", "Decision", "Matches"],
+            rows: [
+              ["`destructive-git.md`", "`destructive-git`", "`ask`", "`git reset --hard`, `git clean` with `-f`, `git checkout -- .`, `git restore --worktree`, and `git branch -D`."],
+              ["`force-push.md`", "`force-push`", "`ask`", "`git push` with `--force`, `--force-with-lease`, or `-f`."],
+              ["`destructive-sql.md`", "`destructive-sql`", "`ask`", "Shell commands containing `drop table`, `drop database`, `drop schema`, `truncate`, or `delete from` in lowercase or uppercase."],
+              ["`home-root-deletion.md`", "`home-root-deletion`", "`deny`", "`rm -rf` or `rm -fr` of `/`, `~`, `~/`, `$HOME`, or `$HOME/`."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "Default rules match shell command text with the same patterns as your own rules. Edit a default file to change what it matches.",
+          },
+        ],
+      },
+      {
+        heading: "Custom rule files",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Each rule is one Markdown file with YAML frontmatter. Files are direct `guardrails/*.md` children of the global config directory (`~/.ycoding/config/guardrails/`) and of each discovered `.ycoding/` directory; nested directories are not scanned. The body is operator-facing and is not sent to the model.",
+          },
+          {
+            kind: "table",
+            head: ["Field", "Required", "Type", "Default", "Description"],
+            rows: [
+              ["`id`", "yes", "non-empty string", "—", "Stable rule identifier shown in reviews."],
+              ["`enabled`", "no", "boolean", "`true`", "`false` ignores the file, even if it is invalid."],
+              ["`decision`", "yes", "`allow` | `ask` | `deny`", "—", "What a match does."],
+              ["`actions`", "yes", "non-empty string[]", "—", "Action patterns, for example `shell`, `edit`, `write`, `patch`, `subagent`."],
+              ["`resources`", "yes", "non-empty string[]", "—", "Resource patterns. For `shell` the resource is the full command text."],
+              ["`reason`", "yes", "non-empty string", "—", "Text shown in the review."],
+              ["`priority`", "no", "integer", "`0`", "Higher sorts first within the same source layer."],
+            ],
+          },
+          {
+            kind: "list",
+            items: [
+              "Patterns match the whole string. `*` matches any characters, including spaces and `/`; `?` matches one character. A pattern ending in ` *` also matches the text without the trailing part, so `git push *` matches `git push`. Matching is case-sensitive except on Windows.",
+              "Prefix a pattern with `*` to match a command that has leading words, for example `*aws *s3 rb *` matches `AWS_PROFILE=x aws s3 rb s3://bucket`.",
+              "Source layers are evaluated nearest `.ycoding/` first, then broader ancestors, then the global directory. The first layer with a match decides. Within a layer, rules sort by descending `priority`, then file path and rule ID.",
+              "An enabled file with missing or invalid fields is listed as invalid. Its layer turns mutation actions into reviews with rule ID `configuration.invalid`; `read`, `glob`, `grep`, `webfetch`, and `websearch` stay available, and a valid `deny` in that layer still denies.",
+            ],
+          },
+          {
+            kind: "code",
+            language: "markdown",
+            label: ".ycoding/guardrails/protect-aws-resources.md",
+            code: `---
+id: protect-aws-resources
+decision: deny
+actions: [shell]
+resources:
+  - "*aws *s3 rb *"
+  - "*aws *cloudformation delete-stack*"
+  - "*aws *ec2 terminate-instances*"
+reason: Destructive AWS resource operation is not permitted by this rule
+priority: 100
+---
+Use a separately reviewed operations procedure.`,
+          },
+          {
+            kind: "code",
+            language: "markdown",
+            label: ".ycoding/guardrails/production.md",
+            code: `---
+id: protect-production
+decision: ask
+actions: [shell]
+resources:
+  - "kubectl * -n production*"
+  - "terraform apply*"
+reason: Production infrastructure modification
+priority: 100
+---
+Confirm the account, cluster, namespace, and change plan.`,
+          },
+        ],
+      },
+      {
+        heading: "Replies and approvals",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Choice", "Reply", "Effect"],
+            rows: [
+              ["Deny", "`reject`", "Deny the action."],
+              ["Allow once", "`once`", "Settle this review only."],
+              ["Allow for this Session", "`always`", "Approve this review and later reviews of the same rule IDs for the whole root Session family. The approval is stored with the root Session. A `deny` rule still blocks."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "Every review offers all three choices in one decision row shared with permission requests, plus Cancel and Retry as secondary recovery for a stuck review. Approving a guardrail review never widens a permission denial, and approving a permission never bypasses a guardrail review. When a review stays pending for 500 ms, the TUI sends the notification `Guardrail approval needed` with the `permission` sound.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "The Session guardrail sidebar shows the custom-rule count, approvals, blocked actions, family counters, and the invalid-file count. After adding a rule, confirm the invalid-file count is zero and check the next matching review names your rule ID. Test with synthetic commands rather than real destructive ones.",
+          },
+          { kind: "related", slugs: ["configuration/permissions", "configuration/autonomous", "troubleshooting"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/notifications",
+    title: "Notifications",
+    group: "Configuration",
+    description: "Terminal desktop attention alerts and sounds in cli.json.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Notifications ask for attention when work needs a human: an unresolved permission, question, form, or guardrail review, an error, or verified completion. Desktop notifications and sounds are configured in `cli.json`.",
+          },
+        ],
+      },
+      {
+        heading: "Terminal attention",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "~/.ycoding/config/cli.json",
+            code: `{
+  "attention": {
+    "enabled": true,
+    "notifications": true,
+    "sound": true,
+    "volume": 0.4,
+    "sound_pack": "ycoding.default",
+    "sounds": {
+      "permission": "~/sounds/permission.wav",
+      "done": "~/sounds/done.wav",
+    },
+  },
+}`,
+          },
+          {
+            kind: "table",
+            head: ["Setting", "Type", "Default", "Description"],
+            rows: [
+              ["`attention.enabled`", "boolean", "`true`", "Master switch for attention alerts."],
+              ["`attention.notifications`", "boolean", "`true`", "System notifications."],
+              ["`attention.sound`", "boolean", "`true`", "Attention sounds."],
+              ["`attention.volume`", "number 0–1", "`0.4`", "Sound volume."],
+              ["`attention.sound_pack`", "string", "`ycoding.default`", "Active sound-pack ID."],
+              ["`attention.sounds.<event>`", "string (file path)", "unset", "Per-event sound file. Events: `default`, `question`, `permission`, `error`, `done`, `subagent_done`."],
+            ],
+          },
+          {
+            kind: "paragraph",
+            text: "A pending request alerts after 500 ms and only once per request; replying first suppresses it. Routine child completion and continuation during an active goal are silent. A normal Session alerts on completion only after its own `task_complete` call succeeds with no running child task or shell.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Change `attention.volume` and trigger a question; the TUI rewrites `cli.json` atomically and keeps comments.",
+          },
+          { kind: "related", slugs: ["configuration/appearance", "usage/remote", "configuration/guardrails"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/permissions",
+    title: "Permissions",
+    group: "Configuration",
+    description: "Ordered tool rules, the three effects, last-match evaluation, built-in defaults, and inherited ceilings.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Permissions decide whether an agent may attempt a tool action: `allow` runs it, `deny` blocks it, and `ask` waits for a reply. Every rule list is evaluated from the end: the last rule whose `action` and `resource` both match decides. When nothing matches, the effect is `ask`.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "bun test *", "effect": "allow" },
+    { "action": "edit", "resource": "src/**", "effect": "allow" },
+    { "action": "edit", "resource": "src/generated/**", "effect": "deny" },
+    { "action": "external_directory", "resource": "~/secrets/*", "effect": "deny" },
+  ],
+}`,
+          },
+          {
+            kind: "paragraph",
+            text: "Put broad rules first and specific exceptions after them. In the example, `bun test --watch` is allowed, `git push` asks, and edits under `src/generated/` are denied even though `src/**` is allowed.",
+          },
+        ],
+      },
+      {
+        heading: "Rule shape",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Field", "Type", "Description"],
+            rows: [
+              ["`action`", "string pattern", "Tool action name, or `*` for every action."],
+              ["`resource`", "string pattern", "What the action targets. `*` matches everything."],
+              ["`effect`", "`allow` | `deny` | `ask`", "Decision when this is the last matching rule."],
+            ],
+          },
+          {
+            kind: "list",
+            items: [
+              "Patterns match the whole string. `*` matches any characters, including `/` and spaces; `?` matches one character. A pattern ending in ` *` also matches without the trailing part. Matching is case-sensitive except on Windows.",
+              "For `read`, `edit`, and `external_directory`, a resource starting with `~/`, `~`, or `$HOME` expands to the home directory. Shell command text is never rewritten.",
+              "When one call has several resources, any `deny` denies, otherwise any `ask` asks.",
+            ],
+          },
+          {
+            kind: "table",
+            head: ["Action", "Resource"],
+            rows: [
+              ["`read`, `edit`, `write`, `patch`", "File path relative to the Location for files inside it; the canonical absolute path for files outside it."],
+              ["`external_directory`", "`<absolute directory>/*` for a directory outside the Location, checked before reading or changing files there."],
+              ["`glob`, `grep`", "The search pattern."],
+              ["`shell`", "The full command text."],
+              ["`webfetch`", "The URL."],
+              ["`websearch`, `question`, `subagent`, `subagent_control`, `memory`, `computer`", "Tool-specific; use `*` to match every call."],
+              ["`<server>_<tool>`", "MCP tool calls, resource `*`. Characters outside `A–Z a–z 0–9 _ -` in the server or tool name become `_`."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Rule order and inheritance",
+        blocks: [
+          {
+            kind: "list",
+            ordered: true,
+            items: [
+              "Built-in agent defaults.",
+              "Global `permissions` from every config document, in load order.",
+              "The agent's own `permissions`.",
+              "A subagent's inherited permission ceiling from its parent.",
+              "Approvals saved with Always for the project, added as `allow` rules. They are consulted only when no rule from steps 1–4 denies the call.",
+            ],
+          },
+          {
+            kind: "table",
+            head: ["Built-in default rule", "Effect"],
+            rows: [
+              ["`*` on `*`", "allow"],
+              ["`external_directory` on `*`", "ask, except the tool-output and temporary directories"],
+              ["`read` on `*.env` and `*.env.*`", "ask"],
+              ["`read` on `*.env.example`", "allow"],
+              ["`question`, `plan_enter`, `plan_exit`", "deny for subagents; primaries allow `question` and `plan_enter`"],
+              ["`shell` on `*`", "allow for the named built-in agents; ask for `btw`"],
+              ["`subagent` on `*`", "deny for subagents"],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "How requests are answered",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Situation", "Behavior"],
+            rows: [
+              ["Permissions Manual", "`ask` waits for your reply."],
+              ["Permissions Auto", "Every `ask` is approved once by rule. Configured `deny` rules, permission ceilings, requests that require your explicit decision, and a held earlier rejection still apply."],
+              ["Active goal", "May resolve pending routine questions and Forms using defaults or the Goal agent in any Answers mode; it approves no `ask` and settles no guardrail reviews."],
+              ["`deny`", "Denied under every flag combination."],
+            ],
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "Permissions are not guardrails",
+            text: "Approving a guardrail review never widens a permission denial, and approving a permission never bypasses a guardrail review.",
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Run `ycoding debug agents` and read the agent's final `permissions` array; the last matching entry is the one that applies. An invalid `effect` such as `prompt` makes the whole config file fail validation.",
+          },
+          { kind: "related", slugs: ["configuration/guardrails", "configuration/autonomous", "configuration/tools"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/tools",
+    title: "Tools",
+    group: "Configuration",
+    description: "Built-in tools, how to disable them, shell limits, output truncation, and attachment handling.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Tools are what an agent can do in your environment. Each call is checked against permission rules, and mutation-capable calls also pass through guardrails. There is no `tools` key; control tools with `permissions` or by removing their plugin.",
+          },
+          {
+            kind: "table",
+            head: ["Tool", "Plugin ID", "Purpose"],
+            rows: [
+              ["`read`, `glob`, `grep`", "`ycoding.tool.read`, `.glob`, `.grep`", "Read files and search the workspace."],
+              ["`edit`, `write`, `patch`", "`ycoding.tool.edit`, `.write`, `.patch`", "Change files."],
+              ["`shell`", "`ycoding.tool.shell`", "Run commands with a finite timeout and optional memory limit."],
+              ["`webfetch`, `websearch`", "`ycoding.tool.webfetch`, `.websearch`", "Fetch a URL; local web search backed by Exa or Parallel."],
+              ["`browser`", "`ycoding.tool.browser`", "Paired Chrome tabs, Session-owned tabs, or an isolated browser."],
+              ["`decision`", "`ycoding.tool.decision`", "Evaluate bounded classification, fixed-option choices, rubric scores, or bounded text using an authorized provider."],
+              ["`computer`", "`ycoding.tool.computer`", "macOS iTerm sessions, Finder paths, and one identified app window."],
+              ["`memory`", "`ycoding.tool.memory`", "Explicit workspace knowledge."],
+              ["`subagent`, `subagent_control`, `todowrite`, `question`, `goal`, `skill`", "`ycoding.tool.subagent`, `.subagent-control`, `.todowrite`, `.question`, `.goal`, `.skill`", "Orchestration and Session control."],
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Structured decisions",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Agent judgments use `decision`; preserve owner choices and never treat their output as approval or completion proof. Insufficient evidence permits refusal. Answers Auto uses a valid explicit default or unique Recommended option first, then a tool-less helper using the Session model or `agents.auto.model` override; uncertain answers stay open. Unresolved manual decisions wait in the review box while deferred. Explicit decision requests use `provider: \"agent\"`, JSON `state`, and named typed questions; confidence is self-reported and uncalibrated. Send only authorized redacted evidence.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Decision helper model",
+            code: `{
+  "efficiency": {
+    "helper_models": {
+      "decision": "openai/gpt-6-luna-fast#medium",
+    },
+  },
+}`,
+          },
+          {
+            kind: "paragraph",
+            text: "The hidden built-in `decision` agent is reserved for internal judgments, has every tool denied, and is not a selectable foreground agent. An explicit `agents.decision.model` takes precedence over `efficiency.helper_models.decision`. With no agent override, an omitted helper selection or `\"session\"` uses the Session model. Choose a model and effort offered by your connected provider; the selector above is an example. The selected model's normal authentication route applies, including supported subscription routes, with its ordinary privacy, quota, and pricing. This is not a free-usage or zero-retention guarantee.",
+          },
+        ],
+      },
+      {
+        heading: "Asking for a bounded judgment",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "The agent decides when judgment is useful: choosing a subagent model/variant from verified candidates, choosing concrete options, classifying risk, grading against a rubric, checking predicates tests cannot settle, or recommending an option before question. Use tests, grep, typechecks, and inventory for verifiable facts. Supply self-contained evidence, observable criteria, neutral wording, distinct options with a keep-current/other fallback, and distinct adjacent score levels. Batch independent questions and separate dependent ones. Skip trivial choices, routine per-step classification, and repeated unchanged judgments.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Explicit decision request",
+            code: `{
+  "provider": "agent",
+  "request": {
+    "state": { "alternatives": "Two approaches have comparable cost; requirements are incomplete" },
+    "questions": [
+      {
+        "type": "choice", "name": "route", "instructions": "Choose the better-supported approach",
+        "choices": [
+          { "value": "keep-current", "description": "Retain the current approach" },
+          { "value": "change", "description": "Use the alternative" }
+        ]
+      },
+      { "type": "predicate", "name": "ready", "instructions": "Does the evidence support starting now?" }
+    ]
+  },
+}`,
+          },
+          {
+            kind: "list",
+            items: [
+              "Every predicate, choice, score, or text question can abstain for insufficient evidence: type `refusal`, null `answer`, `choice`, and `score`, and confidence `0`. A refusal is distinct from a real choice, including keep-current, or a low-confidence pick. The tool retains it in structured output and adds a model-visible explanation to gather missing evidence or ask the user.",
+              "Set the action threshold by the cost of being wrong. Refusal, errors, low or close confidence, and disagreement with evidence are uncertainty. Reuse settled judgments until evidence changes; never bypass permission ceilings or guardrails.",
+              "Invalid calls return a corrective JSON field path, expected shape/allowed values, and a minimal valid example without echoing secrets or evidence. Empty questions asks for one bounded question or skipping the tool. Unavailable-helper errors identify model settings and authentication to check; invalid TOON errors direct evidence or uncertainty handling. Calls remain cancellable and have no local wall-clock deadline or automatic retry; interruption does not establish provider billing cancellation.",
+              "Session startup uses normal defaults; guardrail reviews use the normal review path; goal continuation uses the goal helper and explicit goal actions. Answers Auto uses a valid explicit default or unique Recommended option first, then its tool-less helper with the Session model or `agents.auto.model` override; form validation remains unchanged and uncertain answers stay open. The top-level `decisions` config key is unsupported and produces a removed-key diagnostic, while helper model settings remain supported.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Tool configuration",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "Disable web search two ways",
+            code: `{
+  // Remove the tool entirely:
+  "plugins": ["-ycoding.tool.websearch"],
+  // Or keep it registered but deny every call:
+  "permissions": [{ "action": "websearch", "resource": "*", "effect": "deny" }],
+}`,
+          },
+          {
+            kind: "paragraph",
+            text: "In the Rust runtime, custom tools come from a configured native process extension or an MCP server. `.ycoding/tool/*.ts` and `.ycoding/tools/*.ts` are not loaded.",
+          },
+        ],
+      },
+      {
+        heading: "Resource limits",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "shell": "/bin/zsh",
+  "sandbox": { "writable_paths": [], "network": "deny" },
+  "shell_memory_limit_mb": 4096,
+  "tool_output": { "max_lines": 2000, "max_bytes": 200000 },
+  "attachments": {
+    "image": { "auto_resize": true, "max_width": 2000, "max_height": 2000, "max_base64_bytes": 5242880 },
+  },
+  "watcher": { "ignore": ["node_modules/**", "dist/**"] },
+}`,
+          },
+          {
+            kind: "table",
+            head: ["Field", "Type", "Default", "Description"],
+            rows: [
+              ["`sandbox`", "`{ writable_paths?, network? }`", "`network: \"deny\"`", "OS sandbox isolation for Sandboxed execution mode (`sandbox.writable_paths` and `sandbox.network`: `deny` or `allow`)."],
+              ["`shell_memory_limit_mb`", "integer 0–1048576", "unset (unlimited)", "Default memory ceiling; the tool's `memory_limit_mb` input overrides it per call, and `0` means unlimited."],
+              ["`tool_output.max_lines`", "positive integer", "`2000`", "Lines kept before truncation."],
+              ["`tool_output.max_bytes`", "positive integer", "`51200`", "Bytes kept before truncation."],
+              ["`attachments.image.auto_resize`", "boolean", "`true`", "Resize images that exceed the limits."],
+              ["`attachments.image.max_width`, `.max_height`", "positive integer (px)", "`2000`", "Maximum image dimensions."],
+              ["`attachments.image.max_base64_bytes`", "positive integer", "`5242880`", "Maximum encoded image size."],
+              ["`watcher.ignore`", "string[]", "unset", "Paths the filesystem watcher ignores."],
+            ],
+          },
+          {
+            kind: "list",
+            items: [
+              "The `shell` tool waits for the result in the foreground by default. Set `background: true` for long-running commands when independent work can continue. The tool returns a shell ID and delivers completion to the owning Session.",
+              "When the sandbox blocks a command, the model reruns it with `escalate: true`. That asks the `sandbox_escalation` permission with the same POSIX prefix grants as `shell` (for example `bun *`) and runs the one approved command unconfined.",
+              "The shell tool's `timeout` input accepts up to 3,600,000 ms (one hour); omission or `0` selects the 600,000 ms default. A foreground command still running after 300,000 ms moves to the background with its selected timeout preserved.",
+              "A finite memory limit sets `GOMEMLIMIT=<limit>MiB`, appends `--max-old-space-size=<limit>` to `NODE_OPTIONS`, and samples the command's process group every 250 ms on macOS and Linux, ending it with status `memory-limit`. It is resource control, not a security boundary.",
+              "Windows rejects a finite shell memory limit.",
+              "Truncated output keeps the head and tail around a marker; the full output is saved under `tool-output/` in the YCoding data directory.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Formatters and language servers",
+        blocks: [
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "ycoding.jsonc",
+            code: `{
+  "formatter": {
+    "prettier": {
+      "command": ["bun", "x", "prettier", "--write", "$FILE"],
+      "extensions": [".ts", ".tsx"],
+      "environment": { "NODE_ENV": "development" },
+    },
+  },
+  "lsp": {
+    "typescript": { "disabled": true },
+  },
+}`,
+          },
+          {
+            kind: "list",
+            items: [
+              "`formatter` and `lsp` accept `true`, `false`, or a record of named entries.",
+              "A formatter entry accepts `disabled`, `command`, `environment`, and `extensions`.",
+              "An LSP entry is `{ \"disabled\": true }` or `{ command, extensions?, disabled?, env?, initialization? }`.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Run `ycoding plugin list`: a removed tool plugin is absent. For a permission deny, the tool call fails with `Permission denied: <action>`. For memory limits, a command that exceeds the limit ends with status `memory-limit`.",
+          },
+          { kind: "related", slugs: ["configuration/permissions", "configuration/mcp", "usage/tui"] },
+        ],
+      },
+    ],
+  },
+  {
+    slug: "configuration/appearance",
+    title: "Appearance",
+    group: "Configuration",
+    description: "Theme, keybindings, scroll behavior, transcript presentation, and terminal integration in cli.json.",
+    sections: [
+      {
+        heading: "What it controls",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Terminal preferences live in one global file, `cli.json` in the YCoding config directory (usually `~/.ycoding/config/cli.json`). It accepts JSONC and keeps your comments when the TUI updates a setting. There is no project-level `cli.json`.",
+          },
+          {
+            kind: "code",
+            language: "jsonc",
+            label: "~/.ycoding/config/cli.json",
+            code: `{
+  "theme": { "name": "tokyonight", "mode": "dark" },
+  "leader": { "timeout": 2000 },
+  "keybinds": {
+    "leader": "ctrl+x",
+    "session_new": "<leader>n",
+    "sidebar_toggle": "<leader>b",
+    "app_toggle_animations": "none",
+  },
+  "scroll": { "speed": 1, "acceleration": true },
+  "diffs": { "wrap": "word", "tree": true, "single": false, "view": "auto" },
+  "session": { "sidebar": "auto", "scrollbar": true, "thinking": "show", "grouping": "auto" },
+  "prompt": { "editor": true, "paste": "compact" },
+  "terminal": { "title": true, "copy_on_select": true },
+  "hints": { "onboarding": true },
+  "mouse": true,
+  "animations": true,
+}`,
+          },
+        ],
+      },
+      {
+        heading: "Options and defaults",
+        blocks: [
+          {
+            kind: "table",
+            head: ["Setting", "Type", "Default", "Description"],
+            rows: [
+              ["`theme.name`", "string", "`ycoding`", "Theme ID."],
+              ["`theme.mode`", "`system` | `dark` | `light`", "unset (follows the terminal)", "`system` also follows the terminal."],
+              ["`leader.timeout`", "positive integer (ms)", "`2000`", "How long the leader key waits for the next key."],
+              ["`keybinds.<command>`", "string | `\"none\"` | `false` | array", "built-in map", "Override one binding; `\"none\"` or `false` unbinds it."],
+              ["`scroll.speed`", "number ≥ 0.001", "unset", "Distance per scroll tick."],
+              ["`scroll.acceleration`", "boolean", "unset", "Accelerate repeated scrolling."],
+              ["`diffs.wrap`", "`word` | `none`", "unset", "Diff line wrapping."],
+              ["`diffs.tree`, `diffs.single`", "boolean", "unset", "File tree and single-file patch view."],
+              ["`diffs.view`", "`auto` | `split` | `unified`", "unset", "`auto` picks from terminal width."],
+              ["`session.sidebar`", "`auto` | `hide`", "unset", "`auto` shows the rail when width permits."],
+              ["`session.scrollbar`", "boolean", "unset", "Transcript scrollbar."],
+              ["`session.thinking`", "`show` | `hide`", "unset", "Default reasoning visibility."],
+              ["`session.grouping`", "`auto` | `none`", "unset", "Group related transcript items."],
+              ["`prompt.editor`", "boolean", "unset", "Add the active editor file or selection as prompt context."],
+              ["`prompt.paste`", "`compact` | `full`", "unset", "Large-paste presentation."],
+              ["`terminal.title`", "boolean", "unset", "Update the terminal window title."],
+              ["`terminal.copy_on_select`", "boolean", "`true` except Windows", "Copy a mouse selection when released."],
+              ["`hints.onboarding`", "boolean", "unset", "Getting-started guidance."],
+              ["`debug.devtools`, `debug.timing`", "boolean", "unset", "DevTools sidebar and first-draw timing."],
+              ["`mouse`", "boolean", "`true`", "Terminal mouse capture."],
+              ["`animations`", "boolean", "unset", "`false` disables interface animation."],
+              ["`plugins`", "array of string | `{ package, options? }`", "unset", "Terminal-side plugins, separate from runtime `plugins`."],
+            ],
+          },
+          {
+            kind: "callout",
+            tone: "warning",
+            title: "One bad value resets the file",
+            text: "If `cli.json` has a syntax error or any value fails validation, for example `\"theme\": { \"mode\": \"auto\" }`, the whole file is treated as empty and every setting returns to its default.",
+          },
+        ],
+      },
+      {
+        heading: "Themes and keybindings",
+        blocks: [
+          {
+            kind: "list",
+            items: [
+              "The terminal controls its own font. To match the desktop and web interface, choose Geist Pixel Square in your terminal profile if your emulator supports it. Keep a monospace fallback for line drawing and braille symbols.",
+              "Built-in themes include `ycoding`, `tokyonight`, `catppuccin`, `dracula`, `gruvbox`, `nord`, `one-dark`, `one-dark-pro`, `high-contrast`, `rosepine`, and `solarized`. `one-dark` and `one-dark-pro` use the official One Dark and One Dark Pro palettes; `high-contrast` keeps every text color at 7:1 or better in both modes. Press `<leader>t` to list every available theme.",
+              "Custom themes are JSON files directly under `themes/` in the global config directory or an ancestor `.ycoding/themes/`; the file name without `.json` is the theme ID. Later files with the same ID replace earlier ones, nearer project directories last. An unreadable theme file is skipped and the other themes stay available; a standalone theme that omits `text.separator`, `text.hint`, or `text.label` uses its `text.subdued` color for them.",
+              "The default leader key is `ctrl+x`. Examples of bindings: `session_new` `<leader>n`, `session_list` `<leader>l`, `sidebar_toggle` `<leader>b`, `theme_list` `<leader>t`, `session_compact` `<leader>c`.",
+              "A binding string may list alternatives separated by commas, for example `\"ctrl+c,ctrl+d,<leader>q\"`.",
+              "With a selection, `Ctrl+C` (or `Cmd+C` on macOS) copies instead of exiting, and `Esc` clears the selection.",
+            ],
+          },
+        ],
+      },
+      {
+        heading: "Verify it took effect",
+        blocks: [
+          {
+            kind: "paragraph",
+            text: "Press `<leader>t` to confirm the active theme is selected in the theme list, and press a rebound key to confirm its command runs. If a change is ignored, open the Configuration section of the Status dialog: it lists each dropped value with its JSON path, and an unparsable file, the only case that reverts every setting in it, by path.",
+          },
+          { kind: "related", slugs: ["configuration/notifications", "usage/tui", "configuration"] },
+        ],
+      },
+    ],
+  },
+]

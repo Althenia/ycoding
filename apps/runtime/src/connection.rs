@@ -1,0 +1,2767 @@
+pub(crate) mod event_streams;
+
+use crate::{
+    convert,
+    dispatch::{
+        Bulk, CompletionReceivers, Failure, ReadFailure, Settled, availability_read_deadline,
+        run_read, spawn_read_stream,
+    },
+    log,
+    server::Shared,
+    wire_trace::Trace,
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt as _;
+use maitake_sync::{Semaphore, WaitQueue};
+use prost::{Message, Name};
+use see::sync as watch;
+use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+    time::{Duration, Instant},
+};
+use ycoding_core::event_feed::Subscriber;
+use ycoding_core::exec::{TaskError, TaskHandle};
+use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
+use ycoding_core::ycoding_store::analytics::operations::{self, Metric, Outcome};
+use ycoding_moq::{
+    Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST,
+    REQUEST_ERROR_INTERNAL_ERROR, TrackPublisher, TrackRequest,
+};
+use ycoding_protocol::{
+    connection::{Close, Config, Connection, Decision, EventMetadata, ProtocolError},
+    decode_strict, limits, v5,
+};
+
+const LOG_PAGE: usize = 64;
+
+struct Inflight {
+    cancelled: Arc<AtomicBool>,
+    abort: Option<TaskHandle<()>>,
+    trace: Option<Trace>,
+    mutation: bool,
+}
+
+struct Transfer {
+    bulk: Bulk,
+    transfer_id: String,
+    started: bool,
+    offset: usize,
+    index: u32,
+}
+
+enum Progress {
+    Blocked,
+    Done,
+    Live,
+    Failed(ProtocolError),
+}
+
+struct PendingLog {
+    session: session::Id,
+    after: Option<i64>,
+    follow: bool,
+    scope: v5::Scope,
+}
+
+struct LiveSub {
+    request_id: String,
+    sub_id: String,
+    session: session::Id,
+    scope: v5::Scope,
+    initial_after: Option<i64>,
+    next: Option<i64>,
+    follow: bool,
+    accepted: bool,
+    result_handed: bool,
+    dirty: bool,
+    last_created_ms: i64,
+    page: LogPage,
+}
+
+type LogRead = Result<ycoding_core::session::log::Page, ycoding_core::ycoding_store::Error>;
+
+#[derive(Default)]
+enum LogPage {
+    #[default]
+    Idle,
+    Loading(TaskHandle<LogRead>),
+    Ready(LogRead, usize),
+    Ending,
+}
+
+fn durable_aggregate(scope: &v5::Scope, sub_id: &str) -> String {
+    match &scope.target {
+        Some(v5::scope::Target::Session(session)) => session.clone(),
+        _ => sub_id.into(),
+    }
+}
+
+#[derive(Default)]
+struct Lanes(HashMap<Option<String>, oneshot::Receiver<()>>);
+
+impl Lanes {
+    fn submit<F>(&mut self, key: Option<String>, job: F, unsettled: Unsettled)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if self.0.len() >= limits::PENDING_REQUESTS as usize {
+            self.0.retain(|_, tail| matches!(tail.try_recv(), Ok(None)));
+        }
+        let (release, tail) = oneshot::channel();
+        let core_key = key.clone().unwrap_or_default();
+        let predecessor = self.0.insert(key, tail);
+        ycoding_core::exec::spawn_local(async move {
+            if let Some(predecessor) = predecessor {
+                let _ = predecessor.await;
+            }
+            if !unsettled.cancelled.load(Ordering::Acquire) {
+                run_write(&core_key, job, unsettled).await;
+            }
+            let _ = release.send(());
+        })
+        .detach();
+    }
+}
+
+/// Settles a request whose handler never completed on the pool (worker exit, overload or
+/// panic) so the connection never waits on it forever.
+struct Unsettled {
+    completions: async_channel::Sender<(String, Option<Settled>)>,
+    cancelled: Arc<AtomicBool>,
+    request_id: String,
+    descriptor: v5::OperationDescriptor,
+}
+
+impl Unsettled {
+    async fn settle(self, error: ReadFailure) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let settled = self.failure(error);
+        let _ = self
+            .completions
+            .send((self.request_id, Some(settled)))
+            .await;
+    }
+
+    fn failure(&self, error: ReadFailure) -> Settled {
+        let message = match error {
+            ReadFailure::Worker(TaskError::Cancelled) => {
+                "Request worker stopped before the request completed"
+            }
+            ReadFailure::Worker(TaskError::Overloaded) => crate::wire_trace::LOCAL_OVERLOAD,
+            ReadFailure::Worker(TaskError::Panicked) => "Request handler failed",
+            ReadFailure::Deadline => crate::wire_trace::READ_TIMEOUT,
+        };
+        Settled::Result(v5::Result {
+            request_id: self.request_id.clone(),
+            operation_id: self.descriptor.operation_id,
+            settlement: self.descriptor.settlement,
+            outcome: Some(v5::result::Outcome::Error(
+                Failure::Unavailable(message.into()).payload(&self.descriptor),
+            )),
+        })
+    }
+}
+
+// Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
+// connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
+// The local shim owns the remote handle: aborting or dropping it cancels the handler.
+fn offload<F>(key: &str, job: F, unsettled: Unsettled) -> TaskHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let key = key.to_owned();
+    ycoding_core::exec::spawn_local(async move { run_write(&key, job, unsettled).await })
+}
+
+async fn run_write<F>(key: &str, job: F, unsettled: Unsettled)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let outcome = match ycoding_core::exec::CorePool::global() {
+        Some(pool) => {
+            pool.spawn_on_core_bounded(pool.core_for_session(key), job)
+                .await
+                .await
+        }
+        None => ycoding_core::exec::spawn(job).await,
+    };
+    if let Err(error) = outcome {
+        unsettled.settle(ReadFailure::Worker(error)).await;
+    }
+}
+
+fn offload_read<F>(session: Option<&str>, job: F, unsettled: Unsettled) -> TaskHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let pool = ycoding_core::exec::CorePool::global();
+    let exclude = session
+        .zip(pool.as_ref())
+        .map(|(id, pool)| pool.core_for_session(id));
+    let deadline = availability_read_deadline(&unsettled.descriptor.diagnostic_name);
+    ycoding_core::exec::spawn_local(async move {
+        if let Err(error) =
+            run_read(pool, exclude, crate::liveness::STALL_BOUND, deadline, job).await
+        {
+            unsettled.settle(error).await;
+        }
+    })
+}
+
+struct Driver {
+    connection: Connection,
+    shared: Arc<Shared>,
+    epoch: String,
+    tracks: bool,
+    peer_contract: Option<String>,
+    closed: Arc<AtomicBool>,
+    started: Instant,
+    inflight: HashMap<String, Inflight>,
+    read_slots: Arc<Semaphore>,
+    write_slots: Arc<Semaphore>,
+    lanes: Lanes,
+    read_completions: async_channel::Sender<(String, Option<Settled>)>,
+    write_completions: async_channel::Sender<(String, Option<Settled>)>,
+    close: Option<Close>,
+    pending_completions: VecDeque<(String, Settled, bool)>,
+    transfers: VecDeque<Transfer>,
+    active_transfers: HashMap<String, (String, usize)>,
+    next_transfer: u64,
+    pending_logs: HashMap<String, PendingLog>,
+    subs: Vec<LiveSub>,
+    pending_events: HashMap<String, v5::Scope>,
+    streams: Vec<event_streams::Stream>,
+    follow: Option<Subscriber>,
+    wake: Arc<WaitQueue>,
+    track_stop: watch::Sender<bool>,
+    dynamic_tracks: crate::tracks::DynamicTracks,
+    bound_tracks: HashMap<String, TrackPublisher>,
+}
+
+pub(crate) async fn run(
+    mut carrier: Carrier,
+    shared: Arc<Shared>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let epoch = shared.next_epoch();
+    let stop = crate::health::ConnectionStop::new(
+        &shared.environment.services.identity.source_epoch,
+        &epoch,
+    );
+    let tracks = carrier.mapping() == Mapping::Tracks;
+    let mut track_requests = if tracks {
+        carrier.take_track_requests()
+    } else {
+        None
+    };
+    let config = Config {
+        local_role: v5::PeerRole::Server,
+        peer_role: v5::PeerRole::LocalClient,
+        source_epoch: shared.environment.services.identity.source_epoch.clone(),
+        connection_epoch: epoch.clone(),
+        budgets: shared.environment.services.budgets.clone(),
+        authorized_sessions: BTreeSet::new(),
+        authorized_workspaces: BTreeSet::new(),
+        reservation: None,
+        event_types: BTreeSet::from([
+            "ycoding.v5.SessionLogItem".into(),
+            "ycoding.v5.PublicEvent".into(),
+            v5::IndexNotice::full_name(),
+        ]),
+        tracks,
+    };
+    let Ok(connection) = Connection::new(config, shared.dispatcher.descriptors(), 0) else {
+        return;
+    };
+    let (read_completions, reads) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+    let (write_completions, writes) = async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+    let mut results = CompletionReceivers::new(reads, writes);
+    let (track_stop, _) = watch::channel(false);
+    let mut driver = Driver {
+        connection,
+        shared,
+        epoch,
+        tracks,
+        peer_contract: None,
+        closed: Arc::new(AtomicBool::new(false)),
+        started: Instant::now(),
+        inflight: HashMap::new(),
+        read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+        lanes: Lanes::default(),
+        read_completions,
+        write_completions,
+        close: None,
+        pending_completions: VecDeque::new(),
+        transfers: VecDeque::new(),
+        active_transfers: HashMap::new(),
+        next_transfer: 1,
+        pending_logs: HashMap::new(),
+        subs: Vec::new(),
+        pending_events: HashMap::new(),
+        streams: Vec::new(),
+        follow: None,
+        wake: Arc::new(WaitQueue::new()),
+        track_stop,
+        dynamic_tracks: crate::tracks::DynamicTracks::default(),
+        bound_tracks: HashMap::new(),
+    };
+    let wake = driver.wake.clone();
+    loop {
+        let capacity = carrier.send_capacity().min(32);
+        let frames = driver.pump_up_to(capacity);
+        if frames.len() == 32 {
+            wake.wake();
+        }
+        for frame in frames {
+            let stopped = if stop.pending() {
+                v5::Frame::decode(frame.as_slice())
+                    .ok()
+                    .and_then(|frame| match frame.body {
+                        Some(v5::frame::Body::Result(result)) if result.operation_id == 3017 => {
+                            Some(result.request_id)
+                        }
+                        _ => None,
+                    })
+            } else {
+                None
+            };
+            if !carrier.send(frame) {
+                driver.transport(Outcome::Failed);
+                return;
+            }
+            if let Some(request) = stopped {
+                stop.sent(&request);
+            }
+        }
+        if let Some(close) = driver.close.take() {
+            if close.code != 1012 {
+                driver.transport(Outcome::Failed);
+            }
+            tracing::info!(
+                connection = %driver.epoch,
+                initiator = "local",
+                code = close.code,
+                reason = %close.reason(),
+                cause = driver.connection.close_cause().unwrap_or("none"),
+                uptime_ms = driver.started.elapsed().as_millis() as u64,
+                streams = driver.subs.len() + driver.streams.len(),
+                "closing v5 connection"
+            );
+            carrier.close(close.code, close.reason().as_ref()).await;
+            break;
+        }
+        let deadline = driver
+            .connection
+            .next_deadline()
+            .and_then(|ms| driver.started.checked_add(Duration::from_millis(ms)));
+        enum Event {
+            Incoming(Incoming),
+            Completed(Result<(String, Option<Settled>), async_channel::RecvError>),
+            Track(Result<TrackRequest, async_channel::RecvError>),
+            StreamRead,
+            Wake,
+            Timer,
+            Shutdown,
+        }
+        let event = {
+            let mut resumed = std::pin::pin!(carrier.send_resumed().fuse());
+            let mut incoming = std::pin::pin!(carrier.recv().fuse());
+            let pending = driver.pending_completions.len();
+            let pending_writes = driver
+                .pending_completions
+                .iter()
+                .filter(|(_, _, mutation)| *mutation)
+                .count();
+            let mut completed = std::pin::pin!(
+                results
+                    .recv_available(
+                        pending - pending_writes < limits::PENDING_REQUESTS as usize,
+                        pending_writes < limits::PENDING_REQUESTS as usize,
+                    )
+                    .fuse()
+            );
+            let mut track = std::pin::pin!(
+                async {
+                    match &track_requests {
+                        Some(receiver) => receiver.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut woke = std::pin::pin!(wake.wait().fuse());
+            let mut timer = std::pin::pin!(
+                async {
+                    match deadline {
+                        Some(due) => ycoding_core::exec::sleep_until(due).await,
+                        None => std::future::pending().await,
+                    }
+                }
+                .fuse()
+            );
+            let mut halted = std::pin::pin!(shutdown.changed().fuse());
+            let mut page = std::pin::pin!(driver.stream_read_ready().fuse());
+            futures_util::select! {
+                incoming = incoming => Event::Incoming(incoming),
+                completed = completed => Event::Completed(completed),
+                request = track => Event::Track(request),
+                _ = page => Event::StreamRead,
+                _ = woke => Event::Wake,
+                _ = resumed => Event::Wake,
+                _ = timer => Event::Timer,
+                _ = halted => Event::Shutdown,
+            }
+        };
+        match event {
+            Event::Incoming(incoming) => {
+                let mut next = Some(incoming);
+                let mut processed = 0usize;
+                let mut closed = false;
+                while let Some(incoming) = next {
+                    match incoming {
+                        Incoming::Frame(bytes) => {
+                            driver.receive(&bytes);
+                            processed += 1;
+                            if driver.close.is_some() || processed >= 16 {
+                                break;
+                            }
+                            next = carrier.try_recv();
+                        }
+                        Incoming::Oversized(length) => {
+                            driver.reject(length);
+                            break;
+                        }
+                        Incoming::Failed => {
+                            tracing::info!(connection = %driver.epoch, cause = "carrier_failed", "v5 carrier failed");
+                            driver.fail(ProtocolError::Malformed);
+                            break;
+                        }
+                        Incoming::Closed { code, reason } => {
+                            driver.transport(if matches!(code, Some(1000 | 1001 | 1012)) {
+                                Outcome::Ok
+                            } else {
+                                Outcome::Failed
+                            });
+                            tracing::info!(
+                                connection = %driver.epoch,
+                                initiator = "peer",
+                                ?code,
+                                reason = crate::wire_trace::close_label(&reason),
+                                uptime_ms = driver.started.elapsed().as_millis() as u64,
+                                streams = driver.subs.len() + driver.streams.len(),
+                                "v5 peer closed the connection"
+                            );
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed {
+                    break;
+                }
+            }
+            Event::Completed(Ok((request_id, result))) => driver.complete(request_id, result),
+            Event::Completed(Err(_)) => {}
+            Event::Track(Ok(request)) => driver.handle_track_request(request),
+            Event::Track(Err(_)) => track_requests = None,
+            Event::Wake | Event::Timer | Event::StreamRead => {}
+            Event::Shutdown => driver.fail_with(Close {
+                code: 1012,
+                category: ProtocolError::Closed,
+            }),
+        }
+    }
+}
+
+impl Driver {
+    fn now(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    #[cfg(test)]
+    fn pump(&mut self) -> Vec<Vec<u8>> {
+        self.pump_up_to(usize::MAX)
+    }
+
+    fn pump_up_to(&mut self, capacity: usize) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        if capacity == 0 {
+            let decisions = self.connection.advance(self.now());
+            self.apply(decisions, None);
+        }
+        while self.close.is_none() && frames.len() < capacity {
+            self.feed_completions();
+            self.feed_transfers();
+            self.feed_subs();
+            self.feed_streams();
+            let now = self.now();
+            let Some(prepared) = self.connection.prepare_handoff(now) else {
+                break;
+            };
+            let track_id = prepared.track_id().map(str::to_owned);
+            let end_track = matches!(
+                prepared.frame().body,
+                Some(v5::frame::Body::BulkEnd(_) | v5::frame::Body::StreamEnd(_))
+            );
+            let ended_transfer = match &prepared.frame().body {
+                Some(v5::frame::Body::BulkEnd(end)) => Some(end.transfer_id.clone()),
+                _ => None,
+            };
+            let bytes = prepared.frame().encode_to_vec();
+            match self.connection.handoff(prepared, bytes.len() as u64, now) {
+                Ok(decisions) => {
+                    let sent = decisions
+                        .iter()
+                        .any(|decision| matches!(decision, Decision::Send(_)));
+                    self.note_handed(&decisions);
+                    self.apply(decisions, None);
+                    if sent {
+                        if let Some(transfer_id) = ended_transfer {
+                            self.active_transfers.remove(&transfer_id);
+                        }
+                        if let Some(tid) = track_id.as_deref()
+                            && self.bound_tracks.contains_key(tid)
+                        {
+                            let delivered = self
+                                .bound_tracks
+                                .get(tid)
+                                .is_some_and(|publisher| publisher.send(bytes));
+                            if !delivered {
+                                self.stall_track(tid);
+                            } else if end_track
+                                && let Some(publisher) = self.bound_tracks.remove(tid)
+                            {
+                                publisher.end(PublishDoneCode::TrackEnded, "complete");
+                            }
+                        } else {
+                            frames.push(bytes);
+                        }
+                    }
+                }
+                Err(error) => self.fail(error),
+            }
+        }
+        let notifications = self.connection.take_decisions();
+        self.apply(notifications, None);
+        frames
+    }
+
+    fn receive(&mut self, bytes: &[u8]) {
+        let now = self.now();
+        let Some(token) = self.connection.admit_incoming(bytes.len() as u64) else {
+            return self.refused();
+        };
+        let Ok(frame) = decode_strict::<v5::Frame>(bytes) else {
+            return match self.connection.reject_incoming(&token) {
+                Ok(decisions) => self.apply(decisions, None),
+                Err(error) => self.fail(error),
+            };
+        };
+        if let Some(v5::frame::Body::Hello(hello)) = &frame.body {
+            self.peer_contract = Some(crate::wire_trace::contract(&hello.contract_digest));
+        }
+        let ordinal = frame.delivery_ordinal;
+        let credit = crate::tracks::dynamic_credit(&frame);
+        match self.connection.accept_incoming(&token, frame, now) {
+            Ok(decisions) => {
+                if !self.connection.is_closed()
+                    && let Some(credit) = credit
+                {
+                    self.dynamic_tracks.credit(&credit);
+                }
+                self.apply(decisions, ordinal)
+            }
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn transport(&self, outcome: Outcome) {
+        operations::record_keyed(
+            Metric::MoqTransport,
+            1,
+            outcome,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
+    }
+
+    fn reject(&mut self, length: u64) {
+        self.transport(Outcome::Busy);
+        let Some(token) = self.connection.admit_incoming(length) else {
+            return self.refused();
+        };
+        match self.connection.reject_incoming(&token) {
+            Ok(decisions) => self.apply(decisions, None),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn refused(&mut self) {
+        let decisions = self.connection.take_decisions();
+        self.apply(decisions, None);
+        if self.close.is_none() {
+            self.fail(ProtocolError::Limit);
+        }
+    }
+
+    fn apply(&mut self, decisions: Vec<Decision>, ordinal: Option<u64>) {
+        for decision in decisions {
+            match decision {
+                Decision::Established => tracing::info!(
+                    connection = %self.epoch,
+                    mapping = if self.tracks { "tracks" } else { "legacy" },
+                    revision = limits::REVISION,
+                    version = %self.shared.environment.services.identity.version,
+                    local_contract = crate::wire_trace::local_contract(),
+                    peer_contract = self.peer_contract.as_deref(),
+                    elapsed_ms = self.now(),
+                    "v5 connection established"
+                ),
+                Decision::Send(_) | Decision::EventBatchReleased { .. } => {}
+                Decision::TrackStalled { track_id } => self.stall_track(&track_id),
+                Decision::Request(request) => {
+                    self.consume(ordinal);
+                    self.dispatch(request);
+                }
+                Decision::Control(_) => self.consume(ordinal),
+                Decision::CancelWork { target, mutation } => self.cancel(&target, mutation),
+                Decision::Closed(close) => self.fail_with(close),
+                _ => self.fail(ProtocolError::Direction),
+            }
+        }
+    }
+
+    fn stall_track(&mut self, track_id: &str) {
+        operations::record_keyed(
+            Metric::MoqTrackBackpressure,
+            1,
+            Outcome::Timeout,
+            crate::wire_trace::connection_key(&self.epoch),
+        );
+        self.transport(Outcome::Timeout);
+        if let Some(publisher) = self.bound_tracks.remove(track_id) {
+            publisher.end(PublishDoneCode::TooFarBehind, "track stalled");
+        }
+        if let Some(transfer_id) = track_id.strip_prefix("bulk/") {
+            self.transfers
+                .retain(|transfer| transfer.transfer_id != transfer_id);
+            self.active_transfers.remove(transfer_id);
+        }
+        let epoch = self.epoch.clone();
+        let subscriptions = &self.shared.environment.subscriptions;
+        self.subs.retain(|sub| {
+            let sub_track = format!(
+                "session/{}/log/{}",
+                convert::readable(sub.session.as_lossless()),
+                sub.sub_id
+            );
+            if sub_track == track_id {
+                subscriptions.remove(&epoch, &sub.sub_id);
+                false
+            } else {
+                true
+            }
+        });
+        self.drop_streams_for_track(track_id);
+        let now = self.now();
+        let decisions = self.connection.reset_track(track_id, now);
+        self.apply(decisions, None);
+    }
+
+    fn handle_track_request(&mut self, request: TrackRequest) {
+        let Some(track) = crate::tracks::TrackName::parse(request.track()) else {
+            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "unknown track");
+            return;
+        };
+        let source_epoch = self
+            .shared
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .clone();
+        match track {
+            crate::tracks::TrackName::Index => {
+                let Some(core) = self.shared.environment.services.core.clone() else {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "core unavailable");
+                    return;
+                };
+                let epoch = self.epoch.clone();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
+                let publisher = request.accept(1);
+                spawn_read_stream(crate::tracks::run_index_track(
+                    publisher,
+                    core,
+                    epoch,
+                    source_epoch,
+                    false,
+                    stop,
+                ))
+                .detach();
+            }
+            crate::tracks::TrackName::SessionLive(session_id) => {
+                let Some(core) = self.shared.environment.services.core.clone() else {
+                    request.reject(REQUEST_ERROR_INTERNAL_ERROR, "core unavailable");
+                    return;
+                };
+                let Ok(id) = session::Id::new(session_id.as_str()) else {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
+                    return;
+                };
+                let epoch = self.epoch.clone();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
+                spawn_read_stream(async move {
+                    let Some(request) = admit_session_track(request, &core, &id).await else {
+                        return;
+                    };
+                    crate::tracks::run_session_live_track(
+                        request,
+                        core,
+                        id,
+                        epoch,
+                        source_epoch,
+                        None,
+                        stop,
+                    )
+                    .await;
+                })
+                .detach();
+            }
+            crate::tracks::TrackName::SessionLog { session, sub_id } => {
+                let Some(core) = self.shared.environment.services.core.clone() else {
+                    request.reject(REQUEST_ERROR_INTERNAL_ERROR, "core unavailable");
+                    return;
+                };
+                let Ok(id) = session::Id::new(session.as_str()) else {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "invalid session id");
+                    return;
+                };
+                let bound = self
+                    .subs
+                    .iter()
+                    .position(|sub| sub.sub_id == sub_id && sub.session == id)
+                    .map(|index| {
+                        let sub = self.subs.remove(index);
+                        self.shared
+                            .environment
+                            .subscriptions
+                            .remove(&self.epoch, &sub.sub_id);
+                        if sub.accepted {
+                            let _ = self.connection.release_subscription(
+                                &sub.sub_id,
+                                ycoding_protocol::connection::Direction::Send,
+                            );
+                        }
+                        (sub.initial_after, sub.follow)
+                    });
+                let epoch = self.epoch.clone();
+                let stop = self.dynamic_tracks.open(
+                    request.track(),
+                    &self.connection,
+                    self.track_stop.subscribe(),
+                );
+                match bound {
+                    Some((after, follow)) => {
+                        let publisher = request.accept(1);
+                        spawn_read_stream(Box::pin(crate::tracks::run_session_log_track(
+                            publisher,
+                            core,
+                            id,
+                            sub_id,
+                            after,
+                            follow,
+                            epoch,
+                            source_epoch,
+                            None,
+                            stop,
+                        )))
+                        .detach();
+                    }
+                    None => {
+                        spawn_read_stream(Box::pin(async move {
+                            let Some(request) = admit_session_track(request, &core, &id).await
+                            else {
+                                return;
+                            };
+                            crate::tracks::run_session_log_track(
+                                request.accept(1),
+                                core,
+                                id,
+                                sub_id,
+                                None,
+                                false,
+                                epoch,
+                                source_epoch,
+                                None,
+                                stop,
+                            )
+                            .await;
+                        }))
+                        .detach();
+                    }
+                }
+            }
+            crate::tracks::TrackName::Bulk(transfer_id) => {
+                let known = self
+                    .transfers
+                    .iter()
+                    .any(|transfer| transfer.transfer_id == transfer_id)
+                    || self.active_transfers.contains_key(&transfer_id);
+                if !known {
+                    request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "transfer not found");
+                    return;
+                }
+                let publisher = request.accept(3);
+                self.bound_tracks
+                    .insert(format!("bulk/{transfer_id}"), publisher);
+            }
+        }
+    }
+
+    fn consume(&mut self, ordinal: Option<u64>) {
+        let Some(ordinal) = ordinal else {
+            return self.fail(ProtocolError::Malformed);
+        };
+        let now = self.now();
+        if let Err(error) = self
+            .connection
+            .consume(v5::LedgerClass::Normal, ordinal, now)
+        {
+            self.fail(error);
+        }
+    }
+
+    fn dispatch(&mut self, request: v5::Request) {
+        let shared = self.shared.clone();
+        let Some(descriptor) = shared.dispatcher.descriptor(request.operation_id) else {
+            return self.fail(ProtocolError::Malformed);
+        };
+        let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
+        let serialized = mutation && descriptor.diagnostic_name != "native.mcp.call";
+        let trace = Trace::start(descriptor);
+        let lane = ycoding_protocol::connection::mutation_lane(&request.scope).map(str::to_owned);
+        let request_id = request.request_id.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (slots, completions) = if mutation {
+            (&self.write_slots, &self.write_completions)
+        } else {
+            (&self.read_slots, &self.read_completions)
+        };
+        let unsettled = Unsettled {
+            completions: completions.clone(),
+            cancelled: cancelled.clone(),
+            request_id: request_id.clone(),
+            descriptor: descriptor.clone(),
+        };
+        let Ok(permit) = slots.try_acquire_owned(1) else {
+            let settled = unsettled.failure(ReadFailure::Worker(TaskError::Overloaded));
+            if let Some(trace) = trace {
+                trace.settled("local", &self.epoch, &request_id, Some(&settled));
+            }
+            self.pending_completions
+                .push_back((request_id, settled, mutation));
+            self.feed_completions();
+            return;
+        };
+        let completions = completions.clone();
+        let stashed = stash_log(&shared, &request);
+        if let Some(scope) = stash_events(&shared, &request) {
+            self.pending_events
+                .insert(request.request_id.clone(), scope);
+        }
+        let job = {
+            let cancelled = cancelled.clone();
+            let connection_id = self.epoch.clone();
+            let closed = self.closed.clone();
+            async move {
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let environment = shared.environment.clone();
+                let request_id = request.request_id.clone();
+                let result = shared
+                    .dispatcher
+                    .invoke(environment, connection_id.clone(), request)
+                    .await;
+                if closed.load(Ordering::Acquire) {
+                    shared.environment.uploads.clear_connection(&connection_id);
+                }
+                drop(permit);
+                let _ = completions.send((request_id, result)).await;
+            }
+        };
+        let abort = if serialized {
+            self.lanes.submit(lane, job, unsettled);
+            None
+        } else if mutation {
+            Some(offload(
+                lane.as_deref().unwrap_or(&request_id),
+                job,
+                unsettled,
+            ))
+        } else {
+            Some(offload_read(lane.as_deref(), job, unsettled))
+        };
+        if let Some(stashed) = stashed {
+            self.pending_logs.insert(request_id.clone(), stashed);
+        }
+        self.inflight.insert(
+            request_id,
+            Inflight {
+                cancelled,
+                abort,
+                trace,
+                mutation,
+            },
+        );
+    }
+
+    fn cancel(&mut self, target: &v5::cancel::Target, _mutation: bool) {
+        let removed = self
+            .active_transfers
+            .iter()
+            .filter_map(|(transfer_id, (request_id, _))| {
+                let matches = match target {
+                    v5::cancel::Target::RequestId(id) => request_id == id,
+                    v5::cancel::Target::TransferId(id) => transfer_id == id,
+                };
+                matches.then(|| transfer_id.clone())
+            })
+            .collect::<Vec<_>>();
+        self.transfers
+            .retain(|transfer| !removed.contains(&transfer.transfer_id));
+        for transfer_id in removed {
+            self.active_transfers.remove(&transfer_id);
+            if let Some(publisher) = self.bound_tracks.remove(&format!("bulk/{transfer_id}")) {
+                publisher.end(PublishDoneCode::TrackEnded, "cancelled");
+            }
+        }
+        let v5::cancel::Target::RequestId(request_id) = target else {
+            return;
+        };
+        self.pending_logs.remove(request_id);
+        self.pending_events.remove(request_id);
+        self.cancel_pending_streams(request_id);
+        self.pending_completions
+            .retain(|(id, _, _)| id != request_id);
+        let Some(inflight) = self.inflight.remove(request_id) else {
+            return;
+        };
+        if let Some(trace) = inflight.trace {
+            trace.abandoned("local", &self.epoch, request_id, "cancelled");
+        }
+        inflight.cancelled.store(true, Ordering::Release);
+        if let Some(mut abort) = inflight.abort {
+            abort.abort();
+        }
+    }
+
+    fn complete(&mut self, request_id: String, settled: Option<Settled>) {
+        let Some(inflight) = self.inflight.remove(&request_id) else {
+            return;
+        };
+        if let Some(abort) = inflight.abort {
+            abort.detach();
+        }
+        if let Some(trace) = inflight.trace {
+            trace.settled("local", &self.epoch, &request_id, settled.as_ref());
+        }
+        let Some(settled) = settled else {
+            return self.fail(ProtocolError::Direction);
+        };
+        let settled = if let Settled::Bulk(bulk) | Settled::Asset { bulk, .. } = &settled
+            && self
+                .active_transfers
+                .values()
+                .map(|(_, bytes)| *bytes)
+                .chain(self.pending_completions.iter().filter_map(
+                    |(_, response, _)| match response {
+                        Settled::Bulk(bulk) | Settled::Asset { bulk, .. } => Some(bulk.body.len()),
+                        Settled::Result(_) => None,
+                    },
+                ))
+                .sum::<usize>()
+                .saturating_add(bulk.body.len())
+                > limits::BULK_MESSAGE_BYTES as usize
+        {
+            let Some(descriptor) = self.shared.dispatcher.descriptor(bulk.operation_id) else {
+                return self.fail(ProtocolError::Direction);
+            };
+            Settled::Result(v5::Result {
+                request_id: request_id.clone(),
+                operation_id: bulk.operation_id,
+                settlement: descriptor.settlement,
+                outcome: Some(v5::result::Outcome::Error(
+                    Failure::Unavailable("bulk transfer backlog is full".into())
+                        .payload(descriptor),
+                )),
+            })
+        } else {
+            settled
+        };
+        self.pending_completions
+            .push_back((request_id, settled, inflight.mutation));
+        self.feed_completions();
+    }
+
+    fn push_transfer(&mut self, bulk: Bulk) {
+        let transfer_id = format!("t{}", self.next_transfer);
+        self.next_transfer += 1;
+        self.active_transfers.insert(
+            transfer_id.clone(),
+            (bulk.request_id.clone(), bulk.body.len()),
+        );
+        self.transfers.push_back(Transfer {
+            bulk,
+            transfer_id,
+            started: false,
+            offset: 0,
+            index: 0,
+        });
+    }
+
+    fn feed_completions(&mut self) {
+        let mut index = 0;
+        while index < self.pending_completions.len() && self.close.is_none() {
+            let (request_id, settled, mutation) = self.pending_completions.remove(index).unwrap();
+            let (result, bulk) = match settled {
+                Settled::Bulk(bulk) => {
+                    self.push_transfer(bulk);
+                    continue;
+                }
+                Settled::Asset { metadata, bulk } => (metadata, Some(bulk)),
+                Settled::Result(result) => (result, None),
+            };
+            let reserved = self.reserve(
+                v5::LedgerClass::Normal,
+                v5::frame::Body::Result(result.clone()),
+            );
+            let now = self.now();
+            match self.connection.respond(result.clone(), reserved, now) {
+                Ok(()) => {
+                    if let Some(bulk) = bulk {
+                        self.push_transfer(bulk);
+                    } else {
+                        self.subscribe(request_id, &result);
+                    }
+                }
+                Err(ProtocolError::Unknown) => {}
+                Err(ProtocolError::Limit) => {
+                    if self.connection.can_fit_normal_result(&result, reserved) {
+                        let settled = match bulk {
+                            Some(bulk) => Settled::Asset {
+                                metadata: result,
+                                bulk,
+                            },
+                            None => Settled::Result(result),
+                        };
+                        self.pending_completions
+                            .insert(index, (request_id, settled, mutation));
+                        index += 1;
+                        continue;
+                    }
+                    let Some(descriptor) = self.shared.dispatcher.descriptor(result.operation_id)
+                    else {
+                        self.fail(ProtocolError::Direction);
+                        continue;
+                    };
+                    let failure = v5::Result {
+                        request_id: result.request_id,
+                        operation_id: result.operation_id,
+                        settlement: result.settlement,
+                        outcome: Some(v5::result::Outcome::Error(
+                            Failure::Unavailable("Response exceeds connection wire limit".into())
+                                .payload(descriptor),
+                        )),
+                    };
+                    let reserved = self.reserve(
+                        v5::LedgerClass::Normal,
+                        v5::frame::Body::Result(failure.clone()),
+                    );
+                    if !self.connection.can_fit_normal_result(&failure, reserved) {
+                        self.fail(ProtocolError::Limit);
+                        continue;
+                    }
+                    self.pending_completions
+                        .insert(index, (request_id, Settled::Result(failure), mutation));
+                }
+                Err(error) => self.fail(error),
+            }
+        }
+    }
+
+    fn reserve(&self, ledger: v5::LedgerClass, body: v5::frame::Body) -> u64 {
+        v5::Frame {
+            revision: 5,
+            connection_epoch: Some(self.epoch.clone()),
+            ledger: Some(ledger as i32),
+            delivery_ordinal: Some(u64::MAX),
+            tiny_consumed_through: Some(u64::MAX),
+            body: Some(body),
+        }
+        .encoded_len() as u64
+    }
+
+    fn feed_transfers(&mut self) {
+        let mut idle = 0;
+        while idle < self.transfers.len() && self.close.is_none() {
+            match self.advance_transfer() {
+                Progress::Blocked => idle += 1,
+                Progress::Live => idle = 0,
+                Progress::Done => {
+                    self.transfers.pop_front();
+                    idle = 0;
+                    continue;
+                }
+                Progress::Failed(error) => self.fail(error),
+            }
+            if !self.transfers.is_empty() {
+                self.transfers.rotate_left(1);
+            }
+        }
+    }
+
+    fn advance_transfer(&mut self) -> Progress {
+        let piece_bytes = limits::BULK_PIECE_BYTES as usize;
+        let now = self.now();
+        let transfer = &self.transfers[0];
+        let length = transfer.bulk.body.len();
+        let (ledger, body) = if !transfer.started {
+            (
+                v5::LedgerClass::Normal,
+                v5::frame::Body::BulkStart(v5::BulkStart {
+                    request_id: transfer.bulk.request_id.clone(),
+                    transfer_id: transfer.transfer_id.clone(),
+                    operation_id: transfer.bulk.operation_id,
+                    type_name: transfer.bulk.type_name.clone(),
+                    content_kind: transfer.bulk.content_kind as i32,
+                    byte_count: length as u64,
+                    chunk_count: length.div_ceil(piece_bytes) as u32,
+                }),
+            )
+        } else if transfer.offset < length {
+            let end = (transfer.offset + piece_bytes).min(length);
+            (
+                v5::LedgerClass::Bulk,
+                v5::frame::Body::BulkPiece(v5::BulkPiece {
+                    transfer_id: transfer.transfer_id.clone(),
+                    index: transfer.index,
+                    offset: transfer.offset as u64,
+                    data: transfer.bulk.body[transfer.offset..end].to_vec(),
+                }),
+            )
+        } else {
+            (
+                v5::LedgerClass::Normal,
+                v5::frame::Body::BulkEnd(v5::BulkEnd {
+                    transfer_id: transfer.transfer_id.clone(),
+                    byte_count: length as u64,
+                    outcome: Some(v5::bulk_end::Outcome::Success(v5::Empty {})),
+                }),
+            )
+        };
+        let ending = matches!(body, v5::frame::Body::BulkEnd(_));
+        let reserved = self.reserve(ledger, body.clone());
+        match self.connection.enqueue(body, reserved, now) {
+            Ok(()) if ending => Progress::Done,
+            Ok(()) => {
+                let transfer = &mut self.transfers[0];
+                if transfer.started {
+                    transfer.offset = (transfer.offset + piece_bytes).min(length);
+                    transfer.index += 1;
+                }
+                transfer.started = true;
+                Progress::Live
+            }
+            Err(ProtocolError::Limit) => Progress::Blocked,
+            Err(error) => Progress::Failed(error),
+        }
+    }
+
+    fn subscribe(&mut self, request_id: String, result: &v5::Result) {
+        if Some(result.operation_id) == self.shared.dispatcher.operation_id("event.subscribe") {
+            return self.open_event_stream(request_id, result);
+        }
+        if Some(result.operation_id) == self.shared.dispatcher.operation_id("index.subscribe") {
+            return self.open_index_stream(request_id, result);
+        }
+        if Some(result.operation_id) != self.shared.dispatcher.operation_id("session.log") {
+            return;
+        }
+        let params = self.pending_logs.remove(&request_id);
+        let Some(v5::result::Outcome::Success(payload)) = &result.outcome else {
+            return;
+        };
+        let Ok(answer) = v5::SessionLogResult::decode(payload.payload.as_slice()) else {
+            return;
+        };
+        let Ok(sub) = convert::domain(&answer.subscription_id)
+            .map_err(|_| ())
+            .and_then(|id| id.to_utf8().map_err(|_| ()))
+        else {
+            return;
+        };
+        let Some(params) = params else {
+            return;
+        };
+        self.shared
+            .environment
+            .subscriptions
+            .arm(&self.epoch, sub.clone());
+        if params.follow {
+            self.ensure_follow_feed();
+        }
+        self.subs.push(LiveSub {
+            request_id,
+            sub_id: sub,
+            session: params.session,
+            scope: params.scope,
+            initial_after: params.after,
+            next: params.after,
+            follow: params.follow,
+            accepted: false,
+            result_handed: false,
+            dirty: true,
+            last_created_ms: 0,
+            page: LogPage::Idle,
+        });
+    }
+
+    fn note_handed(&mut self, decisions: &[Decision]) {
+        for decision in decisions {
+            let Decision::Send(frame) = decision else {
+                continue;
+            };
+            let Some(v5::frame::Body::Result(result)) = &frame.body else {
+                continue;
+            };
+            for sub in self.subs.iter_mut() {
+                if sub.request_id == result.request_id {
+                    sub.result_handed = true;
+                }
+            }
+            self.note_stream_handed(&result.request_id);
+        }
+    }
+
+    async fn stream_read_ready(&mut self) {
+        std::future::poll_fn(|cx| {
+            for sub in &mut self.subs {
+                if let LogPage::Loading(job) = &mut sub.page
+                    && let Poll::Ready(result) = std::pin::Pin::new(job).poll(cx)
+                {
+                    sub.page = LogPage::Ready(
+                        result.unwrap_or(Err(ycoding_core::ycoding_store::Error::Rejected(
+                            "Session log worker failed",
+                        ))),
+                        0,
+                    );
+                    return Poll::Ready(());
+                }
+            }
+            if self
+                .streams
+                .iter_mut()
+                .any(|stream| stream.poll_encoding(cx))
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
+    fn feed_subs(&mut self) {
+        self.drain_follow_feed();
+        let mut position = 0;
+        while position < self.subs.len() && self.close.is_none() {
+            match self.advance_sub(position) {
+                Progress::Blocked | Progress::Live => position += 1,
+                Progress::Done => {
+                    self.subs.remove(position);
+                }
+                Progress::Failed(error) => {
+                    if self.connection.is_closed() {
+                        self.fail_with(Close {
+                            code: 1002,
+                            category: error,
+                        });
+                    } else {
+                        tracing::warn!(connection = %self.epoch, cause = "subscription_failure", "event stream ended");
+                        let sub = self.subs.remove(position);
+                        self.shared
+                            .environment
+                            .subscriptions
+                            .remove(&self.epoch, &sub.sub_id);
+                        if sub.accepted {
+                            let _ = self.connection.release_subscription(
+                                &sub.sub_id,
+                                ycoding_protocol::connection::Direction::Send,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !self.subs.iter().any(|sub| sub.follow) {
+            self.follow = None;
+        }
+    }
+
+    fn advance_sub(&mut self, position: usize) -> Progress {
+        if self
+            .shared
+            .environment
+            .subscriptions
+            .ended(&self.epoch, &self.subs[position].sub_id)
+            == Some(true)
+        {
+            if !self.subs[position].accepted {
+                let sub_id = self.subs[position].sub_id.clone();
+                self.shared
+                    .environment
+                    .subscriptions
+                    .remove(&self.epoch, &sub_id);
+                return Progress::Done;
+            }
+            return self.end_sub(position);
+        }
+        if !self.subs[position].accepted {
+            if !self.subs[position].result_handed {
+                return Progress::Blocked;
+            }
+            let (request_id, sub_id, scope) = {
+                let sub = &self.subs[position];
+                (
+                    sub.request_id.clone(),
+                    sub.sub_id.clone(),
+                    sub.scope.clone(),
+                )
+            };
+            match self.accept_stream(&request_id, &sub_id, &scope) {
+                Ok(true) => self.subs[position].accepted = true,
+                Ok(false) => return Progress::Blocked,
+                Err(ProtocolError::Limit) => {
+                    tracing::warn!(connection = %self.epoch, cause = "subscription_limit", "event stream ended");
+                    let now = self.now();
+                    if let Err(error) =
+                        self.connection
+                            .accept_subscription_for_end(&request_id, sub_id, scope, now)
+                    {
+                        return Progress::Failed(error);
+                    }
+                    self.subs[position].accepted = true;
+                    return self.end_sub(position);
+                }
+                Err(error) => return Progress::Failed(error),
+            }
+        }
+        let sub = &mut self.subs[position];
+        match &sub.page {
+            LogPage::Idle if sub.dirty => {
+                let Some(core) = &self.shared.environment.services.core else {
+                    return self.end_sub(position);
+                };
+                let sessions = core.sessions.clone();
+                let session = sub.session.clone();
+                let next = sub.next;
+                sub.dirty = false;
+                sub.page = LogPage::Loading(ycoding_core::exec::spawn_read_blocking(move || {
+                    sessions.log(&session, next, LOG_PAGE)
+                }));
+                Progress::Blocked
+            }
+            LogPage::Idle => Progress::Live,
+            LogPage::Loading(_) => Progress::Blocked,
+            LogPage::Ready(_, _) => self.emit_page(position),
+            LogPage::Ending => self.end_sub(position),
+        }
+    }
+
+    fn emit_page(&mut self, position: usize) -> Progress {
+        let (session, scope, sub_id, follow) = {
+            let sub = &self.subs[position];
+            (
+                sub.session.clone(),
+                sub.scope.clone(),
+                sub.sub_id.clone(),
+                sub.follow,
+            )
+        };
+        let LogPage::Ready(page_result, mut offset) = std::mem::take(&mut self.subs[position].page)
+        else {
+            unreachable!();
+        };
+        let page = match page_result {
+            Ok(page) => page,
+            Err(ycoding_core::ycoding_store::Error::Domain {
+                kind: "not_found", ..
+            }) => {
+                return self.end_sub(position);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    connection = %self.epoch,
+                    subscription = %sub_id,
+                    "event stream ended because its Session log could not be read"
+                );
+                return self.end_sub(position);
+            }
+        };
+        while let Some(entry) = page.events.get(offset) {
+            let versioned = format!(
+                "{}.{}",
+                entry.event.0.event_type.as_str().unwrap_or(""),
+                entry.version
+            );
+            if log::excluded(&versioned) {
+                self.subs[position].next = Some(entry.seq);
+                offset += 1;
+                continue;
+            }
+            let record = match log::record(entry, &session, &self.source_epoch()) {
+                Ok(record) => record,
+                Err(error) => {
+                    tracing::warn!(
+                        connection = %self.epoch,
+                        subscription = %sub_id,
+                        event_type = entry.event.0.event_type.as_str().unwrap_or("unreadable"),
+                        reason = error.0,
+                        "event stream ended because an event has no wire shape"
+                    );
+                    return self.end_sub(position);
+                }
+            };
+            match self.emit(&scope, &sub_id, &record) {
+                Ok(()) => {
+                    self.subs[position].next = Some(entry.seq);
+                    self.subs[position].last_created_ms = record.created_ms;
+                    offset += 1;
+                }
+                Err(ProtocolError::Limit) if !self.connection.is_closed() => {
+                    self.subs[position].page = LogPage::Ready(Ok(page), offset);
+                    return Progress::Blocked;
+                }
+                Err(ProtocolError::UnsupportedVariant) => {
+                    tracing::warn!(
+                        connection = %self.epoch,
+                        subscription = %sub_id,
+                        event_type = versioned,
+                        sequence = entry.seq,
+                        "log stream ended because the event requires a track transfer"
+                    );
+                    return self.end_sub(position);
+                }
+                Err(_) if !self.connection.is_closed() => {
+                    tracing::warn!(connection = %self.epoch, cause = "event_encoding", "event stream ended");
+                    return self.end_sub(position);
+                }
+                Err(error) => return Progress::Failed(error),
+            }
+        }
+        if page.events.len() >= LOG_PAGE {
+            self.subs[position].dirty = true;
+            // A full page can contain only filtered events and yield no outbound frame.
+            self.wake.wake();
+            return Progress::Live;
+        }
+        let watermark = page.watermark;
+        let created_ms = self.subs[position].last_created_ms;
+        match self.emit_synced(&scope, &sub_id, &session, watermark, created_ms) {
+            Ok(()) => {}
+            Err(ProtocolError::Limit) if !self.connection.is_closed() => {
+                self.subs[position].page = LogPage::Ready(Ok(page), offset);
+                return Progress::Blocked;
+            }
+            Err(_) if !self.connection.is_closed() => {
+                tracing::warn!(connection = %self.epoch, cause = "sync_encoding", "event stream ended");
+                return self.end_sub(position);
+            }
+            Err(error) => return Progress::Failed(error),
+        }
+        if follow {
+            if self.subs[position].dirty {
+                self.wake.wake();
+            }
+            return Progress::Live;
+        }
+        self.end_sub(position)
+    }
+
+    fn emit(
+        &mut self,
+        scope: &v5::Scope,
+        sub_id: &str,
+        record: &log::Record,
+    ) -> Result<(), ProtocolError> {
+        let now = self.now();
+        self.connection.enqueue_event(
+            v5::EventRecord {
+                event_id: record.event_id.clone(),
+                created_ms: record.created_ms,
+                durable: Some(v5::DurablePosition {
+                    aggregate_id: durable_aggregate(scope, sub_id),
+                    sequence: record.seq,
+                    version: record.version,
+                }),
+                event: v5::TypedPayload {
+                    type_name: v5::SessionLogItem::full_name(),
+                    payload: record.item.encode_to_vec(),
+                },
+            },
+            EventMetadata {
+                subscription_id: sub_id.into(),
+                scope: scope.clone(),
+                source_epoch: self
+                    .shared
+                    .environment
+                    .services
+                    .identity
+                    .source_epoch
+                    .clone(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            now,
+        )
+    }
+
+    fn emit_synced(
+        &mut self,
+        scope: &v5::Scope,
+        sub_id: &str,
+        session: &session::Id,
+        watermark: Option<i64>,
+        created_ms: i64,
+    ) -> Result<(), ProtocolError> {
+        let item = log::synced(session, watermark, &self.source_epoch());
+        let now = self.now();
+        self.connection.enqueue_event(
+            v5::EventRecord {
+                event_id: format!("log-synced-{}", watermark.unwrap_or(-1)),
+                created_ms,
+                durable: Some(v5::DurablePosition {
+                    aggregate_id: durable_aggregate(scope, sub_id),
+                    sequence: watermark.map(|watermark| watermark as u64).unwrap_or(0),
+                    version: 1,
+                }),
+                event: v5::TypedPayload {
+                    type_name: v5::SessionLogItem::full_name(),
+                    payload: item.encode_to_vec(),
+                },
+            },
+            EventMetadata {
+                subscription_id: sub_id.into(),
+                scope: scope.clone(),
+                source_epoch: self
+                    .shared
+                    .environment
+                    .services
+                    .identity
+                    .source_epoch
+                    .clone(),
+                message_id: None,
+                priority: v5::PriorityMode::Interactive,
+            },
+            now,
+        )
+    }
+
+    fn end_sub(&mut self, position: usize) -> Progress {
+        self.subs[position].page = LogPage::Ending;
+        let sub_id = self.subs[position].sub_id.clone();
+        self.end_stream(&sub_id)
+    }
+
+    fn source_epoch(&self) -> LosslessString {
+        LosslessString::from(
+            self.shared
+                .environment
+                .services
+                .identity
+                .source_epoch
+                .as_str(),
+        )
+    }
+
+    fn fail(&mut self, error: ProtocolError) {
+        let decisions = self.connection.close(error);
+        self.apply(decisions, None);
+    }
+
+    fn fail_with(&mut self, close: Close) {
+        self.close.get_or_insert(close);
+    }
+
+    fn finish(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.track_stop.send_replace(true);
+        for (_, publisher) in self.bound_tracks.drain() {
+            publisher.end(PublishDoneCode::GoingAway, "connection closing");
+        }
+        self.active_transfers.clear();
+        for (request_id, inflight) in self.inflight.drain() {
+            if let Some(trace) = inflight.trace {
+                trace.abandoned("local", &self.epoch, &request_id, "connection_closed");
+            }
+            inflight.cancelled.store(true, Ordering::Release);
+            if let Some(mut abort) = inflight.abort {
+                abort.abort();
+            }
+        }
+        self.pending_logs.clear();
+        self.pending_events.clear();
+        self.pending_completions.clear();
+        self.shared.environment.subscriptions.release(&self.epoch);
+        self.shared
+            .environment
+            .uploads
+            .clear_connection(&self.epoch);
+        self.subs.clear();
+        self.streams.clear();
+        self.follow = None;
+    }
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+async fn admit_session_track(
+    request: TrackRequest,
+    core: &crate::Core,
+    id: &session::Id,
+) -> Option<TrackRequest> {
+    match core.sessions.get_cached_async(id).await {
+        Ok(Some(_)) => return Some(request),
+        Ok(None) => request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found"),
+        Err(_) => request.reject(REQUEST_ERROR_INTERNAL_ERROR, "session store unavailable"),
+    }
+    None
+}
+
+fn stash_log(shared: &Arc<Shared>, request: &v5::Request) -> Option<PendingLog> {
+    let descriptor = shared.dispatcher.descriptor(request.operation_id)?;
+    if descriptor.diagnostic_name != "session.log" {
+        return None;
+    }
+    let query = decode_strict::<v5::SessionLogRequest>(&request.payload).ok()?;
+    let session = convert::domain(&query.params.session_id)
+        .ok()
+        .and_then(|id| session::Id::decode(&JsonValue::String(id)).ok())?;
+    let after = query.query.after.map(|after| after as i64);
+    if after.is_some_and(|after| !(0..=9_007_199_254_740_991).contains(&after)) {
+        return None;
+    }
+    Some(PendingLog {
+        session,
+        after,
+        follow: query.query.follow.unwrap_or(false),
+        scope: request.scope.clone(),
+    })
+}
+
+fn stash_events(shared: &Arc<Shared>, request: &v5::Request) -> Option<v5::Scope> {
+    let descriptor = shared.dispatcher.descriptor(request.operation_id)?;
+    if descriptor.diagnostic_name != "event.subscribe" {
+        return None;
+    }
+    decode_strict::<v5::EventSubscribeRequest>(&request.payload)
+        .ok()
+        .map(|query| query.scope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Configuration, Core, Identity, LocalAuth, Services, SnapshotSettings, handlers,
+        server::test_shared,
+    };
+    use std::path::PathBuf;
+    use ycoding_core::{
+        process::guardrails::{Limits, Settings},
+        resources::agent,
+        session::{execution, run_coordinator, store::Service as SessionStore},
+        ycoding_schema::{ObjectEncoder, location, project, schema::AbsolutePath},
+        ycoding_store::{
+            Metadata, Options, Store, native, project as store_project, session::NewEvent,
+        },
+    };
+    use ycoding_protocol::{
+        OPERATIONS,
+        connection::{Budgets, Outcome},
+    };
+
+    struct NoLocations;
+
+    impl execution::Locations for NoLocations {
+        fn get(
+            &self,
+            _: &session::Info,
+        ) -> Result<Arc<dyn execution::Runner>, run_coordinator::Error> {
+            Err(run_coordinator::Error::Closed)
+        }
+    }
+
+    struct Harness {
+        driver: Driver,
+        client: Connection,
+        results: CompletionReceivers<(String, Option<Settled>)>,
+        _store: Store,
+    }
+
+    fn transfer_all(from: &mut Connection, to: &mut Connection) {
+        while let Some(prepared) = from.prepare_handoff(0) {
+            let bytes = prepared.frame().encode_to_vec();
+            let frame = decode_strict::<v5::Frame>(&bytes).unwrap();
+            from.handoff(prepared, bytes.len() as u64, 0).unwrap();
+            let token = to.admit_incoming(bytes.len() as u64).unwrap();
+            to.accept_incoming(&token, frame, 0).unwrap();
+        }
+    }
+
+    fn reserve_client(epoch: &str, ledger: v5::LedgerClass, body: v5::frame::Body) -> u64 {
+        v5::Frame {
+            revision: 5,
+            connection_epoch: Some(epoch.into()),
+            ledger: Some(ledger as i32),
+            delivery_ordinal: Some(u64::MAX),
+            tiny_consumed_through: Some(u64::MAX),
+            body: Some(body),
+        }
+        .encoded_len() as u64
+    }
+
+    fn global_scope() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Global(v5::Empty {})),
+        }
+    }
+
+    fn session_scope(id: &str) -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Session(id.into())),
+        }
+    }
+
+    fn machine_scope() -> v5::Scope {
+        v5::Scope {
+            target: Some(v5::scope::Target::Machine(v5::Empty {})),
+        }
+    }
+
+    impl Harness {
+        fn new(server_budgets: Budgets, client_budgets: Budgets) -> Self {
+            let store = Store::disposable(
+                Options::core(),
+                native::catalog(native::DatabaseKind::Core),
+                Metadata::new([7; 16], 1),
+            )
+            .unwrap();
+            let client_store = store.client();
+            let execution = execution::Execution::global().unwrap_or_else(|| {
+                execution::Execution::install(
+                    SessionStore::new(client_store.clone()),
+                    Arc::new(NoLocations),
+                    ycoding_core::job::Jobs::new(),
+                    None,
+                )
+                .unwrap_or_else(|_| execution::Execution::global().unwrap())
+            });
+            let configuration = Configuration {
+                agents: Arc::new(agent::Service::new(vec![])),
+                publisher: Arc::new(|_| Ok(())),
+                helpers: None,
+                guardrails: Settings {
+                    workdir: "/synthetic".into(),
+                    custom: Arc::new(Vec::new),
+                    enabled: true,
+                    limits: Limits::default(),
+                },
+                snapshots: SnapshotSettings {
+                    git: Arc::new(ycoding_core::platform::git::Service::new(1024)),
+                    data: PathBuf::from("/synthetic"),
+                    enabled: false,
+                },
+            };
+            let core = Core::new(
+                client_store,
+                execution,
+                configuration,
+                ycoding_core::generation_activity::Service::new(0, 0),
+                PathBuf::from("/synthetic"),
+            );
+            let services = Services {
+                identity: Identity {
+                    version: "test".into(),
+                    pid: 1,
+                    source_epoch: "source-test".into(),
+                },
+                auth: LocalAuth::disabled(),
+                cors: vec![],
+                budgets: server_budgets.clone(),
+                core: Some(core),
+            };
+            let dispatcher = handlers::standard().unwrap();
+            let shared = test_shared(services, dispatcher);
+            let epoch = "epoch-test".to_owned();
+            let event_types = BTreeSet::from([
+                v5::SessionLogItem::full_name(),
+                v5::PublicEvent::full_name(),
+                v5::IndexNotice::full_name(),
+            ]);
+            let mut server_conn = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::Server,
+                    peer_role: v5::PeerRole::LocalClient,
+                    source_epoch: "source-test".into(),
+                    connection_epoch: epoch.clone(),
+                    budgets: server_budgets,
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types: event_types.clone(),
+                    tracks: false,
+                },
+                shared.dispatcher.descriptors(),
+                0,
+            )
+            .unwrap();
+            let mut client_conn = Connection::new(
+                Config {
+                    local_role: v5::PeerRole::LocalClient,
+                    peer_role: v5::PeerRole::Server,
+                    source_epoch: "source-test".into(),
+                    connection_epoch: epoch.clone(),
+                    budgets: client_budgets,
+                    authorized_sessions: BTreeSet::new(),
+                    authorized_workspaces: BTreeSet::new(),
+                    reservation: None,
+                    event_types,
+                    tracks: false,
+                },
+                OPERATIONS.clone(),
+                0,
+            )
+            .unwrap();
+            client_conn.start(0).unwrap();
+            for _ in 0..8 {
+                transfer_all(&mut client_conn, &mut server_conn);
+                transfer_all(&mut server_conn, &mut client_conn);
+            }
+            let (read_completions, reads) =
+                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+            let (write_completions, writes) =
+                async_channel::bounded(limits::PENDING_REQUESTS as usize * 2);
+            let (track_stop, _) = watch::channel(false);
+            let driver = Driver {
+                connection: server_conn,
+                shared,
+                epoch,
+                tracks: false,
+                peer_contract: None,
+                closed: Arc::new(AtomicBool::new(false)),
+                started: Instant::now(),
+                inflight: HashMap::new(),
+                read_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+                write_slots: Arc::new(Semaphore::new(limits::PENDING_REQUESTS as usize)),
+                lanes: Lanes::default(),
+                read_completions,
+                write_completions,
+                close: None,
+                pending_completions: VecDeque::new(),
+                transfers: VecDeque::new(),
+                active_transfers: HashMap::new(),
+                next_transfer: 1,
+                pending_logs: HashMap::new(),
+                subs: Vec::new(),
+                pending_events: HashMap::new(),
+                streams: Vec::new(),
+                follow: None,
+                wake: Arc::new(WaitQueue::new()),
+                track_stop,
+                dynamic_tracks: crate::tracks::DynamicTracks::default(),
+                bound_tracks: HashMap::new(),
+            };
+            Self {
+                driver,
+                client: client_conn,
+                results: CompletionReceivers::new(reads, writes),
+                _store: store,
+            }
+        }
+
+        fn core(&self) -> &Core {
+            self.driver
+                .shared
+                .environment
+                .services
+                .core
+                .as_ref()
+                .unwrap()
+        }
+
+        async fn seed_session(&self, id: &str) -> session::Id {
+            self._store
+                .submit(|tx| {
+                    store_project::ProjectTable::insert(
+                        tx,
+                        &store_project::Project {
+                            id: "prj_test".into(),
+                            worktree: "/synthetic".into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            let id = session::Id::new(id).unwrap();
+            let project = project::Id::new("prj_test").unwrap();
+            let location = location::Ref {
+                directory: AbsolutePath::new("/synthetic").unwrap(),
+                workspace_id: None,
+            };
+            let event = NewEvent {
+                id: "evt_seed_1".into(),
+                aggregate_id: id.as_lossless().clone(),
+                created: 1_000,
+                type_: "session.created.2".into(),
+                data: ObjectEncoder::new()
+                    .field("sessionID", &id)
+                    .field("projectID", &project)
+                    .field("scope", &session::Scope::Bound)
+                    .field("location", &location)
+                    .field("title", &LosslessString::from("Seeded"))
+                    .field("created", &1_000.0)
+                    .finish(),
+            };
+            self.core().sessions.create(event).await.unwrap();
+            id
+        }
+
+        fn send_request(&mut self, operation: &str, scope: v5::Scope, payload: Vec<u8>) -> String {
+            let op_id = self
+                .driver
+                .shared
+                .dispatcher
+                .operation_id(operation)
+                .unwrap();
+            let now = self.driver.now();
+            let reserve = reserve_client(
+                &self.driver.epoch,
+                v5::LedgerClass::Normal,
+                v5::frame::Body::Request(v5::Request {
+                    request_id: "999999".into(),
+                    operation_id: op_id,
+                    scope: scope.clone(),
+                    payload: payload.clone(),
+                }),
+            );
+            let request_id = self
+                .client
+                .request(op_id, scope, payload, reserve, now)
+                .unwrap();
+            self.flush_client_to_driver();
+            request_id
+        }
+
+        fn flush_client_to_driver(&mut self) {
+            let now = self.driver.now();
+            while let Some(prepared) = self.client.prepare_handoff(now) {
+                let bytes = prepared.frame().encode_to_vec();
+                self.client
+                    .handoff(prepared, bytes.len() as u64, now)
+                    .unwrap();
+                self.driver.receive(&bytes);
+            }
+        }
+
+        fn deliver_to_client(&mut self, frames: &[Vec<u8>]) -> Vec<(Option<u64>, Vec<Decision>)> {
+            let now = self.driver.now();
+            let mut delivered = Vec::new();
+            for bytes in frames {
+                let token = self.client.admit_incoming(bytes.len() as u64).unwrap();
+                let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+                let ordinal = frame.delivery_ordinal;
+                let decisions = self.client.accept_incoming(&token, frame, now).unwrap();
+                delivered.push((ordinal, decisions));
+            }
+            delivered
+        }
+
+        fn deliver_server_get_results(
+            &mut self,
+            frames: &[Vec<u8>],
+            expected_len: usize,
+            consume: bool,
+        ) -> Vec<String> {
+            let mut settled = Vec::new();
+            for (ordinal, decisions) in self.deliver_to_client(frames) {
+                for decision in decisions {
+                    if let Decision::Settled {
+                        request_id,
+                        outcome: Outcome::Success { payload, .. },
+                    } = decision
+                    {
+                        let decoded =
+                            v5::ServerGetResult::decode(payload.payload.as_slice()).unwrap();
+                        assert_eq!(
+                            convert::domain(&decoded.urls.items[0])
+                                .unwrap()
+                                .to_utf8()
+                                .unwrap()
+                                .len(),
+                            expected_len
+                        );
+                        settled.push(request_id);
+                        if consume && let Some(ordinal) = ordinal {
+                            let now = self.driver.now();
+                            self.client
+                                .consume(v5::LedgerClass::Normal, ordinal, now)
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+            if consume {
+                self.flush_client_to_driver();
+            }
+            settled
+        }
+    }
+
+    fn subscription_id_from_event_result(settled: &Option<Settled>) -> String {
+        let Some(Settled::Result(result)) = settled else {
+            panic!("expected inline result");
+        };
+        let Some(v5::result::Outcome::Success(payload)) = &result.outcome else {
+            panic!("expected success payload");
+        };
+        let decoded = v5::EventSubscribeResult::decode(payload.payload.as_slice()).unwrap();
+        convert::domain(&decoded.subscription_id)
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    }
+
+    fn subscription_id_from_log_result(settled: &Option<Settled>) -> String {
+        let Some(Settled::Result(result)) = settled else {
+            panic!("expected inline result");
+        };
+        let Some(v5::result::Outcome::Success(payload)) = &result.outcome else {
+            panic!("expected success payload");
+        };
+        let decoded = v5::SessionLogResult::decode(payload.payload.as_slice()).unwrap();
+        convert::domain(&decoded.subscription_id)
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    }
+
+    fn inline_server_get_result(request_id: &str, op_id: u32, payload_len: usize) -> Settled {
+        let result = v5::ServerGetResult {
+            urls: v5::ServerGetResultUrls {
+                items: vec![convert::text(&"x".repeat(payload_len))],
+            },
+        };
+        Settled::Result(v5::Result {
+            request_id: request_id.into(),
+            operation_id: op_id,
+            settlement: v5::Settlement::Completed as i32,
+            outcome: Some(v5::result::Outcome::Success(v5::TypedPayload {
+                type_name: v5::ServerGetResult::full_name(),
+                payload: result.encode_to_vec(),
+            })),
+        })
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[compio::test]
+    async fn availability_requests_log_settlement_and_connection_loss_without_identifiers() {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        let epoch = harness.driver.epoch.clone();
+        let session_get = v5::SessionGetRequest {
+            params: v5::SessionGetRequestParams {
+                session_id: crate::convert::text("ses_hidden"),
+            },
+        }
+        .encode_to_vec();
+        let settled = harness.send_request(
+            "session.get",
+            session_scope("ses_hidden"),
+            session_get.clone(),
+        );
+        let (done, result) = harness.results.recv().await.unwrap();
+        assert_eq!(done, settled);
+        harness.driver.complete(done, result);
+        let untraced = harness.send_request("server.get", machine_scope(), Vec::new());
+        let (done, result) = harness.results.recv().await.unwrap();
+        assert_eq!(done, untraced);
+        harness.driver.complete(done, result);
+        let abandoned =
+            harness.send_request("session.get", session_scope("ses_hidden"), session_get);
+        let (done, _) = harness.results.recv().await.unwrap();
+        assert_eq!(done, abandoned);
+        drop(harness);
+
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let records = output
+            .lines()
+            .filter(|line| line.contains("v5 request settled"))
+            .collect::<Vec<_>>();
+        assert_eq!(records.len(), 2, "{output}");
+        for (record, request, outcome) in [
+            (records[0], &settled, "outcome=\"error\""),
+            (records[1], &abandoned, "outcome=\"connection_closed\""),
+        ] {
+            assert!(record.contains(&format!("connection={epoch}")), "{record}");
+            assert!(record.contains(&format!("request={request}")), "{record}");
+            assert!(record.contains("operation=\"session.get\""), "{record}");
+            assert!(record.contains("route=\"local\""), "{record}");
+            assert!(record.contains(outcome), "{record}");
+        }
+        assert!(records[0].contains("error_type=\"ycoding.v5.SessionNotFoundError\""));
+        assert!(!output.contains("ses_hidden"));
+        assert!(!output.contains("server.get"));
+    }
+
+    #[compio::test]
+    async fn transport_audit_cancel_before_result_handoff_releases_armed_event_interest() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_cancel_event").await;
+        let baseline = harness.core().events.subscribers();
+        for _ in 0..3 {
+            let id = harness.send_request(
+                "event.subscribe",
+                global_scope(),
+                v5::EventSubscribeRequest {
+                    scope: session_scope("ses_cancel_event"),
+                }
+                .encode_to_vec(),
+            );
+            let (done, settled) = harness.results.recv().await.unwrap();
+            assert_eq!(done, id);
+            let sub = subscription_id_from_event_result(&settled);
+            harness.driver.complete(done, settled);
+            harness
+                .client
+                .cancel_request(&id, harness.driver.now())
+                .unwrap();
+            harness.flush_client_to_driver();
+            let frames = harness.driver.pump();
+            assert!(!frames.iter().any(|bytes| matches!(
+                decode_strict::<v5::Frame>(bytes).unwrap().body,
+                Some(v5::frame::Body::Result(result)) if result.request_id == id
+            )));
+            assert!(harness.driver.close.is_none());
+            assert_eq!(harness.core().events.subscribers(), baseline);
+            assert!(harness.driver.streams.is_empty());
+            assert_eq!(
+                harness
+                    .driver
+                    .shared
+                    .environment
+                    .subscriptions
+                    .ended(&harness.driver.epoch, &sub),
+                None
+            );
+        }
+    }
+
+    async fn complete_bulk(harness: &mut Harness, items: usize) -> String {
+        let id = harness.send_request("server.get", machine_scope(), Vec::new());
+        let (done, _) = harness.results.recv().await.unwrap();
+        assert_eq!(done, id);
+        let body = v5::ServerGetResult {
+            urls: v5::ServerGetResultUrls {
+                items: vec![convert::text(&"x".repeat(1024)); items],
+            },
+        }
+        .encode_to_vec();
+        assert!(body.len() as u64 > limits::INLINE_BODY_BYTES);
+        let bulk = Bulk {
+            request_id: id.clone(),
+            operation_id: harness
+                .driver
+                .shared
+                .dispatcher
+                .operation_id("server.get")
+                .unwrap(),
+            type_name: v5::ServerGetResult::full_name(),
+            body,
+            content_kind: v5::ContentKind::TypedMessage,
+        };
+        harness.driver.complete(done, Some(Settled::Bulk(bulk)));
+        id
+    }
+
+    #[compio::test]
+    async fn transport_audit_local_cancel_after_end_enqueue_releases_transfer_owner() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        for _ in 0..3 {
+            let id = complete_bulk(&mut harness, 80).await;
+            harness.driver.feed_transfers();
+            assert!(harness.driver.connection.stats().queued_bytes[2] > 0);
+            harness
+                .client
+                .cancel_request(&id, harness.driver.now())
+                .unwrap();
+            harness.flush_client_to_driver();
+            assert_eq!(harness.driver.connection.stats().queued_bytes[2], 0);
+            assert_eq!(harness.driver.connection.stats().pending_requests, 0);
+            assert!(harness.driver.active_transfers.is_empty());
+            assert!(harness.driver.transfers.is_empty());
+            assert!(harness.driver.close.is_none());
+        }
+    }
+
+    #[compio::test]
+    async fn transport_audit_two_ready_local_transfers_share_the_first_bulk_window() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        complete_bulk(&mut harness, 1024).await;
+        complete_bulk(&mut harness, 80).await;
+        let frames = harness.driver.pump();
+        let mut starts = BTreeSet::new();
+        let mut pieces = BTreeSet::new();
+        for bytes in frames {
+            match decode_strict::<v5::Frame>(&bytes).unwrap().body {
+                Some(v5::frame::Body::BulkStart(start)) => {
+                    starts.insert(start.transfer_id);
+                }
+                Some(v5::frame::Body::BulkPiece(piece)) => {
+                    assert!(starts.contains(&piece.transfer_id));
+                    pieces.insert(piece.transfer_id);
+                }
+                _ => {}
+            }
+        }
+        assert!(harness.driver.close.is_none());
+        assert_eq!(starts.len(), 2);
+        assert_eq!(
+            pieces, starts,
+            "the earlier body monopolized the first window"
+        );
+    }
+
+    #[compio::test]
+    async fn unsubscribe_before_accept_cleans_up_event_stream_without_closing_1002() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_race_event").await;
+        let baseline_subscribers = harness.core().events.subscribers();
+        let request_id = harness.send_request(
+            "event.subscribe",
+            global_scope(),
+            v5::EventSubscribeRequest {
+                scope: session_scope("ses_race_event"),
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_event_result(&settled);
+        harness.driver.complete(done_id, settled);
+        assert_eq!(harness.driver.streams.len(), 1);
+        assert_eq!(
+            harness.core().events.subscribers(),
+            baseline_subscribers + 1
+        );
+        assert!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .end(&harness.driver.epoch, &sub_id)
+        );
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(harness.driver.streams.is_empty());
+        assert_eq!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .ended(&harness.driver.epoch, &sub_id),
+            None
+        );
+        assert_eq!(harness.core().events.subscribers(), baseline_subscribers);
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            assert!(!matches!(frame.body, Some(v5::frame::Body::StreamEnd(_))));
+        }
+    }
+
+    #[compio::test]
+    async fn unsubscribe_before_accept_cleans_up_session_log_sub_without_closing_1002() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_race_log").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_race_log"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_race_log"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(true),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+        assert_eq!(harness.driver.subs.len(), 1);
+        assert!(!harness.driver.subs[0].accepted);
+        assert!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .end(&harness.driver.epoch, &sub_id)
+        );
+
+        let frames = harness.driver.pump();
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(harness.driver.subs.is_empty());
+        assert!(harness.driver.follow.is_none());
+        assert_eq!(
+            harness
+                .driver
+                .shared
+                .environment
+                .subscriptions
+                .ended(&harness.driver.epoch, &sub_id),
+            None
+        );
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            assert!(!matches!(frame.body, Some(v5::frame::Body::StreamEnd(_))));
+        }
+    }
+
+    #[compio::test]
+    async fn legacy_log_page_in_flight_does_not_block_an_independent_result() {
+        let mut harness = Harness::new(Budgets::default(), Budgets::default());
+        harness.seed_session("ses_slow_log").await;
+        let log_request = harness.send_request(
+            "session.log",
+            session_scope("ses_slow_log"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_slow_log"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(id, log_request);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(id, settled);
+        let opening = harness.driver.pump();
+        let LogPage::Loading(read) = std::mem::take(&mut harness.driver.subs[0].page) else {
+            panic!("the log page must wait for its worker rather than running in the pump");
+        };
+        let (release, gate) = futures_channel::oneshot::channel();
+        harness.driver.subs[0].page =
+            LogPage::Loading(ycoding_core::exec::spawn_local(async move {
+                gate.await.unwrap();
+                read.await.unwrap()
+            }));
+        assert!(opening.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(result)) if result.request_id == log_request
+        )));
+
+        let request = harness.send_request("health.get", machine_scope(), Vec::new());
+        let (id, settled) =
+            ycoding_core::exec::timeout(Duration::from_secs(2), harness.results.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(id, request);
+        harness.driver.complete(id, settled);
+        let frames = harness.driver.pump();
+        assert!(frames.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(result)) if result.request_id == request
+                && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))
+        )));
+        assert!(matches!(harness.driver.subs[0].page, LogPage::Loading(_)));
+
+        release.send(()).unwrap();
+        ycoding_core::exec::timeout(Duration::from_secs(2), harness.driver.stream_read_ready())
+            .await
+            .unwrap();
+        assert!(harness.driver.pump().iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id
+        )));
+        assert!(harness.driver.close.is_none());
+    }
+
+    #[compio::test]
+    async fn finite_session_log_retries_emit_synced_and_ends_after_limit_backpressure() {
+        let budgets = Budgets {
+            event_queue_count: 1,
+            interactive_coalesce_ms: 0,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        harness.seed_session("ses_finite_sync").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_finite_sync"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_finite_sync"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: None,
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+
+        let mut frames = harness.driver.pump();
+        harness.driver.stream_read_ready().await;
+        frames.extend(harness.driver.pump());
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(
+            harness.driver.subs.is_empty(),
+            "finite session.log stalled after emit_synced hit Limit"
+        );
+
+        let mut synced_count = 0;
+        let mut created_count = 0;
+        let mut ended_sub = false;
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            match frame.body {
+                Some(v5::frame::Body::EventBatch(batch)) if batch.subscription_id == sub_id => {
+                    for record in batch.events {
+                        let item =
+                            v5::SessionLogItem::decode(record.event.payload.as_slice()).unwrap();
+                        match item.kind {
+                            Some(v5::session_log_item::Kind::Value1(_)) => created_count += 1,
+                            Some(v5::session_log_item::Kind::Value52(_)) => synced_count += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id => {
+                    ended_sub = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(created_count, 1);
+        assert_eq!(synced_count, 1);
+        assert!(ended_sub);
+    }
+
+    #[compio::test]
+    async fn finite_session_log_retries_stream_end_after_limit_without_duplicate_synced() {
+        let budgets = Budgets {
+            interactive_coalesce_ms: 0,
+            event_queue_bytes: 260,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        harness.seed_session("ses_finite_end").await;
+        let request_id = harness.send_request(
+            "session.log",
+            session_scope("ses_finite_end"),
+            v5::SessionLogRequest {
+                params: v5::SessionLogRequestParams {
+                    session_id: convert::text("ses_finite_end"),
+                },
+                query: v5::SessionLogRequestQuery {
+                    after: Some(1),
+                    follow: Some(false),
+                },
+            }
+            .encode_to_vec(),
+        );
+        let (done_id, settled) = harness.results.recv().await.unwrap();
+        assert_eq!(done_id, request_id);
+        let sub_id = subscription_id_from_log_result(&settled);
+        harness.driver.complete(done_id, settled);
+
+        let mut frames = harness.driver.pump();
+        harness.driver.stream_read_ready().await;
+        frames.extend(harness.driver.pump());
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed unexpectedly: {:?}",
+            harness.driver.close
+        );
+        assert!(
+            harness.driver.subs.is_empty(),
+            "finite session.log stalled after StreamEnd hit Limit"
+        );
+
+        let mut synced_count = 0;
+        let mut ended_sub = false;
+        for bytes in &frames {
+            let frame = decode_strict::<v5::Frame>(bytes).unwrap();
+            match frame.body {
+                Some(v5::frame::Body::EventBatch(batch)) if batch.subscription_id == sub_id => {
+                    for record in batch.events {
+                        let item =
+                            v5::SessionLogItem::decode(record.event.payload.as_slice()).unwrap();
+                        if matches!(item.kind, Some(v5::session_log_item::Kind::Value52(_))) {
+                            synced_count += 1;
+                        }
+                    }
+                }
+                Some(v5::frame::Body::StreamEnd(end)) if end.subscription_id == sub_id => {
+                    ended_sub = true;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(synced_count, 1);
+        assert!(ended_sub);
+    }
+
+    #[compio::test]
+    async fn complete_applies_backpressure_on_normal_queue_bytes_instead_of_closing_1002() {
+        let budgets = Budgets {
+            normal_window_bytes: 128 * 1024,
+            credit_bytes: 1,
+            credit_delay_ms: 0,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op_id = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+
+        let r1 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r2 = harness.send_request("server.get", machine_scope(), Vec::new());
+        let r3 = harness.send_request("server.get", machine_scope(), Vec::new());
+
+        for _ in 0..3 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+
+        harness.driver.complete(
+            r1.clone(),
+            Some(inline_server_get_result(&r1, op_id, 65_500)),
+        );
+        let frames1 = harness.driver.pump();
+        assert!(frames1.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(_))
+        )));
+        assert!(harness.driver.close.is_none());
+
+        harness.driver.complete(
+            r2.clone(),
+            Some(inline_server_get_result(&r2, op_id, 65_500)),
+        );
+        let frames2 = harness.driver.pump();
+        assert!(!frames2.iter().any(|bytes| matches!(
+            decode_strict::<v5::Frame>(bytes).unwrap().body,
+            Some(v5::frame::Body::Result(_))
+        )));
+        assert!(harness.driver.close.is_none());
+
+        harness.driver.complete(
+            r3.clone(),
+            Some(inline_server_get_result(&r3, op_id, 65_500)),
+        );
+        assert!(
+            harness.driver.close.is_none(),
+            "connection closed on NORMAL_QUEUE_BYTES backpressure: {:?}",
+            harness.driver.close
+        );
+        assert_eq!(harness.driver.pending_completions.len(), 1);
+
+        let mut settled_ids = harness.deliver_server_get_results(&frames1, 65_500, true);
+
+        let frames3 = harness.driver.pump();
+        assert!(harness.driver.close.is_none());
+        assert_eq!(frames3.len(), 1);
+        assert!(harness.driver.pending_completions.is_empty());
+        settled_ids.extend(harness.deliver_server_get_results(&frames3, 65_500, true));
+
+        let frames4 = harness.driver.pump();
+        assert!(harness.driver.close.is_none());
+        assert_eq!(frames4.len(), 1);
+        settled_ids.extend(harness.deliver_server_get_results(&frames4, 65_500, false));
+        assert_eq!(settled_ids, vec![r1, r2, r3]);
+    }
+
+    #[compio::test]
+    async fn completion_backpressure_does_not_block_smaller_sibling() {
+        let budgets = Budgets {
+            normal_window_bytes: 128 * 1024,
+            ..Budgets::default()
+        };
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let ids = (0..4)
+            .map(|_| harness.send_request("server.get", machine_scope(), Vec::new()))
+            .collect::<Vec<_>>();
+        for _ in 0..4 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+        harness.driver.complete(
+            ids[0].clone(),
+            Some(inline_server_get_result(&ids[0], op, 65_500)),
+        );
+        let frames = harness.driver.pump();
+        assert_eq!(
+            harness.deliver_server_get_results(&frames, 65_500, false),
+            [ids[0].clone()]
+        );
+        harness.driver.complete(
+            ids[1].clone(),
+            Some(inline_server_get_result(&ids[1], op, 65_500)),
+        );
+        let _ = harness.driver.pump();
+        harness.driver.complete(
+            ids[2].clone(),
+            Some(inline_server_get_result(&ids[2], op, 65_500)),
+        );
+        harness.driver.complete(
+            ids[3].clone(),
+            Some(inline_server_get_result(&ids[3], op, 8)),
+        );
+        assert_eq!(harness.driver.pending_completions.len(), 1);
+        assert_eq!(harness.driver.pending_completions[0].0, ids[2]);
+        let frames = harness.driver.pump();
+        assert_eq!(
+            harness.deliver_server_get_results(&frames, 8, false),
+            [ids[3].clone()]
+        );
+        assert!(harness.driver.close.is_none());
+    }
+
+    #[compio::test]
+    async fn oversized_completion_returns_typed_error_and_allows_sibling() {
+        let budgets = Budgets::default();
+        let mut harness = Harness::new(budgets.clone(), budgets);
+        let op = harness
+            .driver
+            .shared
+            .dispatcher
+            .operation_id("server.get")
+            .unwrap();
+        let first = harness.send_request("server.get", machine_scope(), Vec::new());
+        let second = harness.send_request("server.get", machine_scope(), Vec::new());
+        for _ in 0..2 {
+            let _ = harness.results.recv().await.unwrap();
+        }
+        harness.driver.complete(
+            first.clone(),
+            Some(inline_server_get_result(&first, op, 70_000)),
+        );
+        harness.driver.complete(
+            second.clone(),
+            Some(inline_server_get_result(&second, op, 8)),
+        );
+        let frames = harness.driver.pump();
+        let results = frames
+            .iter()
+            .filter_map(
+                |bytes| match decode_strict::<v5::Frame>(bytes).unwrap().body {
+                    Some(v5::frame::Body::Result(result)) => Some(result),
+                    _ => None,
+                },
+            )
+            .collect::<Vec<_>>();
+        assert!(results.iter().any(|result| result.request_id == first
+            && matches!(result.outcome, Some(v5::result::Outcome::Error(_)))));
+        assert!(results.iter().any(|result| result.request_id == second
+            && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))));
+        assert!(harness.driver.pending_completions.is_empty());
+        assert!(harness.driver.close.is_none());
+    }
+}

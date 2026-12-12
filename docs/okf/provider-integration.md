@@ -1,0 +1,148 @@
+---
+type: Architecture
+title: Provider Integration and Cache
+description: Provider integration assigns inference and tool execution per route,
+  makes one provider stream call per physical attempt, and optimizes cache reuse without
+  changing semantic behavior.
+tags:
+- provider-routes
+- prompt-cache
+- tool-execution
+- acp-routes
+- cache-telemetry
+sources:
+- id: runtime-doc
+  resource: repo:///docs/runtime.md
+- id: arch-doc
+  resource: repo:///docs/architecture.md
+- id: efficiency-doc
+  resource: repo:///docs/provider-efficiency.md
+- id: config-doc
+  resource: repo:///docs/configuration.md
+- id: product-dir
+  resource: repo:///docs/product-direction.md
+- id: acp-contract
+  resource: repo:///docs/acp-agent-backends-plan.md
+- id: acp-lang
+  resource: repo:///apps/core/src/resources/acp/language.rs
+- id: fallback-doc
+  resource: repo:///docs/runtime.md#model-fallback
+- id: monitoring-spec
+  resource: repo:///specs/operational-monitoring.md
+generated:
+  by: agent:ycoding
+  at: '2026-12-12T05:20:46Z'
+verified: []
+---
+
+
+## Provider Request Lowering
+
+The YCoding AI component owns provider request lowering, response normalization, cache controls, and usage.[^arch-doc]
+
+Every model call leaves the YCoding runner through one `services.executor.stream(request)` call per physical attempt.[^arch-doc]
+
+A YCoding Step is one logical LLM request; safe retries without dispatched tools reuse its logical request ID, a tool-result continuation starts a new logical request, `x-should-retry: false` stops automatic retry immediately, and downstream agent routes (`claude-agent`, `antigravity-acp`) are never automatically replayed after streaming begins.[^runtime-doc]
+
+The executor releases local calls only after successful provider settlement. Text-only recovery adds a logical Step, not a physical retry, and disables stored Responses continuation and local tool execution.[^runtime-doc][^efficiency-doc]
+
+## Inference and Tool Execution by Route
+
+OpenAI API-key requests use Responses with OpenAI performing inference and YCoding running tools, except provider-executed tool parts that the provider returns.[^arch-doc]
+
+OpenAI ChatGPT OAuth requests use the Codex backend, where OpenAI performs inference and YCoding runs tools.[^arch-doc]
+
+Anthropic API-key requests use Messages with Anthropic performing inference and YCoding running tools, except Anthropic server tools such as `web_search`, which run at the provider.[^arch-doc][^acp-contract]
+
+A managed Claude Code account whose model carries a native Anthropic model package uses Anthropic Messages over HTTP with the Claude Code request identity, where Anthropic performs inference and YCoding runs tools.[^arch-doc][^acp-contract] Foreign provider tool history unknown to Anthropic is replayed as assistant text, not as executable tool blocks.[^efficiency-doc]
+
+A managed Claude Code account whose model carries the package `@ycoding-ai/ai/providers/claude-agent` uses `claude-agent-acp`: Claude Code runs its inner loop in an isolated workspace with native tools disabled, the provider is suspended on each call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc]
+
+YCoding starts `claude-agent-acp` and `claude` from `PATH` on macOS and Linux only, and its ACP client answers a Claude Code permission request with `allow_once` only for a call on the `ycoding` server that is on the YCoding Session's authorized tool list and with `reject_once` for any other call.[^acp-contract]
+
+Antigravity over ACP is the default Antigravity route: `agy` runs its inner loop in a fresh empty mode-`0700` isolated temporary workspace with `--include-default-customizations=false` and native tools denied in session settings, the provider is suspended on each YCoding MCP tool call, and YCoding runs the tools through the private `ycoding` MCP bridge.[^arch-doc][^acp-contract]
+
+The settings that YCoding passes to `agy` set `agentMode` to `""`, `toolPermission` to `"strict"`, and `allowNonWorkspaceAccess` to `false`, deny `read_file(*)`, `write_file(*)`, `command(*)`, `unsandboxed(*)`, `read_url(*)`, `execute_url(*)`, `download_url(*)`, and `subagent(*)`, and ask on `mcp(*)` (text-only steps also deny `mcp(*)`).[^acp-contract]
+
+YCoding's ACP client answers `session/request_permission` with `allow_once` only for a well-formed call on the bridged `ycoding` MCP server matching one tool on the step's advertised YCoding list (or `list_resources` / `read_resource` on that bridged `ycoding` server while tools are advertised), and with `reject_once` / `reject_always` for every native tool, non-bridged MCP server, unmatched call, or request when no YCoding tools are advertised.[^acp-contract][^acp-lang]
+
+Every authorized bridge invocation executes through YCoding's permissions, guardrails, Location, and durable transcript. Antigravity ACP eagerly registers only the private YCoding bridge and directs the agent to use each tool’s declared direct name and argument schema rather than the generic dispatcher. YCoding records a reported failure before an approved call reaches the bridge without dispatching it. A terminal prompt error closes open output blocks without reporting success or replaying settled calls.[^runtime-doc][^acp-lang] A standalone provider notice for HTTP 400 invalid argument or 404 missing resource settles as an invalid request, even when ACP returns a normal end-of-turn marker.[^acp-contract][^acp-lang] A verification notice fails authentication without retry and directs the owner to the provider’s official sign-in flow.[^acp-contract][^acp-lang]
+
+YCoding refuses the Antigravity ACP route for a standalone Session, asks the `sandbox_escalation` permission once per turn for the resolved `agy` executable while a YCoding Session family’s execution mode is `sandboxed`, and never applies a paid API-key model fallback to a subscription primary selection (Antigravity, Claude Code OAuth/ACP, or OpenAI Codex OAuth).[^arch-doc]
+
+Antigravity with `providers.antigravity.route` set to `oauth` sends Google Interactions requests (`antigravity-interactions`, reported under `gemini-prefix-cache`), where Google performs inference while YCoding runs tools, approves them, and writes the record.[^arch-doc][^acp-contract]
+
+Antigravity ACP reports usage per prompt. It never substitutes prompt token totals for context occupancy (unsampled multi-turn steps keep `context.total` at zero and evaluate tiered pricing against per-request `contextUsed` or the base tier). The CLI route prices reported tokens only at the selected model's exact catalog rates when required billable input and output counts are present, and the estimates are separate from subscription charges.[^runtime-doc][^efficiency-doc]
+
+Claude Code ACP merges cache-write time-to-live buckets per message before summing them across the Step. The estimate applies the one-hour rate to that bucket without counting its tokens twice.[^efficiency-doc]
+
+On every route except the ACP routes, YCoding dispatches every tool other than provider-executed parts and mediates permissions and guardrails.[^arch-doc]
+On every route YCoding owns request assembly, Session history, the tool registry, permissions, guardrails and the durable record, and on the ACP routes the downstream agent also owns its inner loop.[^arch-doc]
+
+When an ACP tool receiver ends, a YCoding tool-result continuation can open a fresh provider Session from retained history and recorded outcomes. Antigravity fits the current request first, then a validated checkpoint or earliest retained user request, then recent history. Direct OAuth does not use the Antigravity ACP byte limit.[^runtime-doc][^acp-contract]
+
+ACP can prompt again when the latest current user input is followed only by unanswered assistant output, such as reasoning or a provider-run tool result. It refuses a request that was already answered or superseded by a newer input. Restored skills, Recall, and observations remain context even when encoded in the user role. A selected compaction checkpoint can represent a pruned current input during recovery.[^acp-contract][^acp-lang]
+
+## Stable Prefix and Namespace
+
+The prompt-cache namespace derives from project and Location identity, provider, catalog model, and account identity, cache-policy revision, effective permission rules, hooked system content, and provider-visible tool definitions.[^efficiency-doc]
+
+The baseline namespace excludes the YCoding Session ID, context revision, ordinary history, variant, and route ID.[^efficiency-doc]
+
+CodeMode keeps one fixed provider-visible `execute` definition, so a tool catalog change does not rewrite that schema.[^efficiency-doc]
+
+YCoding appends changed running-shell observations without rewriting the earlier model input or starting a new Codex HTTP turn.[^efficiency-doc]
+
+## Anthropic and OpenAI Caching
+
+Adaptive Anthropic TTL depends only on the request source: a root Session step uses one hour, while child Session steps and title, goal, and compaction helper requests use five minutes.[^efficiency-doc]
+
+Direct OpenAI Responses requests on GPT-5.6 and later use hybrid caching under `prompt_cache.openai_mode: "auto"`.[^config-doc]
+
+ChatGPT Codex requests are key-only for every model and emit no `prompt_cache_breakpoint`, `prompt_cache_options`, or `prompt_cache_retention` field.[^config-doc]
+
+With `openai_responses_state` set to `stored`, direct OpenAI Responses requests send `store: true`, while `stateless` sends `store: false` and replays durable opaque state instead of response-ID continuation.[^efficiency-doc]
+
+## Diagnostics and Telemetry
+
+Local and remote catalogs attach typed speed metadata to derived entries. Clients group those routes under the base model name, while model selections and diagnostics retain the exact catalog route.[^runtime-doc]
+
+Provider integration measures logical requests separately from physical transport attempts and reports raw provider tokens and catalog or provider cost estimates.[^efficiency-doc]
+
+The public diagnostics response exposes only an eight-character prefix of the prompt-cache namespace.[^efficiency-doc]
+
+On the two ACP routes the downstream agent builds its own inference requests, so YCoding places no cache controls and sees only the usage the agent reports.[^efficiency-doc]
+
+The TUI shows separate cache read and write counts from the selected Session's latest provider Step, not totals from older requests or subagents. Missing readings remain unreported; an explicitly reported zero stays visible.[^runtime-doc]
+
+A cache optimization is incomplete if it lowers correctness or hides provider errors.[^product-dir]
+
+Provider usage diagnostics must not block model execution or expose credentials.[^product-dir]
+
+Operational `model_fallback` counts a committed reroute incident, not a skipped candidate or proof that the replacement answered. Machine-wide prepared provider rows use existing request observations without returning provider or request identifiers; latency and throughput carry their own sample counts. These operational counts do not change routing or replace Session request diagnostics.[^fallback-doc][^monitoring-spec]
+
+## Related Concepts
+
+- [Component Architecture and Ownership](./architecture.md)
+- [Session Execution and Autonomy](./session.md)
+- [Session Guardrails](./session-guardrails.md)
+- [Configuration Surfaces](./configuration.md)
+- [Provider Usage Snapshots](./provider-usage.md)
+
+Direct OpenAI Responses support GPT-6.3 Astra fixed effort and Fast, not Ultrafast. Effective project and organization scope separates continuation state; API scope is not a Codex OAuth setting. Explicit hard spend ceilings exclude same-profile fallback.[^config-doc][^fallback-doc]
+
+Direct API estimates use the reported OpenAI tier and the effective Gemini 4 cache-write schedule, not subscription charges. Bounded machine cohorts separate API and subscription routes and indicate Recall and Harness² context without identifiers.[^efficiency-doc][^monitoring-spec]
+
+A supported direct Anthropic Messages API-key request can continue while a background shell runs. A late result uses the same tool-use ID; a missing job is not restarted. MCP connections reject replacement accounts, unlike token rotation on the original account.[^runtime-doc]
+
+Antigravity ACP gates audio and embedded video or PDF on negotiation and CLI compatibility. Text-only sessions omit private relay registration and eager metadata. Known affected CLI versions cannot receive the relay credential.[^acp-contract][^acp-lang]
+
+[^arch-doc]: repo:///docs/architecture.md
+[^runtime-doc]: repo:///docs/runtime.md
+[^efficiency-doc]: repo:///docs/provider-efficiency.md
+[^acp-contract]: repo:///docs/acp-agent-backends-plan.md
+[^acp-lang]: repo:///apps/core/src/resources/acp/language.rs
+[^config-doc]: repo:///docs/configuration.md
+[^product-dir]: repo:///docs/product-direction.md
+[^fallback-doc]: repo:///docs/runtime.md#model-fallback
+[^monitoring-spec]: repo:///specs/operational-monitoring.md

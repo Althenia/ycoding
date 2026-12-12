@@ -1,0 +1,508 @@
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, untrack } from "solid-js"
+import { useRemote } from "../context"
+import { createRemoteQuery } from "../query"
+import { Icon } from "../../ui/icon"
+import type { RemoteUsageForecast } from "@ycoding-ai/remote"
+import { UsageFilterControls, UsageFilterSummary, UsageGroupControl } from "./usage-filters"
+import { defaultUsageFilters, defaultUsageGroup, usageGroups, type UsageFiltersPresentation, type UsageGroupPresentation } from "./usage-filter-model"
+import { ManagementIndex } from "./shared-workspace"
+import { createUsagePhone } from "./usage-phone"
+import { ModelIncidents } from "./model-incidents"
+import { ProviderLogo } from "./provider-logo"
+import { QuotaForecastStatus, UsageDetails, UsageStatisticsDetails } from "./usage-cost"
+import { GenerationOverview, ModelSpeedComparison, UsageTrends } from "./usage-speed"
+import { UsageHeading, UsageSectionFeedback } from "./usage-sections"
+import { dailyScopeLabel, speedCells } from "./usage-speed-model"
+import { consumptionNeedsProfile, consumptionRow, forecastDetails, joinParts, providerProvenanceLines } from "./usage-accounting"
+import { breakdownRowNote, compactUsageTotal, dailySpend, donutGeometry, matchingQuotaForecast, reportIdentity, reportLabel, reportCost, reportCostText, money, providerDistribution, providerFilterOptions, providerHeading, quotaGroupHeading, quotaWindow, relativeFreshness, spendMetrics, spendCostText, tokenCount, tokenFigure, tooltipPosition, usageReportInputs, usageReportSlots, usageScopeLabel, usageZoneKey, visibleProviders, type SpendDay, usageCoverage, usageProviderKey, usageStageReportKey, type UsageReportSlot, type UsageSectionName, type UsageProvider, type UsageReportInput, type UsageBreakdown, type UsageReportRow, type UsageWindow } from "./usage-model"
+import "./usage.css"
+
+const groups = usageGroups.map((group) => group.value)
+type BreakdownInput = UsageReportInput & UsageBreakdown
+const names = { model: "Model", session: "Session", project: "Project", agent: "Agent", provider: "Provider", "provider-profile-model": "Provider / profile / model", "provider-model": "Provider / model", "model-id": "Model ID", profile: "Profile", prompt: "Prompt", task: "Task" }
+const columns = [
+  { key: "steps", label: "Requests" }, { key: "tokens", label: "Tokens" }, { key: "input", label: "Input" },
+  { key: "output", label: "Output" }, { key: "reasoning", label: "Reasoning" }, { key: "cacheRead", label: "Cache read" }, { key: "cacheWrite", label: "Cache write" }, { key: "cost", label: "Cost" },
+] as const
+const count = (value: number) => new Intl.NumberFormat().format(value)
+const distributionColors = ["var(--yc-accent-ink)", "var(--yc-warning-ink)", "var(--yc-ink-secondary)", "var(--yc-success-graphic)", "var(--yc-line-field)"]
+const tileIDs = ["today", "yesterday", "last30"] as const
+const tileLabels = { today: "Today", yesterday: "Yesterday", last30: "Last 30 days" }
+export function UsagePage(props: { readonly active?: boolean }) {
+  const remote = useRemote()
+  const usagePhone = createUsagePhone()
+  const [coarsePointer, setCoarsePointer] = createSignal(matchMedia("(pointer: coarse)").matches)
+  onMount(() => {
+    const query = matchMedia("(pointer: coarse)")
+    const sync = () => setCoarsePointer(query.matches)
+    query.addEventListener("change", sync)
+    onCleanup(() => query.removeEventListener("change", sync))
+  })
+  const openedAt = Date.now()
+  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  const [now, setNow] = createSignal(Date.now())
+  const [zoneMode, setZoneMode] = createSignal<"utc" | "local">(localStorage.getItem(usageZoneKey) === "local" ? "local" : "utc")
+  const [group, setGroup] = createSignal<(typeof groups)[number]>(defaultUsageGroup)
+  const [filters, setFilters] = createSignal<UsageFiltersPresentation>(defaultUsageFilters)
+  const [sort, setSort] = createSignal<UsageReportInput["sort"]>("cost")
+  const [order, setOrder] = createSignal<UsageReportInput["order"]>("desc")
+  const [offset, setOffset] = createSignal(0)
+  const [tableOpen, setTableOpen] = createSignal(false)
+  const [breakdownTableOpen, setBreakdownTableOpen] = createSignal(false)
+  const [distributionMetric, setDistributionMetric] = createSignal<"spend" | "tokens">("spend")
+  const [compactTotal, setCompactTotal] = createSignal(true)
+  const [minimumRowsHeight, setMinimumRowsHeight] = createSignal(0)
+  const [activeDay, setActiveDay] = createSignal<SpendDay>()
+  const [activeProvider, setActiveProvider] = createSignal<string>()
+  const [dayPosition, setDayPosition] = createSignal({ left: 0, top: 0 })
+  const [providerPosition, setProviderPosition] = createSignal({ left: 0, top: 0 })
+  let mobileRows: HTMLDivElement | undefined
+  let dayCard: HTMLDivElement | undefined
+  let dayTooltip: HTMLDivElement | undefined
+  let providerCard: HTMLDivElement | undefined
+  let providerTooltip: HTMLDivElement | undefined
+  let distributionChart: HTMLDivElement | undefined
+  let distributionProbe: HTMLSpanElement | undefined
+  let distributionCaption: HTMLSpanElement | undefined
+  let distributionResizeObserver: ResizeObserver | undefined
+  let deviceID = remote.state().activeDeviceID
+  const connected = createMemo(() => remote.state().transport.kind === "open")
+  const selectedZone = () => zoneMode() === "local" ? localZone : undefined
+  const zoneLabel = () => zoneMode() === "local" ? `Local · ${localZone}` : "UTC"
+  const todayBounds = () => {
+    const date = new Date(now())
+    const from = zoneMode() === "local" ? new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime() : Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+    const to = zoneMode() === "local" ? new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime() : from + 86_400_000
+    return { from, to }
+  }
+  const reports = createMemo(() => usageReportInputs(openedAt, selectedZone(), { group: group(), offset: offset(), sort: sort(), order: order(), providerID: filters().provider, profile: filters().profile, modelID: filters().model, selectedEffort: filters().effort, range: filters().range, from: filters().from, to: filters().to }))
+  const stageQuery = createRemoteQuery(remote.store.queryClient, () => remote.queries.usageStage(remote.scope()))
+  const stage = () => stageQuery().data
+  const scopeKey = () => `${remote.state().activeDeviceID}:${remote.state().generation}`
+  let enteredScope: string | undefined
+  let enteredInput: ReturnType<typeof reports> | undefined
+  createEffect(() => {
+    const input = reports()
+    const scope = remote.scope()
+    const key = scopeKey()
+    if (props.active === false || scope === undefined) {
+      enteredScope = undefined
+      enteredInput = undefined
+      return
+    }
+    if (!connected()) return
+    if (enteredScope === key && enteredInput === input) return
+    const reason = enteredScope === key ? "filter" : "entry"
+    const requested = reason === "entry" ? input : Object.fromEntries(usageReportSlots.flatMap((slot) => {
+      const previous = enteredInput?.[slot]
+      return previous !== undefined && usageStageReportKey(slot, previous) === usageStageReportKey(slot, input[slot]) ? [] : [[slot, input[slot]]]
+    }))
+    enteredScope = key
+    enteredInput = input
+    untrack(() => void remote.queries.loadUsageDashboard(scope, requested, reason))
+  })
+  const retry = (section?: UsageSectionName) => {
+    const scope = remote.scope()
+    if (scope !== undefined && connected()) void remote.queries.loadUsageDashboard(scope, reports(), section === undefined ? "refresh" : "retry", section)
+  }
+  const overview = () => stage()?.overview
+  const info = () => overview()?.data
+  const quota = () => stage()?.quota
+  const forecastData = () => quota()?.data?.forecast
+  const quotaForecastState = () => forecastData()?.quotas !== undefined ? "ready" : quota()?.phase === "ready" ? "error" : quota()?.phase ?? "idle"
+  const providerData = () => quota()?.data?.providers
+  const report = (slot: UsageReportSlot, input: UsageReportInput = reports()[slot]) => stage()?.reports[usageStageReportKey(slot, input)]
+  const daily = () => report("daily")
+  const dailyData = () => daily()?.data
+  const dailyScope = () => dailyScopeLabel(filters().provider, filters().model, filterProviders().find((provider) => provider.id === filters().provider)?.label)
+  const monthly = () => report("monthly")
+  const monthlyData = () => monthly()?.data
+  const breakdownInput = () => reports().breakdown
+  const breakdown = () => report("breakdown")
+  const presentationScope = () => JSON.stringify([scopeKey(), selectedZone(), filters()])
+  const [lastBreakdown, setLastBreakdown] = createSignal<{ readonly scope: string; readonly input: BreakdownInput }>()
+  createEffect(() => {
+    if (breakdown()?.data !== undefined) setLastBreakdown({ scope: presentationScope(), input: breakdownInput() })
+  })
+  const shownInput = () => {
+    const previous = lastBreakdown()
+    return breakdown()?.data === undefined && breakdown()?.phase !== "unsupported" && previous?.scope === presentationScope() ? previous.input : breakdownInput()
+  }
+  const displayed = () => report("breakdown", shownInput())?.data
+  const updating = () => displayed() !== undefined && breakdown()?.phase === "loading"
+  const usagePhases = () => [overview()?.phase, quota()?.phase, daily()?.phase, monthly()?.phase, breakdown()?.phase]
+  const busy = () => usagePhases().includes("loading")
+  const inventoryRevision = remote.select((state) => state.inventoryRevision ?? 0)
+  let settlementScope: string | undefined
+  let settledRevision = inventoryRevision()
+  let supersededSettlement = false
+  createEffect(() => {
+    const scope = remote.scope()
+    const revision = inventoryRevision()
+    const activeScope = props.active === false || scope === undefined ? undefined : scopeKey()
+    if (activeScope === undefined || settlementScope !== activeScope) {
+      settlementScope = activeScope
+      settledRevision = revision
+      supersededSettlement = false
+    }
+    if (scope === undefined || activeScope === undefined || !connected()) return
+    const input = reports()
+    if (untrack(() => remote.queries.selectUsageDashboardInput(scope, input))) supersededSettlement = true
+    if (revision === settledRevision && !supersededSettlement) return
+    const phases = usagePhases()
+    if (phases.includes("loading")) return
+    settledRevision = revision
+    supersededSettlement = false
+    if (phases.includes("preparing")) untrack(() => void remote.queries.loadUsageDashboard(scope, input, "settle"))
+  })
+  const holdRows = () => setMinimumRowsHeight(Math.max(minimumRowsHeight(), mobileRows?.offsetHeight ?? 0))
+  const providers = createMemo(() => visibleProviders(providerData() ?? []))
+  const providerKeys = createMemo(() => providers().map(usageProviderKey))
+  const latest = createMemo(() => providers().length ? Math.max(...providers().map((provider) => provider.updatedAt)) : undefined)
+  const machine = () => {
+    const connection = remote.state().connection
+    return connection.kind === "connected" || connection.kind === "offline" ? connection.deviceName : undefined
+  }
+  const distribution = createMemo(() => providerDistribution(monthlyData(), providerData() ?? [], distributionMetric()))
+  const monthlyTokenNote = () => {
+    const report = monthlyData()
+    return report ? usageCoverage(report.total) : undefined
+  }
+  const dayTokenNote = (entry: SpendDay | ReturnType<typeof spendMetrics>) => {
+    const value = tokenFigure(entry, entry.tokens)
+    return value === undefined ? usageCoverage(entry) : `${value} tokens`
+  }
+  const totalLabel = () => distributionMetric() === "spend" ? `Exact known USD subtotal: ${money(distribution().total)}` : `${monthlyTokenNote() ? "Reported token subtotal" : "Exact token total"}: ${count(distribution().total)}`
+  const emptyDistribution = () => {
+    const total = monthlyData()?.total
+    if (total === undefined) return undefined
+    if (distributionMetric() === "spend") {
+      const cost = reportCostText(total)
+      return cost === "" ? "No positive spend this month." : `Cost ${cost} · no positive spend this month.`
+    }
+    if (total.usageReportedRequests === undefined || total.logical === 0) return "No recorded tokens this month."
+    const figure = tokenFigure(total, 0)
+    return figure === undefined ? undefined : `${figure} tokens recorded this month.`
+  }
+  const shownTotal = () => compactTotal() ? compactUsageTotal(distribution().total, distributionMetric()) : distributionMetric() === "spend" ? money(distribution().total) : count(distribution().total)
+  const arcs = createMemo(() => donutGeometry(distribution().segments, 72))
+  const segmentIDs = createMemo(() => distribution().segments.map((segment) => segment.providerID))
+  const activeSegment = () => arcs().find((segment) => segment.providerID === activeProvider())
+  const placeDay = (x: number, y: number) => {
+    if (!dayCard || !dayTooltip) return
+    setDayPosition(tooltipPosition(dayCard.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, { x, y }, dayTooltip.getBoundingClientRect()))
+  }
+  const placeProvider = (x: number, y: number) => {
+    if (!providerCard || !providerTooltip) return
+    setProviderPosition(tooltipPosition(providerCard.getBoundingClientRect(), { width: window.innerWidth, height: window.innerHeight }, { x, y }, providerTooltip.getBoundingClientRect()))
+  }
+  const measureDistributionTotal = () => {
+    if (!distributionChart || !distributionProbe || !distributionCaption) return
+    const chart = distributionChart.getBoundingClientRect()
+    const radius = Math.min(chart.width, chart.height) * 59 / 200
+    const centerX = chart.left + chart.width / 2
+    const centerY = chart.top + chart.height / 2
+    const insideHole = (element: Element) => {
+      const rect = element.getBoundingClientRect()
+      return [[rect.left, rect.top], [rect.right, rect.top], [rect.left, rect.bottom], [rect.right, rect.bottom]]
+        .every(([x, y]) => Math.hypot(x! - centerX, y! - centerY) <= radius)
+    }
+    setCompactTotal(!insideHole(distributionProbe) || !insideHole(distributionCaption))
+  }
+  const days = createMemo(() => dailySpend(dailyData(), now(), selectedZone()))
+  const dayKeys = createMemo(() => days().map((entry) => entry.key))
+  const tileValue = (id: (typeof tileIDs)[number]) => spendMetrics(id === "today" ? days().slice(-1) : id === "yesterday" ? days().slice(-2, -1) : days())
+  const sparkline = createMemo(() => {
+    const costs = days().map((entry) => entry.cost)
+    const highest = Math.max(1, ...costs)
+    return costs.map((cost, index) => `${(index / 29 * 96).toFixed(1)},${(28 - cost / highest * 24).toFixed(1)}`).join(" ")
+  })
+  const selectGroup = (next: (typeof groups)[number]) => {
+    holdRows()
+    batch(() => {
+      setGroup(next)
+      setOffset(0)
+      setSort("cost")
+      setOrder("desc")
+    })
+  }
+  const applyFilters = (nextGroup: UsageGroupPresentation, nextFilters: UsageFiltersPresentation) => {
+    holdRows()
+    batch(() => {
+      if (nextGroup !== group()) {
+        setGroup(nextGroup)
+        setSort("cost")
+        setOrder("desc")
+      }
+      setFilters(nextFilters)
+      setOffset(0)
+    })
+  }
+  const filterProviders = createMemo(() => providerFilterOptions(providerData() ?? []))
+  const setSorting = (next: NonNullable<UsageReportInput["sort"]>) => {
+    holdRows()
+    const direction = sort() === next && order() === "desc" ? "asc" : "desc"
+    batch(() => {
+      setSort(next)
+      setOrder(direction)
+      setOffset(0)
+    })
+  }
+  const nextPage = () => {
+    const next = displayed()?.nextOffset
+    if (next === undefined || updating()) return
+    holdRows()
+    setOffset(next)
+  }
+  const previousPage = () => {
+    if (updating()) return
+    holdRows()
+    const next = Math.max(0, (shownInput().offset ?? 0) - 25)
+    setOffset(next)
+  }
+  createEffect(() => localStorage.setItem(usageZoneKey, zoneMode()))
+  createEffect(() => {
+    distribution().total
+    distributionMetric()
+    setCompactTotal(true)
+    if (distributionChart) distributionResizeObserver?.observe(distributionChart)
+    queueMicrotask(measureDistributionTotal)
+  })
+  createEffect(() => {
+    const current = remote.state().activeDeviceID
+    if (current !== deviceID || current === undefined || remote.state().connection.kind === "signed-out") {
+      deviceID = current
+      setMinimumRowsHeight(0)
+    }
+  })
+  onMount(() => {
+    const clock = setInterval(() => setNow(Date.now()), 60_000)
+    distributionResizeObserver = new ResizeObserver(measureDistributionTotal)
+    if (distributionChart) distributionResizeObserver.observe(distributionChart)
+    document.fonts.addEventListener("loadingdone", measureDistributionTotal)
+    void document.fonts.ready.then(measureDistributionTotal)
+    onCleanup(() => {
+      clearInterval(clock)
+      distributionResizeObserver?.disconnect()
+      distributionResizeObserver = undefined
+      document.fonts.removeEventListener("loadingdone", measureDistributionTotal)
+    })
+  })
+
+  return <div class="management-layout">
+    <ManagementIndex label="Usage" sections={[
+      ["usage-spend-title", "Spend overview", "usage"], ["usage-generation-title", "Generation", "zap"],
+      ["usage-allowances", "Quotas", "list"], ["usage-consumption-title", "Token consumption", "hash"],
+      ["usage-breakdown-title", "Breakdown", "sessions"], ["incidents-title", "Incidents", "alert"],
+    ]} />
+    <div class="usage-page" ref={usagePhone.ref}>
+    <header class="usage-head"><div class="usage-head__title"><h1><Icon name="usage" />Usage</h1><p role="status">{info()?.backfilling ? "Loading older usage. Totals are partial." : `Quotas and spend from ${machine() ?? "your machine"}`}</p></div>
+      <div class="usage-head__actions"><Show when={latest() !== undefined}><span class="usage-head__freshness">Updated {relativeFreshness(latest()!, now())}</span></Show>
+        <div class="usage-toggle" role="group" aria-label="Usage range"><For each={["today", "last7", "last30"] as const}>{(range) => <button type="button" aria-pressed={range === "today" ? filters().range === "custom" && filters().from === todayBounds().from && filters().to === todayBounds().to : filters().range === range} onClick={() => {
+          batch(() => { setFilters({ ...filters(), range: range === "today" ? "custom" : range, ...(range === "today" ? todayBounds() : { from: undefined, to: undefined }) }); setOffset(0) })
+        }}>{range === "today" ? "Today" : range === "last7" ? "7 days" : "30 days"}</button>}</For></div>
+        <div class={`usage-zone usage-toggle${zoneMode() === "local" ? " usage-zone--local" : ""}`} role="group" aria-label="Usage time zone">
+          <button type="button" aria-pressed={zoneMode() === "utc"} onClick={() => setZoneMode("utc")}>UTC</button>
+          <button type="button" aria-pressed={zoneMode() === "local"} onClick={() => setZoneMode("local")}>Local</button>
+        </div>
+        <button class="usage-refresh" type="button" aria-label="Refresh quotas" data-tooltip="Refresh quotas" aria-busy={busy() ? "true" : "false"} disabled={busy() || !connected()} onClick={() => retry()}><Icon name="refresh" /><span>Refresh</span></button>
+      </div>
+    </header>
+    <section class="usage-spend" aria-labelledby="usage-spend-title">
+      <div class="usage-section-head"><UsageHeading level={2} id="usage-spend-title"><Icon name="usage" />Estimated spend overview</UsageHeading></div>
+      <Show when={dailyScope()}>{(scope) => <p class="usage-spend__scope">Spend, daily charts and trends filtered to {scope()}</p>}</Show>
+      <UsageSectionFeedback state={daily()} connected={connected()} label="spend" retry={() => retry("daily")} />
+      <Show when={dailyData()}>
+        <div class="usage-tiles"><For each={tileIDs}>{(id) => <article class="usage-tile">
+          <h3>{tileLabels[id]}</h3><strong>{spendCostText(tileValue(id)) || "—"}</strong>
+          <p class="usage-tile__meta"><span>{count(tileValue(id).requests)} requests</span><span>{dayTokenNote(tileValue(id))}</span></p>
+          <Show when={id === "last30"}><svg viewBox="0 0 100 32" aria-label="Spend trend over the last 30 days" role="img" preserveAspectRatio="none"><polyline points={sparkline()} /></svg></Show>
+        </article>}</For></div>
+      </Show>
+    </section>
+
+    <GenerationOverview live={info()?.live} monthly={monthlyData()} feedback={<UsageSectionFeedback state={overview()} connected={connected()} label="generation overview" retry={() => retry("overview")} />} />
+
+    <section class="usage-quotas" aria-labelledby="usage-allowances">
+      <div class="usage-section-head"><UsageHeading level={2} id="usage-allowances"><Icon name="usage" />Provider quotas</UsageHeading><p>Account-reported limits · separate from this backend's consumption</p></div>
+      <UsageSectionFeedback state={quota()} connected={connected()} label="provider quotas" retry={() => retry("quota")} />
+      <Show when={!providerData() && !connected() && !quota()}><p class="usage-message" role="status">Connect to a machine to see usage.</p></Show>
+      <Show when={providerData() && providers().length === 0}><p class="usage-message">No connected provider reports quotas.</p></Show>
+      <div class="usage-providers"><For each={providerKeys()}>{(key) => {
+        const initial = providers().find((provider) => usageProviderKey(provider) === key)!
+        return <ProviderCard provider={() => providers().find((provider) => usageProviderKey(provider) === key) ?? initial} now={now()} providers={providerData() ?? []} forecasts={forecastData()?.quotas} forecastAsOf={forecastData()?.asOf} forecastState={quotaForecastState()} retry={() => retry("quota")} retryDisabled={!connected() || quota()?.phase === "loading"} />
+      }}</For></div>
+    </section>
+
+    <section class="usage-visuals" aria-label="Usage charts">
+        <div class="usage-chart" ref={dayCard}>
+          <div class="usage-chart__head"><div><UsageHeading level={3}><Icon name="usage" />Daily spend (last 30 {zoneLabel()} days)</UsageHeading><p>{zoneLabel()} day boundary · Today highlighted<Show when={dailyScope()}> · {dailyScope()}</Show></p></div><button type="button" aria-expanded={tableOpen()} aria-controls="usage-daily-table" onClick={() => setTableOpen(!tableOpen())}><Icon name="sessions" />{tableOpen() ? "Hide table" : "View table"}</button></div>
+          <UsageSectionFeedback state={daily()} connected={connected()} kind="chart" label="daily spend" retry={() => retry("daily")} />
+          <Show when={dailyData()}>
+            <p class="usage-chart__today">Today: {joinParts([spendCostText(tileValue("today")), `${count(days().at(-1)?.requests ?? 0)} requests`])}</p>
+            <svg viewBox="0 0 900 180" role="img" aria-label="Daily cost over the last 30 days, with exact values in the table" preserveAspectRatio="none" onClick={(event) => {
+              const box = event.currentTarget.getBoundingClientRect()
+              const key = dayKeys()[Math.min(dayKeys().length - 1, Math.max(0, Math.floor((event.clientX - box.left) / box.width * dayKeys().length)))]
+              const entry = days().find((item) => item.key === key)
+              if (!entry) return
+              setActiveDay(entry)
+              queueMicrotask(() => placeDay(event.clientX, event.clientY))
+            }}>
+              <line x1="0" y1="156" x2="900" y2="156" class="usage-chart__axis" />
+              <For each={dayKeys()}>{(key, index) => {
+                const entry = () => days().find((item) => item.key === key)!
+                const height = () => entry().cost === 0 ? 2 : Math.max(4, entry().cost / Math.max(1, ...days().map((item) => item.cost)) * 138)
+                return <rect x={index() * 30 + 7} y={156 - height()} width="16" height={height()} rx="2" class={index() === 29 ? "usage-chart__bar usage-chart__bar--today" : "usage-chart__bar"}
+                  tabindex={coarsePointer() ? undefined : "0"} role="img" data-cursor="action" aria-label={joinParts([`${key}:`, joinParts([spendCostText(entry()) === "" ? undefined : `estimated cost ${spendCostText(entry())}`, `${count(entry().requests)} requests`, dayTokenNote(entry())], ", ")], " ")}
+                  onPointerEnter={(event) => { if (event.pointerType !== "touch") { setActiveDay(entry()); queueMicrotask(() => placeDay(event.clientX, event.clientY)) } }}
+                  onPointerMove={(event) => { if (event.pointerType !== "touch") placeDay(event.clientX, event.clientY) }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setActiveDay(undefined) }}
+                  onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setActiveDay(entry()); queueMicrotask(() => placeDay(rect.left + rect.width / 2, rect.top + rect.height / 2)) }}
+                  onBlur={() => setActiveDay(undefined)} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setActiveDay(entry()); queueMicrotask(() => placeDay(event.clientX || rect.left + rect.width / 2, event.clientY || rect.top + rect.height / 2)) }} />
+              }}</For>
+            </svg>
+            <Show when={activeDay()}>{(entry) => <div class="usage-chart__tooltip" ref={dayTooltip} style={{ left: `${dayPosition().left}px`, top: `${dayPosition().top}px` }} role="status"><strong>{entry().key}</strong><Show when={spendCostText(entry()) !== ""}><span>Estimated cost {spendCostText(entry())}</span></Show><span>{count(entry().requests)} requests · {dayTokenNote(entry())}</span></div>}</Show>
+            <div class="usage-chart__labels"><span>{days()[0]?.label}</span><span>{days()[14]?.label}</span><span>Today</span></div>
+            <Show when={tableOpen()}><div id="usage-daily-table" class="usage-table-wrap"><table><caption>Daily usage, last 30 {zoneLabel()} days</caption><thead><tr><th scope="col">Day</th><th scope="col">Cost</th><th scope="col">Tokens</th><th scope="col">Requests</th></tr></thead><tbody><For each={[...days()].reverse()}>{(entry) => <tr><th scope="row">{entry.key}</th><td>{spendCostText(entry) || "—"}</td><td>{tokenFigure(entry, entry.tokens) ?? usageCoverage(entry)}</td><td>{count(entry.requests)}</td></tr>}</For></tbody></table></div></Show>
+          </Show>
+        </div>
+        <div class="usage-distribution" ref={providerCard} aria-labelledby="usage-distribution-title">
+          <div class="usage-distribution__head"><div><h3 id="usage-distribution-title"><Icon name="package" />Provider distribution (current {zoneLabel()} month)</h3><p>Current {zoneLabel()} month</p></div>
+            <div class="usage-distribution__controls"><div class={`usage-toggle${distributionMetric() === "tokens" ? " usage-toggle--tokens" : ""}`} role="group" aria-label="Distribution metric">
+              <button type="button" aria-pressed={distributionMetric() === "spend"} onClick={() => setDistributionMetric("spend")}><Icon name="usage" />Spend</button>
+              <button type="button" aria-pressed={distributionMetric() === "tokens"} onClick={() => setDistributionMetric("tokens")}><Icon name="hash" />Tokens</button>
+            </div></div>
+          </div>
+          <Show when={monthlyData() && reportCostText(monthlyData()!.total) !== ""}><p class="usage-distribution__pricing">Pricing: {reportCostText(monthlyData()!.total)}</p></Show>
+          <Show when={distributionMetric() === "tokens" && monthlyTokenNote()}>{(note) => <p class="usage-distribution__pricing">{note()}</p>}</Show>
+          <UsageSectionFeedback state={monthly()} connected={connected()} kind="chart" label="monthly usage" retry={() => retry("monthly")} />
+          <Show when={monthlyData()}><Show when={distribution().total > 0} fallback={<Show when={emptyDistribution()}>{(text) => <p class="usage-distribution__empty">{text()}</p>}</Show>}>
+            <div class="usage-distribution__body">
+              <div class="usage-distribution__chart" ref={distributionChart}>
+              <svg class="usage-donut" viewBox="0 0 200 200" role="img" aria-label={`${distributionMetric() === "spend" ? "Estimated spend" : "Tokens"} by provider this ${zoneLabel()} month; exact values are available in the legend`}>
+                <circle class="usage-donut__track" cx="100" cy="100" r="72" fill="none" stroke-width="26" />
+                <For each={segmentIDs()}>{(id, index) => {
+                  const initial = arcs().find((segment) => segment.providerID === id)!
+                  const segment = () => arcs().find((item) => item.providerID === id) ?? initial
+                  return <circle class="usage-donut__arc" cx="100" cy="100" r="72" fill="none" stroke-width="26"
+                    style={{ stroke: distributionColors[index() % distributionColors.length], "--usage-dash": `${segment().length} ${segment().circumference - segment().length}`, "--usage-circumference": segment().circumference, "stroke-dashoffset": segment().offset }}
+                    tabindex="0" role="img" data-cursor="action" aria-label={`${segment().label}: ${joinParts([segment().costLabel === "" ? undefined : `cost ${segment().costLabel}`, `${Math.round(segment().share * 100)}% share`, distributionMetric() === "tokens" ? `${count(segment().value)} ${monthlyTokenNote() ? "reported tokens" : "tokens"}` : undefined], ", ")}`}
+                    onPointerEnter={(event) => { if (event.pointerType !== "touch") { setActiveProvider(id); queueMicrotask(() => placeProvider(event.clientX, event.clientY)) } }}
+                    onPointerMove={(event) => { if (event.pointerType !== "touch") placeProvider(event.clientX, event.clientY) }} onPointerLeave={(event) => { if (event.pointerType !== "touch") setActiveProvider(undefined) }}
+                    onFocus={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setActiveProvider(id); queueMicrotask(() => placeProvider(rect.left + rect.width / 2, rect.top + rect.height / 2)) }}
+                    onBlur={() => setActiveProvider(undefined)} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setActiveProvider(id); queueMicrotask(() => placeProvider(event.clientX || rect.left + rect.width / 2, event.clientY || rect.top + rect.height / 2)) }} />
+                }}</For>
+              </svg>
+              <div class="usage-donut__center">
+                <strong class="usage-donut__total" role="img" tabindex={coarsePointer() ? undefined : "0"} aria-label={totalLabel()} data-tooltip={totalLabel()}>{shownTotal()}</strong>
+                <span class="usage-donut__caption" ref={distributionCaption}>{distributionMetric() === "spend" ? "known USD" : monthlyTokenNote() ? "reported tokens" : "tokens"}</span>
+              </div>
+              <span class="usage-donut__probe" ref={distributionProbe} aria-hidden="true">{distributionMetric() === "spend" ? money(distribution().total) : count(distribution().total)}</span>
+              </div>
+              <Show when={activeSegment()}>{(segment) => <div class="usage-distribution__tooltip" ref={providerTooltip} style={{ left: `${providerPosition().left}px`, top: `${providerPosition().top}px` }} role="status"><strong>{segment().label}</strong><span>{joinParts([segment().costLabel === "" ? undefined : `Cost ${segment().costLabel}`, `${Math.round(segment().share * 100)}% share`])}</span><Show when={distributionMetric() === "tokens"}><span>{count(segment().value)} {monthlyTokenNote() ? "reported tokens" : "tokens"}</span></Show></div>}</Show>
+              <ul class="usage-distribution__legend" aria-label={distributionMetric() === "spend" ? "Providers by estimated spend in USD" : "Providers by tokens"}><For each={segmentIDs()}>{(id, index) => {
+                const initial = distribution().segments.find((segment) => segment.providerID === id)!
+                const segment = () => distribution().segments.find((item) => item.providerID === id) ?? initial
+                return <li>
+                <span class="usage-distribution__swatch" style={{ background: distributionColors[index() % distributionColors.length] }} aria-hidden="true" />
+                <span class="usage-distribution__name"><ProviderLogo providerID={segment().providerID} />{segment().label}</span><span>{Math.round(segment().share * 100)}%</span><strong>{distributionMetric() === "spend" ? segment().costLabel : count(segment().value)}</strong>
+              </li>
+              }}</For></ul>
+            </div>
+          </Show></Show>
+        </div>
+    </section>
+
+    <Show when={dailyData()}><UsageTrends daily={dailyData()} now={now()} timeZone={selectedZone()} zoneLabel={zoneLabel()} scope={dailyScope()} /></Show>
+    <Show when={monthlyData()}><ModelSpeedComparison monthly={monthlyData()} providers={providerData() ?? []} /></Show>
+
+    <section class="usage-breakdown-section usage-consumption" aria-label="Recorded token consumption"><div class="usage-section-head"><UsageHeading level={2} id="usage-consumption-title"><Icon name="zap" />Recorded consumption · Backend</UsageHeading></div>
+      <UsageSectionFeedback state={quota()} connected={connected()} label="recorded consumption" retry={() => retry("quota")} />
+      <Show when={!forecastData() && !quota() && !connected()}><p class="usage-message" role="status">Connect to a machine to see recorded consumption.</p></Show>
+      <Show when={forecastData()?.localRates?.length}><ul class="usage-consumption__list"><For each={forecastData()?.localRates}>{(rate) => {
+        const row = consumptionRow(rate)
+        return <li class="usage-consumption__row" data-needs-profile={consumptionNeedsProfile(forecastData()?.localRates ?? [], rate) ? "" : undefined}><span class="usage-consumption__identity"><ProviderLogo providerID={rate.providerID} /><span class="usage-consumption__name"><span>{row.parts.provider}</span><Show when={row.parts.model}><span> · {row.parts.model}</span></Show><span class="usage-consumption__profile"> · {row.parts.profile}</span></span></span><span class="usage-consumption__rates"><span class="usage-consumption__tokens">{row.tokens}</span><span class="usage-consumption__cost">{row.cost}</span></span>
+          <UsageDetails label={row.identity} groups={[{ lines: row.details }]} /></li>
+      }}</For></ul></Show>
+      <Show when={forecastData()?.localRates?.length === 0}><p class="usage-message">No recorded consumption in the observation window.</p></Show>
+    </section>
+
+    <section class="usage-breakdown-section" aria-labelledby="usage-breakdown-title">
+      <div class="usage-breakdown__head"><UsageHeading level={2} id="usage-breakdown-title"><Icon name="sessions" />Breakdown</UsageHeading><Show when={displayed()?.rows.length}><span class="usage-breakdown__summary">Showing {(shownInput().offset ?? 0) + 1}–{(shownInput().offset ?? 0) + (displayed()?.rows.length ?? 0)} of {count(displayed()?.rowCount ?? 0)} {names[shownInput().group].toLowerCase()}s<Show when={usageScopeLabel(displayed()?.scope)}>{(scope) => <> · {scope()}</>}</Show></span></Show>
+      <Show when={!usagePhone.phone()}><UsageGroupControl value={group()} onChange={selectGroup} /></Show></div>
+      <Show when={usagePhone.phone()} fallback={<UsageFilterControls value={filters()} providers={filterProviders()} onChange={(value) => { holdRows(); batch(() => { setFilters(value); setOffset(0) }) }} />}>
+        <UsageFilterSummary group={group()} filters={filters()} providers={filterProviders()} onApply={applyFilters} />
+      </Show>
+      <Show when={breakdownRowNote(group())}>{(note) => <p class="usage-message">{note()}</p>}</Show>
+      <div id="usage-breakdown-panel" role="region" aria-label={`${names[group()]} usage breakdown`} class="usage-breakdown" aria-busy={updating() ? "true" : "false"}>
+        <UsageSectionFeedback state={breakdown()} retained={displayed() !== undefined} connected={connected()} label="breakdown" retry={() => retry("breakdown")} />
+        <Show when={displayed()}><Show when={(displayed()?.rows.length ?? 0) > 0} fallback={<p class="usage-message">No requests in this period.</p>}>
+          <div class="usage-breakdown__mobile" ref={mobileRows} style={{ "min-height": `${minimumRowsHeight()}px` }}><For each={displayed()?.rows}>{(row: UsageReportRow) => {
+            const identity = () => shownInput().group === "model" || row.dimensions ? reportIdentity(row, providerData() ?? []) : undefined
+            return <article class="usage-mobile-row"><div class="usage-mobile-row__top"><div><strong>{identity()?.model ?? reportLabel(row, shownInput().group)}</strong><Show when={identity()}><span class="usage-provider-chip">{identity()?.provider}</span></Show></div><b>{reportCostText(row)}</b></div>
+              <p>{count(row.physical)} requests<Show when={tokenFigure(row, row.tokens.input)}>{(input) => <> · {input()} in / {tokenFigure(row, row.tokens.output)} out<Show when={row.tokens.cache.read > 0}> · {tokenFigure(row, row.tokens.cache.read)} cache read</Show></>}</Show></p>
+              <Show when={usageCoverage(row)}>{(note) => <p>{note()}</p>}</Show>
+              <Show when={speedCells(row.speed).average !== "" || speedCells(row.speed).ttft !== ""}><p class="usage-mobile-row__speed">{joinParts([speedCells(row.speed).average === "" ? undefined : `${speedCells(row.speed).average} avg`, speedCells(row.speed).ttft === "" ? undefined : `P95 TTFT ${speedCells(row.speed).ttft}`])}</p></Show>
+              <UsageStatisticsDetails tokens={row.tokens} speed={row.speed} cost={reportCost(row)} tokenCoverage={row} />
+            </article>
+          }}</For></div>
+          <button class="usage-breakdown__table-toggle" type="button" aria-expanded={breakdownTableOpen()} aria-controls="usage-breakdown-table" onClick={() => setBreakdownTableOpen(!breakdownTableOpen())}><Icon name="sessions" />{breakdownTableOpen() ? "Hide table" : "View table"}</button>
+          <div id="usage-breakdown-table" class="usage-table-wrap usage-breakdown__table" classList={{ "usage-breakdown__table--open": breakdownTableOpen() }}><table><caption>{names[shownInput().group]} by usage</caption><thead><tr><th scope="col"><button type="button" aria-label={`Sort by ${names[group()]}`} onClick={() => setSorting("key")}>{names[group()]}{sort() === "key" ? order() === "asc" ? " ↑" : " ↓" : ""}</button></th><For each={columns}>{(column) => <th scope="col"><button type="button" aria-label={`Sort by ${column.label}`} onClick={() => setSorting(column.key)}>{column.label}{sort() === column.key ? order() === "asc" ? " ↑" : " ↓" : ""}</button></th>}</For><th scope="col" data-tooltip="Mean of per-request output rates">Avg tok/s</th><th scope="col" data-tooltip="Output tokens over generation time, all requests">Agg tok/s</th><th scope="col" data-tooltip="95th percentile of time to first output">P95 TTFT</th></tr></thead><tbody><For each={displayed()?.rows}>{(row: UsageReportRow) => {
+            const identity = () => shownInput().group === "model" || row.dimensions ? reportIdentity(row, providerData() ?? []) : undefined
+            return <tr><th scope="row"><span>{identity()?.model ?? reportLabel(row, shownInput().group)}</span><Show when={identity()}><span class="usage-provider-chip">{identity()?.provider}</span></Show><Show when={row.dimensions?.group === "provider"}><button type="button" class="usage-drill" aria-label={`Show ${identity()?.provider} models`} onClick={() => applyFilters("provider-model", { ...filters(), provider: row.dimensions?.group === "provider" ? row.dimensions.providerID : "" })}>Models</button></Show><UsageStatisticsDetails tokens={row.tokens} speed={row.speed} cost={reportCost(row)} tokenCoverage={row} /></th><td>{count(row.physical)}</td><td>{tokenFigure(row, tokenCount(row.tokens))}</td><td>{tokenFigure(row, row.tokens.input)}</td><td>{tokenFigure(row, row.tokens.output)}</td><td>{tokenFigure(row, row.tokens.reasoning)}</td><td>{tokenFigure(row, row.tokens.cache.read)}</td><td>{tokenFigure(row, row.tokens.cache.write)}</td><td class="usage-table__cost">{reportCostText(row)}<Show when={row.costProvenance === "current_catalog"}><small>estimate</small></Show></td><td>{speedCells(row.speed).average}</td><td>{speedCells(row.speed).aggregate}</td><td>{speedCells(row.speed).ttft}</td></tr>
+          }}</For></tbody></table></div>
+          <div class="usage-breakdown__feedback" aria-live="polite"><Show when={updating()}><span role="status">Loading {names[group()].toLowerCase()} report…</span></Show></div>
+          <div class="usage-pagination"><span>Showing {(shownInput().offset ?? 0) + 1}–{(shownInput().offset ?? 0) + (displayed()?.rows.length ?? 0)} of {count(displayed()?.rowCount ?? 0)}</span><div><button type="button" aria-label="Previous breakdown page" data-tooltip="Previous page" disabled={updating() || (shownInput().offset ?? 0) === 0} onClick={previousPage}><Icon name="arrow-left" /><span class="usage-action-label">Previous</span></button><button type="button" aria-label="Next breakdown page" data-tooltip="Next page" disabled={updating() || displayed()?.nextOffset === undefined} onClick={nextPage}><span class="usage-action-label">Next</span><Icon name="arrow-right" /></button></div></div>
+          <Show when={usageCoverage(displayed()!.total)}>{(note) => <p class="usage-scope-total">{note()}</p>}</Show>
+          <Show when={reportCostText(displayed()!.total) !== ""}><p class="usage-scope-total">Full scope: {reportCostText(displayed()!.total)}</p></Show>
+        </Show></Show>
+      </div>
+    </section>
+    <ModelIncidents phone={usagePhone.phone()} />
+    <footer class="usage-cost-note">Costs are estimates from recorded usage and model pricing, not provider bills. Analytics use configurable request-date retention (default 30 days), independently of Session deletion. Session-owned prompt and task views can have a shorter retained history.</footer>
+    </div>
+  </div>
+}
+
+function ProviderCard(props: { readonly provider: () => UsageProvider; readonly now: number; readonly providers: readonly UsageProvider[]; readonly forecasts?: RemoteUsageForecast["quotas"]; readonly forecastAsOf?: number; readonly forecastState: string; readonly retry: () => void; readonly retryDisabled: boolean }) {
+  const label = (value: string) => value.replaceAll("_", " ")
+  const heading = () => providerHeading(props.provider())
+  const windowKey = (window: UsageWindow) => JSON.stringify([window.id, window.unit])
+  const forecastFor = (window: UsageWindow) => matchingQuotaForecast(props.provider(), window, props.providers, props.forecasts)
+  const detailGroups = () => [
+    { lines: providerProvenanceLines(props.provider()) },
+    ...props.provider().windows.flatMap((window) => {
+      const forecast = forecastFor(window)
+      return forecast === undefined ? [] : [{ title: window.label, lines: forecastDetails(forecast, props.now, props.forecastAsOf) }]
+    }),
+  ]
+  return <article class="usage-provider" data-provider-id={props.provider().providerID}>
+    <header class="usage-provider__head"><div class="usage-provider__identity"><h3><ProviderLogo providerID={props.provider().providerID} />{heading().name}</h3><span class={`usage-status usage-status--${props.provider().status}`} data-tooltip={label(props.provider().status)} aria-label={`${label(props.provider().status)} quota status`} /><Show when={heading().plan}><span class="usage-provider__plan">{heading().plan}</span></Show><Show when={props.provider().status !== "available"}><span class="usage-provider__state">{label(props.provider().status)}</span></Show></div>
+      <span class="usage-provider__freshness">{props.provider().status === "error" ? "Checked" : "Synced"} <time datetime={new Date(props.provider().updatedAt).toISOString()}>{relativeFreshness(props.provider().updatedAt, props.now)}</time></span></header>
+    <Show when={props.provider().status === "error" || props.provider().status === "stale" && props.provider().message !== undefined}>
+      <p class="usage-message" role="alert">{props.provider().message ?? "This provider's quotas are unavailable."} <button class="button button--secondary" type="button" disabled={props.retryDisabled} onClick={props.retry}>Retry</button></p>
+    </Show>
+    <Show when={props.provider().windows.length > 0} fallback={<p class="usage-provider__empty">{props.provider().status === "error" ? undefined : props.provider().message ?? "This provider has not reported any quota metrics."}</p>}>
+      <div class="usage-provider__windows"><For each={props.provider().windows.map(windowKey)}>{(key, index) => {
+        const initial = props.provider().windows.find((window) => windowKey(window) === key)!
+        const window = () => props.provider().windows.find((item) => windowKey(item) === key) ?? initial
+        return <>
+          <Show when={quotaGroupHeading(props.provider().windows, index())}>{(group) => <h4 class="usage-window-group">{group()}</h4>}</Show>
+          <QuotaRow window={window} now={props.now} forecast={forecastFor(window())} forecastAsOf={props.forecastAsOf} forecastState={props.forecastState} />
+        </>
+      }}</For></div>
+    </Show>
+    <UsageDetails label={heading().name} groups={detailGroups()} />
+  </article>
+}
+
+function QuotaRow(props: { readonly window: () => UsageWindow; readonly now: number; readonly forecast?: NonNullable<RemoteUsageForecast["quotas"]>[number]; readonly forecastAsOf?: number; readonly forecastState: string }) {
+  const quota = () => quotaWindow(props.window(), props.now)
+  const exhausted = () => quota().exhausted || props.forecast?.state === "exhausted"
+  return <div class="usage-window" classList={{ "usage-window--exhausted": exhausted() }}><div class="usage-window__top"><span><strong>{props.window().label}</strong><Show when={quota().used}> <b>{quota().used} used</b></Show><Show when={quota().limit}> of {quota().limit}</Show><Show when={quota().remaining && !quota().used}> <b>{quota().remaining} remaining</b></Show></span>
+      <Show when={exhausted()} fallback={<Show when={quota().pace}><span class={`usage-pace usage-pace--${quota().pace === "Ahead of pace" ? "ahead" : quota().pace === "Below pace" ? "below" : "on"}`}>{quota().pace?.toLowerCase()}</span></Show>}><span class="usage-pace usage-pace--exhausted">exhausted</span></Show>
+    </div>
+    <Show when={quota().fill !== undefined}><div class="usage-meter" role="progressbar" aria-label={`${props.window().label} used`} aria-valuenow={quota().fill} aria-valuemin="0" aria-valuemax="100"><span style={{ width: `${quota().fill}%` }} /></div></Show>
+    <div class="usage-window__details"><Show when={quota().reset}><span>{quota().reset}</span></Show><Show when={quota().remaining && quota().used}><span>{quota().remaining} {props.window().unit === "usd" ? "remaining" : "left"}</span></Show><Show when={props.window().unlimited}><span>Unlimited</span></Show></div>
+    <Show when={props.forecast} fallback={<p class="usage-window__details">Forecast {props.forecastState === "loading" || props.forecastState === "idle" ? "loading" : "unavailable"}{props.forecastState === "unsupported" ? " · Update YCoding on this machine" : props.forecastState === "error" ? " · lookup failed; refresh quotas to retry" : props.forecastState === "ready" ? " · No matching quota observation" : ""}</p>}>{(value) => <QuotaForecastStatus forecast={value()} asOf={props.forecastAsOf ?? props.now} />}</Show>
+  </div>
+}

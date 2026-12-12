@@ -1,0 +1,69 @@
+|
+|   y. ycoding · Main chat · pid 48213                                                                                                                                                                       running 1m13s
+|
+|   bun test provider
+|
+|
+|
+|   $ bun test provider
+|
+|
+|   bun test v1.3.14
+|
+|   packages/core/test/usage.test.ts:
+|
+|   ✓ records cache read counters   [2.11ms]
+|
+|   ✓ records cache write counters  [0.94ms]
+|
+|   ✗ returns 0 ratio when nothing read  [1.02ms]
+|
+|       expected: 0   received: undefined
+|
+|
+|
+|   14 pass · 2 fail · 1 skip
+|
+|   …streaming
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|   Owner                                           Status                                         Started                                        Capture
+|
+|   Main chat                                       running                                        1m13s ago                                      ~/.ycoding/shell/sh_0f21.log
+|
+|
+|
+|
+|
+|
+|   sh_0f21…  pid 48213  Main chat                                                                                                                                                                    ⌃x k kill · Esc back
+|

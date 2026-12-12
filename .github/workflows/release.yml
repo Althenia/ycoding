@@ -1,0 +1,759 @@
+name: release
+
+on:
+  push:
+    tags:
+      - v*
+      - web-v*
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without leading v (for example 0.7.0). Defaults to the newest shared release note.
+        required: false
+        default: ""
+      target:
+        description: Release target. full checks the CLI, Desktop and Web; web checks Web only. Manual runs never publish or deploy.
+        required: false
+        type: choice
+        options:
+          - full
+          - web
+        default: full
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  YCODING_CHANNEL: latest
+  REQUESTED_RELEASE_VERSION: ${{ inputs.version }}
+  REQUESTED_RELEASE_TARGET: ${{ inputs.target }}
+  RELEASE_REF_NAME: ${{ github.ref_name }}
+  RELEASE_REF_TYPE: ${{ github.ref_type }}
+
+jobs:
+  release-target:
+    name: resolve release target
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && !github.event.deleted && (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/web-v'))) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      target: ${{ steps.target.outputs.target }}
+      suites: ${{ steps.target.outputs.suites }}
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve release target
+        id: target
+        run: bash script/release-version.sh --target
+
+  verify-source:
+    name: verify release source (${{ matrix.suite }})
+    needs: release-target
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.release-target.outputs.suites) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: ${{ github.event_name == 'push' && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Verify release tag provenance
+        if: github.event_name == 'push'
+        run: bash script/release-version.sh --verify-tag
+
+      - name: Resolve release version
+        run: bash script/release-version.sh
+
+      - name: Install Bun
+        if: matrix.suite != 'types' && matrix.suite != 'web'
+        uses: ./.github/actions/install-bun
+
+      - name: Setup Bun
+        if: matrix.suite == 'web' || matrix.suite == 'types'
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+
+      - name: Check release contracts
+        if: matrix.suite == 'types'
+        run: bun test --cwd script ./release.test.ts
+
+      - name: Cache Turbo
+        if: matrix.suite == 'types'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: node_modules/.cache/turbo
+          key: turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-${{ github.sha }}
+          restore-keys: |
+            turbo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.json', 'tsconfig.json', 'bun.lock') }}-
+            turbo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Check retained TypeScript consumers
+        if: matrix.suite == 'types'
+        run: bun run typecheck
+
+      - name: Verify web application and relay
+        if: matrix.suite == 'web'
+        run: |
+          bun test --cwd apps/web ./src/content/changelog.test.ts ./src/content/docs/registry.test.ts ./src/remote/autonomy-source.test.ts ./src/remote/autonomy.test.ts ./src/remote/coordination.test.ts ./src/remote/prediction.test.ts ./src/remote/project-escalation.test.ts ./src/remote/projection.test.ts ./src/remote/prompt-generate.test.ts ./src/remote/queries.test.ts ./src/remote/ui/command-palette-model.test.ts ./src/remote/ui/composer-action.test.ts ./src/remote/ui/composer-layout.test.ts ./src/remote/ui/composer-logic.test.ts ./src/remote/ui/provider-logo.test.ts ./src/remote/ui/remote-redesign.test.ts ./src/remote/ui/settings-layout.test.ts ./src/remote/ui/status-bar.test.ts ./src/remote/ui/todo-panel.test.ts ./src/remote/ui/transcript-rows.test.ts ./src/remote/ui/usage-accounting.test.ts ./src/remote/ui/usage-filters.test.ts ./src/remote/ui/usage-layout.test.ts ./src/remote/view-model.test.ts ./src/styles/design-md.test.ts ./src/styles/composition.test.ts ./src/remote/form-contract.test.ts ./src/remote/question-history.test.ts
+          bun test --cwd apps/web ./src/content/boundary.test.ts ./src/content/site.test.ts
+
+      - name: Build web application
+        if: matrix.suite == 'web'
+        run: bun run build:web
+
+      - name: Verify injected web transport boundaries
+        if: matrix.suite == 'web'
+        run: |
+          bun test --cwd apps/web ./test/remote-store-container.test.ts
+          bun test --cwd apps/web ./src/remote/endpoint.test.ts ./src/pwa/offline.test.ts ./src/service-worker.push.test.ts ./src/remote/notifications.test.ts ./src/remote/alert.test.ts ./src/remote/invite.test.ts
+          bun test --cwd apps/web ./src/remote/catalog.test.ts ./src/remote/keep-awake.test.ts
+          bun test --cwd apps/web ./test/remote-http.test.ts ./test/remote-http-bulk.test.ts
+          bun test --cwd apps/web ./test/remote-sync.test.ts -t 'oversized live invalidations'
+          bun test --cwd apps/web ./test/dots.test.ts ./src/remote/ui/dots-composer.test.ts
+          bun test --cwd apps/web ./test/remote-todo.test.ts -t "a connector that never answers todo.list does not hold Session hydration or raise a state notice|a superseded same-Session read cannot overwrite reconnect's newer todo list"
+          bun test --cwd apps/web ./test/remote-guardrail.test.ts -t "preserves inspectable guardrail metadata in the family read"
+
+      - name: Verify Cloudflare Worker
+        if: matrix.suite == 'web'
+        run: |
+          bun test --cwd infra/cloudflare ./test/mcp-boundary.test.ts ./test/relay-core.test.ts ./test/auth-service.test.ts ./test/push-coordination-filter.test.ts ./test/device-alias.test.ts
+          bun test --cwd infra/cloudflare ./test/router.test.ts -t 'websocket upgrades|message stream forwards|v5 message and attachment bulk selectors|relay presence|closes every device|after rotation|revokes an owned device|static asset delegation'
+          bun test --cwd infra/cloudflare ./test/config.test.ts ./test/push-send.test.ts ./test/push-router.test.ts
+          bun test --cwd infra/cloudflare ./test/relay-authority.test.ts ./test/relay-handoff.test.ts ./test/relay-http.test.ts ./test/relay-mcp.test.ts ./test/relay-resync.test.ts ./test/relay-moq.test.ts ./test/relay-request-budget.test.ts
+          bun run build:cloudflare
+
+      - name: Verify Chrome extension suites
+        if: matrix.suite == 'cli'
+        run: bun test --cwd extensions/chrome ./test/protocol.test.js ./test/service-worker.test.js ./test/design-md.test.js
+
+      - name: Verify Interaction extension
+        if: matrix.suite == 'cli'
+        run: bun test --cwd extensions/interaction-chrome ./test/interaction-chrome-controller.test.js
+
+      - name: Verify native release bootstrap
+        if: matrix.suite == 'tui-runtime'
+        run: bun test --cwd script ./native-bootstrap.test.ts ./native-setup-release.test.ts ./runtime-receipt.test.ts ./macos-signing.test.ts
+
+      - name: Setup Rust for native contracts
+        id: native-rust
+        if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
+        uses: ./.github/actions/setup-rust
+        with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
+          cache-profile: linux-debug
+          components: ""
+
+      - name: Build native runtime
+        id: native-build
+        if: matrix.suite == 'tui-runtime'
+        run: cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime
+
+      - name: Verify native runtime receipt
+        if: matrix.suite == 'tui-runtime'
+        env:
+          RECEIPT_TARGET: linux-x64
+        run: |
+          set -euo pipefail
+          target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
+          bash script/runtime-receipt.sh write "$target/debug/ycoding-runtime" "$RUNNER_TEMP/runtime-receipt"
+          bash script/runtime-receipt.sh verify "$RUNNER_TEMP/runtime-receipt" "$RUNNER_TEMP/verified-runtime/ycoding-runtime"
+
+      - name: Verify native contract boundaries
+        if: matrix.suite == 'tui-runtime'
+        run: |
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --no-run \
+            --test openai_codex --test cache_and_request --test autonomy_review --test wire_session --test connection \
+            --test daily_workflows --test events --test service_failed_boot \
+            --test guardrail_service_decisions --test session_compaction_policy --test session_lifecycle
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test openai_codex --test cache_and_request -- codex_prefix_and_turn_state_follow_distinct_boundaries public_responses_keeps_early_wire_breakpoints_when_recall_changes volatile_system_text_stays_after_the_encoded_cache_prefix_on_kept_routes --exact
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test autonomy_review
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test wire_session
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test connection ac_wire_002_handshake_invalid_input_matrix_dispatches_nothing
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test daily_workflows --test events -- restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resuming reconnect_reconciles_an_unacknowledged_prompt_by_its_durable_identity --exact
+
+      - name: Verify native Project orchestration
+        id: project-tests
+        if: matrix.suite == 'tui-project'
+        run: |
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-core --test coordination_admission --test goal_autonomy -- admitted_project_input_reaches_execution_through_pause_gate_restart_and_settlement goals_from_the_socket_use_the_provider_and_preserve_state_on_failure_or_interruption --exact
+
+      - name: Verify native startup diagnostics
+        if: matrix.suite == 'tui-runtime'
+        run: |
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test service_failed_boot -- failed_composition_registration_deletion_stops_owner_and_releases_listener failed_store_boot_retains_native_owner_until_authenticated_exact_instance_stop --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- production::tests::retention_settings_fail_startup_when_the_first_load_fails --exact
+
+      - name: Verify native assessment and compaction boundaries
+        if: matrix.suite == 'tui-runtime'
+        run: |
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test guardrail_service_decisions --test session_compaction_policy -- manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_defer deny_rules_block_in_every_mode_even_with_skip_review guardrails_auto_does_not_change_manual_permission_asks_or_denies constraints_keep_whole_blocks_and_replace_the_overflow_with_one_digest_notice --exact
+
+      - name: Verify Session pin durability
+        if: matrix.suite == 'tui-runtime'
+        run: |
+          pkgs=(-p ycoding-runtime -p ycoding-core -p ycoding-store -p ycoding-ai -p ycoding-schema -p ycoding-protocol)
+          cargo test --locked --manifest-path Cargo.toml "${pkgs[@]}" --test session_lifecycle -- duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats --exact
+          cargo test --locked --manifest-path Cargo.toml -p ycoding-runtime -p ycoding-store --lib -- engine::tests::ordinary_empty_submissions_sync --exact
+
+      - name: Verify installer and web assets
+        if: matrix.suite == 'web'
+        run: |
+          cd /tmp && bun test "$GITHUB_WORKSPACE/script/install.test.ts" "$GITHUB_WORKSPACE/script/build-web-assets.test.ts" "$GITHUB_WORKSPACE/script/release-archive.test.ts"
+          bun test "$GITHUB_WORKSPACE/script/chrome-for-testing.test.ts" -t "pins one exact version whose root metadata document is the default source"
+
+      - name: Upload verified web build
+        if: matrix.suite == 'web'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: verified-web
+          path: apps/web/dist/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Save native contract dependencies
+        if: ${{ !cancelled() && (matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project') && steps.native-rust.outcome == 'success' }}
+        uses: ./.github/actions/setup-rust/save
+        with:
+          cache-key: ${{ steps.native-rust.outputs.cargo-cache-key }}
+          cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ matrix.suite == 'tui-runtime' && steps.native-build.outcome == 'success' || steps.project-tests.outcome == 'success' }}
+
+  build-desktop-runtime:
+    name: build Apple Silicon release packages
+    needs: release-target
+    if: ${{ needs.release-target.outputs.target == 'full' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify release tag provenance
+        if: github.event_name == 'push'
+        run: bash script/release-version.sh --verify-tag
+
+      - name: Resolve release version
+        run: bash script/release-version.sh
+
+      - name: Verify native build host
+        run: test "$(uname -s)-$(uname -m)" = Darwin-arm64
+
+      - name: Setup Rust
+        id: rust
+        uses: ./.github/actions/setup-rust
+        with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
+          cache-profile: release
+          components: ""
+
+      - name: Compile Apple Silicon release runtime
+        id: compile-runtime
+        env:
+          YCODING_ANTIGRAVITY_CLIENT_ID: ${{ secrets.YCODING_ANTIGRAVITY_CLIENT_ID }}
+          YCODING_ANTIGRAVITY_CLIENT_SECRET: ${{ secrets.YCODING_ANTIGRAVITY_CLIENT_SECRET }}
+          YCODING_ANTIGRAVITY_USER_AGENT: ${{ secrets.YCODING_ANTIGRAVITY_USER_AGENT }}
+          YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT: ${{ secrets.YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+
+          names = [
+              "YCODING_ANTIGRAVITY_CLIENT_ID",
+              "YCODING_ANTIGRAVITY_CLIENT_SECRET",
+              "YCODING_ANTIGRAVITY_USER_AGENT",
+              "YCODING_ANTIGRAVITY_X_GOOG_API_CLIENT",
+          ]
+          invalid = [
+              name
+              for name in names
+              if not os.environ.get(name, "").strip()
+              or any(ord(char) < 32 or ord(char) == 127 for char in os.environ.get(name, ""))
+          ]
+          if invalid:
+              print("Missing or invalid Antigravity identity: " + ", ".join(invalid), file=sys.stderr)
+              raise SystemExit(1)
+          PY
+          rm -f "$RUNNER_TEMP/ycoding-runtime" "$RUNNER_TEMP/ycoding-chrome-host"
+          cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime --bin ycoding-chrome-host
+          target=$(cargo metadata --locked --manifest-path Cargo.toml --no-deps --format-version 1 | jq -er .target_directory)
+          install -m 755 "$target/release/ycoding-runtime" "$RUNNER_TEMP/ycoding-runtime"
+          install -m 755 "$target/release/ycoding-chrome-host" "$RUNNER_TEMP/ycoding-chrome-host"
+
+      - name: Upload release build timings
+        if: steps.compile-runtime.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-runtime-timings-${{ github.run_attempt }}
+          path: target/cargo-timings/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Report sccache statistics
+        if: ${{ always() }}
+        uses: ./.github/actions/sccache-stats
+
+      - name: Compile native release launchers
+        run: |
+          set -euo pipefail
+          release=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml | jq -er .target_directory)/release
+          cargo build --locked --release --manifest-path Cargo.toml -p ycoding-tui --bin ycoding-tui -p ycoding-desktop --bin ycoding-desktop
+          mkdir -p "$RUNNER_TEMP/launchers"
+          install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
+          install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
+
+      - name: Verify unsigned Apple Silicon executables
+        id: launchers
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/ycoding-runtime"
+          test "$(lipo -archs "$runtime")" = arm64
+          test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
+          desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
+          test "$(lipo -archs "$desktop")" = arm64
+          digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
+          printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          tui="$RUNNER_TEMP/launchers/ycoding-tui"
+          test "$(lipo -archs "$tui")" = arm64
+          test "$("$tui" --version)" = "ycoding-tui $RELEASE_VERSION"
+
+      - name: Install Bun
+        uses: ./.github/actions/install-bun
+
+      - name: Import macOS signing identity
+        env:
+          YCODING_MACOS_SIGNING_P12: ${{ secrets.YCODING_MACOS_SIGNING_P12 }}
+          YCODING_MACOS_SIGNING_PASSWORD: ${{ secrets.YCODING_MACOS_SIGNING_PASSWORD }}
+          YCODING_MACOS_SIGNING_IDENTITY: YCoding Code Signing
+          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+        run: |
+          set -euo pipefail
+          test -n "$YCODING_MACOS_SIGNING_P12" || { echo "Missing YCODING_MACOS_SIGNING_P12 Actions secret" >&2; exit 1; }
+          test -n "$YCODING_MACOS_SIGNING_PASSWORD" || { echo "Missing YCODING_MACOS_SIGNING_PASSWORD Actions secret" >&2; exit 1; }
+          keychain="$RUNNER_TEMP/ycoding-signing.keychain-db"
+          keychain_password="$(openssl rand -hex 32)"
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$YCODING_MACOS_SIGNING_P12" | base64 --decode > "$RUNNER_TEMP/ycoding-signing.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/ycoding-signing.p12" -k "$keychain" -P "$YCODING_MACOS_SIGNING_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/ycoding-signing.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"$//' > "$RUNNER_TEMP/ycoding-keychains.txt"
+          original=()
+          while IFS= read -r line; do original+=("$line"); done < "$RUNNER_TEMP/ycoding-keychains.txt"
+          security list-keychains -d user -s "$keychain" ${original[@]+"${original[@]}"}
+          security find-identity -p codesigning "$keychain" | grep -F "$(printf '%s' "$YCODING_MACOS_SIGNING_SHA1" | tr a-f A-F) \"$YCODING_MACOS_SIGNING_IDENTITY\"" >/dev/null \
+            || { echo "The signing bundle does not contain the pinned $YCODING_MACOS_SIGNING_IDENTITY certificate" >&2; exit 1; }
+
+      - name: Sign and stage Apple Silicon release runtime
+        id: runtime
+        run: |
+          set -euo pipefail
+          runtime="$RUNNER_TEMP/runtime-signing/ycoding-runtime"
+          requirement='=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
+          mkdir "$RUNNER_TEMP/runtime-signing"
+          install -m 755 "$RUNNER_TEMP/ycoding-runtime" "$runtime"
+          /bin/sh script/macos-signing.sh sign runtime "$runtime"
+          codesign --verify --strict -R "$requirement" "$runtime"
+          test "$(lipo -archs "$runtime")" = arm64
+          test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
+          RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 bash script/runtime-receipt.sh write "$runtime" "$RUNNER_TEMP/release-runtime"
+          cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
+          codesign --verify --strict -R "$requirement" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
+          digest=$(shasum -a 256 < "$RUNNER_TEMP/release-runtime/receipt.json" | cut -d' ' -f1)
+          printf 'receipt-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/chrome-host"
+          host="$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
+          install -m 755 "$RUNNER_TEMP/ycoding-chrome-host" "$host"
+          /bin/sh script/macos-signing.sh sign chrome-host "$host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"9dd524184b0db949ffac7f0ada0ae860ac7f5f85\"" "$host"
+
+      - name: Upload Apple Silicon release runtime
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-runtime-darwin-arm64-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release-runtime/ycoding-runtime
+            ${{ runner.temp }}/chrome-host/ycoding-chrome-host
+            ${{ runner.temp }}/release-runtime/receipt.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Stage native executables
+        env:
+          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+          RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
+        run: |
+          set -euo pipefail
+          staging="dist/release-bin/darwin-arm64"
+          mkdir -p "$staging"
+          install -m 755 "$RUNNER_TEMP/launchers/ycoding-tui" "$staging/ycoding"
+          /bin/sh script/macos-signing.sh sign cli "$staging/ycoding"
+          RECEIPT_PROFILE=release RECEIPT_TARGET=darwin-arm64 \
+            bash script/runtime-receipt.sh verify "$RUNNER_TEMP/release-runtime" "$staging/ycoding-runtime"
+          codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-runtime"
+          install -m 755 "$RUNNER_TEMP/chrome-host/ycoding-chrome-host" "$staging/ycoding-chrome-host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$staging/ycoding-chrome-host"
+          bun script/chrome-extension.ts "$staging"
+          bun script/build-interaction-macos.ts "$GITHUB_WORKSPACE/$staging/YCoding Interaction.app"
+
+      - name: Create and validate native archive
+        run: bun script/release-archive.ts create darwin-arm64 "$RELEASE_VERSION" dist/release-bin/darwin-arm64 dist/release-archive/darwin-arm64
+
+      - name: Verify packaged macOS signatures
+        env:
+          YCODING_MACOS_SIGNING_SHA1: 9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+        run: |
+          set -euo pipefail
+          payload=$(mktemp -d "$RUNNER_TEMP/ycoding-payload.XXXXXX")
+          trap 'rm -rf "$payload"' EXIT
+          tar -xzf "dist/release-archive/darwin-arm64/"*.tar.gz -C "$payload"
+          executable="$(bun script/release-archive.ts executable darwin-arm64 "$RELEASE_VERSION")"
+          cmp "$payload/$executable" dist/release-bin/darwin-arm64/ycoding
+          cmp "$payload/ycoding-runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
+          cmp "$payload/ycoding-chrome-host" "$RUNNER_TEMP/chrome-host/ycoding-chrome-host"
+          codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/$executable"
+          codesign --verify --strict -R "=identifier \"app.ycoding.runtime\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-runtime"
+          codesign --verify --strict -R "=identifier \"app.ycoding.chrome-host\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/ycoding-chrome-host"
+          codesign --verify --deep --strict -R "=identifier \"app.ycoding.interaction\" and certificate leaf = H\"$YCODING_MACOS_SIGNING_SHA1\"" "$payload/YCoding Interaction.app"
+
+      - name: Upload native archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-archive-darwin-arm64
+          path: dist/release-archive/darwin-arm64/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Build desktop app
+        env:
+          YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime
+          RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
+          DESKTOP_LAUNCHER_SHA256: ${{ steps.launchers.outputs.desktop-sha256 }}
+        run: |
+          /bin/sh script/build-desktop-release.sh --outdir="$RUNNER_TEMP/desktop" \
+            --executable="$RUNNER_TEMP/launchers/ycoding-desktop" --executable-sha256="$DESKTOP_LAUNCHER_SHA256" \
+            --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
+
+      - name: Verify desktop backend version
+        env:
+          RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
+          DESKTOP_LAUNCHER_SHA256: ${{ steps.launchers.outputs.desktop-sha256 }}
+        run: |
+          set -euo pipefail
+          jq -e --arg version "$RELEASE_VERSION" --arg receipt "$RECEIPT_SHA256" --arg launcher "$DESKTOP_LAUNCHER_SHA256" \
+            '.version == $version and .runtimeReceiptSha256 == $receipt and .executable.inputSha256 == $launcher' "$RUNNER_TEMP/desktop/build-receipt.json"
+
+      - name: Verify desktop signature
+        run: |
+          set -euo pipefail
+          codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"
+
+      - name: Upload Desktop build receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: desktop-build-receipt-darwin-arm64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/desktop/build-receipt.json
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Create and validate desktop archive
+        run: bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64
+
+      - name: Verify archived Desktop signatures
+        run: |
+          set -euo pipefail
+          payload=$(mktemp -d "$RUNNER_TEMP/ycoding-desktop.XXXXXX")
+          trap 'rm -rf -- "$payload"' EXIT
+          tar -xf "dist/release-archive/desktop-darwin-arm64/YCoding-Desktop-v$RELEASE_VERSION-darwin-arm64.zip" -C "$payload"
+          app="$payload/YCoding Desktop.app"
+          requirement='=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"'
+          codesign --verify --deep --strict -R "$requirement" "$app"
+          runtime="$app/Contents/Resources/backend/ycoding-runtime"
+          codesign --verify --strict -R '=identifier "app.ycoding.runtime" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$runtime"
+          cmp "$runtime" "$RUNNER_TEMP/release-runtime/ycoding-runtime"
+          receipt="$RUNNER_TEMP/desktop/build-receipt.json"
+          for entry in executable:Contents/MacOS/ycoding-desktop manifest:Contents/Resources/backend-manifest.json; do
+            actual=$(shasum -a 256 < "$app/${entry#*:}" | cut -d' ' -f1)
+            test "$actual" = "$(jq -er --arg field "${entry%%:*}" '.[$field].sha256' "$receipt")"
+          done
+
+      - name: Upload desktop archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-archive-desktop-darwin-arm64
+          path: dist/release-archive/desktop-darwin-arm64/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove macOS signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/ycoding-signing.keychain-db"
+          saved="$RUNNER_TEMP/ycoding-keychains.txt"
+          rm -f "$RUNNER_TEMP/ycoding-signing.p12"
+          if [ -e "$saved" ]; then
+            original=()
+            while IFS= read -r line; do original+=("$line"); done < "$saved"
+            if [ "${#original[@]}" -gt 0 ]; then security list-keychains -d user -s "${original[@]}"; fi
+            rm -f "$saved"
+          fi
+          if [ -e "$keychain" ]; then security delete-keychain "$keychain"; fi
+
+      - name: Save release dependencies
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: ./.github/actions/setup-rust/save
+        with:
+          cache-key: ${{ steps.rust.outputs.cargo-cache-key }}
+          cache-hit: ${{ steps.rust.outputs.cargo-cache-hit }}
+          build-succeeded: ${{ steps.compile-runtime.outcome == 'success' }}
+
+  finalize-release:
+    name: finalize release archives and checksums
+    needs: [release-target, verify-source, build-desktop-runtime]
+    if: ${{ needs.release-target.outputs.target == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      checksums-sha256: ${{ steps.finalize.outputs.checksums-sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve release version
+        run: bash script/release-version.sh
+
+      - name: Download prepared target archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: downloaded
+          pattern: release-archive-*
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Install Bun
+        uses: ./.github/actions/install-bun
+
+      - name: Validate release archives and checksums
+        id: finalize
+        run: |
+          set -euo pipefail
+          bun script/release-archive.ts finalize "$RELEASE_VERSION" downloaded release
+          checksums="release/ycoding-$RELEASE_VERSION-checksums.txt"
+          digest=$(sha256sum < "$checksums" | cut -d ' ' -f 1)
+          printf 'checksums-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-checksums-${{ env.RELEASE_VERSION }}
+          path: release/*-checksums.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  release-tui:
+    name: publish YCoding release
+    needs: [release-target, finalize-release]
+    if: ${{ github.event_name == 'push' && !github.event.deleted && startsWith(github.ref, 'refs/tags/v') && needs.release-target.outputs.target == 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      web-deploy: ${{ steps.web-deploy.outputs.enabled }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve release version
+        run: bash script/release-version.sh
+
+      - name: Download prepared target archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: release
+          pattern: release-archive-*
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Download validated checksums
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-checksums-${{ env.RELEASE_VERSION }}
+          path: release
+          digest-mismatch: error
+
+      - name: Verify publication inputs
+        env:
+          EXPECTED_CHECKSUMS: ${{ needs.finalize-release.outputs.checksums-sha256 }}
+        run: |
+          set -euo pipefail
+          cp LICENSE NOTICE release/
+          printf '%s  %s\n' "$EXPECTED_CHECKSUMS" "release/ycoding-$RELEASE_VERSION-checksums.txt" | sha256sum --check --strict
+          (cd release && sha256sum --check --strict "ycoding-$RELEASE_VERSION-checksums.txt")
+
+      - name: Install Bun
+        uses: ./.github/actions/install-bun
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Missing GitHub release token}"
+          version="$RELEASE_VERSION"
+          tag="v$version"
+          pages=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")
+          releases=$(jq -ce '
+            if type == "array" and length > 0 and all(.[]; type == "array") then add else error("Invalid release list") end
+            | if all(.[]; (.tag_name | type) == "string" and (.draft | type) == "boolean") then . else error("Invalid release records") end
+          ' <<< "$pages")
+          matches=$(jq --arg tag "$tag" '[.[] | select(.tag_name == $tag)] | length' <<< "$releases")
+          if (( matches > 1 )); then echo "Multiple releases found for $tag" >&2; exit 1; fi
+          prev=$(jq -r --arg tag "$tag" '[.[] | select(.tag_name != $tag and (.draft | not) and (.tag_name | test("^v[0-9]"))) | .tag_name] | first // empty' <<< "$releases")
+          notes="docs/releases/$tag.md"
+          {
+            cat "$notes"
+            if [[ -n "$prev" ]]; then
+              printf '\n**Full Changelog**: https://github.com/%s/compare/%s...%s\n' "$GH_REPO" "$prev" "$tag"
+            fi
+          } > release-notes.md
+          if (( matches == 1 )); then
+            bash script/release-version.sh --verify-tag
+            bun script/release-publish.ts --repository "$GH_REPO" --tag "$tag" --title "YCoding $version" --notes-file release-notes.md --run "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --manifest release-publish-manifest.json release/* "$notes"
+          else
+            previous_latest=''
+            if jq -e 'any(.[]; (.draft or .prerelease) | not)' <<< "$releases" >/dev/null; then
+              previous_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name | strings | select(length > 0)')
+              test -n "$previous_latest"
+            fi
+            latest=$(bun script/release-publish.ts latest "$tag" "$previous_latest")
+            expected_latest="$previous_latest"
+            if [[ "$latest" == true ]]; then expected_latest="$tag"; fi
+            prerelease=()
+            if [[ "${version%%+*}" == *-* ]]; then prerelease+=(--prerelease); fi
+            bash script/release-version.sh --verify-tag
+            gh release create "$tag" release/* "$notes" --verify-tag --latest="$latest" "${prerelease[@]}" --title "YCoding $version" --notes-file release-notes.md
+            if [[ -n "$expected_latest" ]]; then
+              actual_latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+              if [[ "$actual_latest" != "$expected_latest" ]]; then
+                echo "GitHub Latest does not point to $expected_latest" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Upload release publication manifest
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-publish-manifest-${{ env.RELEASE_VERSION }}
+          path: release-publish-manifest.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Resolve Web deployment opt-in
+        id: web-deploy
+        env:
+          WEB_DEPLOY: ${{ vars.YCODING_WEB_DEPLOY }}
+        run: |
+          if [ "$WEB_DEPLOY" = true ]; then
+            printf 'enabled=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy-web:
+    name: deploy web (cloudflare)
+    needs: [release-target, verify-source, release-tui]
+    if: ${{ !cancelled() && github.event_name == 'push' && !github.event.deleted && needs.release-target.result == 'success' && needs.verify-source.result == 'success' && startsWith(github.ref, 'refs/tags/v') && needs.release-target.outputs.target == 'full' && needs.release-tui.result == 'success' && needs.release-tui.outputs.web-deploy == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          install-flags: --frozen-lockfile
+
+      - name: Download verified web build
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: verified-web
+          path: apps/web/dist
+          digest-mismatch: error
+
+      - name: Deploy to Cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing CLOUDFLARE_API_TOKEN Actions secret" >&2; exit 1; }
+          test -s apps/web/dist/index.html || { echo "Missing verified Web entry point" >&2; exit 1; }
+          bun run deploy:cloudflare
+
+      - name: Deploy app preview Worker
+        if: vars.YCODING_APP_PREVIEW_DEPLOY == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" || { echo "Missing CLOUDFLARE_API_TOKEN Actions secret" >&2; exit 1; }
+          bun run deploy:cloudflare-preview

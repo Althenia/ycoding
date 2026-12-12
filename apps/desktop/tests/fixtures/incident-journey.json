@@ -1,0 +1,11 @@
+{
+  "rangeFrom": "1970-01-02T00:00:00.125Z",
+  "reportQuery": {"group": "model", "from": 86400125, "offset": 0, "limit": 50},
+  "report": {"rows": [], "groups": 0},
+  "recentQuery": {"provider": "openai", "model": "gpt-5.6", "agent": "build", "limit": 50},
+  "recent": {"items": []},
+  "session": {"id": "ses_fixture", "projectID": "prj_example", "scope": "bound", "cost": 0, "tokens": {"input": 0, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}, "time": {"created": 1, "updated": 1}, "title": "Test", "location": {"directory": "/synthetic", "workspaceID": "ws_original"}},
+  "guidanceQuery": {"provider": "openai", "model": "gpt-5.6", "location": {"directory": "/synthetic", "workspace": "ws_original"}},
+  "guidance": {"enabled": true, "text": "Use the reported context limit"},
+  "clearedGuidance": {"enabled": true, "clearedAt": 86400200}
+}

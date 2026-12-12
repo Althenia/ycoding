@@ -1,0 +1,240 @@
+import { expect, test } from "bun:test"
+import type { JSX } from "solid-js"
+import { renderToString } from "solid-js/web"
+import { RemoteProvider } from "../context"
+import { createRemoteHttp } from "../http"
+import { applySessionEvent, createSessionView, type PendingRequestView, type RemoteMessageView } from "../projection"
+import { createRemoteStore, type PendingMutation } from "../store"
+import { MiniComposer } from "./composer"
+import { MessageRow, RequestCard, TranscriptActivityRow } from "./conversation"
+import { ReviewItemCard } from "./review-box"
+import { foldRecallEvents } from "../presentation/cue-recall"
+
+function render(view: () => JSX.Element, running = false, mutations: readonly PendingMutation[] = []): string {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Transcript rendering must not connect") } })
+  try {
+    store.container.setState((current) => ({ ...current, mutations, activeSessionID: "ses_a", view: { ...createSessionView("ses_a"), status: running ? "running" : "idle" }, connection: { kind: "connected", deviceName: "Fixture" }, transport: { kind: "open" } }))
+    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{view()}</RemoteProvider>)
+  } finally {
+    store.dispose()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  }
+}
+
+const user: RemoteMessageView = { kind: "user", id: "msg_user", text: "Review the change", state: "consumed", delivery: "queue", created: 1 }
+const assistant: RemoteMessageView = { kind: "assistant", id: "msg_agent", created: 2, completed: 5, agent: "build", parts: [{ kind: "text", ordinal: 0, text: "Done" }] }
+const labels = (html: string) => [...html.matchAll(/aria-label="([^"]*)"/g)].map((match) => match[1])
+
+for (const state of ["unknown", "failed"] as const) test(`${state} model switch shows its held receipt and manual recovery without changing the editor`, () => {
+  const label = state === "unknown" ? "Model switch unconfirmed" : "Model switch refused"
+  const pending = { ...user, state: "pending" } as const
+  const mutation: PendingMutation = { id: pending.id, sessionID: "ses_a", operation: "session.prompt", kind: "prompt", label: "Prompt",
+    state, phase: "preparing", detail: `${label}. Check the Session before retrying.`, input: { text: pending.text } }
+  const html = render(() => <><MessageRow message={() => pending} /><MiniComposer target={{ sessionID: "ses_a" }} text="Newer draft" onText={() => {}} onSubmit={() => {}} /></>, false, [mutation])
+  expect(html).toContain(`aria-label="${label}"`)
+  expect(html).toContain(mutation.detail!)
+  expect(html).not.toContain("delivery-status__dots")
+  expect(html).toContain("Retry model switch and send")
+  expect(html).toContain("Discard unsent")
+  expect(html).toContain("Newer draft")
+})
+
+test("transient activity renders a polite Working live state and no markup at idle", () => {
+  const active = render(() => <TranscriptActivityRow />, true)
+  expect(active).toContain('class="transcript-activity" role="status" aria-live="polite" aria-atomic="true"')
+  expect(active).toContain("Thinking")
+  expect(active).toContain('class="transcript-activity__typing" aria-hidden="true"><span></span></span>')
+  expect(active).toContain('class="transcript-activity__word working-shimmer" data-label="Working" aria-hidden="true"></span>')
+  expect(render(() => <TranscriptActivityRow />)).not.toContain("transcript-activity")
+})
+
+test("a settled compaction never renders running progress", () => {
+  const started = applySessionEvent(createSessionView("ses_a"), { type: "session.compaction.started", data: { sessionID: "ses_a", jobID: "cmp_live" } }, 1)
+  const running = render(() => <MessageRow message={() => started.messages[0]!} />)
+  expect(running).toContain('data-status="running"')
+  expect(running).toContain("transcript-compaction__indeterminate")
+
+  const failed = applySessionEvent(started, { type: "session.compaction.failed", data: { sessionID: "ses_a", jobID: "cmp_live", code: "superseded", error: { type: "compaction.failed", message: "Superseded" } } }, 2)
+  const superseded = render(() => <MessageRow message={() => failed.messages[0]!} />)
+  expect(superseded).toContain("compaction superseded")
+  expect(superseded).not.toContain("transcript-compaction__indeterminate")
+  const completed: RemoteMessageView = { kind: "compaction", id: "msg_compact", status: "completed", jobID: "cmp_live" }
+  const bare = render(() => <MessageRow message={() => completed} />)
+  expect(bare).toContain('data-status="completed"')
+  expect(bare).not.toContain("transcript-compaction__indeterminate")
+})
+
+test("an assistant turn opens with a mark and one metadata line and never a section ordinal", () => {
+  const html = render(() => <MessageRow message={() => assistant} />)
+  expect(html).toContain("transcript-message__head")
+  expect(html).toMatch(/<img class="transcript-message__mark" src="\/brand\/ycoding-mark.svg" alt[ =>]/)
+  expect(html).toContain("transcript-message__footer")
+  expect(html).not.toContain("§")
+  expect(html).not.toContain("transcript-message__ordinal")
+  expect(html).toContain('<span class="transcript-message__speaker">YCoding</span><span class="transcript-message__role">/ Build</span>')
+  expect(html).not.toContain("Execution")
+})
+
+test("a user prompt is a capsule followed by a static status receipt and carries no head", () => {
+  const html = render(() => <MessageRow message={() => user} />)
+  expect(html).not.toContain("transcript-message__head")
+  expect(html).not.toContain("§")
+  expect(html).not.toContain("Directive")
+  expect(html).toContain('class="transcript-message__bubble"')
+  expect(html).toContain('role="status" aria-label="Read by YCoding"')
+  expect(html.indexOf("transcript-message__bubble")).toBeLessThan(html.indexOf("transcript-message__receipt"))
+  expect(labels(html)).toContain("Read by YCoding")
+})
+
+test("a continued assistant segment carries no second head, and the turn keeps one metadata line", () => {
+  const first = render(() => <MessageRow message={() => assistant} continued head />)
+  const later = render(() => <MessageRow message={() => assistant} continued head={false} />)
+  expect(first.match(/transcript-message__head/g)).toHaveLength(1)
+  expect(first.match(/transcript-message__footer/g)).toHaveLength(1)
+  expect(later).not.toContain("transcript-message__head")
+  expect(later).not.toContain("transcript-message__footer")
+})
+
+test("a tool-only or thought-only reply keeps its head but names no agent heading", () => {
+  const tool: RemoteMessageView = { kind: "assistant", id: "msg_tool", created: 2, completed: 5, agent: "build", parts: [{ kind: "reasoning", ordinal: 0, text: "thinking", started: 2, completed: 3 }] }
+  const html = render(() => <MessageRow message={() => tool} />)
+  expect(html).toContain("transcript-message__footer")
+  expect(html).not.toContain("transcript-message__agent")
+})
+
+test("per-message cost never renders in a turn head", () => {
+  const html = render(() => <MessageRow message={() => assistant} />)
+  expect(html).not.toMatch(/\$\d|Cost|cost/)
+})
+
+const decisionRow = (html: string) => [...(html.match(/<div class="request__actions">([\s\S]*?)<\/div>/)?.[1] ?? "").matchAll(/<button[^>]*class="([^"]*)"[^>]*>([^<]*)<\/button>/g)].map((match) => [match[2], match[1]])
+
+test("permission and guardrail requests share one lean decision surface: headers, aligned fields, plain ghost actions, and no marker glyphs", () => {
+  const guardrail: PendingRequestView = { kind: "guardrail", id: "guard_a", sessionID: "ses_a", action: "shell", resources: ["git push -f"], ruleIDs: ["force-push"], reason: "Force push", askedAt: 1 }
+  const saved: PendingRequestView = { kind: "permission", id: "per_a", action: "shell", resources: ["python run.py"], save: ["python *"], askedAt: 1 }
+  const unsaved: PendingRequestView = { kind: "permission", id: "per_b", action: "edit", resources: ["src/a.ts"], askedAt: 1 }
+  const row = [["Deny", "button button--ghost button--small"], ["Allow once", "button button--ghost button--small"], ["Allow for this Session", "button button--ghost button--small"]]
+  const reviewed = render(() => <RequestCard request={() => guardrail} activeSessionID="ses_a" position={{ index: 1, total: 2 }} />)
+  expect(reviewed).toContain("request request--guardrail")
+  expect(reviewed).toContain("Guardrail · force-push")
+  expect(reviewed).toContain("1 of 2")
+  expect(reviewed).toContain('class="request__fields"')
+  for (const label of [">Reason<", ">Rule<", ">Operation<", ">Command<"]) expect(reviewed).toContain(label)
+  expect(decisionRow(reviewed)).toEqual(row)
+  expect(reviewed).toMatch(/<div class="request__recovery"[^>]*>[\s\S]*?>Cancel<[\s\S]*?>Retry</)
+  expect(reviewed).not.toMatch(/request--hard|Hard review|hard review|Approve once|>Reject<|Review details|>Impact<|>Details<|>Choice<|>Options<|\[ \]|\[x\]|▸/)
+  const permissionHtml = render(() => <RequestCard request={() => saved} activeSessionID="ses_a" />)
+  expect(permissionHtml).toContain("Permission · Shell")
+  for (const label of [">Action<", ">Resources<", ">Always<"]) expect(permissionHtml).toContain(label)
+  expect(permissionHtml).toContain("python *")
+  expect(decisionRow(permissionHtml)).toEqual(row)
+  expect(decisionRow(render(() => <RequestCard request={() => unsaved} activeSessionID="ses_a" />))).toEqual(row.slice(0, 2))
+})
+
+test("question, form, and review-item cards use exact headers, aligned fields, and plain ghost actions", () => {
+  const chooseOne: PendingRequestView = { kind: "form", id: "frm_one", askedAt: 1, form: { id: "frm_one", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Target", options: [{ value: "a", label: "Alpha" }] }] } }
+  const chooseAny: PendingRequestView = { kind: "form", id: "frm_any", askedAt: 1, form: { id: "frm_any", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "multiselect", title: "Scopes", options: [{ value: "a", label: "Alpha" }] }] } }
+  const freeText: PendingRequestView = { kind: "form", id: "frm_free", askedAt: 1, form: { id: "frm_free", sessionID: "ses_a", title: "Question", metadata: { kind: "question" }, fields: [{ key: "q0", type: "string", title: "Notes" }] } }
+  const multiField: PendingRequestView = { kind: "form", id: "frm_multi", askedAt: 1, form: { id: "frm_multi", sessionID: "ses_a", title: "Deploy", fields: [{ key: "env", type: "string", title: "Env" }, { key: "confirm", type: "boolean", title: "Confirm" }] } }
+  expect(render(() => <RequestCard request={() => chooseOne} activeSessionID="ses_a" />)).toContain("Question · choose one")
+  expect(render(() => <RequestCard request={() => chooseAny} activeSessionID="ses_a" />)).toContain("Question · choose any")
+  expect(render(() => <RequestCard request={() => freeText} activeSessionID="ses_a" />)).toContain("Question · free text")
+  const formHtml = render(() => <RequestCard request={() => multiField} activeSessionID="ses_a" position={{ index: 1, total: 3 }} />)
+  expect(formHtml).toContain("Form · field 1 of 2 · 1 of 3")
+  expect(decisionRow(formHtml)).toEqual([["Send answer", "button button--ghost button--small"], ["Cancel", "button button--ghost button--small"]])
+  const recoveryHtml = render(() => <ReviewItemCard item={() => ({
+    itemID: "rvw_rec", sessionID: "ses_child", rootSessionID: "ses_a", sessionTitle: "Child", created: 1, reason: "restart",
+    child: { agent: "worker", description: "Run tests" }, kind: "recovery", tools: [{ messageID: "msg_1", callID: "call_1", name: "shell" }],
+  })} onOpenSession={() => {}} position={{ index: 1, total: 2 }} />)
+  expect(recoveryHtml).toContain("Restart recovery · 1 of 2")
+  expect(recoveryHtml).toContain('class="request__fields"')
+  expect(decisionRow(recoveryHtml)).toEqual([["Continue", "button button--ghost button--small"], ["Stop", "button button--ghost button--small"]])
+})
+
+test("msg_goal_ restart continuation renders cleanly as Goal · restart", () => {
+  const restart: RemoteMessageView = { kind: "synthetic", id: "msg_goal_1234", description: "Goal · restart", text: "Inspect interrupted tool calls and continue.", metadata: { autonomy: { goal: true, iteration: 2, restart: true } }, created: 3 }
+  const html = render(() => <MessageRow message={() => restart} />)
+  expect(html).toContain("Goal · restart")
+  expect(html).toContain("Inspect interrupted tool calls and continue.")
+  expect(html).not.toContain("Goal · steer")
+})
+
+test("genuine Dot-originated steer prompts render as user-styled bubbles with cleaned steer text and non-human provenance", () => {
+  const steer: RemoteMessageView = {
+    kind: "synthetic",
+    id: "msg_v_0120_dot_steer",
+    description: "Install and verify the pinned official Argo CD MCP in Work project config",
+    text: "<shared-context>\nUser evidence:\nprior turn\n</shared-context>\n\n<system-update>{\"autonomy\":{\"mode\":\"normal\"}}</system-update>\nInstall and verify the pinned official Argo CD MCP by checking Work project config first.\n<!-- hidden:trace -->",
+    created: 3,
+  }
+  const html = render(() => <MessageRow message={() => steer} />)
+  expect(html).toContain("transcript-message--synthetic")
+  expect(html).toContain("transcript-message--user")
+  expect(html).toContain('aria-label="Dot steer prompt"')
+  expect(html).toContain('class="transcript-message__bubble"')
+  expect(html).toContain("Install and verify the pinned official Argo CD MCP by checking Work project config first.")
+  expect(html).not.toContain("<shared-context>")
+  expect(html).not.toContain("<system-update>")
+  expect(html).not.toContain("hidden:trace")
+  expect(html).not.toContain("transcript-message__system")
+  expect(html.replace(/aria-label="[^"]*"/g, "")).not.toContain("Dot steer")
+  expect(html).toContain('class="transcript-message__origin" role="img" aria-label="ChatGPT" title="Sent via ChatGPT"')
+  expect(html).not.toContain("transcript-message__receipt")
+  expect(html).not.toContain("Read by YCoding")
+
+  const pendingSteer: RemoteMessageView = {
+    kind: "synthetic",
+    id: "msg_v_pending_steer",
+    description: "Pending steer title",
+    text: "Run the targeted suite now.",
+    pending: true,
+    created: 4,
+  }
+  const pendingHtml = render(() => <MessageRow message={() => pendingSteer} />)
+  expect(pendingHtml).toContain('class="transcript-message__bubble"')
+  expect(pendingHtml).toContain("Run the targeted suite now.")
+  expect(pendingHtml).toContain('aria-label="Sent"')
+  expect(pendingHtml).toContain('data-state="processing"')
+  expect(pendingHtml.replace(/aria-label="[^"]*"/g, "")).not.toContain("Dot steer")
+  expect(pendingHtml).not.toContain("Read by YCoding")
+
+  const emptySteer: RemoteMessageView = {
+    kind: "synthetic",
+    id: "msg_v_empty_steer",
+    description: "Title that must not become fake user text",
+    text: "<system-update>{\"autonomy\":{}}</system-update>",
+    created: 5,
+  }
+  const emptyHtml = render(() => <MessageRow message={() => emptySteer} />)
+  expect(emptyHtml).not.toContain('class="transcript-message__bubble"')
+  expect(emptyHtml).not.toContain("Title that must not become fake user text")
+})
+
+test("non-steer synthetic notices keep their notice or system rendering", () => {
+  const notices: readonly RemoteMessageView[] = [
+    { kind: "synthetic", id: "msg_peer", description: "Peer", text: "Hello from room", metadata: { dots: { origin: "dots-peer", profile: "synthetic", dotID: "dot-1", threadID: "thread-1", itemID: "item-1" } }, created: 1 },
+    { kind: "synthetic", id: "msg_audit", description: "Read 12 bytes from config.ts", text: "Read 12 bytes from config.ts", metadata: { dots: { operation: "read", path: "config.ts", bytes: 12 } }, created: 2 },
+    { kind: "synthetic", id: "msg_goal", description: "Goal · steer", text: "Continue the goal", metadata: { autonomy: { goal: true } }, created: 3 },
+    { kind: "synthetic", id: "msg_project", description: "Project notification", text: "Project notification", metadata: { source: "project_notification", event: "started", memberSessionID: "ses_member", title: "Worker" }, created: 4 },
+    { kind: "synthetic", id: "msg_subagent", description: "Subagent notification", text: "Subagent notification", metadata: { source: "subagent_notification", type: "completed", childID: "ses_child" }, created: 5 },
+    { kind: "synthetic", id: "msg_parent_msg", description: "Parent subagent message", text: "Parent message", metadata: { source: "subagent_parent", kind: "message" }, created: 6 },
+    { kind: "synthetic", id: "msg_snapshot", description: "Parent session history snapshot", text: "Recent parent session history:\nUser: Hi", created: 7 },
+  ]
+  for (const notice of notices) {
+    const html = render(() => <MessageRow message={() => notice} />)
+    expect(html).not.toContain('class="transcript-message__bubble"')
+    expect(html).not.toContain('aria-label="Dot steer prompt"')
+  }
+})
+
+test("a recall message renders as one collapsed disclosure from the recorded entry", () => {
+  const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 3, data: { sessionID: "ses_a", key: "k", trigger: "compaction", methods: ["rrf"], outcome: "restored", elapsedMs: 9, injectedTokens: 80, items: [{ kind: "skill", id: "rust-build", stage: "restored", method: "rrf", reason: "", source: { id: "skill:project/rust-build", revision: "pav_1" } }] } }]).entries[0]!
+  const html = render(() => <MessageRow message={() => ({ kind: "recall", id: "recall_1", entry, created: 3 })} />)
+  expect(html).toContain("transcript-message--recall")
+  expect(html).toContain('aria-label="Restored 1 skill: rust-build · 9 ms · ~80 tokens"')
+  expect(html).toContain('aria-expanded="false"')
+  expect(html).toContain('data-outcome="restored"')
+})

@@ -1,0 +1,4 @@
+[
+  {"path": "a.ts", "patch": "@@ -1 +1 @@\n-before\n+after\n", "additions": 1, "deletions": 1},
+  {"path": "b.ts", "patch": "@@ -0,0 +1 @@\n+new\n", "additions": 1, "deletions": 0}
+]

@@ -1,0 +1,130 @@
+use crate::Error;
+use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
+use std::{
+    borrow::Cow,
+    io::{Read, Write},
+};
+
+pub(crate) const COMPRESSED_FLAG: u8 = 0x80;
+const MIN_COMPRESS_BYTES: usize = 256;
+const MAX_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+
+pub fn encode_framed(version: u8, body: &[u8]) -> Vec<u8> {
+    debug_assert_eq!(version & COMPRESSED_FLAG, 0);
+    if body.len() >= MIN_COMPRESS_BYTES {
+        let mut out = Vec::with_capacity(1 + body.len() / 2);
+        out.push(version | COMPRESSED_FLAG);
+        let mut encoder = DeflateEncoder::new(out, Compression::fast());
+        if encoder.write_all(body).is_ok()
+            && let Ok(compressed) = encoder.finish()
+            && compressed.len() < 1 + body.len()
+        {
+            return compressed;
+        }
+    }
+    let mut out = Vec::with_capacity(1 + body.len());
+    out.push(version);
+    out.extend_from_slice(body);
+    out
+}
+
+pub fn decode_framed(input: &[u8]) -> Result<(u8, Cow<'_, [u8]>), Error> {
+    decode_framed_bounded(input, MAX_DECOMPRESSED_BYTES)
+}
+
+pub(crate) fn decode_framed_bounded(
+    input: &[u8],
+    max_decompressed_bytes: u64,
+) -> Result<(u8, Cow<'_, [u8]>), Error> {
+    let (&tag, payload) = input
+        .split_first()
+        .ok_or(Error::Incompatible("empty framed record"))?;
+    if tag & COMPRESSED_FLAG == 0 {
+        if payload.len() as u64 > max_decompressed_bytes {
+            return Err(Error::Incompatible("framed record exceeds size limit"));
+        }
+        return Ok((tag, Cow::Borrowed(payload)));
+    }
+    let version = tag & !COMPRESSED_FLAG;
+    let mut decoder = DeflateDecoder::new(payload);
+    let mut out = Vec::new();
+    (&mut decoder)
+        .take(max_decompressed_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|_| Error::Incompatible("corrupt compressed record"))?;
+    if out.len() as u64 > max_decompressed_bytes {
+        return Err(Error::Incompatible(
+            "decompressed record exceeds size limit",
+        ));
+    }
+    if decoder.total_in() as usize != payload.len() {
+        return Err(Error::Incompatible("trailing compressed record bytes"));
+    }
+    Ok((version, Cow::Owned(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_or_incompressible_payloads_stay_uncompressed_and_compressible_shrink() {
+        let small = vec![b'a'; MIN_COMPRESS_BYTES - 1];
+        let encoded = encode_framed(1, &small);
+        assert_eq!(encoded[0], 1);
+        assert_eq!(encoded.len(), 1 + small.len());
+        let (version, body) = decode_framed(&encoded).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(body.as_ref(), small.as_slice());
+
+        let compressible =
+            b"{\"role\":\"assistant\",\"content\":\"repeated tool output\"}".repeat(64);
+        let encoded = encode_framed(2, &compressible);
+        assert_eq!(encoded[0], 2 | COMPRESSED_FLAG);
+        assert!(encoded.len() < compressible.len() / 4);
+        let (version, body) = decode_framed(&encoded).unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(body.as_ref(), compressible.as_slice());
+
+        let mut incompressible = Vec::with_capacity(512);
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..512 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            incompressible.push(state as u8);
+        }
+        let encoded = encode_framed(1, &incompressible);
+        assert_eq!(encoded[0], 1);
+        let (version, body) = decode_framed(&encoded).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(body.as_ref(), incompressible.as_slice());
+    }
+
+    #[test]
+    fn decodes_legacy_uncompressed_tags_and_rejects_corrupt_trailing_or_oversized() {
+        let mut legacy = vec![1];
+        legacy.extend_from_slice(&vec![b'z'; 1024]);
+        let (version, body) = decode_framed(&legacy).unwrap();
+        assert_eq!(version, 1);
+        assert_eq!(body.len(), 1024);
+
+        assert!(decode_framed(&[]).is_err());
+        assert!(decode_framed(&[1 | COMPRESSED_FLAG]).is_err());
+
+        let payload = vec![b'x'; 1024];
+        let mut compressed = encode_framed(1, &payload);
+        assert_eq!(compressed[0], 1 | COMPRESSED_FLAG);
+        assert!(decode_framed(&compressed[..compressed.len() - 1]).is_err());
+
+        compressed.push(0);
+        assert!(decode_framed(&compressed).is_err());
+
+        let compressed = encode_framed(1, &payload);
+        assert!(decode_framed_bounded(&compressed, 512).is_err());
+        assert_eq!(
+            decode_framed_bounded(&compressed, 1024).unwrap().1.as_ref(),
+            payload.as_slice()
+        );
+    }
+}

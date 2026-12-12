@@ -1,0 +1,111 @@
+.overlay--provider-connect .overlay__head {
+  border-block-end-color: var(--yc-line-divider);
+  padding-inline: var(--yc-space-5);
+}
+
+.overlay--provider-connect .overlay__body {
+  padding: var(--yc-space-5);
+}
+
+.overlay--provider-connect .field {
+  gap: var(--yc-space-2);
+}
+
+.overlay--provider-connect .field__hint {
+  overflow-wrap: anywhere;
+}
+
+.overlay--provider-connect .field__label {
+  font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+}
+
+.overlay--provider-connect .input {
+  max-inline-size: 100%;
+}
+
+.provider-profiles {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.provider-profile {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+  align-items: center;
+  gap: var(--yc-space-1) var(--yc-space-3);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  padding-block: var(--yc-space-2);
+}
+
+.provider-profile__identity,
+.provider-profile__metadata {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--yc-space-1) var(--yc-space-2);
+  min-inline-size: 0;
+}
+
+.provider-profile__metadata {
+  column-gap: var(--yc-space-1);
+}
+
+.provider-profile__name {
+  font-weight: var(--yc-weight-semibold);
+}
+
+.provider-profile__kind {
+  color: var(--yc-ink-secondary);
+  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+}
+
+.provider-profile__state {
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+}
+
+.provider-profile__state--warning {
+  color: var(--yc-warning-ink);
+}
+
+.provider-profile__state--danger {
+  color: var(--yc-danger-ink);
+}
+
+.provider-profile__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+}
+
+@media (max-width: 767px) {
+  .overlay--provider-connect .overlay__head {
+    padding-inline: var(--yc-space-4);
+  }
+
+  .overlay--provider-connect .overlay__body {
+    padding: var(--yc-space-4);
+  }
+
+  .provider-profile {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .provider-profile__identity {
+    flex-direction: column;
+    align-items: start;
+  }
+
+  .provider-profile__actions {
+    margin-block-start: var(--yc-space-2);
+  }
+}

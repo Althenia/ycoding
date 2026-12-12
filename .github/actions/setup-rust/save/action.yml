@@ -1,0 +1,29 @@
+name: "Save Rust dependency cache"
+description: "Save the Cargo registry cache restored by setup-rust without poisoning the primary key on cancelled or incomplete builds, and report sccache statistics"
+inputs:
+  cache-key:
+    description: "The cargo-cache-key output of setup-rust"
+    required: true
+  cache-hit:
+    description: "The cargo-cache-hit output of setup-rust"
+    required: true
+  build-succeeded:
+    description: "Whether the preceding build/test step succeeded; non-cancelled failures save to a partial fallback key"
+    required: false
+    default: "true"
+runs:
+  using: "composite"
+  steps:
+    - name: Save Cargo registry
+      if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
+        key: ${{ inputs.build-succeeded == 'true' && inputs.cache-key || format('{0}-partial-{1}-{2}', inputs.cache-key, github.run_id, github.run_attempt) }}
+
+    - name: Report sccache statistics
+      if: ${{ always() }}
+      uses: ./.github/actions/sccache-stats

@@ -1,0 +1,106 @@
+.machine-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--yc-space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.machine-row__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: var(--yc-border-width) solid transparent;
+  border-radius: var(--yc-radius-card);
+  background: transparent;
+}
+
+.machine-row__item[aria-current="true"] {
+  border-color: var(--yc-accent-ink);
+  background: var(--yc-accent-tonal);
+}
+
+@media (min-width: 768px) {
+  .machine-row__item:not([data-editing]) {
+    grid-template-columns: minmax(0, max-content) auto auto;
+    justify-content: start;
+  }
+}
+
+.machine-row__item:not([aria-current="true"]):focus-within { background: var(--yc-plane-hover); }
+@media (hover: hover) { .machine-row__item:not([aria-current="true"]):hover { background: var(--yc-plane-hover); } }
+
+.machine-row__item[data-editing] .machine-row__identity {
+  grid-column: 1 / -1;
+}
+
+.machine-row__item[data-editing] .machine-row__connect {
+  grid-column: 1 / -1;
+}
+
+.machine-row__state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  color: var(--yc-ink-secondary);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-2xs);
+  line-height: var(--yc-leading-2xs);
+}
+
+.machine-row__identity {
+  display: grid;
+  gap: var(--yc-space-1);
+  min-inline-size: 0;
+}
+
+.machine-row__name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--yc-size-sm);
+  line-height: var(--yc-leading-sm);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.machine-row__form {
+  display: grid;
+  gap: var(--yc-space-2);
+}
+
+.machine-row__actions {
+  display: flex;
+  gap: var(--yc-space-2);
+}
+
+.machine-row__actions .button {
+  flex: 1 1 0;
+}
+
+.machine-row .button {
+  min-inline-size: var(--yc-hit-min);
+  min-block-size: var(--yc-hit-min);
+}
+
+.machine-row__edit {
+  inline-size: var(--yc-hit-min);
+  padding: 0;
+}
+
+.machine-row__edit svg {
+  display: block;
+  flex: none;
+}
+
+.machine-row__empty,
+.machine-row__note,
+.machine-row__scope {
+  margin: 0;
+}

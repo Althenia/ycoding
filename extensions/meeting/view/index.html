@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>YCoding Meeting</title>
+    <link rel="stylesheet" href="/view/style.css" />
+    <script type="module" src="/view/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#transcript">Skip to transcript</a>
+    <div class="passage" id="passage" data-phase="setup">
+      <header class="header">
+        <div class="brand">
+          <img src="/view/mark.svg" width="32" height="32" alt="YCoding" data-audit-ignore />
+          <div>
+            <p class="eyebrow">YCoding Meeting · Passage</p>
+            <h1 id="meeting-title">YCoding Meeting</h1>
+            <p id="meeting-status" class="status">Connecting</p>
+            <p id="meet-session" class="mono hint" hidden></p>
+          </div>
+        </div>
+        <ol class="stages" aria-label="Meeting stages">
+          <li id="stage-setup" aria-current="step">01 Setup</li>
+          <li id="stage-live">02 Live</li>
+          <li id="stage-finalizing">03 Finalizing</li>
+          <li id="stage-review">04 Review</li>
+        </ol>
+      </header>
+      <div id="connection" class="connection" role="status" aria-live="polite">Connecting to the local runtime…</div>
+      <section id="ownership" class="ownership" hidden aria-label="Recording lifetime">
+        <div>
+          <strong>REC · Keep this tab open</strong>
+          <p class="hint">Closing or reloading stops recording.</p>
+        </div>
+        <div class="recording-actions">
+          <button id="leave-preview" type="button">Leave-page warning preview</button>
+          <button id="stop" type="button" hidden disabled aria-describedby="connection">Stop and finalize</button>
+        </div>
+      </section>
+      <main id="workspace" class="workspace">
+        <section id="capture-panel" class="capture-runtime" aria-label="Capture and runtime">
+          <div id="capture-gate" class="capture-gate">
+            <p class="eyebrow">Capture setup</p>
+            <h2 id="capture-title">Choose what to capture</h2>
+            <p id="capture-description">
+              Choose the Google Meet tab in Chrome’s share picker and tick “Share tab audio”. Sharing a screen or a
+              window may not include tab audio.
+            </p>
+            <form id="capture-form">
+              <label class="check"
+                ><input id="consent" type="checkbox" /><span
+                  >I have participant consent for this recording.</span
+                ></label
+              >
+              <label class="check"
+                ><input id="policy" type="checkbox" /><span>Organizational policy permits this recording.</span></label
+              >
+              <label class="check"
+                ><input id="microphone" type="checkbox" /><span
+                  >Include my microphone <small>Optional · headphones recommended</small></span
+                ></label
+              >
+              <p id="start-reason" class="hint">
+                Acknowledge both checks for every Start. This tab must stay open while recording.
+              </p>
+              <button id="start" type="submit" class="primary" disabled aria-describedby="start-reason connection">
+                Start · choose Meet tab
+              </button>
+            </form>
+            <div class="actions">
+              <button id="tab-only" type="button" hidden>Use tab audio only · fresh Start</button
+              ><button id="settings-help" type="button">Microphone site settings help</button>
+            </div>
+            <div id="meet-link-group">
+              <label class="field" for="meet-input">Google Meet code or link (optional)</label>
+              <input
+                id="meet-input"
+                type="text"
+                maxlength="512"
+                placeholder="abc-defg-hij or meet.google.com/abc-defg-hij"
+              />
+              <div class="actions"><button id="meet-save" type="button">Associate Google Meet</button></div>
+              <p id="meet-feedback" class="hint" role="status" aria-live="polite"></p>
+            </div>
+          </div>
+          <section class="runtime" aria-label="Runtime reports">
+            <div class="section-head">
+              <h3 id="runtime-title">Readiness</h3>
+              <span id="health-status" class="status">Unreported</span>
+            </div>
+            <ul id="readiness" class="readiness">
+              <li><span>Local runtime</span><strong id="runtime-readiness">Connecting</strong></li>
+              <li><span>Chrome tab capture</span><strong id="capture-readiness">Unreported</strong></li>
+              <li><span>Microphone</span><strong>Optional</strong></li>
+            </ul>
+            <p id="source-status" class="hint">Sources unreported</p>
+            <dl class="metrics">
+              <div>
+                <dt>Buffered</dt>
+                <dd id="buffered">Unreported</dd>
+              </div>
+              <div>
+                <dt>Backlog</dt>
+                <dd id="backlog">Unreported</dd>
+              </div>
+              <div>
+                <dt>Processed</dt>
+                <dd id="processed">Unreported</dd>
+              </div>
+              <div>
+                <dt>Transcription lag</dt>
+                <dd id="lag">Unreported</dd>
+              </div>
+            </dl>
+            <details id="runtime-details">
+              <summary>Diagnostics</summary>
+              <div class="details-body">
+                <p id="model" class="mono">Model unreported</p>
+                <p id="device" class="hint">Device unreported</p>
+                <p id="bridge" class="mono"></p>
+              </div>
+            </details>
+          </section>
+          <div class="capture-feedback" role="status" aria-live="polite">
+            <p id="capture-feedback" class="hint">Nothing is recording.</p>
+            <p id="control-feedback" class="hint"></p>
+          </div>
+        </section>
+        <section id="finalization" class="notice" hidden aria-labelledby="finalization-title">
+          <p class="eyebrow">Finalizing · transcript retained</p>
+          <h2 id="finalization-title">Finalizing audio</h2>
+          <p id="finalization-description">Processing remaining audio before final analysis.</p>
+          <ol class="finalization-stages">
+            <li id="finalization-audio">Audio · processing</li>
+            <li id="finalization-analysis">Analysis · waiting</li>
+          </ol>
+        </section>
+        <section id="recovery" class="notice" hidden aria-labelledby="recovery-title">
+          <h2 id="recovery-title">Runtime needs attention</h2>
+          <p id="recovery-text"></p>
+          <p id="error-detail" class="hint"></p>
+          <button id="retry-audio" type="button" hidden>Retry failed audio</button>
+          <button id="review-retained" type="button" hidden>Review retained transcript</button>
+          <p id="recovery-limit" class="hint" hidden>
+            Failed audio ranges are not reported. Reviewing does not discard or retry audio; the summary may be
+            incomplete.
+          </p>
+        </section>
+        <section id="transcript-section" aria-label="Google Meet chat context" hidden>
+          <details id="meet-chat-details" hidden>
+            <summary>Add Google Meet chat message</summary>
+            <div class="details-body">
+              <form id="chat-note-form" novalidate>
+                <label class="field" for="chat-note-sender">Participant label (optional)</label>
+                <input
+                  id="chat-note-sender"
+                  type="text"
+                  maxlength="80"
+                  placeholder="Interviewer or teammate"
+                />
+                <label class="field" for="chat-note-text">Message from Google Meet chat</label>
+                <textarea
+                  id="chat-note-text"
+                  rows="2"
+                  maxlength="4000"
+                  placeholder="Paste a question, link, or note shared in Google Meet chat"
+                ></textarea>
+                <label class="check"
+                  ><input id="chat-note-consent" type="checkbox" /><span
+                    ><strong>Chat consent confirmed</strong>
+                    <small
+                      >Participants consented to include this Google Meet chat message in local meeting
+                      context.</small
+                    ></span
+                  ></label
+                >
+                <div class="actions"><button id="chat-note-submit" type="submit">Add chat context</button></div>
+                <p id="chat-note-feedback" class="feedback" role="status" aria-live="polite">
+                  Nothing added yet.
+                </p>
+              </form>
+            </div>
+          </details>
+        </section>
+        <section id="transcript" class="transcript" aria-labelledby="transcript-title" tabindex="-1">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Live evidence · source-labelled</p>
+              <h2 id="transcript-title">Transcript</h2>
+            </div>
+            <div class="actions">
+              <button id="follow" type="button" aria-pressed="true">Follow newest · on</button
+              ><button id="original" type="button" aria-pressed="false">Show original</button>
+            </div>
+          </div>
+          <p class="hint">Source is an audio channel, not speaker identification. Temporary text can change.</p>
+          <p id="evidence-feedback" class="hint" role="status" aria-live="polite"></p>
+          <p id="transcript-empty" class="empty hint">
+            Audio is not being captured. Give fresh consent and Start on this page; processed evidence will appear here.
+          </p>
+          <p id="transcript-window" class="hint" hidden>
+            Showing the runtime's most recent transcript window. Earlier evidence remains in YCoding.
+          </p>
+          <div id="segments"></div>
+        </section>
+        <section id="insights" class="insights" aria-label="Advisory notebook">
+          <section class="analysis" aria-labelledby="summary-title">
+            <p class="eyebrow">Advisory · transcript so far</p>
+            <h2 id="summary-title" tabindex="-1">Working summary</h2>
+            <p id="summary-status" class="hint">Analysis unreported</p>
+            <p id="summary-text" class="prose">No summary yet.</p>
+            <details id="findings">
+              <summary id="findings-title">Findings · unreported</summary>
+              <div id="finding-list" class="details-body"></div>
+            </details>
+          </section>
+          <section id="questions-panel" class="review-outcomes" hidden aria-labelledby="questions-title">
+            <p class="eyebrow">Needs a human answer</p>
+            <h2 id="questions-title">Open questions</h2>
+            <div id="questions-list"></div>
+          </section>
+          <section id="actions-panel" class="review-outcomes" hidden aria-labelledby="actions-title">
+            <p class="eyebrow">Advisory · status from YCoding</p>
+            <h2 id="actions-title">Proposed actions</h2>
+            <div id="actions-list"></div>
+          </section>
+          <section id="chat-panel" class="ask-panel" aria-labelledby="chat-title">
+            <h2 id="chat-title">Contextual chat</h2>
+            <p class="hint">
+              Grounded in transcript, Meet chat, skills, workspace docs, MCP and YCoding Memory · read-only
+              advisory, never mutating files or running shell commands
+            </p>
+            <div id="chat-history" class="chat-history"><p class="hint">No questions yet.</p></div>
+            <form id="chat-form">
+              <label for="question">Your question</label
+              ><textarea
+                id="question"
+                maxlength="2000"
+                rows="4"
+                placeholder="สรุปข้อเสนอ rollout ตอนนี้ให้หน่อย"
+                aria-describedby="chat-feedback"
+              ></textarea>
+              <div class="actions">
+                <button id="ask" type="submit" class="primary" disabled aria-describedby="chat-feedback">Ask AI</button
+                ><button id="catchup" type="button">Catch me up</button
+                ><button id="retry-question" type="button" hidden>Retry answer</button>
+              </div>
+              <p id="chat-feedback" class="feedback" role="status" aria-live="polite">
+                Waiting for the runtime. One question at a time.
+              </p>
+            </form>
+          </section>
+          <section id="handoff" class="handoff" hidden aria-labelledby="handoff-title">
+            <p class="eyebrow">Continue in YCoding</p>
+            <h2 id="handoff-title">Review and next steps</h2>
+            <p>
+              Confirm or reject findings and review knowledge proposals in the terminal. This page cannot approve
+              changes.
+            </p>
+            <div id="proposals-list"></div>
+            <details>
+              <summary>Terminal handoff</summary>
+              <div class="details-body">
+                <p>
+                  Use <code>/meeting transcript</code> for the full retained transcript,
+                  <code>/meeting summary</code> for analysis, and <code>/meeting knowledge-review</code> for proposals.
+                </p>
+                <p>
+                  To record again, arm a new meeting with <code>/meeting start</code>, open its link, and give fresh
+                  consent. Capture cannot resume this meeting.
+                </p>
+              </div>
+            </details>
+          </section>
+        </section>
+        <section id="owner-panel" class="owner-panel" hidden aria-labelledby="owner-title">
+          <details id="owner-details">
+            <summary id="owner-title">Owner settings · owner link only</summary>
+            <div class="details-body">
+              <p class="eyebrow">Owner link · this device</p>
+              <p class="hint">
+                Shown only on the owner link issued by YCoding. The owner credential stays in this page's memory and is
+                never stored; after a reload, reopen the owner link. Knowledge writes still require approval in YCoding.
+              </p>
+              <p id="owner-feedback" class="feedback" role="status" aria-live="polite">
+                Owner settings have not loaded yet.
+              </p>
+              <button id="owner-retry" type="button" hidden>Retry loading owner settings</button>
+              <form id="owner-form" hidden>
+                <fieldset id="owner-model-fieldset">
+                  <legend>Ask AI model</legend>
+                  <p class="hint">
+                    Applies to future Ask AI questions only. Meeting analysis keeps the model of its existing session.
+                  </p>
+                  <label class="field" for="owner-model">Model</label>
+                  <span class="select-wrap"><select id="owner-model"></select></span>
+                  <label class="field" for="owner-variant">Variant</label>
+                  <span class="select-wrap"><select id="owner-variant"></select></span>
+                  <p id="owner-model-status" class="hint">Model availability unreported</p>
+                  <p id="owner-profile" class="hint" hidden></p>
+                </fieldset>
+                <fieldset id="owner-knowledge-fieldset">
+                  <legend>Knowledge connectors</legend>
+                  <label class="check"
+                    ><input id="owner-mcp" type="checkbox" /><span
+                      >Use knowledge connectors
+                      <small>Retrieval is read-only here · writes require approval</small></span
+                    ></label
+                  >
+                  <label class="check"
+                    ><input id="owner-memory" type="checkbox" /><span
+                      ><strong>Use YCoding Memory knowledge</strong>
+                      <small
+                        >Retrieve repository and shared knowledge concepts and propose meeting knowledge summaries
+                        (writes still require YCoding approval).</small
+                      ></span
+                    ></label
+                  >
+                  <div id="owner-bindings"></div>
+                  <p id="owner-bindings-status" class="hint">No connector bindings loaded yet.</p>
+                  <div class="owner-add">
+                    <label class="field" for="owner-add-server">Server</label>
+                    <span class="select-wrap"><select id="owner-add-server"></select></span>
+                    <label class="field" for="owner-add-search">Search tool</label>
+                    <span class="select-wrap"><select id="owner-add-search"></select></span>
+                    <label class="field" for="owner-add-read">Read tool</label>
+                    <span class="select-wrap"><select id="owner-add-read"></select></span>
+                    <label class="field" for="owner-add-write">Write tool</label>
+                    <span class="select-wrap"><select id="owner-add-write"></select></span>
+                    <button id="owner-add" type="button">Add connector binding</button>
+                  </div>
+                </fieldset>
+                <fieldset id="owner-speech-fieldset">
+                  <legend>Speech transcription</legend>
+                  <p class="hint">
+                    Applies to future transcription only. The running session keeps its existing speech backend.
+                  </p>
+                  <label class="field" for="owner-speech-provider">Provider</label>
+                  <span class="select-wrap"
+                    ><select id="owner-speech-provider">
+                      <option value="huggingface">huggingface</option>
+                      <option value="openai">openai</option>
+                    </select></span
+                  >
+                  <label class="field" for="owner-speech-model">Model</label>
+                  <span class="select-wrap"
+                    ><select id="owner-speech-model">
+                      <option value="gpt-transcribe">gpt-transcribe</option>
+                      <option value="gpt-4o-mini-transcribe">gpt-4o-mini-transcribe</option>
+                      <option value="gpt-4o-transcribe">gpt-4o-transcribe</option>
+                      <option value="whisper-1">whisper-1</option>
+                      <option value="biodatlab/whisper-th-large-v3-combined"
+                        >biodatlab/whisper-th-large-v3-combined</option
+                      >
+                      <option value="openai/whisper-large-v3">openai/whisper-large-v3</option>
+                    </select></span
+                  >
+                  <label class="field" for="owner-openai-profile">OpenAI key profile</label>
+                  <span class="select-wrap"><select id="owner-openai-profile"></select></span>
+                </fieldset>
+                <div class="actions">
+                  <button id="owner-save" type="submit" class="primary" aria-describedby="owner-feedback">
+                    Save owner settings
+                  </button>
+                </div>
+              </form>
+            </div>
+          </details>
+        </section>
+      </main>
+      <footer class="footer">
+        Audio capture stays on this page; transcription and durable evidence stay in YCoding. Unknown values remain
+        Unreported.
+      </footer>
+    </div>
+    <dialog id="stop-dialog" aria-labelledby="stop-title">
+      <h2 id="stop-title">Stop and finalize?</h2>
+      <p>
+        Release the shared tab and microphone, then process remaining buffered audio. Recording again requires a ready
+        meeting and fresh consent.
+      </p>
+      <form method="dialog" class="actions">
+        <button value="cancel" autofocus>Keep recording</button
+        ><button id="confirm-stop" value="stop" class="primary">Stop and finalize</button>
+      </form>
+    </dialog>
+    <dialog id="leave-dialog" aria-labelledby="leave-title">
+      <h2 id="leave-title">Keep this tab open</h2>
+      <p>
+        Closing or reloading stops recording. While recording, Chrome asks for confirmation when you leave. This preview
+        does not navigate or stop capture.
+      </p>
+      <form method="dialog" class="actions"><button autofocus>Keep this tab open</button></form>
+    </dialog>
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <h2 id="settings-title">Microphone site settings</h2>
+      <p>
+        Open Chrome’s site controls beside the address, then Site settings → Microphone → Allow. Return here and Start
+        with fresh consent, or choose tab audio only.
+      </p>
+      <p id="permission-origin" class="mono"></p>
+      <p class="hint">
+        Permission belongs to this origin, including the port. A restarted local runtime on a new port may need a new
+        grant. Echo cancellation helps; use headphones. Your microphone is never played to speakers.
+      </p>
+      <form method="dialog" class="actions"><button autofocus>Back to source choice</button></form>
+    </dialog>
+  </body>
+</html>

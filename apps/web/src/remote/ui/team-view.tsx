@@ -1,0 +1,390 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { Icon, type IconName } from "../../ui/icon"
+import { Modal } from "../../ui/modal"
+import { TeamAnswerForm } from "./subagent-bar"
+import { LoadingPlaceholder } from "./loading"
+import { TeamConversation } from "./team-conversation"
+import { TeamChildren } from "./team-children"
+import { SwarmHierarchy } from "./swarm-board"
+import { SwarmPane } from "./swarm-pane"
+import { appendTeamShellOutput, canAnswerSubagent, canCancelSubagent, canContinueRecovery, formatElapsed, isActiveSubagent, pinAction, isDeferredQuestion, shellOwnerLabel, taskStateLabel, teamActivityLabel, teamSwarmMembers, emptySwarmExecution, teamShellCommand, shellRows, taskRows, usageSlots, runningExecution, type SwarmExecutionView, type TeamActionOutcome, type TeamPanelData, type TeamShellOutput, type TeamSubagent } from "./team-model"
+import "./team-view.css"
+
+type Tab = "subagents" | "review" | "shell" | "side-chats" | "swarm"
+const baseTabs: readonly Tab[] = ["subagents", "review", "shell", "side-chats"]
+const tabMeta: Readonly<Record<Tab, { readonly label: string; readonly icon: IconName }>> = {
+  subagents: { label: "Subagents", icon: "team" },
+  review: { label: "Review", icon: "alert" },
+  shell: { label: "Shell", icon: "terminal" },
+  "side-chats": { label: "Side chats", icon: "chat" },
+  swarm: { label: "Swarm", icon: "team" },
+}
+
+function StateMark(props: { readonly state: TeamSubagent["state"] }): JSX.Element {
+  const icon = (): IconName | undefined => props.state === "completed" ? "check" : props.state === "failed" || props.state === "lost" ? "alert" : props.state === "cancelled" ? "minus" : undefined
+  return <span class={`team-view__mark team-view__mark--${props.state}`} aria-hidden="true">
+    <Show when={icon()} fallback={<span class="status-dot" />}>{(name) => <Icon name={name()} size={16} />}</Show>
+  </span>
+}
+
+const shellMark: Readonly<Record<TeamPanelData["shells"][number]["status"], TeamSubagent["state"]>> = { running: "running", exited: "completed", timeout: "failed", "memory-limit": "failed", killed: "cancelled" }
+const usageKeys = ["tokens", "cost", "context", "cache"] as const
+
+function TaskUsage(props: { readonly task: () => TeamSubagent; readonly loading: () => boolean; readonly accountingUnsupported: () => boolean }): JSX.Element {
+  const slots = createMemo(() => usageSlots(props.task(), { loading: props.loading(), accountingUnsupported: props.accountingUnsupported() }))
+  return <dl class="team-view__usage" aria-busy={props.loading()}>
+    <For each={usageKeys}>{(key) => {
+      const slot = () => slots().find((entry) => entry.key === key)!
+      return <div class="team-view__usage-cell" data-slot={key} data-state={slot().state}>
+        <dt data-tooltip={slot().label}>{slot().label}</dt>
+        <dd><Show when={slot().state === "loading"} fallback={slot().value}><span class="team-view__skeleton" aria-hidden="true" /><span class="visually-hidden">Loading</span></Show>
+          <Show when={slot().meter !== undefined}><span class="team-view__meter" role="img" aria-label={`${Math.round((slot().meter ?? 0) * 100)}% of context used`}><span style={{ "inline-size": `${Math.round((slot().meter ?? 0) * 100)}%` }} /></span></Show></dd>
+      </div>
+    }}</For>
+  </dl>
+}
+
+export function TeamHeading(props: { readonly data: () => TeamPanelData }): JSX.Element {
+  return <div class="team-view__heading"><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>
+}
+
+export function RunningExecution(props: { readonly data: () => TeamPanelData; readonly onOpen: (id: string) => void }): JSX.Element {
+  const running = createMemo(() => runningExecution(props.data()))
+  const taskIDs = createMemo(() => running().tasks.map((task) => task.sessionID))
+  const shellIDs = createMemo(() => running().shells.map((shell) => shell.id))
+  const task = (id: string) => running().tasks.find((task) => task.sessionID === id)!
+  const shell = (id: string) => running().shells.find((shell) => shell.id === id)!
+  return <div class="team-view">
+    <section aria-label="Running subagents"><h3>Running subagents</h3>
+      <Show when={running().taskNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
+      <Show when={running().tasks.length > 0} fallback={<Show when={!running().taskNotice}><p>No running subagents.</p></Show>}>
+        <ul class="team-view__list"><For each={taskIDs()}>{(id) => <li class="team-view__task" data-session-id={id}><div class="team-view__row"><strong class="team-view__title">{task(id).agent ?? "Agent unreported"} · {task(id).description}</strong><button type="button" class="team-view__button" aria-label={`Open ${task(id).description}`} onClick={() => props.onOpen(id)}>Open</button></div><p class="team-view__meta">{task(id).modelLabel}</p></li>}</For></ul>
+      </Show>
+    </section>
+    <section aria-label="Running shells"><h3>Running shells</h3>
+      <Show when={running().shellNotice}>{(notice) => <p role="status">{notice()}</p>}</Show>
+      <Show when={running().shells.length > 0} fallback={<Show when={!running().shellNotice}><p>No running shells.</p></Show>}>
+        <ul class="team-view__list"><For each={shellIDs()}>{(id) => <li class="team-view__shell" data-shell-id={id}><code class="team-view__title team-view__title--code">{shell(id).command}</code><p class="team-view__meta">{shellOwnerLabel(shell(id), props.data())}</p></li>}</For></ul>
+      </Show>
+    </section>
+  </div>
+}
+
+export function TeamView(props: {
+  readonly data: () => TeamPanelData
+  readonly sessionSummary?: () => { readonly contextLabel?: string; readonly contextTokens?: string; readonly contextFraction?: number; readonly autonomyLabel?: string; readonly goalText?: string; readonly goalIteration?: number } | undefined
+  readonly onOpenAutonomy?: () => void
+  readonly currentSessionID: string
+  readonly now: () => number
+  readonly sheet: boolean
+  readonly onClose: () => void
+  readonly onOpen: (sessionID: string) => void
+  readonly onCancel: (childID: string) => Promise<TeamActionOutcome>
+  readonly connectionKey?: string
+  readonly answerBlocked?: boolean
+  readonly onAnswer: (childID: string, questionID: string, text: string) => Promise<TeamActionOutcome>
+  readonly onPin: (childID: string, pinned: boolean) => Promise<TeamActionOutcome>
+  readonly onContinueRecovery: (childID: string) => Promise<TeamActionOutcome>
+  readonly onLoadOlder: () => Promise<void>
+  readonly onViewShell: (ownerID: string, shellID: string, cursor?: number) => Promise<TeamShellOutput>
+  readonly onKillShell: (shellID: string) => Promise<TeamActionOutcome>
+  readonly onOpenSideChat: (sessionID: string) => void
+  readonly onCreateSideChat: () => Promise<{ readonly status: "ok"; readonly sessionID: string } | Exclude<TeamActionOutcome, { readonly status: "ok" }>>
+  readonly onLoadOlderSideChats: () => Promise<void>
+  readonly swarm?: () => SwarmExecutionView | undefined
+  readonly swarmReadStatus?: () => "loading" | "unavailable" | undefined
+  readonly reviewCount?: () => number
+  readonly reviewContent?: JSX.Element
+  readonly reviewEnabled?: boolean
+  readonly reviewRequest?: number
+}): JSX.Element {
+  const [tab, setTab] = createSignal<Tab>("subagents")
+  createEffect(() => { if ((props.reviewRequest ?? 0) > 0) setTab("review") })
+  const tabbed = () => !props.sheet || props.reviewEnabled === true
+  const tabs = (): readonly Tab[] => [...baseTabs.filter((value) => value !== "review" || props.reviewEnabled === true), ...(props.swarm?.() === undefined ? [] : ["swarm" as const])]
+  const [expanded, setExpanded] = createSignal<HTMLButtonElement>()
+  const [selectedChild, setSelectedChild] = createSignal<string>()
+  const [descendants, setDescendants] = createSignal<readonly TeamSubagent[]>([])
+  const [childCursors, setChildCursors] = createSignal<Readonly<Record<string, string | undefined>>>({})
+  const directTask = () => props.data().tasks.find((task) => task.sessionID === selectedChild())
+  const selectedTask = () => directTask() === undefined ? undefined : descendants().at(-1) ?? directTask()
+  createEffect(() => { selectedChild(); setDescendants([]); setChildCursors({}) })
+  let childTrigger: HTMLButtonElement | undefined
+  let childScroll: HTMLElement | null = null
+  let childTop = 0
+  const backToChildren = () => {
+    setSelectedChild(undefined)
+    setDescendants([])
+    queueMicrotask(() => { if (childScroll) childScroll.scrollTop = childTop; childTrigger?.focus({ preventScroll: true }) })
+  }
+  const [confirm, setConfirm] = createSignal<{ readonly kind: "cancel" | "kill"; readonly id: string; readonly label: string; readonly trigger: HTMLButtonElement }>()
+  const [working, setWorking] = createSignal<string>()
+  const [error, setError] = createSignal<string>()
+  const [answerID, setAnswerID] = createSignal<string>()
+  const [continuing, setContinuing] = createSignal<string>()
+  const [output, setOutput] = createSignal<{ readonly ownerID: string; readonly shellID: string; readonly page?: TeamShellOutput; readonly loading: boolean; readonly error?: string }>()
+  const familyKey = () => `${props.connectionKey ?? ""}:${props.data().rootID}`
+  let familyID = familyKey()
+  createEffect(() => {
+    const current = familyKey()
+    if (current === familyID) return
+    familyID = current
+    setExpanded(undefined)
+    setSelectedChild(undefined)
+    setTab("subagents")
+    setConfirm(undefined)
+    setWorking(undefined)
+    setAnswerID(undefined)
+    setOutput(undefined)
+    setError(undefined)
+  })
+  let section: HTMLElement | undefined
+  const rows = createMemo(() => taskRows(props.data().tasks))
+  const shells = createMemo(() => shellRows(props.data().shells))
+  const task = (id: string) => props.data().tasks.find((entry) => entry.sessionID === id)!
+  const pin = (id: string) => pinAction(task(id))
+  const shell = (id: string) => props.data().shells.find((entry) => entry.id === id)!
+  const sideChat = (id: string) => props.data().sideChats.find((entry) => entry.id === id)!
+  const ownerLabel = (id: string) => {
+    const item = props.data().shells.find((entry) => entry.ownerID === id)
+    if (!item) return "Subagent"
+    return shellOwnerLabel(item, { rootID: props.data().rootID, tasks: props.data().tasks, sideChats: props.data().sideChats })
+  }
+  const controlsAvailable = () => props.data().shellStatus === "ready" || props.data().sideChatStatus === "ready" || props.data().tasks.some((entry) => entry.tokens !== undefined)
+  const canConfirm = () => {
+    const item = confirm()
+    if (!item || !controlsAvailable() || props.data().status !== "ready") return false
+    return item.kind === "cancel" ? props.data().tasks.some((task) => task.sessionID === item.id && canCancelSubagent(task.state))
+      : props.data().shells.some((shell) => shell.id === item.id && shell.status === "running")
+  }
+  const selectTab = (value: Tab) => {
+    setTab(value)
+    section?.querySelector<HTMLButtonElement>(`[role="tab"][data-tab="${value}"]`)?.focus()
+  }
+  const moveTab = (event: KeyboardEvent, index: number) => {
+    const next = event.key === "ArrowRight" ? (index + 1) % tabs().length : event.key === "ArrowLeft" ? (index + tabs().length - 1) % tabs().length
+      : event.key === "Home" ? 0 : event.key === "End" ? tabs().length - 1 : undefined
+    if (next === undefined) return
+    event.preventDefault()
+    selectTab(tabs()[next]!)
+  }
+  const runAction = (item: { readonly kind: "cancel" | "kill"; readonly id: string }, action: () => Promise<TeamActionOutcome>, dismiss: () => void) => {
+    if (working() !== undefined) return
+    const family = familyKey()
+    setWorking(item.id)
+    setError(undefined)
+    void action().then((result) => { if (family === familyKey() && result.status !== "ok") setError(result.message) },
+      (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The action could not be completed.") }).finally(() => {
+      if (family !== familyKey()) return
+      setWorking(undefined)
+      if (confirm()?.id === item.id && confirm()?.kind === item.kind) dismiss()
+    })
+  }
+  const readOutput = (ownerID: string, shellID: string, cursor?: number) => {
+    if (output()?.loading) return
+    const family = familyKey()
+    const previous = output()?.shellID === shellID ? output()?.page : undefined
+    setOutput({ ownerID, shellID, page: previous, loading: true })
+    setError(undefined)
+    void props.onViewShell(ownerID, shellID, cursor).then((page) => {
+      if (family !== familyKey() || output()?.shellID !== shellID) return
+      setOutput({ ownerID, shellID, page: previous && cursor !== undefined
+        ? { ...page, text: appendTeamShellOutput(previous.text, page.text) } : { ...page, text: appendTeamShellOutput("", page.text) }, loading: false })
+    }, (cause: unknown) => {
+      if (family !== familyKey() || output()?.shellID !== shellID) return
+      setOutput({ ownerID, shellID, page: previous, loading: false, error: cause instanceof Error ? cause.message : "Shell output is unavailable." })
+    })
+  }
+  createEffect(() => {
+    const current = output()
+    if (!current || current.loading || current.error || (!props.sheet && tab() !== "shell")) return
+    const item = props.data().shells.find((entry) => entry.id === current.shellID)
+    const status = current.page?.status ?? item?.status
+    const live = status === "running"
+    const more = current.page !== undefined && current.page.cursor < current.page.size
+    if (!live && !more) return
+    const interval = setInterval(() => {
+      const open = output()
+      if (open) readOutput(open.ownerID, open.shellID, open.page?.cursor)
+    }, 1_000)
+    onCleanup(() => clearInterval(interval))
+  })
+  const runRead = (action: () => Promise<void>) => {
+    const family = familyKey()
+    setError(undefined)
+    void action().catch((cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The page could not be loaded.") })
+  }
+  const firstLoad = () => props.data().status === "loading" && props.data().tasks.length === 0
+  const hasRows = () => props.data().tasks.length > 0 && props.data().status !== "unsupported"
+  const controlsUnsupported = () => !controlsAvailable() && props.data().shellStatus === "unsupported" && props.data().sideChatStatus === "unsupported"
+  const controlsChecking = () => !controlsAvailable() && (props.data().shellStatus === "loading" || props.data().sideChatStatus === "loading")
+  const canControl = () => controlsAvailable() && props.data().status === "ready"
+  const sectionCount = (id: string) => props.data().tasks.filter((entry) => isActiveSubagent(entry.state) === (id === "section:active")).length
+  const tabCount = (value: Tab) => value === "subagents" ? props.data().total ?? props.data().tasks.length : value === "review" ? props.reviewCount?.() ?? 0 : value === "shell" ? props.data().shells.length : value === "swarm" ? props.swarm?.()?.members.length ?? 0 : props.data().sideChats.length
+  const subagentsPanel = <section id="team-panel-subagents" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Subagents" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-subagents"} aria-busy={props.data().status === "loading" || props.data().refreshing === true || controlsChecking()} hidden={tabbed() && tab() !== "subagents"} inert={tabbed() && tab() !== "subagents"}>
+        <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-subagents">Subagent tasks</h3><span class="team-view__count">{tabCount("subagents")}</span></div></Show>
+        <Show when={!firstLoad()} fallback={<LoadingPlaceholder kind="team" label="Loading subagents…" />}>
+          <Show when={props.data().status === "unsupported" || props.data().status === "error"}><p class="team-view__note" role="status">{props.data().status === "unsupported" ? "Update YCoding on this machine to view subagents." : "Subagents could not be loaded."}</p></Show>
+          <Show when={props.data().status === "ready" && controlsUnsupported()}><p class="team-view__note" role="status">Update YCoding on this machine to manage subagents.</p></Show>
+          <Show when={props.data().status === "ready" && !controlsAvailable() && !controlsChecking() && !controlsUnsupported()}><p class="team-view__note" role="status">Team controls could not be checked.</p></Show>
+          <Show when={props.data().status === "ready" && props.data().tasks.length === 0}><p class="team-view__note" role="status">No subagents have been launched.</p></Show>
+          <Show when={hasRows()}>
+          <ul class="team-view__list"><For each={rows()}>{(id) => id.startsWith("section:")
+            ? <li class="team-view__section"><h3>{id === "section:pinned" ? "Pinned" : id === "section:active" ? "ACTIVE" : "INACTIVE"}</h3><span class="team-view__count">{id === "section:pinned" ? props.data().tasks.filter((entry) => entry.pinnedAt !== undefined).length : sectionCount(id)}</span></li>
+            : <li class="team-view__task" data-session-id={id} data-state={task(id).state} data-attached={id === props.currentSessionID ? "true" : undefined}>
+              <div class="team-view__row">
+                <span class="team-view__state"><StateMark state={task(id).state} /><span>{working() === id ? "cancelling…" : taskStateLabel(task(id))}</span></span>
+                <strong class="team-view__title" data-tooltip={`${task(id).agent ?? "Agent unreported"} · ${task(id).description}`}>{task(id).agent ?? "Agent unreported"} · {task(id).description}</strong>
+                <div class="team-view__actions">
+                  <button type="button" class="team-view__icon" data-action="open" aria-label={`Open ${task(id).description}`} data-tooltip="Open" onClick={() => props.onOpen(id)}><Icon name="external" size={16} /></button>
+                  <button type="button" class="team-view__icon team-view__pin" data-action={pin(id).action} aria-label={pin(id).label} data-tooltip={pin(id).title} disabled={props.data().status !== "ready" || working() !== undefined} onClick={() => {
+                    if (working() !== undefined) return
+                    const family = familyKey()
+                    setWorking(id)
+                    setError(undefined)
+                    void props.onPin(id, !pin(id).pinned).then((result) => { if (family === familyKey() && result.status !== "ok") setError(result.message) },
+                      (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "Pin state could not be changed.") }).finally(() => { if (family === familyKey()) setWorking(undefined) })
+                  }}><Icon name="pin" size={16} /></button>
+                  <Show when={!controlsUnsupported() && canCancelSubagent(task(id).state)}><button type="button" class="team-view__icon team-view__icon--danger" data-action="cancel" aria-label={`Cancel ${task(id).description}`} data-tooltip={controlsChecking() ? "Checking Team controls…" : "Cancel"}
+                    disabled={!canControl() || working() !== undefined} onClick={(event) => setConfirm({ kind: "cancel", id, label: task(id).description, trigger: event.currentTarget })}><Icon name="stop" size={16} /></button></Show>
+                  <Show when={!controlsUnsupported() && canContinueRecovery(task(id))}><button type="button" class="team-view__answer" data-action="continue-recovery" disabled={!canControl() || working() !== undefined || continuing() === id} onClick={() => {
+                    const family = familyKey()
+                    setContinuing(id)
+                    setError(undefined)
+                    void props.onContinueRecovery(id).then((result) => { if (family === familyKey() && result.status !== "ok") setError(result.message) },
+                      (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "The subagent could not be continued.") }).finally(() => { if (family === familyKey()) setContinuing(undefined) })
+                  }}><Icon name="arrow-right" size={16} /><span>{continuing() === id ? "Continuing…" : "Continue"}</span></button></Show>
+                  <Show when={!controlsUnsupported() && canAnswerSubagent(task(id))}><button type="button" class="team-view__answer" data-action="answer" aria-expanded={answerID() === id} disabled={!canControl()} onClick={() => setAnswerID(answerID() === id ? undefined : id)}><Icon name="chat" size={16} /><span>Answer</span></button></Show>
+                </div>
+              </div>
+              <p class="team-view__meta">{[task(id).modelLabel, id === props.currentSessionID ? "attached" : undefined,
+                formatElapsed(task(id).startedAt, isActiveSubagent(task(id).state) ? props.now() : task(id).updatedAt)].filter((item) => item !== undefined).join(" · ")}</p>
+              <TaskUsage task={() => task(id)} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
+              <Show when={!controlsUnsupported() && isDeferredQuestion(task(id))}><p class="team-view__note" role="status" data-deferred-question={task(id).question?.id}>This question is waiting in Review.</p></Show>
+              <Show when={!controlsUnsupported() && answerID() === id ? task(id).question?.id : undefined} keyed><TeamAnswerForm question={task(id).question!} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>
+            </li>}</For></ul>
+          <Show when={props.data().next}><button type="button" class="team-view__more" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>
+            {props.data().pageLoading ? "Loading older…" : `+${Math.max(0, (props.data().total ?? props.data().tasks.length) - props.data().tasks.length)} more · Load older`}
+          </button></Show>
+          </Show>
+        </Show>
+    </section>
+  const shellPanel = <section id="team-panel-shell" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Shell" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-shell"} hidden={tabbed() && tab() !== "shell"} inert={tabbed() && tab() !== "shell"}>
+        <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-shell">Shell processes</h3><span class="team-view__count">{tabCount("shell")}</span></div></Show>
+        <Show when={props.data().shellStatus !== "unsupported" && (props.data().shellStatus === "ready" || props.data().shells.length > 0)} fallback={props.data().shellStatus === "loading" ? <LoadingPlaceholder kind="team" label="Loading shells…" /> : <p role="status">{props.data().shellStatus === "unsupported" ? "Update YCoding on this machine to manage shells." : "Shells could not be loaded."}</p>}>
+          <ul class="team-view__list"><For each={shells()}>{(id) => id.startsWith("owner:")
+            ? <li class="team-view__owner"><h3>{ownerLabel(id.slice(6))}</h3></li>
+            : <li class="team-view__shell" data-shell-id={id}>
+            <div class="team-view__row"><span class="team-view__state"><StateMark state={shellMark[shell(id).status]} /><span>{working() === id ? "killing…" : shell(id).status}</span></span><strong class="team-view__title team-view__title--code" data-tooltip={shell(id).command}>{shell(id).command}</strong></div>
+            <p class="team-view__meta">{formatElapsed(shell(id).startedAt, shell(id).completedAt ?? props.now())}</p>
+            <div class="team-view__actions"><button type="button" class="team-view__button" data-action="output" onClick={() => readOutput(shell(id).ownerID, id)}>View output</button>
+              <Show when={shell(id).status === "running"}><button type="button" class="team-view__button team-view__button--danger" data-action="kill" disabled={working() !== undefined} onClick={(event) => setConfirm({ kind: "kill", id, label: shell(id).command, trigger: event.currentTarget })}>Kill</button></Show></div>
+          </li>}</For></ul>
+          <Show when={props.data().shellTruncated}><p role="status">Showing a limited family shell list. More shells are available on this machine.</p></Show>
+          <Show when={output()}>{(current) => <section class="team-view__output" aria-label="Shell output"><h3>Output</h3><p class="team-view__command"><span>Command</span><code>{teamShellCommand({ command: props.data().shells.find((entry) => entry.id === current().shellID)?.command ?? "" }, current().page)}</code></p><Show when={current().page?.text} fallback={current().loading ? <LoadingPlaceholder kind="output" label="Loading output…" /> : <pre tabindex="0">No output reported.</pre>}>{(text) => <pre tabindex="0">{text()}</pre>}</Show>
+            <Show when={current().page && current().loading}><LoadingPlaceholder kind="history" label="Loading more output…" /></Show>
+            <Show when={current().error}>{(error) => <><p role="status">{error()}</p><button type="button" class="team-view__button" data-action="retry-output" onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Retry output</button></>}</Show>
+            <Show when={current().page && current().page!.cursor < current().page!.size}><button type="button" class="team-view__button" disabled={current().loading} onClick={() => readOutput(current().ownerID, current().shellID, current().page?.cursor)}>Load more output</button></Show>
+            <Show when={current().page?.truncated}><p>Output was truncated on the device.</p></Show></section>}</Show>
+        </Show>
+    </section>
+  const sideChatsPanel = <section id="team-panel-side-chats" role={tabbed() ? "tabpanel" : "region"} aria-label={tabbed() ? "Side chats" : undefined} aria-labelledby={tabbed() ? undefined : "team-heading-side-chats"} hidden={tabbed() && tab() !== "side-chats"} inert={tabbed() && tab() !== "side-chats"}>
+        <Show when={props.sheet}><div class="team-view__group-heading"><h3 id="team-heading-side-chats">Side chats</h3><span class="team-view__count">{tabCount("side-chats")}</span></div></Show>
+        <Show when={props.data().sideChatStatus !== "unsupported" && (props.data().sideChatStatus === "ready" || props.data().sideChats.length > 0)} fallback={props.data().sideChatStatus === "loading" ? <LoadingPlaceholder kind="team" label="Loading side chats…" /> : <p role="status">{props.data().sideChatStatus === "unsupported" ? "Update YCoding on this machine to use side chats." : "Side chats could not be loaded."}</p>}>
+          <button type="button" class="team-view__button team-view__button--primary" data-action="new-side-chat" disabled={working() !== undefined} onClick={() => {
+            if (working() !== undefined) return
+            const family = familyKey()
+            setWorking("new-side-chat")
+            setError(undefined)
+            void props.onCreateSideChat().then((result) => { if (family !== familyKey()) return; if (result.status === "ok") props.onOpenSideChat(result.sessionID); else setError(result.message) },
+              (cause: unknown) => { if (family === familyKey()) setError(cause instanceof Error ? cause.message : "Side chat could not be created.") }).finally(() => { if (family === familyKey()) setWorking(undefined) })
+          }}>{working() === "new-side-chat" ? "Creating…" : "New side chat"}</button>
+          <ul class="team-view__list"><For each={props.data().sideChats.map((item) => item.id)}>{(id) => <li class="team-view__side-chat" data-session-id={id}>
+            <div class="team-view__row"><strong class="team-view__title">{sideChat(id).title}</strong><span class="team-view__time">{new Date(sideChat(id).updatedAt).toLocaleString()}</span>
+            <div class="team-view__actions"><button type="button" class="team-view__icon" data-action="open" aria-label={`Open ${sideChat(id).title}`} data-tooltip="Open" onClick={() => props.onOpenSideChat(id)}><Icon name="external" size={16} /></button></div></div>
+          </li>}</For></ul>
+          <Show when={props.data().sideChatNext}><button type="button" class="team-view__more" data-action="older-side-chats" disabled={props.data().sideChatLoading} onClick={() => runRead(props.onLoadOlderSideChats)}>{props.data().sideChatLoading ? "Loading older…" : "Load older side chats"}</button></Show>
+          <Show when={props.data().sideChatLoading}><LoadingPlaceholder kind="team" label="Loading older side chats…" /></Show>
+        </Show>
+    </section>
+  const swarmPanel = <Show when={props.swarm?.()}><section id="team-panel-swarm" role={tabbed() ? "tabpanel" : "region"} aria-label="Swarm" hidden={tabbed() && tab() !== "swarm"} inert={tabbed() && tab() !== "swarm"}>
+        <SwarmPane execution={() => props.swarm?.() ?? emptySwarmExecution} onOpenSession={props.onOpen} onOpenEvent={() => {}} />
+    </section></Show>
+  const panel = <section class="team-view" classList={{ "team-view--sheet": props.sheet }} ref={section} aria-label="Team">
+    <Show when={props.sheet}><button type="button" class="team-view__button" aria-label="Expand Team" onClick={(event) => setExpanded(event.currentTarget)}>Team overview <Icon name="external" size={16} /></button></Show>
+    <Show when={!props.sheet}><div class="team-view__header"><TeamHeading data={props.data} /><div class="team-view__actions"><button type="button" class="team-view__icon" aria-label="Expand Team" data-tooltip="Expand Team" onClick={(event) => setExpanded(event.currentTarget)}><Icon name="external" size={16} /></button><button type="button" class="team-view__close" aria-label="Close Team" onClick={props.onClose}><Icon name="close" size={20} /></button></div></div></Show>
+    <Show when={!props.sheet && props.sessionSummary?.()}>{(summary) => <section class="team-view__session-summary" aria-label="Session context and autonomy">
+      <Show when={summary().contextLabel}><strong>Context window</strong><span>{summary().contextLabel} · {summary().contextTokens}</span><span class="team-view__meter" role="img" aria-label={summary().contextLabel}><span style={{ "inline-size": `${Math.min(100, (summary().contextFraction ?? 0) * 100)}%` }} /></span></Show>
+      <Show when={summary().autonomyLabel}><button type="button" class="team-view__button" onClick={props.onOpenAutonomy}>{summary().autonomyLabel}</button></Show>
+      <Show when={summary().goalText}><span>Goal active · {summary().goalText}</span></Show>
+    </section>}</Show>
+    <Show when={tabbed()}><div class="team-view__tabs" role="tablist" aria-label="Team sections">
+      <For each={tabs()}>{(value, index) => <button type="button" role="tab" data-tab={value} aria-selected={tab() === value} aria-controls={`team-panel-${value}`}
+        tabIndex={tab() === value ? 0 : -1} onClick={() => selectTab(value)} onKeyDown={(event) => moveTab(event, index())}>
+        <Icon name={tabMeta[value].icon} size={16} /><span class="team-view__tab-label">{tabMeta[value].label}</span>{" "}<span class="team-view__count">{tabCount(value)}</span>
+      </button>}</For>
+    </div></Show>
+    <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
+    <Show when={props.swarmReadStatus?.()}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
+    <Show when={tabbed()} fallback={<>{shellPanel}{subagentsPanel}{sideChatsPanel}{swarmPanel}</>}>
+      {subagentsPanel}<Show when={props.reviewEnabled}><section id="team-panel-review" role="tabpanel" aria-label="Review" hidden={tab() !== "review"} inert={tab() !== "review"}>
+        <header class="team-view__review-head"><span>Review queue</span><Show when={props.reviewCount?.() !== undefined}><span>{props.reviewCount?.()} pending</span></Show></header>
+        {props.reviewContent}</section></Show>{shellPanel}{sideChatsPanel}{swarmPanel}
+    </Show>
+  </section>
+  return <>
+    {panel}
+    <Show when={expanded()}>{(trigger) => <Modal class="overlay--team-overview" label="Team overview" returnFocus={trigger()} onClose={() => setExpanded(undefined)} header={<div class="team-overview__heading"><h2>Team</h2><span>{teamActivityLabel(props.data())}</span></div>}>
+      <div class="team-overview" classList={{ "team-overview--inspecting": selectedTask() !== undefined }}>
+        <section class="team-overview__master" aria-label="Master session"><h3>Master session</h3><code>{props.data().rootID}</code>
+          <Show when={props.sessionSummary?.()}>{(summary) => <><Show when={summary().contextLabel}><p>{summary().contextLabel} · {summary().contextTokens}</p></Show><Show when={summary().autonomyLabel}><p>{summary().autonomyLabel}</p></Show><Show when={summary().goalText}><p>{summary().goalText}</p></Show></>}</Show>
+          <p class="team-view__note">Select a child to inspect its reported work. The master conversation stays attached.</p>
+        </section>
+        <section class="team-overview__children" aria-label="Direct children"><div class="team-overview__section-heading"><h3>Direct children</h3><span>{props.data().total ?? props.data().tasks.length}</span></div>
+          <Show when={error()}>{(message) => <p class="team-view__error" role="alert">{message()}</p>}</Show>
+          <Show when={props.data().status === "loading"}><LoadingPlaceholder kind="team" label="Loading direct children…" /></Show>
+          <Show when={props.data().status === "error" || props.data().status === "unsupported"}><p role="status">{props.data().status === "unsupported" ? "Update YCoding on this machine to view subagents." : "Direct children could not be loaded."}</p></Show>
+          <Show when={props.data().status === "ready" && props.data().tasks.length === 0}><p role="status">No subagents have been launched.</p></Show>
+          <ul class="team-overview__list"><For each={props.data().tasks.map((task) => task.sessionID)}>{(id) => <li class="team-overview__child" data-state={task(id).state} data-selected={selectedChild() === id}>
+            <button type="button" data-action="inspect-child" aria-pressed={selectedChild() === id} onClick={(event) => { childTrigger = event.currentTarget; childScroll = event.currentTarget.closest<HTMLElement>(".overlay__body"); childTop = childScroll?.scrollTop ?? 0; setSelectedChild(id); if (window.matchMedia("(max-width: 767px), (max-height: 599px) and (pointer: coarse)").matches) queueMicrotask(() => { if (childScroll) { childScroll.scrollTop = 0; childScroll.querySelector<HTMLButtonElement>('.team-overview__back')?.focus({ preventScroll: true }) } }) }}><span class="team-view__state"><StateMark state={task(id).state} />{taskStateLabel(task(id))}</span><strong>{task(id).agent ?? "Agent unreported"}</strong><span>{task(id).description}</span><small>{task(id).modelLabel}</small></button>
+            <TaskUsage task={() => task(id)} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
+          </li>}</For></ul>
+          <Show when={props.data().next}><button type="button" class="team-view__button" disabled={props.data().pageLoading} onClick={() => runRead(props.onLoadOlder)}>{props.data().pageLoading ? "Loading older…" : "Load older children"}</button></Show>
+        </section>
+        <section class="team-overview__blockers" aria-label="Blockers and escalations"><h3>Blockers and escalations</h3>
+          <Show when={props.data().tasks.some((task) => task.state === "waiting" || task.state === "failed" || task.state === "lost" || task.stoppedRecovery !== undefined)} fallback={<p class="team-view__note">No reported blockers.</p>}>
+            <For each={props.data().tasks.filter((task) => task.state === "waiting" || task.state === "failed" || task.state === "lost" || task.stoppedRecovery !== undefined).map((task) => task.sessionID)}>{(id) => <article class="team-overview__blocker" data-state={task(id).state}><header><StateMark state={task(id).state} /><strong>{task(id).agent ?? "Agent unreported"} · {task(id).description}</strong><span>{taskStateLabel(task(id))}</span></header>
+              <Show when={task(id).question}>{(question) => <Show when={!question().deferred} fallback={<p class="team-view__note">This question is waiting in Review.</p>}><TeamAnswerForm question={question()} blocked={props.answerBlocked} onAnswer={(questionID, text) => props.onAnswer(id, questionID, text)} /></Show>}</Show>
+              <button type="button" class="team-view__button" onClick={() => { setExpanded(undefined); props.onOpen(id) }}>Open child Session <Icon name="external" size={16} /></button>
+            </article>}</For>
+          </Show>
+        </section>
+        <section class="team-overview__swarm team-swarm" aria-label="Swarm execution">
+          <Show when={props.swarm?.()} fallback={<><h3>Swarm execution</h3><Show when={props.swarmReadStatus?.()} fallback={<div class="swarm-board"><SwarmHierarchy members={() => teamSwarmMembers(props.data())} onOpenSession={(id) => { setExpanded(undefined); props.onOpen(id) }} /></div>}>{(status) => <p class="team-view__note" role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show></>}>
+            <SwarmPane execution={() => props.swarm?.() ?? emptySwarmExecution} onOpenSession={(id) => { setExpanded(undefined); props.onOpen(id) }} onOpenEvent={() => {}} />
+          </Show>
+        </section>
+        <Show when={selectedTask()}>{(task) => <aside class="team-overview__inspector" aria-label="Selected child"><div class="team-overview__section-heading"><span class="team-overview__eyebrow">Selected child</span><button type="button" class="team-view__icon team-overview__close" aria-label="Close child inspector" onClick={backToChildren}><Icon name="close" size={16} /></button></div><button type="button" class="button button--ghost team-overview__back" onClick={backToChildren}><Icon name="arrow-left" size={16} />Back to children</button>
+          <Show when={descendants().length > 0}><button type="button" class="team-view__button" aria-label={`Back to ${descendants().at(-2)?.description ?? directTask()?.description}`} onClick={() => { const id = task().sessionID; setDescendants(path => path.slice(0, -1)); queueMicrotask(() => document.querySelector<HTMLButtonElement>(`[data-child-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true })) }}><Icon name="arrow-left" size={16} />Back to parent</button></Show>
+          <h3>{task().agent ?? "Agent unreported"}</h3><p>{task().description}</p><span class="team-view__state"><StateMark state={task().state} />{taskStateLabel(task())}</span><code>{task().modelLabel}</code>
+          <TaskUsage task={task} loading={() => props.data().economicsLoading === true} accountingUnsupported={() => props.data().accountingUnsupported === true} />
+          <button type="button" class="team-view__button" onClick={() => { const id = task().sessionID; setExpanded(undefined); props.onOpen(id) }}>Open child Session <Icon name="external" size={16} /></button>
+          <Show when={task().sessionID} keyed>{_sessionID => <TeamChildren familyID={props.data().rootID} task={task} cursor={() => childCursors()[task().sessionID]} onCursor={cursor => setChildCursors(current => ({ ...current, [task().sessionID]: cursor }))} ancestors={() => [props.data().rootID, selectedChild()!, ...descendants().map(task => task.sessionID)]} onInspect={child => setDescendants(path => [...path, child])} />}</Show>
+          <TeamConversation task={task} onOpen={() => { const id = task().sessionID; setExpanded(undefined); props.onOpen(id) }} />
+        </aside>}</Show>
+      </div>
+    </Modal>}</Show>
+    <Show when={confirm()} keyed>{(item) => {
+      let close: (() => void) | undefined
+      return <Modal class="overlay--dialog" label={item.kind === "cancel" ? "Cancel subagent" : "Kill shell"} returnFocus={item.trigger} onClose={() => { if (confirm()?.id === item.id && confirm()?.kind === item.kind) setConfirm(undefined) }}
+        requestClose={(handoff) => { close = handoff }}>
+      <div class="team-view__confirmation"><p>{item.kind === "cancel" ? `Cancel ${item.label}?` : `Kill ${item.label}?`}</p>
+        <div><button type="button" data-action="keep" onClick={() => close?.()}>Keep running</button>
+          <button type="button" data-action="confirm" disabled={working() !== undefined || !canConfirm()} onClick={() => { if (canConfirm()) runAction(item, () => item.kind === "cancel" ? props.onCancel(item.id) : props.onKillShell(item.id), () => close?.()) }}>
+            {item.kind === "cancel" ? "Cancel subagent" : "Kill shell"}
+          </button></div>
+      </div>
+    </Modal>
+    }}</Show>
+  </>
+}

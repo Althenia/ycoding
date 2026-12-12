@@ -1,0 +1,118 @@
+---
+type: Interface
+title: Provider Usage Snapshots
+description: Provider usage is a read-only, best-effort Location-scoped service that
+  normalizes quota and usage snapshots for clients that call the v5 operations providerUsage.list
+  and providerUsage.get.
+tags:
+- provider-usage
+- quota-snapshots
+- usage-diagnostics
+- provider-quota
+sources:
+- id: guardrail-ops
+  resource: repo:///docs/guardrails-and-provider-usage.md
+- id: spec-v2
+  resource: repo:///specs/provider-usage.md
+- id: runtime-doc
+  resource: repo:///docs/runtime.md
+- id: refresh-source
+  resource: repo:///apps/core/src/resources/model/quota/service.rs
+- id: monitoring-spec
+  resource: repo:///specs/operational-monitoring.md
+generated:
+  by: agent:ycoding
+  at: '2026-12-12T05:14:15Z'
+verified: []
+---
+
+
+## Operations
+
+Provider usage is a read-only Location-scoped service that normalizes quota, credit, and usage information from several provider-owned sources.[^spec-v2]
+
+Clients read provider usage through the v5 operations `providerUsage.list` and `providerUsage.get`, which take the provider ID for a single read.[^guardrail-ops]
+
+Both operations accept the query field `refresh: true` and an optional Location, and they return normalized snapshots only; standard reads without `refresh: true` serve the prepared publication without initiating provider refreshes.[^guardrail-ops]
+
+A provider authentication or refresh failure appears in that provider's snapshot status instead of discarding other providers or failing coding Sessions.[^guardrail-ops]
+
+## Snapshot Contract
+
+A YCoding snapshot carries a provider ID and safe display label, availability status, source and stability classification, update time, zero or more named windows, and an optional safe diagnostic message.[^spec-v2]
+
+A snapshot bound to a named credential profile carries that safe profile name, including a provider with a single stored profile, and email-shaped labels are withheld.[^spec-v2]
+
+Status values are available, stale, unsupported, unauthorized, and error.[^spec-v2]
+
+A failed refresh retains the last valid snapshot as stale, and a provider usage failure never blocks Session startup or model execution.[^runtime-doc]
+
+Unknown window values are omitted from a snapshot, and consumers render them as Not reported instead of zero.[^spec-v2]
+
+## Listing and Profiles
+
+`providerUsage.list` enumerates each available configured provider in the current Location's catalog, including connected providers that no Session selected, and it honors disabled providers and provider policy.[^spec-v2]
+
+A provider with a quota adapter and several stored credential profiles returns one snapshot per profile, and any other provider returns one snapshot for its active profile.[^spec-v2]
+
+A provider without a supported quota path or usable credential returns an explicit unsupported snapshot, and results are ordered by provider ID, then profile name.[^spec-v2]
+
+Provider refreshes run independently with concurrency bounded to four, so one failed provider does not discard successful snapshots.[^guardrail-ops]
+
+`providerUsage.get` returns the active profile's snapshot, not the profile bound to a Session.[^guardrail-ops]
+
+## Sources and Stability
+
+The source and stability pairs are `provider_api` as stable, `local_client_rpc` as client contract, `response_headers` and `response_stream` as observed, `provider_internal_api` as best effort, and `local_session` as source-dependent.[^spec-v2]
+
+A newer response observation takes precedence over overlapping API windows, and only recognized quota fields are observed.[^spec-v2]
+
+On the `acp` route the refresh worker reads Antigravity quota by running the signed-in official CLI as `agy usage --json`, and prepared reads never start it; the result is one unbound Antigravity snapshot with source `local_client_rpc`.[^spec-v2][^guardrail-ops]
+
+Successful snapshots are cached by provider and credential identity, and no cache key contains a credential secret.[^spec-v2]
+
+Published quota snapshots (`provider_quota_snapshot`) and available window samples (`provider_quota_sample`, excluding `local_spend`, `unsupported`, and email-shaped profiles) are persisted in redb and staged into the DuckDB analytics mirror; startup hydrates the trailing one-hour forecast window (bounded to 2048 recent samples), scheduled background inquiries refresh active Locations every 60 seconds, and expired samples are pruned under `analytics_retention.usage_days`.[^spec-v2][^runtime-doc]
+
+Credentials, credential IDs, account emails, key fragments, OAuth tokens, and raw provider response bodies are not returned through Protocol or rendered in the Usage screen.[^guardrail-ops]
+
+The machine monitoring row `provider_quota_refresh` samples worker outcomes when a refresh returns an available snapshot, times out, or fails. It is separate from quota balances and does not identify an account or provider. A standard prepared quota read starts no refresh; a missing refresh sample says nothing about the account's balance.[^refresh-source][^monitoring-spec][^guardrail-ops]
+
+## Terminal Presentation
+
+The Usage screen renders one section per available configured provider, with one section per stored profile for a multi-profile provider, and it never combines account-level percentages.[^guardrail-ops]
+
+The footer usage action of a YCoding Session and `<leader>Shift+U` open the Usage screen.[^guardrail-ops]
+
+Percentage windows render ten-cell progress bars with warning styling from 70 to 89 percent and error styling at 90 percent or above.[^guardrail-ops]
+
+The quota view hides unsupported snapshots, while unauthorized and failed providers remain visible with their status and safe message.[^guardrail-ops]
+
+`usageReportedRequests` counts logical requests with recorded non-cached input and output counters. Reported zero is evidence; missing or legacy counters do not establish zero consumption or qualify a request for new catalog pricing. Grouping by source separates the four Harness helper purposes from ordinary Steps.[^spec-v2]
+
+Displayed report costs are estimates and not provider bills, and missing prices remain unreported; a partial cost shows its known subtotal qualified `incomplete`, `$0.00 · incomplete` when nothing is priced, never a bare `$0.00`.[^spec-v2][^guardrail-ops]
+
+Report rows and totals count requests with provider-reported input and output counters, including zero. Older records without that evidence remain unknown and cannot be newly catalog-priced, but existing recorded estimates remain historical data.[^spec-v2][^runtime-doc]
+
+Every usage summary and report names what it aggregates in `scope` (`session`, `family`, `subtree` or `backend`); a Session read covers its own requests by default, and the recursive family or subtree total is an explicit selection, and the terminal labels cumulative cost and cache totals with that scope while latest-Step cache values carry a separate `Step` label.[^spec-v2][^runtime-doc]
+
+Usage publication stages prompt and task costs per Session subtree and prompt anchor, and `session.promptCosts` and `session.taskCosts` serve those entries from the current or last good revision by keyed lookup, returning `unavailable` with the preparation state until a publication covers the requested Session.[^runtime-doc]
+
+A published Usage revision stays current only while its source tables are unchanged, and admission receipts are among them because prompt attribution resolves through them and receipt backfill or re-admission after a revert can change the attribution of retained requests; event, message and credential writes do not invalidate it.[^runtime-doc]
+
+Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A normal dashboard read can return its ready summary with missing or failed optional report sections omitted.[^runtime-doc]
+
+## Related Concepts
+
+- [Provider Integration and Cache](./provider-integration.md)
+- [Session Execution and Autonomy](./session.md)
+- [Component Architecture and Ownership](./architecture.md)
+
+The optional Codex app-server command comes only from trusted global startup configuration. Its quota is not a stored account balance. Repeated by-ID and default windows are merged, and a reported duration takes precedence over a presumed quota period.[^spec-v2][^guardrail-ops]
+
+Machine monitoring reports observed subscription pressure independently of per-request token estimates, without profile or account labels.[^monitoring-spec]
+
+[^spec-v2]: repo:///specs/provider-usage.md
+[^guardrail-ops]: repo:///docs/guardrails-and-provider-usage.md
+[^runtime-doc]: repo:///docs/runtime.md
+[^refresh-source]: repo:///apps/core/src/resources/model/quota/service.rs
+[^monitoring-spec]: repo:///specs/operational-monitoring.md

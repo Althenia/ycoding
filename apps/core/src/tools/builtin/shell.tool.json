@@ -1,0 +1,64 @@
+{
+ "description": "Execute one shell command string. In Sandboxed mode (the default), commands run under an OS sandbox with read access and write access limited to the workspace root, Git common directory, temporary directories, YCoding directories, the ~/.claude, ~/.claude.json, and ~/.gemini harness homes, directories allowed by configured external_directory permission rules, and configured sandbox.writable_paths, with network denied except loopback unless sandbox.network is allow. In Full Access mode, commands run with host-user filesystem and network authority. The active Location is the default working directory. Relative workdir values resolve from that Location. External workdir values require external_directory approval; best-effort command-argument path warnings are advisory only. An optional process timeout may be provided in milliseconds, up to 3600000; zero or omission uses the 600000 ms default. memory_limit_mb supplies Go and Node runtime hints and terminates the command process tree if sampled aggregate resident memory exceeds the limit; zero disables a configured default. Foreground commands still running after 300000 ms move to the background without stopping the process. Set escalate=true only after a sandboxed run failed because the sandbox blocked it (network denied, write outside the writable roots): the call then asks the sandbox_escalation permission, whose remembered approval covers the command's POSIX prefix such as `bun *`, and runs that one command in Full Access mode once approved. When the OS sandbox is unavailable or cannot confine the command, the call asks the same sandbox_escalation permission automatically instead of failing. The Session's permission mode settles the request: Manual asks the user, Approve for me lets a reviewer model decide, Auto approves, and a configured deny always wins. Uses the configured shell when set; otherwise uses /bin/sh on POSIX and COMSPEC or cmd.exe on Windows. Commands wait in the foreground by default. Set background=true only when the command is long-running and useful independent work can continue.",
+ "inputSchema": {
+  "type": "object",
+  "properties": {
+   "command": {
+    "type": "string",
+    "description": "Shell command string to execute"
+   },
+   "workdir": {
+    "type": "string",
+    "description": "Working directory. Defaults to the active Location; relative paths resolve from that Location."
+   },
+   "timeout": {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 3600000,
+    "description": "Optional process timeout in milliseconds, up to 3600000. Zero or omission uses the 600000 ms default. Foreground commands still running after 300000 ms move to the background without stopping the process."
+   },
+   "memory_limit_mb": {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": 1048576,
+    "description": "Maximum resident memory in MiB for the command process tree. Zero disables the configured default. The command is terminated if sampled usage exceeds the limit."
+   },
+   "escalate": {
+    "type": "boolean",
+    "description": "Run this command in Full Access mode once the sandbox_escalation permission is approved. Defaults to false; ignored in Full Access mode."
+   },
+   "background": {
+    "type": "boolean",
+    "description": "Omit or set false to wait in the foreground. Keep short commands and commands whose results unblock the next step in the foreground. Use true for long-running commands when independent work can continue, after checking the current shell inventory for work already running. If the choice materially affects execution and is still unclear, ask decision for a recommendation when available; otherwise use the foreground. Background calls return a shell ID and notify the owning Session on completion. Do not poll or relaunch a running command."
+   }
+  },
+  "required": [
+   "command"
+  ],
+  "additionalProperties": false
+ },
+ "outputSchema": {
+  "type": "object",
+  "properties": {
+   "exit": {
+    "type": "number"
+   },
+   "shellID": {
+    "type": "string"
+   },
+   "truncated": {
+    "type": "boolean"
+   },
+   "timeout": {
+    "type": "boolean"
+   },
+   "memoryLimit": {
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "truncated"
+  ],
+  "additionalProperties": false
+ }
+}

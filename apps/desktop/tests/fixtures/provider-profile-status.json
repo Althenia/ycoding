@@ -1,0 +1,7 @@
+[
+  {"credential":{"active":true},"label":"Default","canSetDefault":false},
+  {"credential":{"active":false},"label":"Not default","canSetDefault":true},
+  {"credential":{},"label":"Default status not reported","canSetDefault":true},
+  {"credential":{"active":null},"label":"Default status not reported","canSetDefault":true},
+  {"credential":{"active":"false"},"label":"Default status not reported","canSetDefault":true}
+]

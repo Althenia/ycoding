@@ -1,0 +1,113 @@
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let scene = args.next().and_then(|arg| arg.into_string().ok()).ok_or(
+        "usage: visual_scene <reading-focus|reading-both|reading-sessions|reading-changes|reading-outcomes|reading-menu|reading-timeline|reading-inspector|streaming|settings|new-chat|context-meter|context-breakdown|atelier-default|atelier-canvas|atelier-sending|atelier-model|atelier-slash-board|atelier-slash-timeline|atelier-daylight|atelier-focus|atelier-processing|atelier-companion-window|atelier-timeline|atelier-timeline-v2|atelier-recovery|atelier-home|atelier-tools|atelier-home-v2|atelier-switcher|atelier-settings|atelier-usage|atelier-projects|atelier-workspaces|atelier-team|atelier-sessions|atelier-dots|atelier-gates|atelier-palette|atelier-palette-calm|atelier-palette-empty|atelier-offline|atelier-slash|atelier-slash-home> <output-directory> [WIDTHxHEIGHT] (append -daylight to an atelier-* scene for the light theme), --paging-journey <output-directory> [WIDTHxHEIGHT], or --editor-focus|--plugins-recovery|--usage-journey|--view-keys|--needs-you|--floating|--first-send|--model-apply|--composer-paste|--reading-journey|--timeline-click|--landing-click|--landing-slash [WIDTHxHEIGHT]",
+    )?;
+    if scene == "--review-journey" {
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::review_journey();
+    }
+    if scene == "--paging-journey" {
+        let output = args.next().ok_or("missing output directory")?;
+        let viewport = args
+            .next()
+            .map(|value| value.into_string().map_err(|_| "invalid viewport"))
+            .transpose()?;
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        return ycoding_desktop::gpui_host::visual_fixture::paging_journey(
+            output.into(),
+            viewport.as_deref(),
+        );
+    }
+    if matches!(
+        scene.as_str(),
+        "--editor-focus"
+            | "--plugins-recovery"
+            | "--usage-journey"
+            | "--view-keys"
+            | "--needs-you"
+            | "--floating"
+            | "--first-send"
+            | "--model-apply"
+            | "--composer-paste"
+            | "--reading-journey"
+            | "--timeline-click"
+            | "--landing-click"
+            | "--landing-slash"
+    ) {
+        let viewport = args
+            .next()
+            .map(|value| value.into_string().map_err(|_| "invalid viewport"))
+            .transpose()?;
+        if args.next().is_some() {
+            return Err("unexpected argument".into());
+        }
+        use ycoding_desktop::gpui_host::visual_fixture::{
+            composer_paste, editor_focus, first_send, floating_journey, landing_click_journey,
+            model_apply, needs_you_journey, plugins_recovery, timeline_click_journey,
+            usage_journey, view_keys,
+        };
+        return match scene.as_str() {
+            "--plugins-recovery" => plugins_recovery(viewport.as_deref()),
+            "--usage-journey" => usage_journey(viewport.as_deref()),
+            "--view-keys" => view_keys(viewport.as_deref()),
+            "--needs-you" => needs_you_journey(viewport.as_deref()),
+            "--first-send" => first_send(viewport.as_deref()),
+            "--model-apply" => model_apply(viewport.as_deref()),
+            "--composer-paste" => composer_paste(viewport.as_deref()),
+            "--floating" => floating_journey(viewport.as_deref()),
+            "--reading-journey" => {
+                ycoding_desktop::gpui_host::visual_fixture::reading_journey(viewport.as_deref())
+            }
+            "--timeline-click" => timeline_click_journey(viewport.as_deref()),
+            "--landing-click" => landing_click_journey(viewport.as_deref()),
+            "--landing-slash" => ycoding_desktop::gpui_host::visual_fixture::landing_slash_journey(
+                viewport.as_deref(),
+            ),
+            _ => editor_focus(viewport.as_deref()),
+        };
+    }
+    let output = args.next().ok_or("missing output directory")?;
+    let mut rest = args
+        .map(|value| value.into_string().map_err(|_| "invalid argument"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut frames = None;
+    if let Some(at) = rest.iter().position(|value| value == "--frames") {
+        let count = rest
+            .get(at + 1)
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|count| *count > 0)
+            .ok_or("--frames needs a positive count")?;
+        let step = match rest.iter().position(|value| value == "--frame-ms") {
+            Some(ms) => rest
+                .get(ms + 1)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| *value > 0.)
+                .ok_or("--frame-ms needs a positive number")?,
+            None => 1000. / 15.,
+        };
+        frames = Some((count, step));
+        rest.retain(|value| {
+            !["--frames", "--frame-ms"].contains(&value.as_str()) && value.parse::<f64>().is_err()
+        });
+    }
+    if rest.len() > 1 {
+        return Err("unexpected argument".into());
+    }
+    ycoding_desktop::gpui_host::visual_fixture::capture_frames(
+        &scene,
+        output.into(),
+        rest.first().map(String::as_str),
+        frames,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<(), &'static str> {
+    Err("Visual scene capture requires macOS")
+}

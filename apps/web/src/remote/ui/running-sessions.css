@@ -1,0 +1,166 @@
+.running-sessions {
+  display: grid;
+  gap: var(--yc-space-3);
+  min-inline-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .running-sessions--ready .running-sessions__list { animation: running-sessions-reveal var(--yc-dur-base) var(--yc-ease-entrance) both; }
+}
+@keyframes running-sessions-reveal { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+
+.running-sessions h2 {
+  margin: 0;
+  color: var(--yc-ink);
+  font-size: var(--yc-size-md);
+  line-height: var(--yc-leading-md);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.running-sessions__list {
+  display: flex;
+  gap: var(--yc-space-3);
+  margin: 0;
+  padding: 0 0 var(--yc-space-2);
+  list-style: none;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow-x: auto;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: thin;
+  scrollbar-color: var(--yc-line-field) transparent;
+  overscroll-behavior-inline: contain;
+}
+
+.running-sessions__list::-webkit-scrollbar { block-size: var(--yc-scrollbar-size); }
+
+.running-sessions__list li {
+  min-inline-size: 0;
+  flex: 0 0 300px;
+  scroll-snap-align: start;
+}
+
+.running-sessions__item {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto auto 1fr;
+  gap: var(--yc-space-1);
+  inline-size: 100%;
+  min-block-size: calc(3 * var(--yc-leading-md) + 2 * var(--yc-space-1) + 2 * var(--yc-space-3));
+  padding: var(--yc-space-3) var(--yc-space-4);
+  border: 0 none transparent;
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-sheet);
+  color: var(--yc-ink);
+  text-align: start;
+}
+
+.running-sessions__item[data-running]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--yc-accent-graphic), inset 0 0 12px color-mix(in srgb, var(--yc-accent-graphic) 28%, transparent);
+  pointer-events: none;
+}
+.running-sessions[data-visible] .running-sessions__item[data-running]::after { animation: running-session-glow var(--yc-dur-breathe) var(--yc-ease-standard) infinite; }
+:root:is([data-animations="off"], [data-motion="off"]) .running-sessions__item[data-running]::after { animation: none; }
+@keyframes running-session-glow { 50% { opacity: .55; } }
+
+@media (forced-colors: active) {
+  .running-sessions__item[data-running]::after { border: 1px solid Highlight; }
+  .running-sessions[data-visible] .running-sessions__item[data-running]::after { animation: none; }
+}
+
+.running-sessions--loading .loading-placeholder--session { inline-size: 100%; }
+.running-sessions--loading .loading-placeholder--session .loading-placeholder__shape {
+  box-sizing: border-box;
+  min-block-size: calc(3 * var(--yc-leading-md) + 2 * var(--yc-space-1) + 2 * var(--yc-space-3));
+  padding: var(--yc-space-3) var(--yc-space-4);
+  border: 0 none transparent;
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-recess);
+}
+
+@media (hover: hover) {
+  .running-sessions__item:hover { background: var(--yc-plane-hover); }
+}
+
+/* Keyboard location only: a pointer click must not leave a ring on the card it opened. */
+.running-sessions__item:focus-visible {
+  outline: 2px solid var(--yc-focus);
+  outline-offset: 2px;
+}
+
+/* While a mouse drags the rail, snapping and text selection stay off; base.css owns the
+   pan/panning cursors through the list's data-cursor role. */
+.running-sessions__list[data-cursor="panning"] {
+  scroll-snap-type: none;
+  user-select: none;
+}
+
+.running-sessions__head {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  min-inline-size: 0;
+}
+
+.running-sessions__head .running-sessions__title {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.running-sessions__head .chip {
+  flex: none;
+}
+
+.running-sessions__title,
+.running-sessions__workspace {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.running-sessions__title {
+  font-size: var(--yc-size-sm);
+  line-height: var(--yc-leading-sm);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.running-sessions__workspace {
+  color: var(--yc-ink-secondary);
+  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+}
+
+.running-sessions__status {
+  display: inline-flex;
+  align-items: center;
+  align-self: end;
+  gap: var(--yc-space-2);
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+  font-weight: var(--yc-weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.running-sessions__dot {
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 50%;
+  background: var(--yc-info-ink);
+}
+
+.running-sessions__status--waiting { color: var(--yc-warning-ink); }
+.running-sessions__status--waiting .running-sessions__dot { background: var(--yc-warning-ink); }
+
+.running-sessions__pagination { display: flex; align-items: center; justify-content: center; gap: var(--yc-space-3); }
+.running-sessions__pagination--pending { block-size: var(--yc-control-h-dense); }
+.running-sessions__pagination button { display: grid; place-items: center; inline-size: var(--yc-control-h-dense); block-size: var(--yc-control-h-dense); padding: 0; border: 0; border-radius: var(--yc-radius-control); background: transparent; color: var(--yc-ink-secondary); }
+.running-sessions__pagination button:disabled { opacity: .5; }
+@media (hover: hover) { .running-sessions__pagination button:hover:not(:disabled) { background: var(--yc-plane-hover); color: var(--yc-ink); } }
+.running-sessions__pagination button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+.running-sessions__position { color: var(--yc-ink-secondary); font: var(--yc-weight-medium) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; }
+
+@media (max-width: 767px) { .running-sessions__list li { flex-basis: 85%; } }

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://v2-8-13.turborepo.dev/schema.json",
+  "tasks": {
+    "typecheck": {},
+    "@ycoding-ai/web#typecheck": {
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/apps/shared/**",
+        "$TURBO_ROOT$/infra/cloudflare/src/**",
+        "$TURBO_ROOT$/infra/cloudflare/test/**",
+        "$TURBO_ROOT$/infra/cloudflare/worker-configuration.d.ts",
+        "$TURBO_ROOT$/tsconfig.json"
+      ]
+    },
+    "build": {
+      "outputs": ["dist/**"]
+    }
+  }
+}

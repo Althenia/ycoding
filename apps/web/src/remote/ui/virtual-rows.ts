@@ -1,0 +1,288 @@
+import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js"
+import { createVirtualizer, defaultRangeExtractor, elementScroll, measureElement, type Range, type Virtualizer } from "@tanstack/solid-virtual"
+
+export function sameKeys(previous: readonly string[], next: readonly string[]): boolean {
+  return previous.length === next.length && previous.every((key, index) => key === next[index])
+}
+
+export function withPinnedIndexes(range: Range, pinned: readonly number[]): number[] {
+  const indexes = defaultRangeExtractor(range)
+  const extra = pinned.filter((index) => index >= 0 && index < range.count && !indexes.includes(index))
+  if (extra.length === 0) return indexes
+  return [...new Set([...indexes, ...extra])].sort((left, right) => left - right)
+}
+
+export function withPinnedIndex(range: Range, pinned: number | undefined): number[] {
+  return withPinnedIndexes(range, pinned === undefined ? [] : [pinned])
+}
+
+function rowIndexOfNode(list: HTMLElement, node: Node | null): number | undefined {
+  if (node === null || !list.contains(node)) return undefined
+  const element = node instanceof HTMLElement ? node : node.parentElement
+  const row = element?.closest<HTMLElement>("[data-index]")
+  if (!row || !list.contains(row)) return undefined
+  const parsed = Number(row.dataset.index)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined
+}
+
+export function selectionRowIndexes(list: HTMLElement | undefined, selection: Selection | null): readonly number[] {
+  if (!list || !selection || selection.isCollapsed) return []
+  const anchor = rowIndexOfNode(list, selection.anchorNode)
+  const focus = rowIndexOfNode(list, selection.focusNode)
+  const found = new Set<number>()
+  if (anchor !== undefined) found.add(anchor)
+  if (focus !== undefined) found.add(focus)
+  if (anchor !== undefined && focus !== undefined) {
+    const start = Math.min(anchor, focus)
+    const end = Math.max(anchor, focus)
+    for (let index = start; index <= end; index += 1) found.add(index)
+  }
+  if (found.size === 0 && selection.rangeCount > 0) {
+    const range = selection.getRangeAt(0)
+    const start = rowIndexOfNode(list, range.startContainer)
+    const end = rowIndexOfNode(list, range.endContainer)
+    if (start !== undefined) found.add(start)
+    if (end !== undefined) found.add(end)
+  }
+  return [...found].sort((left, right) => left - right)
+}
+
+export function scrollParent(element: HTMLElement): HTMLElement | undefined {
+  for (let parent = element.parentElement; parent; parent = parent.parentElement)
+    if (/auto|scroll|overlay/.test(getComputedStyle(parent).overflowY)) return parent
+  return document.scrollingElement instanceof HTMLElement ? document.scrollingElement : undefined
+}
+
+export function compensatesSizeChange(change: { readonly cached: boolean; readonly start: number; readonly end: number; readonly offset: number; readonly reflow: boolean }): boolean {
+  return change.reflow || !change.cached ? change.start < change.offset : change.end <= change.offset
+}
+
+export type RowVirtualizerInput = {
+  readonly list: () => HTMLElement | undefined
+  readonly scroller: () => HTMLElement | undefined
+  readonly keys: () => readonly string[]
+  readonly estimate: (index: number) => number
+  /** Rows of one list share a height, so unmeasured rows take the latest measured one and the total stays put as rows mount. */
+  readonly typicalSize?: boolean
+  readonly overscan: number
+  readonly scrollPaddingStart?: number
+  readonly scrollEndThreshold?: number
+  readonly layout?: () => unknown
+  readonly compensate?: () => boolean
+  readonly retainWindow?: () => boolean
+  readonly onChange?: (instance: Virtualizer<HTMLElement, HTMLElement>) => void
+}
+
+/**
+ * Windows one keyed list inside its nearest scroller. Keys, not indexes, own row identity and
+ * measurements, so a prepend, trim or reorder keeps mounted rows and their sizes.
+ */
+export function createRowVirtualizer(input: RowVirtualizerInput) {
+  const [margin, setMargin] = createSignal(0)
+  const [gap, setGap] = createSignal(0)
+  const [revealed, setRevealed] = createSignal<string>()
+  const [thaws, setThaws] = createSignal(0)
+  const [selectionPinned, setSelectionPinned] = createSignal<readonly number[]>([])
+  const indexByKey = createMemo(() => new Map(input.keys().map((key, index) => [key, index])))
+  const keyAt = createMemo(() => {
+    const keys = input.keys()
+    return (index: number) => keys[index] ?? index
+  })
+  let measuredMargin = false
+  let wasFrozen = false
+  let typical: number | undefined
+  let writing = false
+  let attached: HTMLElement | undefined
+
+  // The virtualizer writes its offset when it first sees a scroller, so it must start from the real one.
+  const scroller = () => {
+    const root = input.scroller()
+    if (root !== undefined && root !== attached) {
+      attached = root
+      virtualizer.scrollOffset = null
+    }
+    return root
+  }
+
+  // The virtualizer learns the scroll offset from scroll events, which arrive a frame later. Its own
+  // size corrections write from that stale offset, so a write made here is announced synchronously.
+  const write = (root: HTMLElement, top: number) => {
+    if (Math.abs(root.scrollTop - top) < 0.5) return
+    root.scrollTop = top
+    writing = true
+    root.dispatchEvent(new Event("scroll"))
+    writing = false
+  }
+
+  const focusedIndex = () => {
+    const active = document.activeElement
+    if (!(active instanceof HTMLElement) || !input.list()?.contains(active)) return undefined
+    const row = active.closest<HTMLElement>("[data-index]")
+    return row ? Number(row.dataset.index) : undefined
+  }
+
+  const pinnedIndexes = (selected: readonly number[]) => {
+    const focused = focusedIndex()
+    const liveSelected = typeof window === "undefined" ? [] : selectionRowIndexes(input.list(), window.getSelection())
+    return [...(focused === undefined ? [] : [focused]), ...selected, ...liveSelected]
+  }
+
+  const frozen = () => input.list()?.offsetParent === null || input.list()?.closest("[inert]") != null
+
+  const virtualizer = createVirtualizer<HTMLElement, HTMLElement>({
+    get count() { return input.keys().length },
+    get getItemKey() { return keyAt() },
+    get scrollMargin() { return margin() },
+    get gap() { return gap() },
+    getScrollElement: () => scroller() ?? null,
+    scrollToFn: (offset, options, instance) => { if (!frozen()) elementScroll(offset, options, instance) },
+    initialOffset: () => input.scroller()?.scrollTop ?? 0,
+    estimateSize: (index) => typical ?? input.estimate(index),
+    overscan: input.overscan,
+    scrollPaddingStart: input.scrollPaddingStart ?? 0,
+    get scrollEndThreshold() { return !frozen() && input.compensate?.() === false ? input.scrollEndThreshold ?? 1 : -1 },
+    anchorTo: "end",
+    useAnimationFrameWithResizeObserver: true,
+    get rangeExtractor() {
+      const selected = selectionPinned()
+      return (range: Range) => withPinnedIndexes(range, pinnedIndexes(selected))
+    },
+    measureElement: (element, entry, instance) => {
+      if (element.offsetParent !== null) {
+        const size = measureElement(element, entry, instance)
+        if (input.typicalSize) typical = size
+        return size
+      }
+      const index = instance.indexFromElement(element)
+      return instance.itemSizeCache.get(instance.options.getItemKey(index)) ?? instance.measurementsCache[index]?.size ?? typical ?? input.estimate(index)
+    },
+    onChange: (instance) => input.onChange?.(instance),
+  })
+
+  let settledWidth: number | undefined
+  let settleFrame: number | undefined
+  const trackWidth = () => {
+    if (input.list()?.offsetWidth === settledWidth || settleFrame !== undefined) return
+    settleFrame = requestAnimationFrame(() => { settleFrame = undefined; settledWidth = input.list()?.offsetWidth })
+  }
+  const reflowing = () => {
+    trackWidth()
+    return input.list()?.offsetWidth !== settledWidth
+  }
+  onCleanup(() => { if (settleFrame !== undefined) cancelAnimationFrame(settleFrame) })
+
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (frozen() || input.compensate?.() === false) return false
+    const offset = input.scroller()?.scrollTop ?? instance.scrollOffset ?? 0
+    return compensatesSizeChange({ cached: instance.itemSizeCache.has(item.key), start: item.start, end: item.end, offset, reflow: reflowing() })
+  }
+
+  const measureLayout = () => {
+    const list = input.list()
+    const root = input.scroller()
+    if (!list || !root) return
+    const inert = frozen()
+    if (inert !== wasFrozen) {
+      wasFrozen = inert
+      setThaws((count) => count + 1)
+    }
+    if (inert) return
+    const rowGap = Number.parseFloat(getComputedStyle(list).rowGap)
+    setGap(Number.isFinite(rowGap) ? rowGap : 0)
+    const next = Math.round(list.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop)
+    const previous = untrack(margin)
+    if (next === previous) return
+    setMargin(next)
+    if (measuredMargin && root.scrollTop > previous && input.compensate?.() !== false) write(root, root.scrollTop + next - previous)
+    measuredMargin = true
+  }
+
+  onMount(() => {
+    const list = input.list()
+    const root = input.scroller()
+    if (!list || !root) return
+    virtualizer._willUpdate()
+    settledWidth = list.offsetWidth
+    measureLayout()
+    let scheduled: number | undefined
+    const observer = new ResizeObserver(() => {
+      trackWidth()
+      if (scheduled !== undefined) return
+      scheduled = requestAnimationFrame(() => {
+        scheduled = undefined
+        measureLayout()
+      })
+    })
+    observer.observe(list)
+    observer.observe(root)
+    if (list.parentElement) observer.observe(list.parentElement)
+    const onSelectionChange = () => {
+      const next = selectionRowIndexes(input.list(), window.getSelection())
+      setSelectionPinned((previous) => previous.length === next.length && previous.every((value, index) => value === next[index]) ? previous : next)
+    }
+    document.addEventListener("selectionchange", onSelectionChange)
+    onCleanup(() => {
+      observer.disconnect()
+      document.removeEventListener("selectionchange", onSelectionChange)
+      if (scheduled !== undefined) cancelAnimationFrame(scheduled)
+    })
+  })
+
+  createEffect(() => {
+    input.layout?.()
+    measureLayout()
+  })
+
+  // The virtualizer anchors a front change before the list's new height reaches the DOM, where the
+  // browser clamps the write; repeat it once the DOM has caught up.
+  let previousKeys = untrack(input.keys)
+  createEffect(() => {
+    const next = input.keys()
+    const previous = previousKeys
+    previousKeys = next
+    const root = input.scroller()
+    const anchored = untrack(() => virtualizer.scrollOffset)
+    if (!root || frozen() || anchored === null || previous.length === 0 || previous[0] === next[0]) return
+    write(root, anchored)
+  })
+
+  const rendered = createMemo<readonly string[]>((previous) => {
+    thaws()
+    const items = virtualizer.getVirtualItems()
+    const held = previous.length > 0 && (frozen() || input.retainWindow?.() === true) || items.length === 0 && input.keys().length > 0
+    const windowed = (held ? previous : items.map((item) => String(item.key))).filter((key) => indexByKey().has(key))
+    const extra = revealed()
+    if (extra === undefined || windowed.includes(extra) || !indexByKey().has(extra)) return windowed
+    return [...windowed, extra].sort((left, right) => indexByKey().get(left)! - indexByKey().get(right)!)
+  }, [], { equals: sameKeys })
+
+  createEffect(() => {
+    const extra = revealed()
+    if (extra !== undefined && virtualizer.getVirtualItems().some((item) => item.key === extra)) setRevealed(undefined)
+  })
+
+  return {
+    virtualizer,
+    rendered,
+    indexByKey,
+    margin,
+    measureLayout,
+    write,
+    writing: () => writing,
+    reveal: setRevealed,
+    release: (key: string) => setRevealed((current) => current === key ? undefined : current),
+    row(key: string) {
+      const index = createMemo(() => indexByKey().get(key) ?? -1)
+      const top = createMemo((previous: number) => {
+        const item = virtualizer.getVirtualItems().find((entry) => entry.key === key) ?? virtualizer.measurementsCache[index()]
+        return item === undefined ? previous : item.start - margin()
+      }, 0)
+      onCleanup(() => virtualizer.measureElement(null))
+      const measure = (element: HTMLElement) => createEffect(() => {
+        index()
+        virtualizer.measureElement(element)
+      })
+      return { index, top, measure }
+    },
+  }
+}

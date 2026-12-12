@@ -1,0 +1,66 @@
+include!("../policy_fixture.rs");
+
+use std::sync::Arc;
+use ycoding_core::{
+    session::{review, store},
+    tools::policy::{Event, Publisher, Reviews},
+};
+use ycoding_schema::session;
+
+struct Delivery;
+
+impl review::Delivery for Delivery {
+    fn wake(&self, _: &session::Id) {}
+
+    fn answer_child<'a>(&'a self, _: review::ChildAnswer) -> review::DeliveryFuture<'a> {
+        Box::pin(async {
+            Err(review::DeliveryError::Conflict(
+                "no child delivery in this fixture".into(),
+            ))
+        })
+    }
+
+    fn resolve_recovery<'a>(&'a self, _: review::RecoveryResolution) -> review::DeliveryFuture<'a> {
+        Box::pin(async {
+            Err(review::DeliveryError::Conflict(
+                "no recovery in this fixture".into(),
+            ))
+        })
+    }
+}
+
+pub struct Harness {
+    pub fixture: Fixture,
+    pub reviews: review::Service,
+    pub publish: Publisher,
+    _events: maitake_sync::Mutex<async_channel::Receiver<Event>>,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        let fixture = Fixture::default();
+        let (sender, receiver) = async_channel::unbounded();
+        let publish = fixture.publisher();
+        Self {
+            reviews: review::Service::new(
+                store::Service::new(fixture.store.client()),
+                Arc::new(Delivery),
+            ),
+            fixture,
+            publish: Arc::new(move |event| {
+                publish(event.clone())?;
+                sender
+                    .try_send(event)
+                    .map_err(|_| "test event receiver closed".to_owned())
+            }),
+            _events: maitake_sync::Mutex::new(receiver),
+        }
+    }
+
+    pub fn review_policy(&self) -> Reviews {
+        Reviews {
+            service: self.reviews.clone(),
+            limit: 16,
+        }
+    }
+}

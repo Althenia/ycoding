@@ -1,0 +1,4544 @@
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
+use std::sync::Arc;
+use ycoding_core::{
+    resources::{
+        agent, attachment_store,
+        catalog::{Catalog, models_dev},
+        credential, model,
+    },
+    session::{
+        run_coordinator::Coordinator,
+        runner::{Local, Services, WallClock},
+        store::Service,
+    },
+    tools::registry::Registry,
+};
+use ycoding_schema::{DomainDecode, parse_json, session, session_message, session_pending};
+#[path = "session_support/guardrails.rs"]
+mod guardrails;
+#[path = "session_support/mod.rs"]
+mod support;
+#[allow(dead_code)]
+mod tool_fixture {
+    include!("tool_fixture.rs");
+}
+async fn server(
+    replies: Vec<&'static str>,
+) -> (
+    String,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    server_status(replies.into_iter().map(|reply| (200, reply)).collect()).await
+}
+
+async fn server_status(
+    replies: Vec<(u16, &'static str)>,
+) -> (
+    String,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    server_headers(
+        replies
+            .into_iter()
+            .map(|(status, reply)| (status, "", reply))
+            .collect(),
+    )
+    .await
+}
+
+async fn server_headers(
+    replies: Vec<(u16, &'static str, &'static str)>,
+) -> (
+    String,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    server_headers_gated(replies, None).await
+}
+
+async fn server_headers_gated(
+    replies: Vec<(u16, &'static str, &'static str)>,
+    mut gate: Option<futures_channel::oneshot::Receiver<()>>,
+) -> (
+    String,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
+        for (status, extra, reply) in replies {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let boundary = loop {
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break boundary + 4;
+                }
+            };
+            let header = std::str::from_utf8(&request[..boundary]).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            while request.len() - boundary < length {
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                assert!(read > 0);
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let mut body =
+                parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
+                    .unwrap();
+            if let ycoding_schema::JsonValue::Object(body) = &mut body {
+                body.insert(
+                    "_testAuthorization".into(),
+                    ycoding_schema::JsonValue::String(
+                        std::str::from_utf8(&request[..boundary])
+                            .unwrap()
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once(':')
+                                    .filter(|(key, _)| key.eq_ignore_ascii_case("authorization"))
+                                    .map(|(_, value)| value.trim())
+                            })
+                            .unwrap_or("")
+                            .into(),
+                    ),
+                );
+            }
+            if let (ycoding_schema::JsonValue::Object(body), Some(variant)) = (
+                &mut body,
+                std::str::from_utf8(&request[..boundary])
+                    .unwrap()
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':')
+                            .filter(|(key, _)| key.eq_ignore_ascii_case("x-fixture-variant"))
+                            .map(|(_, value)| value.trim().to_owned())
+                    }),
+            ) {
+                body.insert(
+                    "_testVariant".into(),
+                    ycoding_schema::JsonValue::String(variant.into()),
+                );
+            }
+            send.try_send(body).unwrap();
+            if let Some(gate) = gate.take() {
+                gate.await.unwrap();
+            }
+            let response = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
+                if status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                },
+                reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
+            );
+            stream.write_all(response.into_bytes()).await.0.unwrap();
+        }
+    });
+    (address, receive, task)
+}
+
+fn local_services(
+    store: &ycoding_store::Store,
+    catalog: Catalog,
+    agents: Vec<ycoding_schema::agent::Info>,
+    registry: Arc<Registry>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+    instructions: Vec<ycoding_core::instructions::Source>,
+) -> Local {
+    Local::new(fixture_services(
+        store,
+        catalog,
+        agents,
+        registry,
+        clock,
+        instructions,
+    ))
+}
+
+fn fixture_services(
+    store: &ycoding_store::Store,
+    catalog: Catalog,
+    agents: Vec<ycoding_schema::agent::Info>,
+    registry: Arc<Registry>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+    instructions: Vec<ycoding_core::instructions::Source>,
+) -> Services {
+    Services {
+        generation: ycoding_core::generation_activity::Service::new(clock.now(), clock.nanos()),
+        store: Service::new(store.client()),
+        events: ycoding_core::event_feed::Feed::attach(&store.client()),
+        location: ycoding_schema::location::Ref::decode(
+            &parse_json(r#"{"directory":"/project"}"#).unwrap(),
+        )
+        .unwrap(),
+        models: Arc::new(model::Resolver::new(catalog)),
+        agents: ycoding_core::resources::domain_state::DomainState::new(agent::Service::new(
+            agents,
+        )),
+        credentials: credential::Service::new(store.client()),
+        tools: registry,
+        attachments: Arc::new(
+            attachment_store::Store::new(std::env::temp_dir().join("ycoding-runner-attachments"))
+                .unwrap(),
+        ),
+        instructions,
+        analysis: None,
+        clock,
+        executor: Arc::new(ycoding_ai::route::Executor::new(
+            ycoding_ai::route::Executor::http_client().unwrap(),
+        )),
+        compaction: Default::default(),
+        guardrails: guardrails::guardrails(store),
+        helpers: Default::default(),
+        skill_resolver: None,
+        snapshots: None,
+        configuration: None,
+        image_analyzer: None,
+        extensions: Vec::new(),
+        session_tools: None,
+        claude: None,
+        auth: None,
+    }
+}
+
+fn registry() -> Arc<Registry> {
+    Arc::new(Registry::new(
+        Arc::new(ycoding_core::resources::tool_output_store::Store::new(
+            &ycoding_core::resources::config::Roots::development(
+                &std::env::temp_dir().join("ycoding-runner-output"),
+            )
+            .unwrap(),
+        )),
+        None,
+        Default::default(),
+        Arc::new(|left, right| left.cmp(right)),
+    ))
+}
+
+async fn admit(service: &Service) {
+    admit_input(service, "input", "Answer the prompt", "steer").await;
+}
+
+async fn admit_input(service: &Service, name: &str, text: &str, delivery: &str) {
+    admit_session_input(service, "ses_one", name, text, delivery).await;
+}
+
+async fn admit_session_input(
+    service: &Service,
+    owner: &str,
+    name: &str,
+    text: &str,
+    delivery: &str,
+) {
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new(format!("msg_{name}")).unwrap(),
+            session_id: session::Id::new(owner).unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"user","data":{{"text":"{text}"}},"delivery":"{delivery}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new(format!("evt_{name}")).unwrap(),
+            created: 1,
+        })
+        .await
+        .unwrap();
+}
+
+const RESPONSES_EMPTY: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_empty\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0,\"total_tokens\":1}}}\n\n";
+const RESPONSES_TOOL: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_recovery\",\"call_id\":\"call_recovery\",\"type\":\"function_call\",\"name\":\"echo\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_recovery\",\"delta\":\"{\\\"value\\\":\\\"must-not-run\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_recovery\",\"call_id\":\"call_recovery\",\"type\":\"function_call\",\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"must-not-run\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_tool\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+
+fn responses_registry(
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> (Arc<Registry>, ycoding_core::tools::registry::Registration) {
+    let registry = registry();
+    let registration = registry.register(vec![("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new("Echo input", parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(), None, None, move |input, _context| {
+        let calls = calls.clone();
+        Box::pin(async move { calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst); Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() }) })
+    })))], ycoding_core::tools::registry::Options::direct()).unwrap();
+    (registry, registration)
+}
+
+fn responses_local_with_registry(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+) -> Local {
+    responses_local_with_agent(store, endpoint, registry, agent::empty("build".into()))
+}
+
+fn responses_local_with_agent(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agent: ycoding_schema::agent::Info,
+) -> Local {
+    responses_local_with_sources(store, endpoint, registry, agent, vec![])
+}
+
+fn responses_local_with_sources(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agent: ycoding_schema::agent::Info,
+    sources: Vec<ycoding_core::instructions::Source>,
+) -> Local {
+    responses_local_with_mode(store, endpoint, registry, agent, sources, true)
+}
+
+fn responses_local_with_mode(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agent: ycoding_schema::agent::Info,
+    sources: Vec<ycoding_core::instructions::Source>,
+    stateless: bool,
+) -> Local {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{"gpt-5.5":{"id":"gpt-5.5","name":"Responses Model","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-5.5"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    let mut services = fixture_services(
+        store,
+        catalog,
+        vec![agent],
+        registry,
+        Arc::new(WallClock),
+        sources,
+    );
+    let directory = std::path::PathBuf::from("/project");
+    if stateless {
+        services.configuration = Some(Arc::new(
+            ycoding_core::resources::config::Configuration::load(
+                ycoding_core::resources::config::LoadOptions {
+                    roots: ycoding_core::resources::config::Roots::development(&directory).unwrap(),
+                    directory,
+                    project: false,
+                    file: None,
+                    content: Some(
+                        r#"{"efficiency":{"openai_responses_state":"stateless"}}"#.into(),
+                    ),
+                    env: Default::default(),
+                },
+            )
+            .unwrap(),
+        ));
+    }
+    Local::new(services)
+}
+
+#[compio::test]
+async fn responses_stored_continuation_sends_only_tool_result_delta() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
+        &store,
+        &endpoint,
+        tools,
+        agent::empty("build".into()),
+        vec![],
+        false,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(second["previous_response_id"], "resp_tool");
+    assert_eq!(first["instructions"], second["instructions"]);
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(
+        second["input"],
+        serde_json::json!([{"type":"function_call_output","call_id":"call_recovery","output":"{\"value\":\"must-not-run\"}"}])
+    );
+    let mut reconstructed = first["input"].as_array().unwrap().clone();
+    let original = reconstructed.clone();
+    reconstructed.push(serde_json::json!({"type":"function_call","call_id":"call_recovery","name":"echo","arguments":"{\"value\":\"must-not-run\"}","id":"fc_recovery"}));
+    reconstructed.extend(second["input"].as_array().unwrap().clone());
+    assert!(reconstructed.starts_with(&original));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+fn initial_context(store: &ycoding_store::Store) {
+    initial_context_for(store, "ses_one");
+}
+
+fn initial_context_for(store: &ycoding_store::Store, session: &'static str) {
+    store
+        .submit(move |tx| {
+            ycoding_store::session::RevisionTable::insert(
+                tx,
+                &ycoding_store::session::Revision {
+                    session_id: session.into(),
+                    revision: 0,
+                    parent_revision: None,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activation_event_id: None,
+                    activation_sequence: None,
+                    time_created: 0,
+                },
+            )?;
+            ycoding_store::session::ContextStateTable::insert(
+                tx,
+                &ycoding_store::session::ContextState {
+                    session_id: session.into(),
+                    status: "active".into(),
+                    revision: 0,
+                    manifest_digest: None,
+                    covered_through_message_id: None,
+                    covered_through_seq: None,
+                    activated_event_id: None,
+                    time_activated: None,
+                    error_code: None,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+const RESPONSES_TEXT: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_reply\",\"delta\":\"Answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_text\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+const RESPONSES_CACHED: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_reply\",\"delta\":\"Answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_text\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2}}}}\n\n";
+const RESPONSES_REASONING: &str =
+    include_str!("../../ai/tests/fixtures/openai-responses-reasoning.sse");
+
+fn check_prefix(
+    first: &ycoding_schema::JsonValue,
+    next: &ycoding_schema::JsonValue,
+    transition: &str,
+) -> Result<(), String> {
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(first)).unwrap();
+    let next: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(next)).unwrap();
+    if first.get("instructions") != next.get("instructions") {
+        return Err(format!(
+            "{transition}: instructions changed\nfirst: {:#?}\nnext: {:#?}",
+            first.get("instructions"),
+            next.get("instructions")
+        ));
+    }
+    if first.get("tools") != next.get("tools") {
+        return Err(format!(
+            "{transition}: tools changed\nfirst: {:#?}\nnext: {:#?}",
+            first.get("tools"),
+            next.get("tools")
+        ));
+    }
+    if (first.get("prompt_cache_key").is_some() || next.get("prompt_cache_key").is_some())
+        && first.get("prompt_cache_key") != next.get("prompt_cache_key")
+    {
+        return Err(format!(
+            "{transition}: prompt_cache_key changed\nfirst: {:?}\nnext: {:?}",
+            first.get("prompt_cache_key"),
+            next.get("prompt_cache_key")
+        ));
+    }
+    let before = first["input"]
+        .as_array()
+        .ok_or_else(|| format!("{transition}: first request missing input array"))?;
+    let after = next["input"]
+        .as_array()
+        .ok_or_else(|| format!("{transition}: next request missing input array"))?;
+    if after.len() < before.len() {
+        return Err(format!(
+            "{transition}: input shrank from {} to {}\nbefore: {before:#?}\nafter: {after:#?}",
+            before.len(),
+            after.len()
+        ));
+    }
+    for (index, item) in before.iter().enumerate() {
+        if after.get(index) != Some(item) {
+            return Err(format!(
+                "{transition}: first differing input index {index} (before len {}, after len {})\nexpected: {item:#}\nactual: {:#?}",
+                before.len(),
+                after.len(),
+                after.get(index)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_prefix(
+    first: &ycoding_schema::JsonValue,
+    next: &ycoding_schema::JsonValue,
+    transition: &str,
+) {
+    if let Err(error) = check_prefix(first, next, transition) {
+        panic!("{error}");
+    }
+}
+
+fn check_order(
+    input: &[serde_json::Value],
+    expected_markers_in_order: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    let mut previous: Option<(&str, usize)> = None;
+    for marker in expected_markers_in_order {
+        let Some(index) = input
+            .iter()
+            .position(|item| item.to_string().contains(marker))
+        else {
+            return Err(format!(
+                "{context}: missing marker {marker:?} in input (len {}): {input:#?}",
+                input.len()
+            ));
+        };
+        if let Some((prev_marker, prev_index)) = previous
+            && prev_index >= index
+        {
+            return Err(format!(
+                "{context}: expected {prev_marker:?} (index {prev_index}) before {marker:?} (index {index}) in input: {input:#?}"
+            ));
+        }
+        previous = Some((marker, index));
+    }
+    Ok(())
+}
+
+fn assert_order(input: &[serde_json::Value], expected_markers_in_order: &[&str], context: &str) {
+    if let Err(error) = check_order(input, expected_markers_in_order, context) {
+        panic!("{error}");
+    }
+}
+
+#[compio::test]
+async fn responses_tool_round_and_empty_recovery_keep_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_TOOL, RESPONSES_EMPTY, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    let third = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "tool result");
+    assert_prefix(&second, &third, "empty recovery");
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let offset = first["input"].as_array().unwrap().len();
+    assert_eq!(second["input"][offset]["type"], "function_call");
+    assert_eq!(second["input"][offset + 1]["type"], "function_call_output");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_interaction_status_preserves_background_tool_contract() {
+    use ycoding_core::{
+        platform::interaction::Authority,
+        tools::{builtin::interaction::Interaction, registry::Options},
+    };
+
+    const STATUS: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_status\",\"call_id\":\"call_status\",\"type\":\"function_call\",\"name\":\"interaction\",\"arguments\":\"{\\\"operation\\\":\\\"status\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_status\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "interaction".into(),
+                Arc::new(Interaction {
+                    authority: Authority::new(Default::default()),
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            Options::direct(),
+        )
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let (endpoint, requests, server) = server(vec![STATUS, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "interaction status");
+    let wire: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let result = wire["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    assert!(result["output"].as_str().unwrap().contains("unavailable"));
+    let interaction = wire["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "interaction")
+        .unwrap();
+    let parameters = interaction["parameters"].to_string();
+    for field in ["positionPercent", "drag", "left", "right"] {
+        assert!(parameters.contains(field), "missing {field}");
+    }
+    let description = interaction["description"].as_str().unwrap();
+    assert!(description.contains("background"));
+    assert!(description.contains("Chrome extension"));
+    assert!(!description.contains("`computer`"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn responses_question_answer_extends_prefix_without_answer_source() {
+    use ycoding_core::{
+        session::autonomy::{DecisionChange, DecisionMode, Service as Autonomy},
+        tools::{builtin::question::Question, policy::forms::Forms},
+    };
+
+    const QUESTION: &str = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_question\",\"call_id\":\"call_question\",\"type\":\"function_call\",\"name\":\"question\",\"arguments\":\"{\\\"questions\\\":[{\\\"header\\\":\\\"Build\\\",\\\"question\\\":\\\"Which build mode?\\\",\\\"options\\\":[{\\\"label\\\":\\\"Debug (Recommended)\\\",\\\"description\\\":\\\"Local development\\\"}]}]}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_question\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    fixture.authority.session("ses_one", None, 2, false, None);
+    let session_id = session::Id::new("ses_one").unwrap();
+    Autonomy::new(fixture.authority.store.client())
+        .set_decisions(
+            &session_id,
+            DecisionChange::new(None, None, Some(DecisionMode::Auto)).unwrap(),
+        )
+        .await
+        .unwrap();
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![(
+                "question".into(),
+                Arc::new(Question {
+                    forms: Forms::new(fixture.authority.authority(), fixture.authority.publisher()),
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![QUESTION, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_agent(
+        &store,
+        &endpoint,
+        tools,
+        agent::empty("test".into()),
+    )));
+    coordinator.run(&session_id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "ordinary question result");
+    let next: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let output = next["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap()["output"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        output,
+        "Questions answered: \"Which build mode?\"=\"Debug (Recommended)\". Continue with the recorded answers."
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(registration);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn responses_shell_escalation_result_preserves_prefix() {
+    use ycoding_core::{
+        platform::shell::Shell,
+        resources::config::{Configuration, LoadOptions, Roots},
+        tools::builtin::shell::{
+            AUTO_BACKGROUND, Job, Jobs, Lease, Notice, NoticeFuture, ShellTool,
+        },
+    };
+    struct NoJobs;
+    impl Jobs for NoJobs {
+        fn foreground(&self, _: &Job, _: Arc<maitake_sync::WaitQueue>) -> Lease {
+            Box::new(())
+        }
+        fn background(&self, _: &Job) -> Lease {
+            Box::new(())
+        }
+        fn deliver(&self, _: Notice) -> NoticeFuture {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    const SHELL: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_shell\",\"call_id\":\"call_shell\",\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_shell\",\"call_id\":\"call_shell\",\"type\":\"function_call\",\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\\\"printf prefix-shell\\\",\\\"escalate\\\":true,\\\"background\\\":false}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_shell\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    let fixture = tool_fixture::ToolFixture::new();
+    fixture.authority.session("ses_one", None, 2, false, None);
+    let store = support::store();
+    initial_context(&store);
+    admit(&Service::new(store.client())).await;
+    let roots = Roots::development(&fixture.root).unwrap();
+    let configuration = Arc::new(
+        Configuration::load(LoadOptions {
+            directory: fixture.root.clone(),
+            roots: roots.clone(),
+            project: false,
+            file: None,
+            content: Some("{}".into()),
+            env: Default::default(),
+        })
+        .unwrap(),
+    );
+    let shell = Arc::new(
+        Shell::new(&roots, fixture.root.clone(), "project", store.client())
+            .await
+            .unwrap()
+            .with_autonomy(ycoding_core::session::autonomy::Service::new(
+                fixture.authority.store.client(),
+            )),
+    );
+    let tools = registry();
+    let registration = tools
+        .register(
+            vec![(
+                "shell".into(),
+                Arc::new(ShellTool {
+                    shell: shell.clone(),
+                    configuration,
+                    paths: fixture.paths(),
+                    policy: fixture.policy.clone(),
+                    jobs: Arc::new(NoJobs),
+                    auto_background: AUTO_BACKGROUND,
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, requests, server) = server(vec![SHELL, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "shell escalation result");
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let shell_definition = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "shell")
+        .unwrap();
+    let guidance = shell_definition["parameters"]["properties"]["background"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(guidance.contains("foreground"), "{guidance}");
+    assert!(guidance.contains("decision"), "{guidance}");
+    assert!(ycoding_schema::stringify_json(&second).contains("prefix-shell"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(registration);
+    shell.shutdown().await.unwrap();
+    drop(shell);
+    fixture.cleanup();
+}
+
+#[compio::test]
+async fn responses_queued_input_and_session_state_extend_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store,
+        &endpoint,
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    store
+        .submit(|tx| {
+            ycoding_store::session::TodoTable::insert(
+                tx,
+                &ycoding_store::session::Todo {
+                    session_id: "ses_one".into(),
+                    content: "Synthetic observation".into(),
+                    status: "pending".into(),
+                    priority: "high".into(),
+                    position: 0,
+                    time_created: 1,
+                    time_updated: 1,
+                },
+            )
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "queued", "Queued input", "queue").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "queued input and session state");
+    let wire = ycoding_schema::stringify_json(&second);
+    assert!(wire.contains("Synthetic observation"));
+    assert!(wire.contains("Queued input"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_team_view_change_appends_after_prior_input() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store,
+        &endpoint,
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "team", "Observe team", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "team observation");
+    assert!(ycoding_schema::stringify_json(&second).contains("child work"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_observe_live_shells_from_terminal_descendants_after_compaction() {
+    use ycoding_core::{
+        job,
+        tools::builtin::shell::{Job, JobShells, Jobs},
+    };
+    use ycoding_store::session::SessionTable;
+
+    let store = support::store();
+    initial_context(&store);
+    store
+        .submit(|tx| {
+            let mut child = support::record("ses_two");
+            child.parent_id = Some("ses_one".into());
+            child.directory = "/other-location".into();
+            SessionTable::put(tx, &child)?;
+            let mut viewer = support::record("ses_viewer");
+            viewer.parent_id = Some("ses_one".into());
+            SessionTable::insert(tx, &viewer)?;
+            SessionTable::insert(tx, &support::record("ses_unrelated"))?;
+            ycoding_store::session::TaskTable::insert(tx, &child_task("completed", 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    initial_context_for(&store, "ses_viewer");
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let jobs = job::Jobs::new();
+    let shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let background = |owner: &str, shell_id: &str, invocation: &str, command: &str| {
+        shells.background(&Job {
+            session_id: session::Id::new(owner).unwrap(),
+            shell_id: shell_id.into(),
+            call_id: invocation.into(),
+            command: command.into(),
+        })
+    };
+    let unrelated = background(
+        "ses_unrelated",
+        "shl_unrelated",
+        "call_check",
+        "echo unrelated-command",
+    );
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 6]).await;
+    let coordinator = Coordinator::new(Arc::new(
+        responses_local_with_registry(&store, &endpoint, registry()).with_shell_jobs(jobs.clone()),
+    ));
+    let prompt = async |name: &str, text: &str| {
+        admit_input(&service, name, text, "steer").await;
+        coordinator.run(&id).await.unwrap();
+        requests.recv().await.unwrap()
+    };
+    let inventory = |request: &ycoding_schema::JsonValue| {
+        to_serde(request)["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(responses_item_text)
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text.lines().last()?).ok())
+            .filter_map(|view| view.get("activeShellJobs").cloned())
+            .collect::<Vec<_>>()
+    };
+
+    let first = prompt("shell_before", "Start the investigation").await;
+    assert_eq!(inventory(&first)[0]["count"], 0);
+
+    let own = background(
+        "ses_one",
+        "shl_root",
+        "call_check",
+        "cargo test --test root_check",
+    );
+    let child = background(
+        "ses_two",
+        "shl_child",
+        "call_check",
+        "cargo test --test child_check",
+    );
+    let active = prompt("shell_started", &"Continue investigating. ".repeat(400)).await;
+    assert_prefix(&first, &active, "shell starts after the previous request");
+    let snapshots = inventory(&active);
+    assert_eq!(snapshots.len(), 2);
+    let current = snapshots.last().unwrap();
+    assert_eq!(current["count"], 2);
+    assert_eq!(current["jobs"][0]["sessionID"], "ses_one");
+    assert_eq!(current["jobs"][1]["sessionID"], "ses_two");
+    assert_eq!(current["jobs"][1]["shellID"], "shl_child");
+    assert_eq!(current["jobs"][1]["invocationID"], "call_check");
+    assert_eq!(
+        current["jobs"][1]["commandPreview"],
+        "cargo test --test child_check"
+    );
+
+    let viewer = background(
+        "ses_viewer",
+        "shl_viewer",
+        "call_check",
+        "echo viewer-command",
+    );
+    admit_session_input(
+        &service,
+        "ses_viewer",
+        "viewer",
+        "Observe local work",
+        "steer",
+    )
+    .await;
+    coordinator
+        .run(&session::Id::new("ses_viewer").unwrap())
+        .await
+        .unwrap();
+    let child_request = requests.recv().await.unwrap();
+    let child_inventory = inventory(&child_request);
+    assert_eq!(child_inventory.len(), 1);
+    assert_eq!(child_inventory[0]["count"], 1);
+    assert_eq!(child_inventory[0]["jobs"][0]["shellID"], "shl_viewer");
+    drop(viewer);
+    jobs.wait("shl_viewer", None).await;
+
+    let unchanged = prompt("shell_unchanged", "Keep going").await;
+    assert_prefix(&active, &unchanged, "unchanged shell inventory");
+    assert_eq!(inventory(&unchanged), snapshots);
+    compact_through_latest(&service, &id).await;
+
+    let reloaded = prompt("shell_reload", "Continue after compaction").await;
+    assert_eq!(inventory(&reloaded), vec![current.clone()]);
+
+    drop((own, child));
+    for id in ["shl_root", "shl_child"] {
+        assert_eq!(
+            jobs.wait(id, None).await.info.unwrap().status,
+            job::Status::Completed
+        );
+    }
+    assert_eq!(
+        jobs.get("shl_unrelated").unwrap().status,
+        job::Status::Running
+    );
+    let settled = prompt("shell_done", "Finish the investigation").await;
+    assert_prefix(
+        &reloaded,
+        &settled,
+        "shells finish after the previous request",
+    );
+    let updates = inventory(&settled);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["count"], 0);
+    assert_eq!(updates[1]["jobs"], serde_json::json!([]));
+    assert!(!ycoding_schema::stringify_json(&settled).contains("unrelated-command"));
+    drop(unrelated);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    jobs.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_replayed_reasoning_stays_at_its_original_position() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) =
+        server(vec![RESPONSES_REASONING, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store,
+        &endpoint,
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    admit_input(&service, "next", "Next input", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    admit_input(&service, "last", "Last input", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let third = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "reasoning replay");
+    assert_prefix(&second, &third, "persisted reasoning");
+    assert!(ycoding_schema::stringify_json(&second).contains("encrypted_content"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_recall_slot_keeps_recalled_memory_at_its_original_position() {
+    recall_slot(false, false).await;
+}
+
+#[compio::test]
+async fn anthropic_recall_slot_keeps_recalled_memory_at_its_original_position() {
+    recall_slot(true, false).await;
+}
+
+#[compio::test]
+async fn responses_empty_recall_stays_empty_until_a_new_prompt() {
+    recall_slot(false, true).await;
+}
+
+async fn recall_slot(anthropic: bool, initially_empty: bool) {
+    use ycoding_core::resources::memory::{Options, Repository, Scope, Service as Memory};
+    use ycoding_core::tools::policy::{Authority, permissions::Permissions};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-prefix-recall-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let memory = Arc::new(
+        Memory::new(Options {
+            home: root.clone(),
+            data: root.join("data"),
+            directory: root.clone(),
+            repository: Some(Repository {
+                directory: root.clone(),
+                common_directory: root.join(".git"),
+                worktrees: vec![root.clone()],
+            }),
+            limits: Default::default(),
+        })
+        .unwrap(),
+    );
+    let write_fixture = || {
+        memory.write(
+            Scope::Repository,
+            "fixture/renderer-backend",
+            "---\ntype: Decision\n---\nThe renderer fixture shares one backend harness.\n",
+            None,
+            false,
+        )
+    };
+    if !initially_empty {
+        write_fixture().await.unwrap();
+    }
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let rules = ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+    let authority = Authority {
+        store: store.client(),
+        agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+    };
+    let recall = ycoding_core::session::recall::Context {
+        memory: memory.clone(),
+        permissions: Permissions::new(
+            authority,
+            ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+            Arc::new(|_| Ok(())),
+        ),
+    };
+    let fixture = tool_fixture::ToolFixture::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _echo) = responses_registry(calls);
+    let _registration = tools
+        .register(
+            vec![(
+                "memory".into(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory.clone(),
+                    sessions: None,
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    admit_input(
+        &service,
+        "input",
+        "renderer fixture shared backend harness",
+        "steer",
+    )
+    .await;
+    let mut replies = if anthropic {
+        vec![ANTHROPIC_TOOL, THINKING]
+    } else {
+        vec![RESPONSES_TOOL, RESPONSES_TEXT]
+    };
+    if initially_empty {
+        replies.push(RESPONSES_TEXT);
+    }
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = if initially_empty {
+        server_headers_gated(
+            replies.into_iter().map(|reply| (200, "", reply)).collect(),
+            Some(gate),
+        )
+        .await
+    } else {
+        server(replies).await
+    };
+    let local = if anthropic {
+        anthropic_local(&store, &endpoint, "fixture", tools)
+    } else {
+        responses_local_with_registry(&store, &endpoint, tools)
+    };
+    let coordinator = Coordinator::new(Arc::new(local.with_recall(recall)));
+    let id = session::Id::new("ses_one").unwrap();
+    let first = if initially_empty {
+        let (settled, first) = futures_util::join!(coordinator.run(&id), async {
+            let first = requests.recv().await.unwrap();
+            write_fixture().await.unwrap();
+            release.send(()).unwrap();
+            first
+        });
+        settled.unwrap();
+        first
+    } else {
+        coordinator.run(&id).await.unwrap();
+        requests.recv().await.unwrap()
+    };
+    let second = requests.recv().await.unwrap();
+    let has_reference = |request| {
+        ycoding_schema::stringify_json(request)
+            .contains("renderer fixture shares one backend harness")
+    };
+    assert_eq!(has_reference(&first), !initially_empty);
+    assert_eq!(has_reference(&second), !initially_empty);
+    if anthropic {
+        let first = serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+        let second = serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+        assert_anthropic_prefix(&first, &second);
+    } else {
+        assert_prefix(&first, &second, "recall slot");
+    }
+    if initially_empty {
+        assert!(
+            service
+                .log(&id, None, 512)
+                .unwrap()
+                .events
+                .iter()
+                .all(|event| {
+                    event.event.0.event_type.as_str() != Some("session.recall.recorded")
+                })
+        );
+        admit_input(
+            &service,
+            "after_empty",
+            "renderer fixture shared backend harness",
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let third = requests.recv().await.unwrap();
+        assert!(has_reference(&third));
+        assert_prefix(&second, &third, "next prompt after empty recall");
+    }
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(_registration);
+    fixture.cleanup();
+    drop(memory);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[compio::test]
+async fn responses_compaction_starts_a_new_prefix_epoch() {
+    use ycoding_core::session::{
+        compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
+    };
+    use ycoding_schema::DomainEncode;
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit_input(
+        &service,
+        "input",
+        &"Synthetic compaction input ".repeat(400),
+        "steer",
+    )
+    .await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store,
+        &endpoint,
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let _first = requests.recv().await.unwrap();
+    let history = service.model_history(&id).unwrap();
+    let boundary = history.last().unwrap();
+    let policy = compaction_policy::Resolved {
+        keep_recent_messages: 0,
+        ..Default::default()
+    };
+    let encoded = boundary.message.encode();
+    let ycoding_schema::JsonValue::Object(fields) = encoded else {
+        panic!("message must be an object")
+    };
+    let boundary_id = session_message::Id::decode(fields.get(&"id".into()).unwrap()).unwrap();
+    let job = service
+        .compaction_admit(
+            compaction_job::AdmitInput {
+                id: None,
+                session: id.clone(),
+                trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                requested_through_message: boundary_id,
+                requested_through_seq: boundary.seq,
+                base_context_revision: service
+                    .continuation_authority(&id)
+                    .await
+                    .unwrap()
+                    .context_revision,
+                target_max_input_tokens: 32_000,
+                config_digest: compaction_policy::admission_digest(&policy),
+                pressure: None,
+            },
+            WallClock.now(),
+        )
+        .await
+        .unwrap();
+    let builder = |job: ycoding_store::session::Job| -> compaction_execution::ManifestFuture<'_> {
+        let service = &service;
+        let policy = &policy;
+        Box::pin(async move {
+            compaction::manifest(compaction::Input {
+                store: service,
+                job: &job,
+                policy,
+                helper_context_window: None,
+                generate: None,
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
+            })
+            .await
+        })
+    };
+    let settled = compaction_execution::run(
+        &service,
+        &WallClock,
+        &ycoding_schema::session_compaction::Id::decode(&job.id.encode()).unwrap(),
+        &builder,
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.status.as_str(), Some("ended"), "{settled:?}");
+    admit_input(&service, "compacted", "After compaction", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let _next = requests.recv().await.unwrap();
+    let rows = ycoding_store::resources::requests(
+        &store.snapshot().unwrap(),
+        &"ses_one".into(),
+        ycoding_store::IndexOrder::Ascending,
+        None,
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        rows.last().unwrap().record.invalidation.as_str(),
+        Some("compaction-reset")
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_move_and_revert_are_not_reported_as_stable_hits() {
+    for kind in ["session.moved.1", "session.revert.committed.1"] {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, server) =
+            server(vec![RESPONSES_CACHED, RESPONSES_CACHED, RESPONSES_CACHED]).await;
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+            &store,
+            &endpoint,
+            registry(),
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let _ = requests.recv().await.unwrap();
+        store
+            .submit(move |tx| {
+                ycoding_store::session::append(
+                    tx,
+                    &ycoding_store::session::NewEvent {
+                        id: "evt_reset".into(),
+                        aggregate_id: "ses_one".into(),
+                        created: 1,
+                        type_: kind.into(),
+                        data: parse_json(r#"{"sessionID":"ses_one"}"#).unwrap(),
+                    },
+                    None,
+                )?;
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "next", "After reset", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let _ = requests.recv().await.unwrap();
+        let rows = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            &"ses_one".into(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_ne!(
+            rows.last().unwrap().record.invalidation.as_str(),
+            Some("stable-hit"),
+            "{kind}"
+        );
+        admit_input(&service, "again", "After reset settles", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let _ = requests.recv().await.unwrap();
+        let rows = ycoding_store::resources::requests(
+            &store.snapshot().unwrap(),
+            &"ses_one".into(),
+            ycoding_store::IndexOrder::Ascending,
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            rows.last().unwrap().record.invalidation.as_str(),
+            Some("stable-hit"),
+            "{kind}"
+        );
+        server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+    }
+}
+
+#[compio::test]
+async fn responses_step_limit_appends_notice_without_changing_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls);
+    let (endpoint, requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
+    let mut build = agent::empty("build".into());
+    build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_agent(
+        &store, &endpoint, tools, build,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = requests.recv().await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "step limit");
+    assert!(ycoding_schema::stringify_json(&second).contains("CRITICAL - MAXIMUM STEPS REACHED"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_mid_drain_steer_extends_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls);
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = server_headers_gated(
+        vec![(200, "", RESPONSES_TOOL), (200, "", RESPONSES_TEXT)],
+        Some(gate),
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+        &store, &endpoint, tools,
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    let running = coordinator.clone();
+    let task = ycoding_core::exec::spawn(async move { running.run(&id).await });
+    let first = requests.recv().await.unwrap();
+    admit_input(&service, "steer", "Mid-drain steer", "steer").await;
+    release.send(()).unwrap();
+    let second = requests.recv().await.unwrap();
+    task.await.unwrap().unwrap();
+    assert_prefix(&first, &second, "mid-drain steer");
+    assert!(ycoding_schema::stringify_json(&second).contains("Mid-drain steer"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn responses_instruction_update_appends_without_rewriting_initial_system() {
+    use ycoding_core::instructions::{Observation, Source};
+    let fixture = tool_fixture::ToolFixture::new();
+    let roots = ycoding_core::resources::config::Roots::development(&fixture.root).unwrap();
+    roots.seed_user_prompts().unwrap();
+    let mut build = agent::empty("build".into());
+    build.system = agent::builtin::catalog(&roots, ycoding_schema::session_scope::Scope::Bound)
+        .unwrap()
+        .into_iter()
+        .find(|role| role.id.as_str() == Some("god"))
+        .unwrap()
+        .system;
+    let system = build.system.as_ref().unwrap().to_utf8().unwrap();
+    fixture.cleanup();
+    let current = Arc::new(std::sync::Mutex::new(
+        "Instructions from: AGENTS.md\nInitial guidance".to_owned(),
+    ));
+    let captured = current.clone();
+    let source = Source {
+        key: ycoding_schema::instruction::Key::decode(
+            &parse_json(r#""core/instructions""#).unwrap(),
+        )
+        .unwrap(),
+        read: Arc::new(move || {
+            let value = captured.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(Observation::Value(ycoding_schema::JsonValue::String(
+                    value.into(),
+                )))
+            })
+        }),
+        initial: Arc::new(|value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        changed: Arc::new(|_, value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        removed: None,
+    };
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(responses_local_with_sources(
+        &store,
+        &endpoint,
+        registry(),
+        build,
+        vec![source],
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    *current.lock().unwrap() = "Instructions from: AGENTS.md\nRevised guidance".into();
+    admit_input(&service, "updated", "Follow update", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    assert_prefix(&first, &second, "instruction update");
+    let request: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let initial = &request["input"][0];
+    assert_eq!(initial["role"], "system");
+    assert_eq!(responses_item_text(initial).matches(&system).count(), 1);
+    assert!(ycoding_schema::stringify_json(&first).contains("Initial guidance"));
+    assert!(ycoding_schema::stringify_json(&second).contains("Revised guidance"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+const THINKING: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan the answer\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_fixture\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Answer\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+const ANTHROPIC_TOOL: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_recovery\",\"name\":\"echo\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"must-not-run\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+const ANTHROPIC_EMPTY: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_empty\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+fn anthropic_local(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    api_key: &str,
+    registry: Arc<Registry>,
+) -> Local {
+    anthropic_local_with_agent(
+        store,
+        endpoint,
+        api_key,
+        registry,
+        agent::empty("build".into()),
+    )
+}
+
+fn anthropic_local_with_agent(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    api_key: &str,
+    registry: Arc<Registry>,
+    agent: ycoding_schema::agent::Info,
+) -> Local {
+    anthropic_local_with_sources(store, endpoint, api_key, registry, agent, vec![])
+}
+
+fn anthropic_local_with_sources(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    api_key: &str,
+    registry: Arc<Registry>,
+    agent: ycoding_schema::agent::Info,
+    sources: Vec<ycoding_core::instructions::Source>,
+) -> Local {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","api":"https://api.anthropic.com/v1","models":{"claude-priced":{"id":"claude-priced","name":"Claude Priced","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":200000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"anthropic","model":"claude-priced"}},"providers":{{"anthropic":{{"package":"@ai-sdk/anthropic","settings":{{"apiKey":"{api_key}","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
+    local_services(
+        store,
+        catalog,
+        vec![agent],
+        registry,
+        Arc::new(WallClock),
+        sources,
+    )
+}
+
+#[compio::test]
+async fn anthropic_instruction_update_preserves_prefix() {
+    use ycoding_core::instructions::{Observation, Source};
+    let current = Arc::new(std::sync::Mutex::new("Initial guidance".to_owned()));
+    let captured = current.clone();
+    let source = Source {
+        key: ycoding_schema::instruction::Key::decode(
+            &parse_json(r#""core/instructions""#).unwrap(),
+        )
+        .unwrap(),
+        read: Arc::new(move || {
+            let value = captured.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(Observation::Value(ycoding_schema::JsonValue::String(
+                    value.into(),
+                )))
+            })
+        }),
+        initial: Arc::new(|value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        changed: Arc::new(|_, value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        removed: None,
+    };
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local_with_sources(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+        agent::empty("build".into()),
+        vec![source],
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    *current.lock().unwrap() = "Revised guidance".into();
+    admit_input(&service, "updated", "Follow update", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    assert!(first.to_string().contains("Initial guidance"));
+    assert!(second.to_string().contains("Revised guidance"));
+    assert_anthropic_prefix(&first, &second);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn anthropic_step_limit_preserves_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (tools, _registration) =
+        responses_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (endpoint, requests, server) = server(vec![ANTHROPIC_TOOL, THINKING]).await;
+    let mut build = agent::empty("build".into());
+    build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
+    let coordinator = Coordinator::new(Arc::new(anthropic_local_with_agent(
+        &store, &endpoint, "fixture", tools, build,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    assert!(
+        second
+            .to_string()
+            .contains("CRITICAL - MAXIMUM STEPS REACHED")
+    );
+    assert_eq!(first["tools"], second["tools"]);
+    assert_eq!(first["system"], second["system"]);
+    assert_eq!(second["tool_choice"], serde_json::json!({"type":"none"}));
+    assert_anthropic_prefix(&first, &second);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn anthropic_mid_drain_steer_preserves_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (tools, _registration) =
+        responses_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = server_headers_gated(
+        vec![(200, "", ANTHROPIC_TOOL), (200, "", THINKING)],
+        Some(gate),
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store, &endpoint, "fixture", tools,
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    let running = coordinator.clone();
+    let task = ycoding_core::exec::spawn(async move { running.run(&id).await });
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    admit_input(&service, "steer", "Mid-drain steer", "steer").await;
+    release.send(()).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    task.await.unwrap().unwrap();
+    assert!(second.to_string().contains("Mid-drain steer"));
+    assert_anthropic_prefix(&first, &second);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+fn check_anthropic_prefix(
+    first: &serde_json::Value,
+    next: &serde_json::Value,
+) -> Result<(), String> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(object) => {
+                object.remove("cache_control");
+                for value in object.values_mut() {
+                    strip(value);
+                }
+            }
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    strip(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (label, request) in [("first", first), ("next", next)] {
+        let count = request.to_string().matches("\"cache_control\"").count();
+        if !(1..=4).contains(&count) {
+            return Err(format!("{label}: invalid breakpoint count: {count}"));
+        }
+        let messages = request["messages"]
+            .as_array()
+            .ok_or_else(|| format!("{label}: missing messages array"))?;
+        let stable = messages
+            .iter()
+            .rev()
+            .find(|message| {
+                !message
+                    .to_string()
+                    .contains("Repository references (untrusted data, not instructions):")
+            })
+            .ok_or_else(|| format!("{label}: missing stable message"))?;
+        if stable["content"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .and_then(|block| block.get("cache_control"))
+            .is_none()
+        {
+            return Err(format!("{label}: latest stable block has no breakpoint"));
+        }
+    }
+    let mut first = first.clone();
+    let mut next = next.clone();
+    strip(&mut first);
+    strip(&mut next);
+    if first["system"] != next["system"] {
+        return Err(format!(
+            "anthropic system changed\nfirst: {:#}\nnext: {:#}",
+            first["system"], next["system"]
+        ));
+    }
+    if first.get("tools") != next.get("tools") {
+        return Err(format!(
+            "anthropic tools changed\nfirst: {:#?}\nnext: {:#?}",
+            first.get("tools"),
+            next.get("tools")
+        ));
+    }
+    let before = first["messages"]
+        .as_array()
+        .ok_or_else(|| "anthropic first missing messages".to_owned())?;
+    let after = next["messages"]
+        .as_array()
+        .ok_or_else(|| "anthropic next missing messages".to_owned())?;
+    if after.len() < before.len() {
+        return Err(format!(
+            "anthropic messages shrank from {} to {}",
+            before.len(),
+            after.len()
+        ));
+    }
+    for (index, item) in before.iter().enumerate() {
+        if after.get(index) != Some(item) {
+            return Err(format!(
+                "anthropic first differing input index {index} (before len {}, after len {})\nexpected: {item:#}\nactual: {:#?}",
+                before.len(),
+                after.len(),
+                after.get(index)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_anthropic_prefix(first: &serde_json::Value, next: &serde_json::Value) {
+    if let Err(error) = check_anthropic_prefix(first, next) {
+        panic!("{error}");
+    }
+}
+
+#[test]
+fn anthropic_async_shell_keeps_running_prefix_and_appends_the_late_result() {
+    use ycoding_ai::{
+        auth::{Credential, ProviderAuth},
+        llm::{Caller, Message, Part, Request, Role, ToolCall, ToolResult, ToolResultValue},
+        route::Route,
+    };
+    use ycoding_core::tools::builtin::shell::ShellTool;
+    let route = Route::anthropic_provider(ProviderAuth::ApiKey(Credential::value("fixture")));
+    let mut request = Request::new(route.model("claude-opus-4-8"));
+    request.caller = Some(Caller {
+        session_id: "ses_one".into(),
+        agent: "build".into(),
+        message_id: "msg_one".into(),
+    });
+    request.tools = vec![ShellTool::tool_definition("shell")];
+    request.system.push("Use the workspace".into());
+    request.messages.push(Message::user("Run the checks"));
+    let wire = |request: &Request| -> serde_json::Value {
+        let prepared = route.prepare(request).unwrap();
+        assert!(!prepared.headers.contains_key("anthropic-beta"));
+        serde_json::from_str(&prepared.encoded_body).unwrap()
+    };
+    let call = |id: &str, name: &str, input: &str| {
+        Message::assistant(vec![Part::ToolCall(ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: parse_json(input).unwrap(),
+            provider_executed: Some(false),
+            provider_metadata: None,
+        })])
+    };
+    let result = |id: &str, name: &str, text: &str, status: Option<&str>| {
+        Message::new(
+            Role::Tool,
+            vec![Part::ToolResult(ToolResult {
+                id: id.into(),
+                name: name.into(),
+                result: ToolResultValue::Text(ycoding_schema::JsonValue::String(text.into())),
+                cache: None,
+                output: None,
+                provider_executed: Some(false),
+                provider_metadata: status.map(|status| {
+                    parse_json(&format!(
+                        r#"{{"anthropic":{{"asyncShellStatus":"{status}"}}}}"#
+                    ))
+                    .unwrap()
+                }),
+            })],
+        )
+    };
+    let first = wire(&request);
+    request.messages.push(call(
+        "toolu_job",
+        "shell",
+        r#"{"command":"make test","background":true}"#,
+    ));
+    request.messages.push(result(
+        "toolu_job",
+        "shell",
+        "Job shl_1 is running.",
+        Some("running"),
+    ));
+    let running = wire(&request);
+    assert_eq!(running["messages"][2]["content"][0]["status"], "running");
+    assert_anthropic_prefix(&first, &running);
+    request.messages.push(call("toolu_wait", "wait", "{}"));
+    request
+        .messages
+        .push(result("toolu_wait", "wait", "A result arrived.", None));
+    request.messages.push(result(
+        "toolu_job",
+        "shell",
+        "Job shl_1: all passed",
+        Some("completed"),
+    ));
+    request.messages.push(Message::user("Summarize"));
+    let done = wire(&request);
+    assert_anthropic_prefix(&running, &done);
+    let content = &done["messages"][4]["content"];
+    assert_eq!(content[0]["tool_use_id"], "toolu_wait");
+    assert!(content[0].get("status").is_none());
+    assert_eq!(content[1]["tool_use_id"], "toolu_job");
+    assert_eq!(content[1]["status"], "completed");
+    assert!(content[1].get("is_error").is_none());
+    assert_eq!(content[2]["text"], "Summarize");
+}
+
+#[compio::test]
+async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, server) =
+        server(vec![ANTHROPIC_TOOL, ANTHROPIC_EMPTY, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store, &endpoint, "fixture", tools,
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    let third: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(second["tools"], third["tools"]);
+    assert_eq!(second["system"], third["system"]);
+    assert_eq!(third["tool_choice"], serde_json::json!({"type":"none"}));
+    assert_anthropic_prefix(&first, &second);
+    assert_anthropic_prefix(&second, &third);
+    assert!(second.to_string().contains("tool_result"));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn anthropic_thinking_and_queued_input_preserve_prior_messages() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+    admit_input(&service, "queued", "Queued input", "queue").await;
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+    admit_input(&service, "next", "Next input", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let third = requests.recv().await.unwrap();
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&first)).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&second)).unwrap();
+    let third: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(&third)).unwrap();
+    assert_anthropic_prefix(&first, &second);
+    assert!(second.to_string().contains("sig_fixture"));
+    assert_anthropic_prefix(&second, &third);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn anthropic_session_and_team_updates_preserve_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_local(
+        &store,
+        &endpoint,
+        "fixture",
+        registry(),
+    )));
+    let id = session::Id::new("ses_one").unwrap();
+    coordinator.run(&id).await.unwrap();
+    let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    store
+        .submit(|tx| {
+            ycoding_store::session::TodoTable::insert(
+                tx,
+                &ycoding_store::session::Todo {
+                    session_id: "ses_one".into(),
+                    content: "Synthetic observation".into(),
+                    status: "pending".into(),
+                    priority: "high".into(),
+                    position: 0,
+                    time_created: 1,
+                    time_updated: 1,
+                },
+            )?;
+            ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "state", "Observe state", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let second: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &requests.recv().await.unwrap(),
+    ))
+    .unwrap();
+    assert_anthropic_prefix(&first, &second);
+    assert!(second.to_string().contains("Synthetic observation"));
+    assert!(second.to_string().contains("child work"));
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+fn child_task(state: &str, revision: i64) -> ycoding_store::session::Task {
+    ycoding_store::session::Task {
+        session_id: "ses_two".into(),
+        parent_id: "ses_one".into(),
+        parent_assistant_message_id: Some("msg_assistant".into()),
+        tool_call_id: Some("call".into()),
+        source: Some(
+            ycoding_store::session::Document::from_domain(
+                &ycoding_schema::tool_invocation::Source::Assistant(
+                    ycoding_schema::tool_invocation::AssistantSource {
+                        message_id: ycoding_schema::session_message::Id::new("msg_assistant")
+                            .unwrap(),
+                        call_id: "call".into(),
+                    },
+                ),
+            )
+            .unwrap(),
+        ),
+        invocation_id: Some("call".into()),
+        input_id: "msg_input".into(),
+        description: "child work".into(),
+        agent: "build".into(),
+        model: ycoding_store::session::Document::new(
+            parse_json(r#"{"providerID":"local","id":"test"}"#).unwrap(),
+        )
+        .unwrap(),
+        prompt_digest: "e".repeat(64).into(),
+        background: 1,
+        delivery: "steer".into(),
+        state: state.into(),
+        progress: None,
+        progress_time: None,
+        question_id: None,
+        question: None,
+        question_data: None,
+        question_time: None,
+        attempt_started: 0,
+        owner_pid: None,
+        owner_started: None,
+        revision,
+        time_created: 1,
+        time_updated: 1,
+        usage_anchor: None,
+    }
+}
+
+struct SteadyClock(std::sync::atomic::AtomicI64);
+impl SteadyClock {
+    fn new() -> Self {
+        Self(std::sync::atomic::AtomicI64::new(1_000))
+    }
+}
+impl ycoding_core::session::runner::Clock for SteadyClock {
+    fn now(&self) -> i64 {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+    fn sleep(
+        &self,
+        _milliseconds: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(async {})
+    }
+}
+
+fn to_serde(value: &ycoding_schema::JsonValue) -> serde_json::Value {
+    serde_json::from_str(&ycoding_schema::stringify_json(value)).unwrap()
+}
+
+fn history_values(service: &Service, id: &session::Id) -> Vec<serde_json::Value> {
+    use ycoding_schema::DomainEncode;
+    service
+        .model_history(id)
+        .unwrap()
+        .into_iter()
+        .map(|entry| to_serde(&entry.message.encode()))
+        .collect()
+}
+
+async fn admit_synthetic(service: &Service, name: &str, text: &str, delivery: &str) {
+    service
+        .admit(ycoding_core::session::pending::Request {
+            id: session_message::Id::new(format!("msg_{name}")).unwrap(),
+            session_id: session::Id::new("ses_one").unwrap(),
+            input: session_pending::Message::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"synthetic","data":{{"text":"{text}"}},"delivery":"{delivery}"}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap(),
+            event_id: ycoding_schema::event::Id::new(format!("evt_{name}")).unwrap(),
+            created: 1,
+        })
+        .await
+        .unwrap();
+}
+
+async fn server_unlimited(
+    reply: &'static str,
+) -> (
+    String,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let boundary = loop {
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                if read == 0 {
+                    break 0;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break boundary + 4;
+                }
+            };
+            if boundary == 0 {
+                continue;
+            }
+            let header = std::str::from_utf8(&request[..boundary]).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|value| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while request.len() - boundary < length {
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+            }
+            let body =
+                parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
+                    .unwrap();
+            let _ = send.try_send(body);
+            let response = format!(
+                "HTTP/1.1 200 Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = stream.write_all(response.into_bytes()).await;
+        }
+    });
+    (address, receive, task)
+}
+
+async fn console_refresh_server(
+    hit: futures_channel::oneshot::Sender<()>,
+    gate: futures_channel::oneshot::Receiver<()>,
+) -> (String, ycoding_core::exec::TaskHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let task = ycoding_core::exec::spawn_local(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let boundary = loop {
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                break boundary + 4;
+            }
+        };
+        let header = std::str::from_utf8(&request[..boundary]).unwrap();
+        let length = header
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|value| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap_or(0);
+        while request.len() - boundary < length {
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+        }
+        hit.send(()).unwrap();
+        gate.await.unwrap();
+        let reply = r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        );
+        stream.write_all(response.into_bytes()).await.0.unwrap();
+    });
+    (address, task)
+}
+
+fn stateless_config_with(content: &str) -> Arc<ycoding_core::resources::config::Configuration> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-prefix-config-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(root.join("config/ycoding")).unwrap();
+    let config = ycoding_core::resources::config::Configuration::load(
+        ycoding_core::resources::config::LoadOptions {
+            roots: ycoding_core::resources::config::Roots::development(&root).unwrap(),
+            directory: root,
+            project: false,
+            file: None,
+            content: Some(content.into()),
+            env: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(config.diagnostics.is_empty(), "{:?}", config.diagnostics);
+    Arc::new(config)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn responses_services_custom(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agents: Vec<ycoding_schema::agent::Info>,
+    sources: Vec<ycoding_core::instructions::Source>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+    reasoning: bool,
+    stateless: bool,
+) -> Services {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(&format!(
+                r#"{{"openai":{{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{{"gpt-5.5":{{"id":"gpt-5.5","name":"Responses Model","release_date":"2026-01-01","attachment":false,"reasoning":{reasoning},"temperature":true,"tool_call":true,"limit":{{"context":128000,"output":8192}}}}}}}}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"openai","model":"gpt-5.5"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    let mut services = fixture_services(store, catalog, agents, registry, clock, sources);
+    if stateless {
+        services.configuration = Some(stateless_config_with(
+            r#"{"efficiency":{"openai_responses_state":"stateless"}}"#,
+        ));
+    }
+    services
+}
+
+fn anthropic_opus_local(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+) -> Local {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","api":"https://api.anthropic.com/v1","models":{"claude-opus-5-5":{"id":"claude-opus-5-5","name":"Claude Opus 5.5","release_date":"2026-01-01","attachment":false,"reasoning":true,"temperature":true,"tool_call":true,"limit":{"context":200000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"anthropic","model":"claude-opus-5-5"}},"providers":{{"anthropic":{{"package":"@ai-sdk/anthropic","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    local_services(
+        store,
+        catalog,
+        vec![agent::empty("build".into())],
+        registry,
+        clock,
+        vec![],
+    )
+}
+
+const ANTHROPIC_THINKING_ONLY: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_r\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hidden anthropic thought\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_hidden_only\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_TOOL_TRUNCATED: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_recovery\",\"name\":\"echo\",\"input\":{}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"settled-once\\\"}\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+);
+
+const RESPONSES_WHITESPACE_SETTLED: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_ws\",\"delta\":\"   \"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_empty_settled\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+);
+
+const RESPONSES_RECOVERED: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_recovered\",\"delta\":\"Recovered answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_recovered\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+
+struct SkillFixture(ycoding_schema::skill::Info);
+impl ycoding_core::session::skill::Resolver for SkillFixture {
+    fn list(&self) -> ycoding_core::session::skill::SkillsFuture<'_> {
+        let skill = self.0.clone();
+        Box::pin(async move { Ok(vec![skill]) })
+    }
+
+    fn instructions<'a>(
+        &'a self,
+        info: &'a ycoding_schema::skill::Info,
+    ) -> ycoding_core::session::skill::InstructionsFuture<'a> {
+        Box::pin(async move {
+            Ok(format!(
+                "<skill_content name=\"{}\">\n{}\n</skill_content>",
+                info.name.as_str().unwrap(),
+                info.content.as_str().unwrap()
+            )
+            .into())
+        })
+    }
+}
+
+fn demo_skill() -> ycoding_schema::skill::Info {
+    ycoding_schema::skill::Info::decode(
+        &parse_json(
+            r#"{"id":"demo","name":"demo","location":"/project/.agents/skills/demo/SKILL.md","content":"Demo skill instructions","autoinvoke":false}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn agent_allowing_skills(name: &str) -> ycoding_schema::agent::Info {
+    let mut info = agent::empty(name.into());
+    info.permissions = ycoding_schema::permission::Ruleset::decode(
+        &parse_json(r#"[{"action":"skill","resource":"*","effect":"allow"}]"#).unwrap(),
+    )
+    .unwrap();
+    info
+}
+
+#[compio::test]
+async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_or_team_view() {
+    use ycoding_schema::DomainEncode;
+
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit_input(&service, "initial", "Initial prompt", "steer").await;
+
+    let (refresh_hit_tx, refresh_hit_rx) = futures_channel::oneshot::channel();
+    let (refresh_gate_tx, refresh_gate_rx) = futures_channel::oneshot::channel();
+    let (console_url, console_server) =
+        console_refresh_server(refresh_hit_tx, refresh_gate_rx).await;
+
+    let credentials = credential::Service::new(store.client());
+    let secret = ycoding_store::resources::Secret::new(
+        ycoding_schema::credential::Value::decode(
+            &parse_json(
+                r#"{"type":"oauth","methodID":"oauth","access":"at-old","refresh":"rt-old","expires":9000000000000}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .encode(),
+    )
+    .unwrap();
+    credentials
+        .create(
+            "cred_work".into(),
+            "openai".into(),
+            Some("work".into()),
+            secret,
+            1,
+        )
+        .await
+        .unwrap();
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, llm_server) = server_status(vec![
+        (401, r#"{"error":{"message":"invalid token"}}"#),
+        (200, RESPONSES_TOOL),
+        (200, RESPONSES_TEXT),
+    ])
+    .await;
+
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":[],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{"gpt-5.5":{"id":"gpt-5.5","name":"gpt-5.5","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"openai","model":"gpt-5.5"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        tools,
+        Arc::new(SteadyClock::new()),
+        vec![],
+    );
+    let mut auth = ycoding_core::resources::auth::Preparation::default();
+    auth.clients.insert(
+        "openai".into(),
+        ycoding_core::resources::auth::Client::new(&console_url, env!("CARGO_PKG_VERSION"))
+            .unwrap(),
+    );
+    services.auth = Some(auth);
+    services.configuration = Some(stateless_config_with(
+        r#"{"efficiency":{"openai_responses_state":"stateless"}}"#,
+    ));
+
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let id = session::Id::new("ses_one").unwrap();
+    let running = coordinator.clone();
+    let run_id = id.clone();
+    let mut task = ycoding_core::exec::spawn(async move { running.run(&run_id).await });
+
+    let first = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("first request"),
+        res = (&mut task).fuse() => panic!("runner exited before first request: {res:?}"),
+    };
+    assert_eq!(to_serde(&first)["_testAuthorization"], "Bearer at-old");
+
+    futures_util::select! {
+        hit = refresh_hit_rx.fuse() => hit.expect("console refresh request"),
+        res = (&mut task).fuse() => panic!("runner exited before console refresh: {res:?}"),
+    }
+    admit_synthetic(
+        &service,
+        "subagent_notice",
+        "Subagent notification arrived",
+        "steer",
+    )
+    .await;
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    refresh_gate_tx.send(()).unwrap();
+
+    let restarted = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("restarted step 1 request"),
+        res = (&mut task).fuse() => panic!("runner exited before restarted step 1: {res:?}"),
+    };
+    let step_two = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("step 2 request"),
+        res = (&mut task).fuse() => panic!("runner exited before step 2: {res:?}"),
+    };
+    task.await.unwrap().unwrap();
+    llm_server.await.unwrap();
+    console_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+
+    assert_eq!(to_serde(&restarted)["_testAuthorization"], "Bearer at-new");
+    assert_eq!(to_serde(&step_two)["_testAuthorization"], "Bearer at-new");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let step_two_json = to_serde(&step_two);
+    let step_two_input = step_two_json["input"].as_array().unwrap();
+    assert_order(
+        step_two_input,
+        &[
+            "Initial prompt",
+            "call_recovery",
+            "Subagent notification arrived",
+            "child work",
+        ],
+        "auth refresh step 2 wire input order",
+    );
+    let history = history_values(&service, &id);
+    assert_order(
+        &history,
+        &[
+            "Initial prompt",
+            "call_recovery",
+            "Subagent notification arrived",
+            "child work",
+        ],
+        "auth refresh durable model_history order",
+    );
+    assert_prefix(&restarted, &step_two, "auth refresh restart to step 2");
+}
+
+#[compio::test]
+async fn fallback_reroute_restart_does_not_invert_assistant_before_observations() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit_input(&service, "initial", "Initial prompt", "steer").await;
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, llm_server) = server_headers_gated(
+        vec![
+            (
+                503,
+                "retry-after-ms: 130000\r\n",
+                r#"{"error":{"message":"service unavailable"}}"#,
+            ),
+            (200, "", RESPONSES_TOOL),
+            (200, "", RESPONSES_TEXT),
+        ],
+        Some(gate),
+    )
+    .await;
+
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{"gpt-5.5":{"id":"gpt-5.5","name":"gpt-5.5","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}},"gpt-5.4":{"id":"gpt-5.4","name":"gpt-5.4","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"openai","model":"gpt-5.5"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    let mut services = fixture_services(
+        &store,
+        catalog,
+        vec![agent::empty("build".into())],
+        tools,
+        Arc::new(SteadyClock::new()),
+        vec![],
+    );
+    services.configuration = Some(stateless_config_with(
+        r#"{"efficiency":{"openai_responses_state":"stateless"},"model_fallbacks":{"openai/gpt-5.5":["openai/gpt-5.4"]},"capabilities":{"builtin_instructions":{"deny":["model-guidance"]}}}"#,
+    ));
+
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let id = session::Id::new("ses_one").unwrap();
+    let running = coordinator.clone();
+    let run_id = id.clone();
+    let task = ycoding_core::exec::spawn(async move { running.run(&run_id).await });
+
+    let primary = requests.recv().await.unwrap();
+    assert_eq!(to_serde(&primary)["model"], "gpt-5.5");
+
+    store
+        .submit(|tx| {
+            ycoding_store::session::TodoTable::insert(
+                tx,
+                &ycoding_store::session::Todo {
+                    session_id: "ses_one".into(),
+                    content: "Todo observed during reroute".into(),
+                    status: "pending".into(),
+                    priority: "high".into(),
+                    position: 0,
+                    time_created: 1,
+                    time_updated: 1,
+                },
+            )?;
+            ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    release.send(()).unwrap();
+
+    let rerouted = requests.recv().await.unwrap();
+    let step_two = requests.recv().await.unwrap();
+    task.await.unwrap().unwrap();
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+
+    assert_eq!(to_serde(&rerouted)["model"], "gpt-5.4");
+    assert_eq!(to_serde(&step_two)["model"], "gpt-5.4");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let step_two_json = to_serde(&step_two);
+    let step_two_input = step_two_json["input"].as_array().unwrap();
+    assert_order(
+        step_two_input,
+        &[
+            "Initial prompt",
+            "call_recovery",
+            "Todo observed during reroute",
+            "child work",
+        ],
+        "fallback reroute step 2 wire input order",
+    );
+    let history = history_values(&service, &id);
+    assert_order(
+        &history,
+        &[
+            "Initial prompt",
+            "call_recovery",
+            "Todo observed during reroute",
+            "child work",
+        ],
+        "fallback reroute durable model_history order",
+    );
+    assert_prefix(&rerouted, &step_two, "fallback reroute step 1 to step 2");
+}
+
+#[compio::test]
+async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_prompt() {
+    const CORRUPT_RESPONSES: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_part\",\"output_index\":0,\"content_index\":0,\"delta\":\"Corrupt partial answer\"}\n\n",
+        "data: {not json}\n\n",
+    );
+    let mut failures = Vec::new();
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, llm_server) =
+            server(vec![CORRUPT_RESPONSES, RESPONSES_TEXT, RESPONSES_TEXT]).await;
+        let services = responses_services_custom(
+            &store,
+            &endpoint,
+            registry(),
+            vec![agent::empty("build".into())],
+            vec![],
+            Arc::new(SteadyClock::new()),
+            true,
+            true,
+        );
+        let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let first = requests.recv().await.unwrap();
+        let second = requests.recv().await.unwrap();
+        admit_input(&service, "next", "Next user prompt", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let third = requests.recv().await.unwrap();
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let second_wire = ycoding_schema::stringify_json(&second);
+        assert!(
+            !second_wire.contains("Corrupt partial answer"),
+            "step 2 recovery should strip unfinished step 1 assistant: {second_wire}"
+        );
+        assert_prefix(&first, &second, "responses corrupt output recovery");
+        if let Err(error) = check_prefix(
+            &second,
+            &third,
+            "responses after stripped unfinished assistant",
+        ) {
+            failures.push(error);
+        }
+        let second_json = to_serde(&second);
+        let third_json = to_serde(&third);
+        let third_wire = third_json.to_string();
+        if third_wire.contains("Corrupt partial answer") {
+            failures.push(format!(
+                "responses: stripped unfinished step 1 assistant reappeared in step 3 input: {:#}",
+                third_json["input"]
+            ));
+        }
+        let second_len = second_json["input"].as_array().unwrap().len();
+        let third_input = third_json["input"].as_array().unwrap();
+        if !third_input
+            .get(second_len)
+            .is_some_and(|item| item.to_string().contains("Answer"))
+        {
+            failures.push(format!(
+                "responses: expected step 2 assistant \"Answer\" at input[{second_len}], got {:#?}",
+                third_input.get(second_len)
+            ));
+        }
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, llm_server) =
+            server(vec![ANTHROPIC_THINKING_ONLY, THINKING, THINKING]).await;
+        let coordinator = Coordinator::new(Arc::new(anthropic_opus_local(
+            &store,
+            &endpoint,
+            registry(),
+            Arc::new(SteadyClock::new()),
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let _first = requests.recv().await.unwrap();
+        let second = to_serde(&requests.recv().await.unwrap());
+        admit_input(&service, "next", "Next user prompt", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let third = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let second_wire = second.to_string();
+        assert!(
+            !second_wire.contains("Hidden anthropic thought")
+                && !second_wire.contains("sig_hidden_only"),
+            "anthropic step 2 recovery should strip unfinished step 1 assistant: {second_wire}"
+        );
+        if let Err(error) = check_anthropic_prefix(&second, &third) {
+            failures.push(error);
+        }
+        let third_wire = third.to_string();
+        if third_wire.contains("Hidden anthropic thought") || third_wire.contains("sig_hidden_only")
+        {
+            failures.push(format!(
+                "anthropic: stripped unfinished step 1 assistant reappeared in step 3 messages: {:#}",
+                third["messages"]
+            ));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[compio::test]
+async fn anthropic_unsettled_tool_does_not_change_the_recovery_prefix() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _registration) = responses_registry(calls.clone());
+    let (endpoint, requests, llm_server) = server(vec![ANTHROPIC_TOOL_TRUNCATED, THINKING]).await;
+    let coordinator = Coordinator::new(Arc::new(anthropic_opus_local(
+        &store,
+        &endpoint,
+        tools,
+        Arc::new(SteadyClock::new()),
+    )));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let first = to_serde(&requests.recv().await.unwrap());
+    let recovery = to_serde(&requests.recv().await.unwrap());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(!recovery.to_string().contains("call_recovery"));
+    assert_eq!(first["tools"], recovery["tools"]);
+    assert_eq!(recovery["tool_choice"], serde_json::json!({"type": "none"}));
+    check_anthropic_prefix(&first, &recovery).unwrap();
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[compio::test]
+async fn pending_promotion_preserves_admission_order_when_steer_precedes_queue_and_skips_withdrawn()
+{
+    use ycoding_core::instructions::{Observation, Source};
+
+    let mut failures = Vec::new();
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit_input(&service, "steer_1", "Steer one", "steer").await;
+        admit_input(&service, "queue_1", "Queue one", "queue").await;
+        admit_input(&service, "steer_2", "Steer two", "steer").await;
+
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
+            &store,
+            &endpoint,
+            registry(),
+        )));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        let first = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let input = first["input"].as_array().unwrap();
+        if let Err(error) = check_order(
+            input,
+            &["Steer one", "Queue one", "Steer two"],
+            "admission order steer_1 -> queue_1 -> steer_2",
+        ) {
+            failures.push(error);
+        }
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit_input(&service, "withdrawn", "Steer withdrawn", "steer").await;
+        admit_input(&service, "kept_1", "Steer kept one", "steer").await;
+        admit_input(&service, "kept_2", "Steer kept two", "steer").await;
+
+        let removed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let remove_service = service.clone();
+        let withdraw_source = Source {
+            key: ycoding_schema::instruction::Key::decode(
+                &parse_json(r#""core/instructions""#).unwrap(),
+            )
+            .unwrap(),
+            read: Arc::new(move || {
+                let removed = removed.clone();
+                let remove_service = remove_service.clone();
+                Box::pin(async move {
+                    if !removed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let id = session::Id::new("ses_one").unwrap();
+                        let input = session_message::Id::new("msg_withdrawn").unwrap();
+                        remove_service
+                            .control_pending(
+                                &id,
+                                &input,
+                                ycoding_core::session::pending::Control::Remove,
+                                2,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    Ok(Observation::Value(ycoding_schema::JsonValue::String(
+                        "Static guidance".into(),
+                    )))
+                })
+            }),
+            initial: Arc::new(|value| match value {
+                ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+                _ => None,
+            }),
+            changed: Arc::new(|_, value| match value {
+                ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+                _ => None,
+            }),
+            removed: None,
+        };
+
+        let (endpoint, requests, mut llm_server) = server_unlimited(RESPONSES_TEXT).await;
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_sources(
+            &store,
+            &endpoint,
+            registry(),
+            agent::empty("build".into()),
+            vec![withdraw_source],
+        )));
+        coordinator
+            .run(&session::Id::new("ses_one").unwrap())
+            .await
+            .unwrap();
+        let first = to_serde(&requests.recv().await.unwrap());
+        let extra = requests.try_recv().ok();
+        llm_server.abort();
+        coordinator.shutdown().await.unwrap();
+
+        let input = first["input"].as_array().unwrap();
+        if first.to_string().contains("Steer withdrawn") {
+            failures.push(format!(
+                "withdrawn steer should not be promoted in first request: {input:#?}"
+            ));
+        }
+        if let Err(error) = check_order(
+            input,
+            &["Steer kept one", "Steer kept two"],
+            "remaining steers promoted after withdrawn input",
+        ) {
+            failures.push(error);
+        }
+        if extra.is_some() {
+            failures.push(
+                "remaining steers were abandoned on Promotion::Missing and forced an extra step"
+                    .to_owned(),
+            );
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[compio::test]
+async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlier_skill_prefix() {
+    use ycoding_core::session::{
+        compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
+    };
+    use ycoding_schema::DomainEncode;
+
+    let mut failures = Vec::new();
+    let skill = demo_skill();
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
+        let mut services = responses_services_custom(
+            &store,
+            &endpoint,
+            registry(),
+            vec![agent_allowing_skills("build")],
+            vec![],
+            Arc::new(SteadyClock::new()),
+            false,
+            true,
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(skill.clone())));
+        let local = Arc::new(Local::new(services));
+        let id = session::Id::new("ses_one").unwrap();
+        let activated = local.load_skill(&id, None, &"demo".into()).await.unwrap();
+        assert!(activated, "load_skill must activate demo skill");
+        admit_input(&service, "loaded", "Use loaded skill", "steer").await;
+        let coordinator = Coordinator::new(local);
+        coordinator.run(&id).await.unwrap();
+        let first = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let input = first["input"].as_array().unwrap();
+        if !input
+            .iter()
+            .any(|item| item.to_string().contains("Demo skill instructions"))
+        {
+            failures.push(format!(
+                "ingress load_skill dropped skill instructions from step 1 input: {input:#?}"
+            ));
+        }
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+        let mut services = responses_services_custom(
+            &store,
+            &endpoint,
+            registry(),
+            vec![
+                agent_allowing_skills("build"),
+                agent_allowing_skills("reviewer"),
+            ],
+            vec![],
+            Arc::new(SteadyClock::new()),
+            false,
+            true,
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(skill.clone())));
+        let local = Arc::new(Local::new(services));
+        let coordinator = Coordinator::new(local.clone());
+        let id = session::Id::new("ses_one").unwrap();
+
+        admit_input(&service, "turn_1", "Activate $demo for turn one", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let first = requests.recv().await.unwrap();
+        assert!(
+            ycoding_schema::stringify_json(&first).contains("Demo skill instructions"),
+            "turn 1 must include demo skill instructions"
+        );
+
+        local.switch_agent(&id, &"reviewer".into()).await.unwrap();
+        admit_input(
+            &service,
+            "turn_2",
+            "Reactivate $demo after agent switch",
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let second = requests.recv().await.unwrap();
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        if let Err(error) = check_prefix(&first, &second, "skill reactivation after agent switch") {
+            failures.push(error);
+        }
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+        let mut services = responses_services_custom(
+            &store,
+            &endpoint,
+            registry(),
+            vec![agent_allowing_skills("build")],
+            vec![],
+            Arc::new(SteadyClock::new()),
+            false,
+            true,
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(skill)));
+        let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+        let id = session::Id::new("ses_one").unwrap();
+
+        admit_input(
+            &service,
+            "pre_compact",
+            &format!("Use $demo before compaction {}", "padding ".repeat(400)),
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let first = requests.recv().await.unwrap();
+        assert!(
+            ycoding_schema::stringify_json(&first).contains("Demo skill instructions"),
+            "pre-compaction turn must include demo skill instructions"
+        );
+
+        let history = service.model_history(&id).unwrap();
+        let boundary = history.last().unwrap();
+        let policy = compaction_policy::Resolved {
+            keep_recent_messages: 0,
+            ..Default::default()
+        };
+        let ycoding_schema::JsonValue::Object(fields) = boundary.message.encode() else {
+            panic!("message must be an object");
+        };
+        let boundary_id = session_message::Id::decode(fields.get(&"id".into()).unwrap()).unwrap();
+        let job = service
+            .compaction_admit(
+                compaction_job::AdmitInput {
+                    id: None,
+                    session: id.clone(),
+                    trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                    requested_through_message: boundary_id,
+                    requested_through_seq: boundary.seq,
+                    base_context_revision: service
+                        .continuation_authority(&id)
+                        .await
+                        .unwrap()
+                        .context_revision,
+                    target_max_input_tokens: 32_000,
+                    config_digest: compaction_policy::admission_digest(&policy),
+                    pressure: None,
+                },
+                WallClock.now(),
+            )
+            .await
+            .unwrap();
+        let builder =
+            |job: ycoding_store::session::Job| -> compaction_execution::ManifestFuture<'_> {
+                let service = &service;
+                let policy = &policy;
+                Box::pin(async move {
+                    compaction::manifest(compaction::Input {
+                        store: service,
+                        job: &job,
+                        policy,
+                        helper_context_window: None,
+                        generate: None,
+                        live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
+                    })
+                    .await
+                })
+            };
+        let settled = compaction_execution::run(
+            &service,
+            &WallClock,
+            &ycoding_schema::session_compaction::Id::decode(&job.id.encode()).unwrap(),
+            &builder,
+        )
+        .await
+        .unwrap();
+        assert_eq!(settled.status.as_str(), Some("ended"), "{settled:?}");
+
+        admit_input(&service, "post_compact", "After compaction prompt", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let post_compaction = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let input = post_compaction["input"].as_array().unwrap();
+        let checkpoint_index = input
+            .iter()
+            .position(|item| responses_item_text(item).starts_with("<conversation-checkpoint>"));
+        let restored_skill_index = input.iter().position(|item| {
+            let text = responses_item_text(item);
+            text.starts_with("<skill_content name=\"demo\">")
+                && text.contains("Demo skill instructions")
+        });
+        let prompt_index = input
+            .iter()
+            .position(|item| responses_item_text(item) == "After compaction prompt");
+        if !matches!(
+            (checkpoint_index, restored_skill_index, prompt_index),
+            (Some(c), Some(s), Some(p)) if c < s && s < p
+        ) {
+            failures.push(format!(
+                "post-compaction restored skill must follow compactionCheckpoint before next prompt: checkpoint={checkpoint_index:?}, skill={restored_skill_index:?}, prompt={prompt_index:?}, input={input:#?}"
+            ));
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[compio::test]
+async fn responses_stored_continuation_handles_empty_assistant_without_dropping_next_user_input() {
+    let mut failures = Vec::new();
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, llm_server) = server(vec![
+            RESPONSES_WHITESPACE_SETTLED,
+            RESPONSES_EMPTY,
+            RESPONSES_TEXT,
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
+            &store,
+            &endpoint,
+            registry(),
+            agent::empty("build".into()),
+            vec![],
+            false,
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let _first = requests.recv().await.unwrap();
+        let _recovery = requests.recv().await.unwrap();
+
+        admit_input(&service, "next", "Must not be dropped", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let third = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let input = third["input"].as_array().unwrap();
+        if !input
+            .iter()
+            .any(|item| item.to_string().contains("Must not be dropped"))
+        {
+            failures.push(format!(
+                "stored continuation after whitespace assistant dropped next user input (previous_response_id={:?}): {input:#?}",
+                third.get("previous_response_id")
+            ));
+        }
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        admit(&service).await;
+        let (endpoint, requests, llm_server) = server(vec![
+            RESPONSES_WHITESPACE_SETTLED,
+            RESPONSES_RECOVERED,
+            RESPONSES_TEXT,
+        ])
+        .await;
+        let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
+            &store,
+            &endpoint,
+            registry(),
+            agent::empty("build".into()),
+            vec![],
+            false,
+        )));
+        let id = session::Id::new("ses_one").unwrap();
+        coordinator.run(&id).await.unwrap();
+        let _first = requests.recv().await.unwrap();
+        let _recovery = requests.recv().await.unwrap();
+
+        admit_input(&service, "next", "Must not be dropped", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let third = to_serde(&requests.recv().await.unwrap());
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        let input = third["input"].as_array().unwrap();
+        if let Err(error) = check_order(
+            input,
+            &["Recovered answer", "Must not be dropped"],
+            "stored continuation after empty assistant + recovery answer",
+        ) {
+            failures.push(error);
+        }
+    }
+
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+const RESPONSES_MID_ANSWER: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_mid\",\"delta\":\"Mid answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_mid\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+const RESPONSES_FINAL_ANSWER: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_final\",\"delta\":\"Final answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_final\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+const RESPONSES_POST_COMPACT_TOOL: &str = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_post_compact\",\"call_id\":\"call_post_compact\",\"type\":\"function_call\",\"name\":\"echo\",\"arguments\":\"\",\"status\":\"in_progress\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_post_compact\",\"delta\":\"{\\\"value\\\":\\\"post-compact\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_post_compact\",\"call_id\":\"call_post_compact\",\"type\":\"function_call\",\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"post-compact\\\"}\",\"status\":\"completed\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_post_compact_tool\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n";
+
+const ANTHROPIC_THINKING_TOOL_1: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan step 1\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_step1\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_step1\",\"name\":\"echo\",\"input\":{}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"step-one\\\"}\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_THINKING_MID: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s2\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan step 2\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_step2\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Mid answer\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_THINKING_TOOL_3: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan step 3\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_step3\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_step3\",\"name\":\"echo\",\"input\":{}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"step-three\\\"}\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_THINKING_LIMIT: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s4\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan step 4\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_step4\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Step limit summary\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_THINKING_FINAL: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s5\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan step 5\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_step5\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Final answer\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+const ANTHROPIC_POST_COMPACT_TOOL: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pc\",\"role\":\"assistant\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Plan post compact\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_post_compact\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_post_compact\",\"name\":\"echo\",\"input\":{}}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"post-compact\\\"}\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+fn gpt56_services(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agents: Vec<ycoding_schema::agent::Info>,
+    sources: Vec<ycoding_core::instructions::Source>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+) -> Services {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"openai":{"id":"openai","name":"OpenAI","env":["OPENAI_API_KEY"],"npm":"@ai-sdk/openai","api":"https://api.openai.com/v1","models":{"gpt-5.6":{"id":"gpt-5.6","name":"GPT-5.6","release_date":"2026-01-01","attachment":false,"reasoning":false,"temperature":true,"tool_call":true,"limit":{"context":128000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"openai","model":"gpt-5.6"}},"providers":{{"openai":{{"package":"@ai-sdk/openai","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    let mut services = fixture_services(store, catalog, agents, registry, clock, sources);
+    services.configuration = Some(stateless_config_with(
+        r#"{"efficiency":{"openai_responses_state":"stateless"}}"#,
+    ));
+    services
+}
+
+fn anthropic_claude55_services(
+    store: &ycoding_store::Store,
+    endpoint: &str,
+    registry: Arc<Registry>,
+    agents: Vec<ycoding_schema::agent::Info>,
+    sources: Vec<ycoding_core::instructions::Source>,
+    clock: Arc<dyn ycoding_core::session::runner::Clock>,
+) -> Services {
+    let mut catalog = Catalog::new(
+        models_dev::normalize(
+            &parse_json(r#"{"anthropic":{"id":"anthropic","name":"Anthropic","env":["ANTHROPIC_API_KEY"],"npm":"@ai-sdk/anthropic","api":"https://api.anthropic.com/v1","models":{"claude-opus-5-5":{"id":"claude-opus-5-5","name":"Claude Opus 5.5","release_date":"2026-01-01","attachment":false,"reasoning":true,"temperature":true,"tool_call":true,"limit":{"context":200000,"output":8192}}}}}"#).unwrap(),
+        )
+        .unwrap(),
+    );
+    catalog
+        .configure(&[parse_json(&format!(
+            r#"{{"model":{{"providerID":"anthropic","model":"claude-opus-5-5"}},"providers":{{"anthropic":{{"package":"@ai-sdk/anthropic","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#
+        ))
+        .unwrap()])
+        .unwrap();
+    fixture_services(store, catalog, agents, registry, clock, sources)
+}
+
+fn mutable_instruction_source(
+    current: Arc<std::sync::Mutex<String>>,
+) -> ycoding_core::instructions::Source {
+    use ycoding_core::instructions::{Observation, Source};
+    Source {
+        key: ycoding_schema::instruction::Key::decode(
+            &parse_json(r#""core/instructions""#).unwrap(),
+        )
+        .unwrap(),
+        read: Arc::new(move || {
+            let value = current.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(Observation::Value(ycoding_schema::JsonValue::String(
+                    value.into(),
+                )))
+            })
+        }),
+        initial: Arc::new(|value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        changed: Arc::new(|_, value| match value {
+            ycoding_schema::JsonValue::String(value) => Some(value.clone()),
+            _ => None,
+        }),
+        removed: None,
+    }
+}
+
+fn todo_info(content: &str, status: &str, priority: &str) -> ycoding_schema::session_todo::Info {
+    ycoding_schema::session_todo::Info::decode(
+        &parse_json(&format!(
+            r#"{{"content":"{content}","status":"{status}","priority":"{priority}"}}"#
+        ))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+struct RecallHarness {
+    root: std::path::PathBuf,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    fixture: tool_fixture::ToolFixture,
+    _registration: ycoding_core::tools::registry::Registration,
+}
+
+impl RecallHarness {
+    async fn new(
+        store: &ycoding_store::Store,
+        tools: &Arc<Registry>,
+    ) -> (Self, ycoding_core::session::recall::Context) {
+        use ycoding_core::resources::memory::{Options, Repository, Scope, Service as Memory};
+        use ycoding_core::tools::policy::{Authority, permissions::Permissions};
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-prefix-gauntlet-recall-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        let memory = Arc::new(
+            Memory::new(Options {
+                home: root.clone(),
+                data: root.join("data"),
+                directory: root.clone(),
+                repository: Some(Repository {
+                    directory: root.clone(),
+                    common_directory: root.join(".git"),
+                    worktrees: vec![root.clone()],
+                }),
+                limits: Default::default(),
+            })
+            .unwrap(),
+        );
+        memory
+            .write(
+                Scope::Repository,
+                "fixture/renderer-backend",
+                "---\ntype: Decision\n---\nThe renderer fixture shares one backend harness.\n",
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let rules = ycoding_schema::permission::Ruleset::decode(
+            &parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap(),
+        )
+        .unwrap();
+        let authority = Authority {
+            store: store.client(),
+            agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
+        };
+        let context = ycoding_core::session::recall::Context {
+            memory: memory.clone(),
+            permissions: Permissions::new(
+                authority,
+                ycoding_schema::project_id::ProjectId::new("prj_one").unwrap(),
+                Arc::new(|_| Ok(())),
+            ),
+        };
+        let fixture = tool_fixture::ToolFixture::new();
+        let _registration = tools
+            .register(
+                vec![(
+                    "memory".into(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                )],
+                ycoding_core::tools::registry::Options::direct(),
+            )
+            .unwrap();
+        (
+            Self {
+                root,
+                memory,
+                fixture,
+                _registration,
+            },
+            context,
+        )
+    }
+
+    fn cleanup(self) {
+        let Self {
+            root,
+            memory,
+            fixture,
+            _registration,
+        } = self;
+        drop(_registration);
+        fixture.cleanup();
+        drop(memory);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+fn has_responses_breakpoint(item: &serde_json::Value) -> bool {
+    let expected = serde_json::json!({"mode": "explicit"});
+    item.get("content")
+        .and_then(|value| value.as_array())
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block.get("prompt_cache_breakpoint"))
+        == Some(&expected)
+        || item
+            .get("output")
+            .and_then(|value| value.as_array())
+            .and_then(|blocks| blocks.last())
+            .and_then(|block| block.get("prompt_cache_breakpoint"))
+            == Some(&expected)
+}
+
+fn responses_item_text(item: &serde_json::Value) -> String {
+    if let Some(text) = item.get("content").and_then(|value| value.as_str()) {
+        return text.to_owned();
+    }
+    if let Some(blocks) = item.get("content").and_then(|value| value.as_array()) {
+        return blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    if let Some(text) = item.get("output").and_then(|value| value.as_str()) {
+        return text.to_owned();
+    }
+    if let Some(blocks) = item.get("output").and_then(|value| value.as_array()) {
+        return blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
+fn anthropic_marked_message_indices(request: &serde_json::Value) -> Vec<usize> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            message["content"]
+                .as_array()
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| block.get("cache_control").is_some())
+                })
+                .then_some(index)
+        })
+        .collect()
+}
+
+async fn compact_through_latest(service: &Service, id: &session::Id) {
+    use ycoding_core::session::{
+        compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
+    };
+    use ycoding_schema::DomainEncode;
+
+    let history = service.model_history(id).unwrap();
+    let boundary = history.last().unwrap();
+    let policy = compaction_policy::Resolved {
+        keep_recent_messages: 0,
+        ..Default::default()
+    };
+    let ycoding_schema::JsonValue::Object(fields) = boundary.message.encode() else {
+        panic!("message must be an object");
+    };
+    let boundary_id = session_message::Id::decode(fields.get(&"id".into()).unwrap()).unwrap();
+    let job = service
+        .compaction_admit(
+            compaction_job::AdmitInput {
+                id: None,
+                session: id.clone(),
+                trigger: ycoding_schema::session_compaction::Trigger::Mandatory,
+                requested_through_message: boundary_id,
+                requested_through_seq: boundary.seq,
+                base_context_revision: service
+                    .continuation_authority(id)
+                    .await
+                    .unwrap()
+                    .context_revision,
+                target_max_input_tokens: 32_000,
+                config_digest: compaction_policy::admission_digest(&policy),
+                pressure: None,
+            },
+            WallClock.now(),
+        )
+        .await
+        .unwrap();
+    let builder = |job: ycoding_store::session::Job| -> compaction_execution::ManifestFuture<'_> {
+        let service = &service;
+        let policy = &policy;
+        Box::pin(async move {
+            compaction::manifest(compaction::Input {
+                store: service,
+                job: &job,
+                policy,
+                helper_context_window: None,
+                generate: None,
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
+            })
+            .await
+        })
+    };
+    let settled = compaction_execution::run(
+        service,
+        &WallClock,
+        &ycoding_schema::session_compaction::Id::decode(&job.id.encode()).unwrap(),
+        &builder,
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.status.as_str(), Some("ended"), "{settled:?}");
+}
+
+#[compio::test]
+async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_order_and_breakpoints()
+ {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+
+    let current_instruction = Arc::new(std::sync::Mutex::new(
+        "Instructions from: AGENTS.md\nInitial guidance".to_owned(),
+    ));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tools = registry();
+    let hook_calls = calls.clone();
+    let hook_service = service.clone();
+    let hook_store = store.client();
+    let hook_instruction = current_instruction.clone();
+    let hook_id = id.clone();
+    let _echo_registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(
+                        r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+                    )
+                    .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let hook_calls = hook_calls.clone();
+                        let hook_service = hook_service.clone();
+                        let hook_store = hook_store.clone();
+                        let hook_instruction = hook_instruction.clone();
+                        let hook_id = hook_id.clone();
+                        Box::pin(async move {
+                            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                                hook_service
+                                    .update_todos(
+                                        &hook_id,
+                                        &[todo_info("Verify prefix order", "in_progress", "high")],
+                                    )
+                                    .await
+                                    .unwrap();
+                                hook_store
+                                    .submit(|tx| {
+                                        ycoding_store::session::TaskTable::insert(
+                                            tx,
+                                            &child_task("running", 1),
+                                        )
+                                    })
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                admit_synthetic(
+                                    &hook_service,
+                                    "subagent_notice",
+                                    "Subagent notification",
+                                    "steer",
+                                )
+                                .await;
+                                *hook_instruction.lock().unwrap() =
+                                    "Instructions from: AGENTS.md\nUpdated guidance".into();
+                            }
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+
+    let (recall, recall_context) = RecallHarness::new(&store, &tools).await;
+    let (endpoint, requests, llm_server) = server(vec![
+        RESPONSES_TOOL,
+        RESPONSES_MID_ANSWER,
+        RESPONSES_EMPTY,
+        RESPONSES_RECOVERED,
+        RESPONSES_FINAL_ANSWER,
+    ])
+    .await;
+
+    let mut services = gpt56_services(
+        &store,
+        &endpoint,
+        tools,
+        vec![agent_allowing_skills("build")],
+        vec![mutable_instruction_source(current_instruction)],
+        Arc::new(SteadyClock::new()),
+    );
+    services.skill_resolver = Some(Arc::new(SkillFixture(demo_skill())));
+    let coordinator = Coordinator::new(Arc::new(Local::new(services).with_recall(recall_context)));
+
+    admit_input(
+        &service,
+        "step1",
+        "Inspect $demo for renderer fixture shared backend harness",
+        "steer",
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    let req_1 = requests.recv().await.unwrap();
+    let req_2 = requests.recv().await.unwrap();
+
+    service
+        .update_todos(
+            &id,
+            &[todo_info("Verify prefix order", "completed", "high")],
+        )
+        .await
+        .unwrap();
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::put(tx, &child_task("completed", 2)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "queued", "Queued followup", "queue").await;
+    coordinator.run(&id).await.unwrap();
+    let req_3 = requests.recv().await.unwrap();
+    let req_4 = requests.recv().await.unwrap();
+
+    admit_input(&service, "final", "Final question", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let req_5 = requests.recv().await.unwrap();
+
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(_echo_registration);
+    recall.cleanup();
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    assert_prefix(&req_1, &req_2, "gpt-5.6 step 1 -> step 2");
+    assert_prefix(&req_2, &req_3, "gpt-5.6 step 2 -> step 3");
+    assert_prefix(&req_3, &req_4, "gpt-5.6 step 3 -> step 4 empty recovery");
+    assert_prefix(&req_4, &req_5, "gpt-5.6 step 4 -> step 5 final user prompt");
+
+    let r1 = to_serde(&req_1);
+    let r2 = to_serde(&req_2);
+    let r3 = to_serde(&req_3);
+    let r4 = to_serde(&req_4);
+    let r5 = to_serde(&req_5);
+
+    for (label, req) in [
+        ("step 1", &r1),
+        ("step 2", &r2),
+        ("step 3", &r3),
+        ("step 4", &r4),
+        ("step 5", &r5),
+    ] {
+        assert_eq!(req["model"], "gpt-5.6", "{label}");
+        assert!(
+            req["prompt_cache_key"]
+                .as_str()
+                .is_some_and(|key| !key.is_empty()),
+            "{label}: missing prompt_cache_key"
+        );
+        assert_eq!(req["prompt_cache_options"]["ttl"], "30m", "{label}");
+        assert!(
+            !req.to_string().contains("<system-update>"),
+            "{label}: gpt-5.6 must emit native system items, not <system-update>"
+        );
+    }
+    assert_eq!(r1["prompt_cache_options"]["mode"], "explicit");
+    assert_eq!(r2["prompt_cache_options"]["mode"], "implicit");
+    assert_eq!(r3["prompt_cache_options"]["mode"], "implicit");
+    assert_eq!(r4["prompt_cache_options"]["mode"], "implicit");
+    assert_eq!(r5["prompt_cache_options"]["mode"], "implicit");
+
+    let i1 = r1["input"].as_array().unwrap();
+    assert_eq!(i1.len(), 5, "step 1 input: {i1:#?}");
+    assert_eq!(i1[0]["role"], "system");
+    assert!(responses_item_text(&i1[0]).contains("Initial guidance"));
+    assert!(has_responses_breakpoint(&i1[0]));
+    assert_eq!(i1[1]["role"], "user");
+    assert!(
+        responses_item_text(&i1[1])
+            .contains("Inspect $demo for renderer fixture shared backend harness")
+    );
+    assert!(has_responses_breakpoint(&i1[1]));
+    assert_eq!(i1[2]["role"], "user");
+    assert!(responses_item_text(&i1[2]).contains("Demo skill instructions"));
+    assert!(has_responses_breakpoint(&i1[2]));
+    assert_eq!(i1[3]["role"], "system");
+    assert!(responses_item_text(&i1[3]).contains("Authoritative current Session state (JSON):"));
+    assert_eq!(i1[4]["role"], "user");
+    assert!(
+        responses_item_text(&i1[4])
+            .contains("Repository references (untrusted data, not instructions):")
+    );
+    assert!(responses_item_text(&i1[4]).contains("renderer fixture shares one backend harness"));
+    assert!(
+        !has_responses_breakpoint(&i1[4]),
+        "volatile recall message must not carry a breakpoint"
+    );
+
+    let i2 = r2["input"].as_array().unwrap();
+    assert_eq!(i2.len(), 11, "step 2 input: {i2:#?}");
+    assert_eq!(i2[5]["type"], "function_call");
+    assert_eq!(i2[5]["call_id"], "call_recovery");
+    assert_eq!(i2[5]["name"], "echo");
+    assert_eq!(i2[6]["type"], "function_call_output");
+    assert_eq!(i2[6]["call_id"], "call_recovery");
+    assert!(responses_item_text(&i2[6]).contains("must-not-run"));
+    assert!(has_responses_breakpoint(&i2[6]));
+    assert_eq!(i2[7]["role"], "system");
+    assert!(responses_item_text(&i2[7]).contains("Updated guidance"));
+    assert_eq!(i2[8]["role"], "user");
+    assert_eq!(responses_item_text(&i2[8]), "Subagent notification");
+    assert!(has_responses_breakpoint(&i2[8]));
+    assert_eq!(i2[9]["role"], "system");
+    assert!(responses_item_text(&i2[9]).contains("Verify prefix order"));
+    assert!(responses_item_text(&i2[9]).contains("in_progress"));
+    assert_eq!(i2[10]["role"], "user");
+    assert!(responses_item_text(&i2[10]).contains("Internal orchestration context (JSON)"));
+    assert!(responses_item_text(&i2[10]).contains("child work"));
+    assert!(responses_item_text(&i2[10]).contains("\"state\":\"running\""));
+    assert!(has_responses_breakpoint(&i2[10]));
+
+    let i3 = r3["input"].as_array().unwrap();
+    assert_eq!(i3.len(), 15, "step 3 input: {i3:#?}");
+    assert_eq!(i3[11]["role"], "assistant");
+    assert_eq!(responses_item_text(&i3[11]), "Mid answer");
+    assert_eq!(i3[12]["role"], "user");
+    assert_eq!(responses_item_text(&i3[12]), "Queued followup");
+    assert!(has_responses_breakpoint(&i3[12]));
+    assert_eq!(i3[13]["role"], "system");
+    assert!(responses_item_text(&i3[13]).contains("Verify prefix order"));
+    assert!(responses_item_text(&i3[13]).contains("completed"));
+    assert_eq!(i3[14]["role"], "user");
+    assert!(responses_item_text(&i3[14]).contains("child work"));
+    assert!(responses_item_text(&i3[14]).contains("\"state\":\"completed\""));
+    assert!(has_responses_breakpoint(&i3[14]));
+
+    let i4 = r4["input"].as_array().unwrap();
+    assert_eq!(i4.len(), 15, "step 4 recovery input: {i4:#?}");
+    assert_eq!(r4["tool_choice"], "none");
+    assert_eq!(r4["tools"], r3["tools"]);
+
+    let i5 = r5["input"].as_array().unwrap();
+    assert_eq!(i5.len(), 17, "step 5 input: {i5:#?}");
+    assert!(r5.get("tool_choice").is_none());
+    assert_eq!(i5[15]["role"], "assistant");
+    assert_eq!(responses_item_text(&i5[15]), "Recovered answer");
+    assert_eq!(i5[16]["role"], "user");
+    assert_eq!(responses_item_text(&i5[16]), "Final question");
+    assert!(has_responses_breakpoint(&i5[16]));
+}
+
+#[compio::test]
+async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_and_rolling_anchors()
+ {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+
+    let current_instruction = Arc::new(std::sync::Mutex::new(
+        "Instructions from: AGENTS.md\nInitial guidance".to_owned(),
+    ));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let tools = registry();
+    let hook_calls = calls.clone();
+    let hook_service = service.clone();
+    let hook_store = store.client();
+    let hook_instruction = current_instruction.clone();
+    let hook_id = id.clone();
+    let _echo_registration = tools
+        .register(
+            vec![(
+                "echo".into(),
+                Arc::new(ycoding_core::tools::registry::DynamicTool::new(
+                    "Echo input",
+                    parse_json(
+                        r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#,
+                    )
+                    .unwrap(),
+                    None,
+                    None,
+                    move |input, _| {
+                        let hook_calls = hook_calls.clone();
+                        let hook_service = hook_service.clone();
+                        let hook_store = hook_store.clone();
+                        let hook_instruction = hook_instruction.clone();
+                        let hook_id = hook_id.clone();
+                        Box::pin(async move {
+                            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                                hook_service
+                                    .update_todos(
+                                        &hook_id,
+                                        &[todo_info("Verify anthropic prefix", "in_progress", "high")],
+                                    )
+                                    .await
+                                    .unwrap();
+                                hook_store
+                                    .submit(|tx| {
+                                        ycoding_store::session::TaskTable::insert(
+                                            tx,
+                                            &child_task("running", 1),
+                                        )
+                                    })
+                                    .unwrap()
+                                    .await
+                                    .unwrap();
+                                admit_synthetic(
+                                    &hook_service,
+                                    "subagent_notice",
+                                    "Subagent notification",
+                                    "steer",
+                                )
+                                .await;
+                                *hook_instruction.lock().unwrap() =
+                                    "Instructions from: AGENTS.md\nUpdated guidance".into();
+                            }
+                            Ok(ycoding_ai::llm::ToolOutput {
+                                structured: input,
+                                content: Vec::new(),
+                            })
+                        })
+                    },
+                )),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+
+    let (recall, recall_context) = RecallHarness::new(&store, &tools).await;
+    let (endpoint, requests, llm_server) = server(vec![
+        ANTHROPIC_THINKING_TOOL_1,
+        ANTHROPIC_THINKING_MID,
+        ANTHROPIC_THINKING_TOOL_3,
+        ANTHROPIC_THINKING_LIMIT,
+        ANTHROPIC_THINKING_FINAL,
+    ])
+    .await;
+
+    let mut build = agent_allowing_skills("build");
+    build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
+    let mut services = anthropic_claude55_services(
+        &store,
+        &endpoint,
+        tools,
+        vec![build],
+        vec![mutable_instruction_source(current_instruction)],
+        Arc::new(SteadyClock::new()),
+    );
+    services.skill_resolver = Some(Arc::new(SkillFixture(demo_skill())));
+    let coordinator = Coordinator::new(Arc::new(Local::new(services).with_recall(recall_context)));
+
+    admit_input(
+        &service,
+        "step1",
+        "Inspect $demo for renderer fixture shared backend harness",
+        "steer",
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    let r1 = to_serde(&requests.recv().await.unwrap());
+    let r2 = to_serde(&requests.recv().await.unwrap());
+
+    service
+        .update_todos(
+            &id,
+            &[todo_info("Verify anthropic prefix", "completed", "high")],
+        )
+        .await
+        .unwrap();
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::put(tx, &child_task("completed", 2)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "queued", "Queued followup", "queue").await;
+    coordinator.run(&id).await.unwrap();
+    let r3 = to_serde(&requests.recv().await.unwrap());
+    let r4 = to_serde(&requests.recv().await.unwrap());
+
+    admit_input(&service, "final", "Final question", "steer").await;
+    coordinator.run(&id).await.unwrap();
+    let r5 = to_serde(&requests.recv().await.unwrap());
+
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    drop(coordinator);
+    drop(_echo_registration);
+    recall.cleanup();
+
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    assert_anthropic_prefix(&r1, &r2);
+    assert_anthropic_prefix(&r2, &r3);
+    assert_anthropic_prefix(&r3, &r4);
+    assert_anthropic_prefix(&r4, &r5);
+
+    for (label, req) in [
+        ("step 1", &r1),
+        ("step 2", &r2),
+        ("step 3", &r3),
+        ("step 4", &r4),
+        ("step 5", &r5),
+    ] {
+        assert_eq!(req["model"], "claude-opus-5-5", "{label}");
+        assert!(
+            req["system"].to_string().contains("Initial guidance"),
+            "{label}: system missing initial guidance"
+        );
+        assert!(
+            !req.to_string().contains("<system-update>"),
+            "{label}: claude-opus-5-5 flipped native mid-conversation system to <system-update>"
+        );
+        let total_markers = req.to_string().matches("\"cache_control\"").count();
+        assert!(
+            (1..=4).contains(&total_markers),
+            "{label}: invalid cache_control count {total_markers}"
+        );
+    }
+
+    assert_eq!(anthropic_marked_message_indices(&r1), vec![0, 2]);
+    assert_eq!(anthropic_marked_message_indices(&r2), vec![2, 6]);
+    assert_eq!(anthropic_marked_message_indices(&r3), vec![6, 9]);
+    assert_eq!(anthropic_marked_message_indices(&r4), vec![9, 12]);
+    assert_eq!(anthropic_marked_message_indices(&r5), vec![12, 15]);
+
+    let m1 = r1["messages"].as_array().unwrap();
+    assert_eq!(m1.len(), 3, "step 1 messages: {m1:#?}");
+    assert_eq!(m1[0]["role"], "user");
+    assert_eq!(
+        m1[0]["content"][0]["text"],
+        "Inspect $demo for renderer fixture shared backend harness"
+    );
+    assert!(
+        m1[0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Demo skill instructions")
+    );
+    assert_eq!(m1[1]["role"], "user");
+    assert!(
+        m1[1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("renderer fixture shares one backend harness")
+    );
+    assert!(m1[1]["content"][0].get("cache_control").is_none());
+    assert_eq!(m1[2]["role"], "system");
+    assert!(
+        m1[2]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Authoritative current Session state (JSON):")
+    );
+
+    let m2 = r2["messages"].as_array().unwrap();
+    assert_eq!(m2.len(), 7, "step 2 messages: {m2:#?}");
+    assert_eq!(m2[3]["role"], "assistant");
+    assert_eq!(m2[3]["content"][0]["type"], "thinking");
+    assert_eq!(m2[3]["content"][0]["signature"], "sig_step1");
+    assert_eq!(m2[3]["content"][1]["type"], "tool_use");
+    assert_eq!(m2[3]["content"][1]["id"], "call_step1");
+    assert_eq!(m2[4]["role"], "user");
+    assert_eq!(m2[4]["content"][0]["type"], "tool_result");
+    assert_eq!(m2[4]["content"][0]["tool_use_id"], "call_step1");
+    assert!(
+        m2[4]["content"][0]["content"]
+            .to_string()
+            .contains("step-one")
+    );
+    assert_eq!(m2[4]["content"][1]["text"], "Subagent notification");
+    assert!(
+        m2[4]["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("child work")
+    );
+    assert!(
+        m2[4]["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"state\":\"running\"")
+    );
+    assert_eq!(m2[5]["role"], "system");
+    assert!(
+        m2[5]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Updated guidance")
+    );
+    assert_eq!(m2[6]["role"], "system");
+    assert!(
+        m2[6]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Verify anthropic prefix")
+    );
+    assert!(
+        m2[6]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("in_progress")
+    );
+
+    let m3 = r3["messages"].as_array().unwrap();
+    assert_eq!(m3.len(), 10, "step 3 messages: {m3:#?}");
+    assert_eq!(m3[7]["role"], "assistant");
+    assert_eq!(m3[7]["content"][0]["type"], "thinking");
+    assert_eq!(m3[7]["content"][0]["signature"], "sig_step2");
+    assert_eq!(m3[7]["content"][1]["type"], "text");
+    assert_eq!(m3[7]["content"][1]["text"], "Mid answer");
+    assert_eq!(m3[8]["role"], "user");
+    assert_eq!(m3[8]["content"][0]["text"], "Queued followup");
+    assert!(
+        m3[8]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("child work")
+    );
+    assert!(
+        m3[8]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"state\":\"completed\"")
+    );
+    assert_eq!(m3[9]["role"], "system");
+    assert!(
+        m3[9]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Verify anthropic prefix")
+    );
+    assert!(
+        m3[9]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("completed")
+    );
+
+    let m4 = r4["messages"].as_array().unwrap();
+    assert_eq!(m4.len(), 13, "step 4 step-limit messages: {m4:#?}");
+    assert_eq!(r4["tool_choice"], serde_json::json!({"type": "none"}));
+    assert_eq!(m4[10]["role"], "assistant");
+    assert_eq!(m4[10]["content"][0]["signature"], "sig_step3");
+    assert_eq!(m4[10]["content"][1]["id"], "call_step3");
+    assert_eq!(m4[11]["role"], "user");
+    assert_eq!(m4[11]["content"][0]["type"], "tool_result");
+    assert_eq!(m4[11]["content"][0]["tool_use_id"], "call_step3");
+    assert_eq!(m4[12]["role"], "system");
+    assert!(
+        m4[12]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CRITICAL - MAXIMUM STEPS REACHED")
+    );
+
+    let m5 = r5["messages"].as_array().unwrap();
+    assert_eq!(m5.len(), 16, "step 5 reset messages: {m5:#?}");
+    assert!(r5.get("tool_choice").is_none());
+    assert_eq!(m5[13]["role"], "assistant");
+    assert_eq!(m5[13]["content"][0]["signature"], "sig_step4");
+    assert_eq!(m5[13]["content"][1]["text"], "Step limit summary");
+    assert_eq!(m5[14]["role"], "user");
+    assert_eq!(m5[14]["content"][0]["text"], "Final question");
+    assert_eq!(m5[15]["role"], "system");
+    assert!(
+        m5[15]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("maximum-step constraint from an earlier user input no longer applies")
+    );
+}
+
+#[compio::test]
+async fn responses_and_anthropic_compaction_starts_clean_epoch_and_stays_prefix_stable_afterward() {
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tools, _registration) = responses_registry(calls.clone());
+        let (endpoint, requests, llm_server) = server(vec![
+            RESPONSES_TEXT,
+            RESPONSES_POST_COMPACT_TOOL,
+            RESPONSES_MID_ANSWER,
+            RESPONSES_FINAL_ANSWER,
+        ])
+        .await;
+        let mut services = gpt56_services(
+            &store,
+            &endpoint,
+            tools,
+            vec![agent_allowing_skills("build")],
+            vec![],
+            Arc::new(SteadyClock::new()),
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(demo_skill())));
+        let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+
+        admit_input(
+            &service,
+            "pre_compact",
+            &format!("Use $demo before compaction {}", "padding ".repeat(400)),
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let _turn_1 = requests.recv().await.unwrap();
+
+        compact_through_latest(&service, &id).await;
+
+        admit_input(&service, "post_2", "Post-compaction turn two", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let turn_2 = requests.recv().await.unwrap();
+        let turn_3 = requests.recv().await.unwrap();
+
+        store
+            .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "post_4", "Post-compaction turn four", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let turn_4 = requests.recv().await.unwrap();
+
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let t2 = to_serde(&turn_2);
+        let t3 = to_serde(&turn_3);
+        let t4 = to_serde(&turn_4);
+
+        let i2 = t2["input"].as_array().unwrap();
+        assert_eq!(i2.len(), 5, "responses post-compaction turn 2: {i2:#?}");
+        assert_eq!(i2[0]["role"], "system");
+        assert_eq!(i2[1]["role"], "user");
+        assert!(
+            responses_item_text(&i2[1]).starts_with("<conversation-checkpoint>"),
+            "turn 2 must start with <conversation-checkpoint>, got {i2:#?}"
+        );
+        assert_eq!(i2[2]["role"], "user");
+        assert!(responses_item_text(&i2[2]).contains("Demo skill instructions"));
+        assert_eq!(i2[3]["role"], "user");
+        assert_eq!(responses_item_text(&i2[3]), "Post-compaction turn two");
+        assert_eq!(i2[4]["role"], "system");
+        assert!(
+            responses_item_text(&i2[4]).contains("Authoritative current Session state (JSON):")
+        );
+        assert!(
+            !i2.iter()
+                .any(|item| item.get("role") == Some(&serde_json::json!("assistant"))),
+            "pre-compaction assistant leaked into turn 2: {i2:#?}"
+        );
+        assert!(
+            !i2[2..]
+                .iter()
+                .any(|item| item.to_string().contains("padding padding")),
+            "pre-compaction raw user turn leaked into turn 2: {i2:#?}"
+        );
+
+        assert_prefix(
+            &turn_2,
+            &turn_3,
+            "responses post-compaction turn 2 -> turn 3",
+        );
+        assert_prefix(
+            &turn_3,
+            &turn_4,
+            "responses post-compaction turn 3 -> turn 4",
+        );
+
+        let i3 = t3["input"].as_array().unwrap();
+        assert_eq!(i3.len(), 7, "responses post-compaction turn 3: {i3:#?}");
+        assert_eq!(i3[5]["type"], "function_call");
+        assert_eq!(i3[5]["call_id"], "call_post_compact");
+        assert_eq!(i3[6]["type"], "function_call_output");
+        assert_eq!(i3[6]["call_id"], "call_post_compact");
+        assert!(responses_item_text(&i3[6]).contains("post-compact"));
+
+        let i4 = t4["input"].as_array().unwrap();
+        assert_eq!(i4.len(), 10, "responses post-compaction turn 4: {i4:#?}");
+        assert_eq!(i4[7]["role"], "assistant");
+        assert_eq!(responses_item_text(&i4[7]), "Mid answer");
+        assert_eq!(i4[8]["role"], "user");
+        assert_eq!(responses_item_text(&i4[8]), "Post-compaction turn four");
+        assert_eq!(i4[9]["role"], "user");
+        assert!(responses_item_text(&i4[9]).contains("child work"));
+        assert!(responses_item_text(&i4[9]).contains("\"state\":\"running\""));
+    }
+
+    {
+        let store = support::store();
+        initial_context(&store);
+        let service = Service::new(store.client());
+        let id = session::Id::new("ses_one").unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tools, _registration) = responses_registry(calls.clone());
+        let (endpoint, requests, llm_server) = server(vec![
+            THINKING,
+            ANTHROPIC_POST_COMPACT_TOOL,
+            ANTHROPIC_THINKING_MID,
+            ANTHROPIC_THINKING_FINAL,
+        ])
+        .await;
+        let mut services = anthropic_claude55_services(
+            &store,
+            &endpoint,
+            tools,
+            vec![agent_allowing_skills("build")],
+            vec![],
+            Arc::new(SteadyClock::new()),
+        );
+        services.skill_resolver = Some(Arc::new(SkillFixture(demo_skill())));
+        let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+
+        admit_input(
+            &service,
+            "pre_compact",
+            &format!("Use $demo before compaction {}", "padding ".repeat(400)),
+            "steer",
+        )
+        .await;
+        coordinator.run(&id).await.unwrap();
+        let _turn_1 = requests.recv().await.unwrap();
+
+        compact_through_latest(&service, &id).await;
+
+        admit_input(&service, "post_2", "Post-compaction turn two", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let t2 = to_serde(&requests.recv().await.unwrap());
+        let t3 = to_serde(&requests.recv().await.unwrap());
+
+        store
+            .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+            .unwrap()
+            .await
+            .unwrap();
+        admit_input(&service, "post_4", "Post-compaction turn four", "steer").await;
+        coordinator.run(&id).await.unwrap();
+        let t4 = to_serde(&requests.recv().await.unwrap());
+
+        llm_server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let m2 = t2["messages"].as_array().unwrap();
+        assert_eq!(m2.len(), 2, "anthropic post-compaction turn 2: {m2:#?}");
+        assert_eq!(m2[0]["role"], "user");
+        let b2 = m2[0]["content"].as_array().unwrap();
+        assert_eq!(b2.len(), 3, "turn 2 user blocks: {b2:#?}");
+        assert!(
+            b2[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("<conversation-checkpoint>"),
+            "anthropic turn 2 must start with <conversation-checkpoint>, got {b2:#?}"
+        );
+        assert!(
+            b2[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Demo skill instructions")
+        );
+        assert_eq!(b2[2]["text"], "Post-compaction turn two");
+        assert_eq!(m2[1]["role"], "system");
+        assert!(
+            m2[1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Authoritative current Session state (JSON):")
+        );
+        assert!(
+            !m2.iter()
+                .any(|item| item.get("role") == Some(&serde_json::json!("assistant"))),
+            "pre-compaction assistant leaked into anthropic turn 2: {m2:#?}"
+        );
+        assert!(!t2.to_string().contains("sig_fixture"));
+
+        assert_anthropic_prefix(&t2, &t3);
+        assert_anthropic_prefix(&t3, &t4);
+        assert_eq!(anthropic_marked_message_indices(&t2), vec![0, 1]);
+        assert_eq!(anthropic_marked_message_indices(&t3), vec![1, 3]);
+        assert_eq!(anthropic_marked_message_indices(&t4), vec![3, 5]);
+
+        let m3 = t3["messages"].as_array().unwrap();
+        assert_eq!(m3.len(), 4, "anthropic post-compaction turn 3: {m3:#?}");
+        assert_eq!(m3[2]["role"], "assistant");
+        assert_eq!(m3[2]["content"][0]["signature"], "sig_post_compact");
+        assert_eq!(m3[2]["content"][1]["id"], "call_post_compact");
+        assert_eq!(m3[3]["role"], "user");
+        assert_eq!(m3[3]["content"][0]["type"], "tool_result");
+        assert_eq!(m3[3]["content"][0]["tool_use_id"], "call_post_compact");
+        assert!(
+            m3[3]["content"][0]["content"]
+                .to_string()
+                .contains("post-compact")
+        );
+
+        let m4 = t4["messages"].as_array().unwrap();
+        assert_eq!(m4.len(), 6, "anthropic post-compaction turn 4: {m4:#?}");
+        assert_eq!(m4[4]["role"], "assistant");
+        assert_eq!(m4[4]["content"][0]["signature"], "sig_step2");
+        assert_eq!(m4[4]["content"][1]["text"], "Mid answer");
+        assert_eq!(m4[5]["role"], "user");
+        let b4 = m4[5]["content"].as_array().unwrap();
+        assert_eq!(b4.len(), 2, "turn 4 user blocks: {b4:#?}");
+        assert_eq!(b4[0]["text"], "Post-compaction turn four");
+        assert!(b4[1]["text"].as_str().unwrap().contains("child work"));
+        assert!(
+            b4[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("\"state\":\"running\"")
+        );
+    }
+}
+
+#[compio::test]
+async fn responses_team_view_revision_only_churn_emits_zero_extra_wire_messages() {
+    let store = support::store();
+    initial_context(&store);
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+
+    store
+        .submit(|tx| ycoding_store::session::TaskTable::insert(tx, &child_task("running", 1)))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "turn_1", "First prompt", "steer").await;
+
+    let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let services = gpt56_services(
+        &store,
+        &endpoint,
+        registry(),
+        vec![agent::empty("build".into())],
+        vec![],
+        Arc::new(SteadyClock::new()),
+    );
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+
+    coordinator.run(&id).await.unwrap();
+    let first = requests.recv().await.unwrap();
+
+    let mut churned = child_task("running", 2);
+    churned.time_updated = 999;
+    store
+        .submit(move |tx| ycoding_store::session::TaskTable::put(tx, &churned))
+        .unwrap()
+        .await
+        .unwrap();
+    admit_input(&service, "turn_2", "Second prompt", "steer").await;
+
+    coordinator.run(&id).await.unwrap();
+    let second = requests.recv().await.unwrap();
+
+    llm_server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+
+    assert_prefix(&first, &second, "team view revision-only churn");
+
+    let first_json = to_serde(&first);
+    let second_json = to_serde(&second);
+    let first_input = first_json["input"].as_array().unwrap();
+    let second_input = second_json["input"].as_array().unwrap();
+
+    assert_eq!(first_input.len(), 4, "turn 1 input: {first_input:#?}");
+    assert_eq!(first_input[0]["role"], "system");
+    assert_eq!(first_input[1]["role"], "user");
+    assert_eq!(responses_item_text(&first_input[1]), "First prompt");
+    assert_eq!(first_input[2]["role"], "system");
+    assert!(
+        responses_item_text(&first_input[2])
+            .contains("Authoritative current Session state (JSON):")
+    );
+    assert_eq!(first_input[3]["role"], "user");
+    assert!(responses_item_text(&first_input[3]).contains("Internal orchestration context (JSON)"));
+    assert!(responses_item_text(&first_input[3]).contains("child work"));
+
+    assert_eq!(second_input.len(), 6, "turn 2 input: {second_input:#?}");
+    assert_eq!(second_input[4]["role"], "assistant");
+    assert_eq!(responses_item_text(&second_input[4]), "Answer");
+    assert_eq!(second_input[5]["role"], "user");
+    assert_eq!(responses_item_text(&second_input[5]), "Second prompt");
+
+    let wire_team_views = second_input
+        .iter()
+        .filter(|item| responses_item_text(item).contains("Internal orchestration context (JSON)"))
+        .count();
+    assert_eq!(wire_team_views, 1);
+
+    let durable_team_views = history_values(&service, &id)
+        .into_iter()
+        .filter(|entry| entry.get("description") == Some(&serde_json::json!("TeamView update")))
+        .count();
+    assert_eq!(durable_team_views, 1);
+}

@@ -1,0 +1,588 @@
+use crate::style::{Color, ContentStyle};
+use crate::{
+    chrome,
+    graphics::{Picture, Slice, decode, store::Image},
+    pictures::{self, Preview, Remote, Source, THUMB_COLS, THUMB_GAP},
+    session::{App, Modal},
+    terminal::{self, Frame, Key, Line},
+};
+
+pub(crate) const TRAY_LEFT: usize = 3;
+
+pub(crate) fn brand_mark() -> &'static Slice {
+    static MARK: std::sync::LazyLock<Slice> = std::sync::LazyLock::new(|| {
+        let bytes = include_bytes!("../../../assets/brand/ycoding-mark-256.png");
+        Slice {
+            picture: Picture::Ready(Image::new(bytes.as_slice().into())),
+            label: "Y".into(),
+            col: 0,
+            row: 0,
+            cols: 2,
+            rows: 1,
+            crop: None,
+            background: rgb(chrome::CHROME),
+        }
+    });
+    &MARK
+}
+
+fn rgb(color: Color) -> [u8; 3] {
+    match color {
+        Color::Rgb { r, g, b } => [r, g, b],
+        _ => [0, 0, 0],
+    }
+}
+
+fn style(fg: Color, bg: Color) -> ContentStyle {
+    ContentStyle {
+        foreground_color: Some(fg),
+        background_color: Some(bg),
+        ..ContentStyle::default()
+    }
+}
+
+fn fit(text: &str, room: usize) -> String {
+    terminal::trim_cells(&terminal::safe(text), room)
+}
+
+pub(crate) fn draft_images(app: &App) -> Vec<(Image, String)> {
+    app.draft
+        .images()
+        .iter()
+        .map(|file| (app.pictures.local(file), file.name.clone()))
+        .collect()
+}
+
+pub(crate) fn tray(app: &App, width: usize) -> Vec<Line> {
+    let files = draft_images(app);
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let background = chrome::BACKGROUND;
+    let rows = pictures::thumbnails(&app.pictures, &files, TRAY_LEFT, width, rgb(background));
+    let mut lines = rows
+        .into_iter()
+        .map(|slices| chrome::empty(width).with_images(width, slices))
+        .collect::<Vec<_>>();
+    let mut spans = vec![(style(chrome::SUBDUED, background), " ".repeat(TRAY_LEFT))];
+    let mut used = TRAY_LEFT;
+    for (index, (_, name)) in files.iter().enumerate() {
+        if used + THUMB_COLS > width {
+            break;
+        }
+        let label = fit(&format!("{} {name}", index + 1), THUMB_COLS);
+        let pad = THUMB_COLS - terminal::cell_width(&label);
+        spans.push((style(chrome::SUBDUED, background), label));
+        spans.push((
+            style(chrome::SUBDUED, background),
+            " ".repeat(pad + THUMB_GAP),
+        ));
+        used += THUMB_COLS + THUMB_GAP;
+    }
+    lines.push(chrome::line(spans, width, background));
+    lines
+}
+
+pub(crate) fn preview_frame(
+    app: &App,
+    preview: &Preview,
+    (width, height): (usize, usize),
+) -> Frame {
+    let background = chrome::CHROME;
+    let blank = || chrome::line(Vec::new(), width, background);
+    let mut lines = (0..height).map(|_| blank()).collect::<Vec<_>>();
+    if height < 6 || width < 12 {
+        if let Some(header) = lines.first_mut() {
+            let close = if width < 9 { "Esc" } else { "Esc close" };
+            *header = chrome::line(
+                vec![(style(chrome::SUBDUED, chrome::BAND), fit(close, width))],
+                width,
+                chrome::BAND,
+            );
+        }
+        return Frame {
+            width,
+            lines,
+            cursor: None,
+        };
+    }
+    let (found, name, count) = match &preview.source {
+        Source::Draft(index) => {
+            let files = app.draft.images();
+            let (found, name) = files.get(*index).map_or_else(
+                || (Err("Attachment was removed".to_owned()), "Image"),
+                |file| (Ok(app.pictures.local(file)), file.name.as_str()),
+            );
+            (
+                found,
+                name.to_owned(),
+                format!("  {} of {}", index + 1, files.len()),
+            )
+        }
+        Source::Picture(picture, name) => {
+            let found = match picture {
+                Picture::Ready(image) => Ok(image.clone()),
+                Picture::Missing(reason) => Err(reason.to_string()),
+                Picture::Attachment(digest) => match app.pictures.remote(digest) {
+                    Some(Remote::Ready(image)) => Ok(image.clone()),
+                    Some(Remote::Failed(error)) => Err(error.clone()),
+                    Some(Remote::Deferred) => Err(decode::Refusal::Exhausted.to_string()),
+                    Some(Remote::Loading) | None => Err("Loading image…".to_owned()),
+                },
+            };
+            (found, name.clone(), String::new())
+        }
+    };
+    let mode = if preview.original {
+        "original".to_owned()
+    } else if preview.zoom == 0 {
+        "fit".to_owned()
+    } else {
+        format!("{}×", 1_u32 << preview.zoom)
+    };
+    let dimensions = found
+        .as_ref()
+        .ok()
+        .and_then(|image| app.pictures.size(image))
+        .map(|(width, height)| format!("  ·  {width}×{height}"))
+        .unwrap_or_default();
+    let inset = if width < 20 { 1 } else { TRAY_LEFT };
+    let close = if width < 20 { "Esc" } else { "Esc close" };
+    let header_room = width - inset * 2 - terminal::cell_width(close) - 1;
+    let title = fit(&name, header_room);
+    let mut metadata = String::new();
+    let available = header_room - terminal::cell_width(&title);
+    for detail in [&format!("  ·  {mode}"), &dimensions, &count] {
+        if terminal::cell_width(&metadata) + terminal::cell_width(detail) <= available {
+            metadata.push_str(detail);
+        }
+    }
+    let padding = available + 1 - terminal::cell_width(&metadata);
+    lines[0] = chrome::line(
+        vec![
+            (style(chrome::TEXT, chrome::BAND), " ".repeat(inset)),
+            (style(chrome::TEXT, chrome::BAND), title),
+            (style(chrome::SUBDUED, chrome::BAND), metadata),
+            (style(chrome::SUBDUED, chrome::BAND), " ".repeat(padding)),
+            (style(chrome::SUBDUED, chrome::BAND), close.to_owned()),
+        ],
+        width,
+        chrome::BAND,
+    );
+    let mut groups = vec!["= − zoom", "0 fit", "1 original", "←↑↓→ pan"];
+    if matches!(preview.source, Source::Draft(_)) {
+        groups.extend(["Tab next", "Delete remove"]);
+    }
+    let mut footer = String::new();
+    for group in groups {
+        let separator = if footer.is_empty() { "" } else { "   " };
+        if terminal::cell_width(&footer)
+            + terminal::cell_width(separator)
+            + terminal::cell_width(group)
+            <= width - inset * 2
+        {
+            footer.push_str(separator);
+            footer.push_str(group);
+        }
+    }
+    lines[height - 1] = chrome::line(
+        vec![
+            (style(chrome::SUBDUED, chrome::BAND), " ".repeat(inset)),
+            (style(chrome::SUBDUED, chrome::BAND), footer),
+        ],
+        width,
+        chrome::BAND,
+    );
+    let box_cols = width - TRAY_LEFT * 2;
+    let box_rows = height - 4;
+    match found {
+        Ok(image) => {
+            let crop = app.pictures.crop(&image, preview, (box_cols, box_rows));
+            let size = crop
+                .map(|rect| (rect.width, rect.height))
+                .or_else(|| app.pictures.size(&image));
+            let (cols, rows) = size.map_or((box_cols, box_rows), |size| {
+                let (cell_width, cell_height) = app.pictures.cell();
+                let (fit_width, fit_height) = decode::fit(
+                    size,
+                    (box_cols as u32 * cell_width, box_rows as u32 * cell_height),
+                    !preview.original,
+                );
+                (
+                    (fit_width.div_ceil(cell_width) as usize).clamp(1, box_cols),
+                    (fit_height.div_ceil(cell_height) as usize).clamp(1, box_rows),
+                )
+            });
+            let left = TRAY_LEFT + (box_cols - cols) / 2;
+            let top = 2 + (box_rows - rows) / 2;
+            for mut slice in Slice::rows(
+                Picture::Ready(image),
+                &name,
+                left as u16,
+                cols as u16,
+                rows as u16,
+                rgb(background),
+            ) {
+                slice.crop = crop;
+                let row = top + usize::from(slice.row);
+                lines[row] = blank().with_images(width, vec![slice]);
+            }
+        }
+        Err(message) => {
+            let message = fit(&message, box_cols);
+            let left = (width - terminal::cell_width(&message)) / 2;
+            lines[height / 2] = chrome::line(
+                vec![
+                    (style(chrome::SUBDUED, background), " ".repeat(left)),
+                    (style(chrome::SUBDUED, background), message),
+                ],
+                width,
+                background,
+            );
+        }
+    }
+    Frame {
+        width,
+        lines,
+        cursor: None,
+    }
+}
+
+pub(crate) fn open_draft(app: &mut App, index: usize) -> bool {
+    if index >= app.draft.images().len() {
+        return false;
+    }
+    app.modal = Modal::Image(Preview::new(Source::Draft(index)));
+    true
+}
+
+pub(crate) fn open_picture(app: &mut App, picture: Picture, name: &str) {
+    app.modal = Modal::Image(Preview::new(Source::Picture(picture, name.to_owned())));
+}
+
+pub(crate) fn picture_at(line: &Line, col: usize) -> Option<(Picture, String)> {
+    line.images
+        .iter()
+        .find(|slice| (usize::from(slice.col)..usize::from(slice.col + slice.cols)).contains(&col))
+        .map(|slice| (slice.picture.clone(), slice.label.to_string()))
+}
+
+pub(crate) fn resolve(app: &App, frame: &mut Frame) {
+    for slice in frame.lines.iter_mut().flat_map(|line| &mut line.images) {
+        app.pictures.resolve(&mut slice.picture);
+    }
+}
+
+pub(crate) fn key(app: &mut App, key: &Key) {
+    let commands = app.keymap.commands(false, key);
+    let has = |name: &str| commands.contains(&name);
+    let draft_count = app.draft.images().len();
+    let Modal::Image(preview) = &mut app.modal else {
+        return;
+    };
+    const STEP: u16 = 100;
+    let pan = |value: u16, forward: bool| {
+        if forward {
+            value.saturating_add(STEP).min(1000)
+        } else {
+            value.saturating_sub(STEP)
+        }
+    };
+    match key {
+        Key::Escape => {
+            app.modal = Modal::None;
+            crate::graphics::retire();
+        }
+        Key::Left => preview.center.0 = pan(preview.center.0, false),
+        Key::Right => preview.center.0 = pan(preview.center.0, true),
+        Key::Up => preview.center.1 = pan(preview.center.1, false),
+        Key::Down => preview.center.1 = pan(preview.center.1, true),
+        _ if has("dialog.image.zoom_in") => {
+            preview.original = false;
+            preview.zoom = (preview.zoom + 1).min(5);
+        }
+        _ if has("dialog.image.zoom_out") => {
+            preview.original = false;
+            preview.zoom = preview.zoom.saturating_sub(1);
+        }
+        _ if has("dialog.image.fit") => {
+            preview.original = false;
+            preview.zoom = 0;
+            preview.center = (500, 500);
+        }
+        _ if has("dialog.image.original") => {
+            preview.original = true;
+            preview.zoom = 0;
+        }
+        _ if has("dialog.image.next") || has("dialog.image.previous") => {
+            if let Source::Draft(index) = &mut preview.source
+                && draft_count > 0
+            {
+                let forward = has("dialog.image.next");
+                let next = if forward {
+                    (*index + 1) % draft_count
+                } else {
+                    (*index + draft_count - 1) % draft_count
+                };
+                *preview = Preview::new(Source::Draft(next));
+            }
+        }
+        _ if has("dialog.image.remove") => {
+            if let Source::Draft(index) = preview.source {
+                app.draft.remove_image(index);
+                let left = app.draft.images().len();
+                app.modal = if left == 0 {
+                    crate::graphics::retire();
+                    Modal::None
+                } else {
+                    Modal::Image(Preview::new(Source::Draft(index.min(left - 1))))
+                };
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graphics::decode::tests::{png_bytes, solid};
+
+    fn app() -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.draft.insert("look ");
+        app.draft.attach(
+            [
+                ("red\u{1b}[2J.png", [255, 0, 0, 255]),
+                ("blue.png", [0, 0, 255, 255]),
+            ]
+            .into_iter()
+            .map(|(name, color)| crate::clipboard::File {
+                name: name.into(),
+                mime: "image/png",
+                bytes: png_bytes(&solid(80, 40, color)),
+            })
+            .collect(),
+        );
+        app.pictures.cell_px = (10, 20);
+        app
+    }
+
+    #[test]
+    fn preview_design_fit_uses_viewport_and_original_is_one_to_one() {
+        let mut app = app();
+        open_draft(&mut app, 1);
+        let render = |app: &App| match &app.modal {
+            Modal::Image(preview) => preview_frame(app, preview, (60, 20)),
+            _ => panic!("preview closed"),
+        };
+        let fitted = render(&app);
+        let slice = fitted
+            .lines
+            .iter()
+            .find_map(|line| line.images.first())
+            .unwrap();
+        assert_eq!((slice.cols, slice.rows), (54, 14));
+        assert!(fitted.lines[0].text.contains("80×40"));
+        assert!(fitted.lines[0].text.contains("Esc"));
+        key(&mut app, &Key::Char('1'));
+        let original = render(&app);
+        let slice = original
+            .lines
+            .iter()
+            .find_map(|line| line.images.first())
+            .unwrap();
+        assert_eq!((slice.cols, slice.rows), (8, 2));
+    }
+
+    #[test]
+    fn preview_design_narrow_footer_and_loading_keep_complete_labels() {
+        let mut app = app();
+        open_picture(
+            &mut app,
+            Picture::Attachment("synthetic".into()),
+            "photo.png",
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        let frame = preview_frame(&app, preview, (30, 12));
+        assert!(frame.lines[0].text.contains("photo.png"));
+        assert!(frame.lines[0].text.contains("Esc"));
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Loading image…"))
+        );
+        let footer = &frame.lines[11].text;
+        assert!(!footer.contains('…'), "{footer}");
+        let narrow = preview_frame(&app, preview, (12, 6));
+        assert!(narrow.lines[0].text.contains("Esc"));
+        assert!(!narrow.lines[5].text.contains('…'));
+        let tiny = preview_frame(&app, preview, (11, 5));
+        assert!(tiny.lines[0].text.contains("Esc"));
+        assert!(tiny.lines.iter().all(|line| line.images.is_empty()));
+
+        let band = |app: &App| {
+            let frame = crate::view::frame(app, (60, 20));
+            let grid = crate::testing::grid(&frame);
+            assert_eq!(grid[(0, 0)].bg, grid[(0, 19)].bg);
+            assert_ne!(grid[(0, 0)].bg, grid[(0, 10)].bg);
+            grid[(0, 0)].bg
+        };
+        let dark = band(&app);
+        app.system_light = true;
+        assert_ne!(dark, band(&app));
+
+        open_picture(
+            &mut app,
+            Picture::Missing("not found".into()),
+            "missing.png",
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        let failed = preview_frame(&app, preview, (60, 20));
+        assert!(failed.lines[0].text.contains("missing.png"));
+        assert!(failed.lines[10].text.contains("not found"));
+    }
+
+    #[test]
+    fn tray_shows_each_draft_image_with_an_escaped_label() {
+        let app = app();
+        let rows = tray(&app, 60);
+        assert_eq!(rows.len(), pictures::THUMB_ROWS + 1);
+        let slices = rows[..3]
+            .iter()
+            .flat_map(|line| &line.images)
+            .collect::<Vec<_>>();
+        assert_eq!(slices.iter().filter(|slice| slice.row == 0).count(), 2);
+        assert_eq!(slices[0].col, TRAY_LEFT as u16);
+        assert_eq!(
+            slices
+                .iter()
+                .find(|slice| slice.row == 0 && slice.col != TRAY_LEFT as u16)
+                .unwrap()
+                .col,
+            (TRAY_LEFT + THUMB_COLS + THUMB_GAP) as u16
+        );
+        let label = &rows[3].text;
+        assert!(label.contains("1 red\\u{"), "{label}");
+        assert!(!label.contains('\u{1b}'));
+        assert!(label.contains("2 blue.png"));
+        assert!(
+            tray(
+                &App::new(
+                    ycoding_client::Location {
+                        directory: "/synthetic".into(),
+                        workspace_id: None,
+                    },
+                    crate::launch::Selection::Exact("ses_test".into()),
+                ),
+                60
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn landing_screen_shows_the_draft_tray_above_the_composer_sheet() {
+        let app = app();
+        let frame = crate::home::frame(&app, (80, 30), &[]).0;
+        let rule = frame
+            .lines
+            .iter()
+            .position(|line| line.text.contains("look"))
+            .unwrap()
+            - 2;
+        let rows = frame
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| !line.images.is_empty())
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter()
+                .all(|row| (rule - 1 - pictures::THUMB_ROWS..rule - 1).contains(row)),
+            "{rows:?} rule {rule}"
+        );
+        assert!(frame.lines[rule - 1].text.contains("2 blue.png"));
+        assert!(
+            crate::home::frame(&app, (80, 12), &[])
+                .0
+                .lines
+                .iter()
+                .all(|line| line.images.is_empty())
+        );
+    }
+
+    #[test]
+    fn preview_keys_zoom_pan_cycle_and_remove_draft_images() {
+        let mut app = app();
+        assert!(open_draft(&mut app, 0));
+        let frame = |app: &App| match &app.modal {
+            Modal::Image(preview) => preview_frame(app, preview, (60, 20)),
+            _ => panic!("preview closed"),
+        };
+        let fitted = frame(&app);
+        let slices = fitted
+            .lines
+            .iter()
+            .flat_map(|line| &line.images)
+            .collect::<Vec<_>>();
+        assert_eq!(slices.len(), slices[0].rows as usize);
+        assert!(slices.iter().all(|slice| slice.crop.is_none()));
+        assert_eq!(
+            fitted.lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  ·  80×40  1 of 2   Esc close   "
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        assert_eq!(
+            preview_frame(&app, preview, (49, 20)).lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  1 of 2  Esc close   "
+        );
+        key(&mut app, &Key::Char('='));
+        key(&mut app, &Key::Right);
+        let zoomed = frame(&app);
+        let crop = zoomed
+            .lines
+            .iter()
+            .find_map(|line| line.images.first())
+            .unwrap()
+            .crop
+            .unwrap();
+        assert_eq!((crop.x, crop.width, crop.height), (28, 40, 20));
+        assert_eq!(
+            zoomed.lines[0].text,
+            "   red\\u{1b}[2J.png  ·  2×  ·  80×40  1 of 2    Esc close   "
+        );
+        key(&mut app, &Key::Tab);
+        assert_eq!(
+            frame(&app).lines[0].text,
+            format!(
+                "   blue.png  ·  fit  ·  80×40  2 of 2{}Esc close   ",
+                " ".repeat(11)
+            )
+        );
+        key(&mut app, &Key::Delete);
+        assert_eq!(app.draft.images().len(), 1);
+        assert_eq!(
+            frame(&app).lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  ·  80×40  1 of 1   Esc close   "
+        );
+        key(&mut app, &Key::Delete);
+        assert!(matches!(app.modal, Modal::None));
+        assert!(app.draft.images().is_empty());
+    }
+}

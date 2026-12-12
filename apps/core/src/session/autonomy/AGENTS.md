@@ -1,0 +1,47 @@
+# Autonomy guide
+
+`autonomy` holds one Session's decision modes, its Goal and defer state, and the continuation that follows a settled drain. It must never turn a mode, a Goal or a model judgment into permission, guardrail or review authority. The rules are in [Autonomy](../../../../../docs/runtime.md#autonomy) and the [root authority invariants](../../../../../AGENTS.md#authority).
+
+## Owns
+
+- Category modes (`manual`, `approve_for_me`, `auto`) for `permissions`, `guardrails` and `answers`, root-family `execution` mode (`sandboxed` default or `full_access`), inheritance (`auto` > `approve_for_me` > `manual` for permissions and answers; root choice for guardrails) and saved defaults (`autonomy.defaults`).
+- Goal state, the no-progress budget (default 3, minimum 1), phases `waiting`, `rework` and `stalled`, and failure and recovery records.
+- Defer, Goal continuation, and the required checks extracted from a Goal objective (`verification.rs`).
+
+It does not own permission or guardrail decisions (`../../tools/policy`, `../../process`), the Goal helper call (`../goal.rs`), the decision loop for routine requests (`../goal_decisions.rs`, `../goal_decisions/`) or the review box (`../review.rs`, `../review_fold.rs`).
+
+## Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `state.rs` | `State`, `Goal`, `GoalStatus`, `DecisionMode`, `ExecutionMode`, effective-mode helpers (`can_auto_permission`, `can_auto_guardrail`, `can_auto_answer`, `can_review_permission`, `can_review_guardrail`, `can_review_answer`). |
+| `service.rs` | Durable read and write of autonomy state, revisions, generations, inheritance. |
+| `goal_state.rs` | Phases, waits, rework, failure and recovery records. |
+| `continuation.rs` | `continue_goal`, `prepare_continuation`, `prepare_failure`, `continue_after_restart`, the `Steer` trait. |
+| `defaults.rs`, `defer.rs`, `verification.rs` | Saved defaults, root-family defer and execution transitions, required-check extraction and the latest-edit verification gate. |
+
+## Rules
+
+- Continuation runs when an execution drain settles and waits while a child task, an open family review or an active shell exists. At managed startup, `continue_after_restart` admits one `Goal · restart` continuation for an interrupted or input-holding active-Goal root, keyed on the interruption or input, without advancing the iteration or no-progress count ([goal restart continuation](../../../../../docs/runtime.md#goal-restart-continuation)).
+- Goal state records `accepted` (epoch ms) on every committed set or resume; other updates keep it.
+- Goal completion is rejected while an owner failure is unresolved, a rework unit is open, a required check is unmet, or the latest completed edit, write or patch in the owner family has no later passing `shell` run.
+- The `goal` tool cannot create or replace a Goal; `/goal` and the goal dialog do.
+- Guardrails Auto approves guardrail `ask` reviews regardless of defer.
+- Execution mode is stored on the root Session (`sandboxed` by default) and inherited by all family Sessions.
+- Defaults come from global configuration only (`manual`, `approve_for_me` or `auto`).
+- A Project member takes the Master's modes at join time; Goal and defer state are not copied ([Local coordination](../../../../../docs/runtime.md#local-coordination)).
+
+## Changing it
+
+1. Reproduce in `tests/session_autonomy.rs`, `session_goal.rs` or `autonomy_*.rs` (helpers in `tests/autonomy_support/`).
+2. A state field or mode change starts in `apps/schema` and `protocol/ycoding/v5` with the TypeScript bindings, then stored-state decoding here so older records still decode.
+3. Update [Session guardrails](../../../../../docs/runtime.md#session-guardrails) and [specs/session-guardrails.md](../../../../../specs/session-guardrails.md) with it.
+
+## Checks
+
+```sh
+cargo test --locked -p ycoding-core --test session_autonomy --test session_goal --test autonomy_defaults --test autonomy_decision_modes
+cargo test --locked -p ycoding-core --test autonomy_flags --test autonomy_toggle_migration --test goal_runner --test goal_decisions --test session_review
+cargo fmt --all -- --check
+cargo clippy --locked -p ycoding-core --all-targets -- -D warnings
+```

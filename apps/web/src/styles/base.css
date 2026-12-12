@@ -1,0 +1,1160 @@
+/**
+ * Shared foundation: base elements, layout primitives, buttons, chips, form
+ * controls, surfaces, product chrome, overlays, notices, and motion.
+ *
+ * Composition lives in the surface stylesheets; this file holds only what every
+ * surface shares, so a change here reaches the marketing site, the documentation,
+ * the changelog, and the remote workspace at once.
+ */
+
+@import "../ui/button.css";
+@import "../ui/modal.css";
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  cursor: var(--yc-cursor-surface);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  :where(a[href], button, select, summary, [role="button"], [role="tab"], [role="option"], label) {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="button"], [type="submit"], [type="reset"]),
+  textarea,
+  .input,
+  .textarea {
+    font-size: var(--yc-size-md);
+  }
+
+}
+
+:where(.code-block pre, .table-scroll, .usage-table-wrap, .team-view__output pre, .file-change-card__diff, .transcript pre) {
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+@media (pointer: coarse) {
+  :root :is(button, summary, [role="button"], [role="tab"], [role="option"]) {
+    min-inline-size: var(--yc-hit-min);
+    min-block-size: var(--yc-hit-min);
+  }
+}
+
+:where(input:not([type="button"], [type="submit"], [type="reset"], [type="checkbox"], [type="radio"], [type="file"], [type="range"]), textarea, [contenteditable="true"], [contenteditable="plaintext-only"], h1, h2, h3, h4, h5, h6, p, pre, code, kbd, samp, blockquote, td, th, dt, dd, [data-cursor="text"]) {
+  cursor: var(--yc-cursor-text);
+}
+
+:where(a[href], button, select, summary, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], input[type="file"], [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], label:has(input[type="checkbox"], input[type="radio"]), [data-cursor="action"]) {
+  cursor: var(--yc-cursor-action);
+}
+
+:where(a[href], button, summary, [role="button"], [role="link"], [role="tab"], [role="option"], [role="menuitem"], [role="switch"], [role="checkbox"], [role="radio"], [role="slider"], label:has(input[type="checkbox"], input[type="radio"])) * {
+  cursor: inherit;
+}
+
+:where(input[type="range"], [role="slider"], [role="separator"][aria-orientation="vertical"][tabindex]) {
+  cursor: var(--yc-cursor-adjust-x);
+}
+
+input::-webkit-inner-spin-button,
+input::-webkit-outer-spin-button {
+  cursor: var(--yc-cursor-action);
+}
+
+input::file-selector-button,
+input:disabled::-webkit-inner-spin-button,
+input:disabled::-webkit-outer-spin-button {
+  cursor: inherit;
+}
+
+textarea::-webkit-resizer {
+  cursor: var(--yc-cursor-resize-y);
+}
+
+:where([data-cursor="surface"], .team-control__phone .team-view__sheet > .overlay__surface) {
+  cursor: var(--yc-cursor-surface);
+}
+
+:where(.team-control__phone .team-view__sheet),
+:where(dialog[data-cursor="action"], .team-control__phone .team-view__sheet, .overlay--agent-model, .overlay--model-control)::backdrop {
+  cursor: var(--yc-cursor-action);
+}
+
+dialog[inert]::backdrop {
+  cursor: var(--yc-cursor-disabled);
+}
+
+:where([data-cursor="zoom-in"]) {
+  cursor: var(--yc-cursor-zoom-in);
+}
+
+:where([data-cursor="pan"]) {
+  cursor: var(--yc-cursor-pan);
+}
+
+:where([data-cursor="panning"]) {
+  --yc-cursor-pan: var(--yc-cursor-panning);
+  --yc-cursor-action: var(--yc-cursor-panning);
+  cursor: var(--yc-cursor-panning);
+}
+
+:where(:disabled, [aria-disabled="true"], label:has(:disabled), [inert]) {
+  cursor: var(--yc-cursor-disabled);
+}
+
+:where(:disabled:not(fieldset), [aria-disabled="true"], label:has(:disabled), [inert]) * {
+  cursor: inherit;
+}
+
+:where(button, input, select, textarea, [role="button"], [role="combobox"], [role="switch"])[aria-busy="true"],
+:where([aria-busy="true"]) :where(:disabled, label:has(:disabled)) {
+  cursor: var(--yc-cursor-busy);
+}
+
+body {
+  margin: 0;
+  background: var(--yc-plane-canvas);
+  color: var(--yc-ink);
+  font-family: var(--yc-font-sans);
+  font-size: var(--yc-size-md);
+  line-height: var(--yc-leading-md);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3,
+h4,
+p,
+figure,
+blockquote,
+dl,
+dd {
+  margin: 0;
+}
+
+ul,
+ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+img,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+select,
+select::picker(select) {
+  appearance: base-select;
+}
+
+select::picker(select) {
+  padding: var(--yc-space-1);
+  border: 1px solid var(--yc-line-field);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-recess);
+  color: var(--yc-ink);
+}
+
+progress {
+  appearance: none;
+  border: 0;
+}
+
+progress::-webkit-progress-bar {
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-plane-hover);
+}
+
+progress::-webkit-progress-value {
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-accent-ink);
+}
+
+progress::-moz-progress-bar {
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-accent-ink);
+}
+
+h1 {
+  font-size: var(--yc-size-4xl);
+  line-height: var(--yc-leading-4xl);
+  font-weight: var(--yc-weight-bold);
+  letter-spacing: var(--yc-tracking-tight);
+}
+
+h2 {
+  font-size: var(--yc-size-2xl);
+  line-height: var(--yc-leading-2xl);
+  font-weight: var(--yc-weight-semibold);
+  letter-spacing: var(--yc-tracking-tight);
+}
+
+h3 {
+  font-size: var(--yc-size-xl);
+  line-height: var(--yc-leading-xl);
+  font-weight: var(--yc-weight-semibold);
+}
+
+h4 {
+  font-size: var(--yc-size-lg);
+  line-height: var(--yc-leading-lg);
+  font-weight: var(--yc-weight-semibold);
+}
+
+code,
+pre,
+kbd {
+  font-family: var(--yc-font-mono);
+}
+
+:focus-visible {
+  outline: 2px solid var(--yc-focus);
+  outline-offset: 2px;
+  border-radius: var(--yc-radius-control);
+}
+
+::selection {
+  background: var(--yc-accent-tonal);
+  color: var(--yc-ink);
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--yc-line-field) transparent;
+}
+
+::-webkit-scrollbar {
+  width: var(--yc-scrollbar-size);
+  height: var(--yc-scrollbar-size);
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+}
+
+::-webkit-scrollbar-thumb {
+  border: var(--yc-space-1) solid transparent;
+  border-radius: var(--yc-radius-pill);
+  background-color: var(--yc-line-field);
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:vertical {
+  min-height: var(--yc-space-8);
+}
+
+::-webkit-scrollbar-thumb:horizontal {
+  min-width: var(--yc-space-8);
+}
+
+@media (hover: hover) { ::-webkit-scrollbar-thumb:hover { border-width: calc(var(--yc-space-1) / 2); background-color: var(--yc-line-field); } }
+
+::-webkit-scrollbar-thumb:active {
+  border-width: 0;
+  background-color: var(--yc-line-field);
+}
+
+@supports selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: auto;
+    scrollbar-color: auto;
+  }
+}
+
+@media (forced-colors: active) {
+  * {
+    scrollbar-width: auto;
+    scrollbar-color: CanvasText Canvas;
+  }
+
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: Canvas;
+  }
+
+  ::-webkit-scrollbar-thumb,
+  ::-webkit-scrollbar-thumb:active {
+    border-color: Canvas;
+    background-color: CanvasText;
+  }
+
+  @media (hover: hover) {
+    ::-webkit-scrollbar-thumb:hover {
+      border-color: Canvas;
+      background-color: CanvasText;
+    }
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-start: 50%;
+  translate: -50% -120%;
+  z-index: var(--yc-z-toast);
+  padding: var(--yc-space-2) var(--yc-space-4);
+  background: var(--yc-plane-recess);
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-control);
+  font-size: var(--yc-size-sm);
+  color: var(--yc-ink);
+  text-decoration: none;
+}
+
+.skip-link:focus-visible {
+  translate: -50% 8px;
+}
+
+.owned-tooltip {
+  position: fixed;
+  z-index: var(--yc-z-toast);
+  max-inline-size: min(20rem, calc(100vw - var(--yc-space-4)));
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: var(--yc-border-width) solid transparent;
+  border-radius: var(--yc-radius-control);
+  background: var(--yc-plane-inverse);
+  color: var(--yc-ink-inverse);
+  box-shadow: var(--yc-elevation-float);
+  font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-sans);
+  overflow-wrap: anywhere;
+}
+
+/* --- layout ------------------------------------------------------------- */
+
+.container {
+  inline-size: 100%;
+  max-inline-size: calc(var(--yc-content-max) + var(--yc-gutter) * 2);
+  margin-inline: auto;
+  padding-inline: var(--yc-gutter);
+}
+
+.stack > * + * {
+  margin-block-start: var(--yc-space-4);
+}
+
+.prose {
+  max-inline-size: var(--yc-measure);
+  color: var(--yc-ink-secondary);
+}
+
+.prose strong {
+  color: var(--yc-ink);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.section {
+  padding-block: var(--yc-space-12);
+}
+
+#main:focus {
+  outline: none;
+}
+
+/* --- buttons ------------------------------------------------------------ */
+
+.text-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-1);
+  /* A link that lays out as a box is a control, so it carries a 44px target rather
+     than claiming the inline-text exception. */
+  min-block-size: var(--yc-hit-min);
+  color: var(--yc-accent-ink);
+  font-weight: var(--yc-weight-semibold);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* --- state labels ---------------------------------------------------------- */
+
+/* A state or metadata label is plain text in its role tone, never a filled or outlined chip (root DESIGN.md R16). */
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--yc-ink-secondary);
+  font-size: var(--yc-size-2xs);
+  font-weight: var(--yc-weight-medium);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.chip--success {
+  color: var(--yc-success-ink);
+}
+
+.chip--attention {
+  color: var(--yc-warning-ink);
+}
+
+.chip--danger {
+  color: var(--yc-danger-ink);
+}
+
+.status-dot {
+  display: inline-block;
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: var(--yc-ink-tertiary);
+  flex: none;
+}
+
+.status-dot--online {
+  background: var(--yc-accent-ink);
+}
+
+.status-dot--pending {
+  background: var(--yc-warning-ink);
+}
+
+.status-dot--offline {
+  background: var(--yc-ink-tertiary);
+}
+
+.status-dot--attention {
+  background: var(--yc-danger-ink);
+}
+
+/* A change kind reads as coloured mono text, never a filled chip (root R16). */
+.tag {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: 24px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font: var(--yc-weight-semibold) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+}
+
+.tag--added { color: var(--yc-accent-ink); }
+.tag--changed { color: var(--yc-warning-ink); }
+.tag--fixed { color: var(--yc-success-ink); }
+
+/* --- form controls ------------------------------------------------------ */
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+
+.field__label {
+  font-size: var(--yc-size-xs);
+  font-weight: var(--yc-weight-semibold);
+  color: var(--yc-ink-secondary);
+}
+
+.field__hint {
+  font-size: var(--yc-size-2xs);
+  color: var(--yc-ink-tertiary);
+}
+
+.field__error {
+  font-size: var(--yc-size-2xs);
+  color: var(--yc-danger-ink);
+}
+
+.input,
+.select,
+.textarea {
+  inline-size: 100%;
+  min-block-size: var(--yc-control-h);
+  padding: 0 var(--yc-space-3);
+  background: var(--yc-plane-recess);
+  color: var(--yc-ink);
+  border: var(--yc-border-width) solid var(--yc-line-field);
+  border-radius: var(--yc-radius-card);
+  font-size: var(--yc-size-sm);
+  transition: border-color var(--yc-motion-feedback-dur) var(--yc-motion-ease), box-shadow var(--yc-motion-effect-dur) var(--yc-motion-ease);
+}
+
+.textarea {
+  padding: var(--yc-space-3);
+  min-block-size: 88px;
+  line-height: var(--yc-leading-sm);
+  resize: vertical;
+}
+
+.select {
+  appearance: none;
+  padding-inline-end: var(--yc-space-8);
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: calc(100% - 18px) 19px, calc(100% - 13px) 19px;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+
+.input::placeholder,
+.textarea::placeholder {
+  color: var(--yc-ink-tertiary);
+}
+
+@media (hover: hover) { .input:hover, .select:hover, .textarea:hover { border-color: var(--yc-ink-tertiary); } }
+
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: none;
+  border-color: var(--yc-focus);
+  box-shadow: var(--yc-focus-glow);
+}
+
+.input[aria-invalid="true"],
+.textarea[aria-invalid="true"] {
+  border-color: var(--yc-danger-ink);
+}
+
+.input[disabled],
+.select[disabled],
+.textarea[disabled] {
+  background: var(--yc-plane-hover);
+  color: var(--yc-ink-tertiary);
+}
+
+/* Native checkbox and radio, styled once. The whole label row is the target so the
+   hit area reaches 44px without inflating the glyph. */
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--yc-space-3);
+  min-block-size: var(--yc-hit-min);
+  padding: var(--yc-space-2) var(--yc-space-3);
+  border: var(--yc-border-width) solid transparent;
+  border-radius: var(--yc-radius-card);
+  font-size: var(--yc-size-sm);
+}
+
+@media (hover: hover) { .check:hover { background: var(--yc-plane-hover); } }
+
+.check:has(input:focus-visible) {
+  border-color: var(--yc-focus);
+}
+
+.check input {
+  appearance: none;
+  flex: none;
+  inline-size: 18px;
+  block-size: 18px;
+  margin-block-start: 2px;
+  border: 1.5px solid var(--yc-line-field);
+  border-radius: 4px;
+  background: var(--yc-plane-recess);
+  display: grid;
+  place-content: center;
+}
+
+.check input[type="radio"] {
+  appearance: none;
+  border-radius: 50%;
+}
+
+.check input::after {
+  content: "";
+  inline-size: 10px;
+  block-size: 10px;
+  scale: 0;
+  background: var(--yc-accent-solid);
+  border-radius: 2px;
+}
+
+.check input[type="radio"]::after {
+  border-radius: 50%;
+  inline-size: 8px;
+  block-size: 8px;
+}
+
+.check input:checked {
+  border-color: var(--yc-accent-solid);
+}
+
+.check input:checked::after {
+  scale: 1;
+}
+
+.check__body {
+  display: grid;
+  gap: 2px;
+}
+
+.check__title {
+  font-weight: var(--yc-weight-semibold);
+}
+
+.check__text {
+  color: var(--yc-ink-secondary);
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--yc-space-3);
+  min-block-size: var(--yc-hit-min);
+  font-size: var(--yc-size-sm);
+}
+
+.switch input {
+  appearance: none;
+  margin: 0;
+  inline-size: 40px;
+  block-size: 24px;
+  padding: 2px;
+  border-radius: var(--yc-radius-pill);
+  background: var(--yc-line-field);
+  display: flex;
+  transition: background-color var(--yc-motion-feedback-dur) var(--yc-motion-ease);
+}
+
+.switch input::after {
+  content: "";
+  inline-size: 20px;
+  block-size: 20px;
+  border-radius: 50%;
+  background: var(--yc-plane-recess);
+  transition: translate var(--yc-motion-spatial-dur) var(--yc-ease-quint-out);
+}
+
+.switch input:checked {
+  background: var(--yc-accent-solid);
+}
+
+.switch input:checked::after {
+  translate: 16px 0;
+  background: var(--yc-on-accent);
+}
+
+/* --- surfaces ----------------------------------------------------------- */
+
+/* Atelier: a linen desk with a dot grid, paper sheets for real entities and
+   recess wells for code, diffs and tool output inside a sheet. */
+.desk {
+  background-color: var(--yc-plane-canvas);
+  background-image: radial-gradient(circle at center, var(--yc-line-dot) 1px, transparent 1.5px);
+  background-size: var(--yc-space-6) var(--yc-space-6);
+}
+
+.sheet,
+.card {
+  background: var(--yc-plane-sheet);
+  border: var(--yc-border-width) solid var(--yc-line-divider);
+  border-radius: var(--yc-radius-sheet);
+  box-shadow: var(--yc-elevation-sheet);
+}
+
+.card {
+  padding: var(--yc-space-5);
+}
+
+.recess {
+  background: var(--yc-plane-recess);
+  border-radius: var(--yc-radius-control);
+}
+
+.sheet__title {
+  font-family: var(--yc-font-serif);
+  font-weight: var(--yc-weight-medium);
+  letter-spacing: 0;
+}
+
+@media (forced-colors: active) {
+  .desk { background-image: none; }
+  .sheet, .card { border-color: CanvasText; box-shadow: none; }
+}
+
+.card--quiet {
+  background: var(--yc-plane-hover);
+}
+
+.card__title {
+  font-family: var(--yc-font-serif);
+  font-size: var(--yc-size-lg);
+  font-weight: var(--yc-weight-medium);
+}
+
+.card__meta {
+  font-size: var(--yc-size-xs);
+  color: var(--yc-ink-secondary);
+}
+
+.panel {
+  display: grid;
+  gap: var(--yc-space-4);
+  align-content: start;
+}
+
+.panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yc-space-3);
+}
+
+.panel__title {
+  font-size: var(--yc-size-sm);
+  font-weight: var(--yc-weight-semibold);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+  color: var(--yc-ink-secondary);
+}
+
+.panel__note {
+  font-size: var(--yc-size-2xs);
+  color: var(--yc-ink-tertiary);
+}
+
+.empty {
+  display: grid;
+  gap: var(--yc-space-2);
+  padding: var(--yc-space-6);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-recess);
+  max-inline-size: var(--yc-measure-narrow);
+}
+
+.empty__title {
+  font-size: var(--yc-size-sm);
+  font-weight: var(--yc-weight-semibold);
+}
+
+.empty p {
+  font-size: var(--yc-size-sm);
+  color: var(--yc-ink-secondary);
+}
+
+.empty--center {
+  margin-inline: auto;
+}
+
+/* A pane is the padded content box of an activity column, a rail, or an overlay
+   body. It is shared, so it lives with the other layout primitives. */
+.pane {
+  padding: var(--yc-space-4) var(--yc-space-4) var(--yc-space-6);
+  display: grid;
+  gap: var(--yc-space-3);
+  align-content: start;
+}
+
+.pane__head {
+  display: grid;
+  gap: 2px;
+}
+
+.pane__title {
+  font-size: var(--yc-size-xs);
+  font-weight: var(--yc-weight-semibold);
+  letter-spacing: var(--yc-tracking-wide);
+  text-transform: uppercase;
+  color: var(--yc-ink-secondary);
+}
+
+.output {
+  margin: 0;
+  padding: var(--yc-space-3);
+  background: var(--yc-terminal-bg);
+  color: var(--yc-terminal-fg);
+  border-radius: var(--yc-radius-card);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  line-height: var(--yc-leading-xs);
+  overflow-x: auto;
+  max-block-size: 320px;
+  overflow-y: auto;
+}
+
+.output code {
+  white-space: pre;
+}
+
+.table-scroll {
+  overflow-x: auto;
+}
+
+.code-block {
+  border: var(--yc-border-width) solid var(--yc-line-subtle);
+  border-radius: var(--yc-radius-card);
+  overflow: hidden;
+  background: var(--yc-terminal-bg);
+}
+
+.code-block__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--yc-space-3);
+  padding: 0 var(--yc-space-3);
+  min-block-size: var(--yc-control-h);
+}
+
+/* Labels are often file paths, so they keep their literal case. */
+.code-block__label {
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-2xs);
+  color: var(--yc-terminal-dim);
+}
+
+.code-block__copy {
+  --button-fg: var(--yc-terminal-dim);
+}
+
+@media (hover: hover) { .code-block__copy:hover { --button-fg: var(--yc-terminal-fg); background: color-mix(in srgb, var(--yc-terminal-fg) 6%, transparent); } }
+
+.code-block pre {
+  margin: 0;
+  padding: var(--yc-space-4);
+  overflow-x: auto;
+  color: var(--yc-terminal-fg);
+  font-family: var(--yc-font-mono);
+  font-size: var(--yc-size-xs);
+  line-height: 22px;
+}
+
+.code-block .tok-cmd {
+  color: var(--yc-terminal-accent);
+}
+
+.code-block .tok-dim {
+  color: var(--yc-terminal-dim);
+}
+
+/* --- product chrome: header and status strip ---------------------------- */
+
+.app-header {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: var(--yc-z-header);
+  min-block-size: var(--yc-header-h);
+  background: var(--yc-plane-canvas);
+  backdrop-filter: none;
+}
+
+@supports (backdrop-filter: blur(1px)) {
+  .app-header {
+    background: color-mix(in srgb, var(--yc-plane-canvas) 94%, transparent);
+    backdrop-filter: blur(12px);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .app-header {
+    background: var(--yc-plane-canvas);
+    backdrop-filter: none;
+  }
+}
+
+.app-header__inner {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-3);
+  min-block-size: var(--yc-header-h);
+}
+
+.app-header__end {
+  margin-inline-start: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--yc-space-2);
+  text-decoration: none;
+  color: inherit;
+  min-block-size: var(--yc-control-h);
+}
+
+.brand__mark {
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 8px;
+  background: var(--yc-terminal-bg);
+  display: grid;
+  place-content: center;
+}
+
+.brand__mark img,
+.brand__mark svg {
+  inline-size: 28px;
+  block-size: 28px;
+}
+
+.brand__text {
+  display: grid;
+  line-height: 1.05;
+}
+
+.brand__name {
+  font-size: var(--yc-size-md);
+  font-weight: var(--yc-weight-bold);
+  letter-spacing: var(--yc-tracking-tight);
+}
+
+.brand__descriptor {
+  font-size: var(--yc-size-2xs);
+  color: var(--yc-ink-secondary);
+}
+
+.nav {
+  display: none;
+  gap: 2px;
+}
+
+.nav__link {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--yc-control-h);
+  padding: 0 var(--yc-space-3);
+  border-radius: 0;
+  border-block-end: 0;
+  background: transparent;
+  color: var(--yc-ink-secondary);
+  text-decoration: none;
+  font-size: var(--yc-size-sm);
+  font-weight: var(--yc-weight-medium);
+  transition: color var(--yc-dur-quick) var(--yc-ease-standard);
+}
+
+@media (hover: hover) { .nav__link:hover { color: var(--yc-ink); background: transparent; } }
+
+.nav__link--active {
+  color: var(--yc-ink);
+  background: transparent;
+  font-weight: var(--yc-weight-semibold);
+}
+
+@media (min-width: 768px) {
+  .nav {
+    display: flex;
+  }
+
+  .app-header__menu {
+    display: none;
+  }
+}
+
+/* The header drops controls as the row runs out of room, in the order that costs
+   the least: the theme control first (Appearance in Settings owns theme), then the
+   header call to action (the hero repeats it at the top of the same page, and the
+   navigation sheet lists it). Both thresholds are arithmetic:
+     480 — brand 108 + theme 44 + CTA 141 + menu 44 + 3 gaps 36 + 2×20 gutter = 413
+     360 — brand 108 + CTA 141 + menu 44 + 2 gaps 24 + 2×16 gutter = 349 */
+@media (max-width: 479px) {
+  .app-header__theme {
+    display: none;
+  }
+}
+
+@media (max-width: 359px) {
+  .app-header__cta {
+    display: none;
+  }
+}
+
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--yc-space-2);
+  padding: var(--yc-space-2) var(--yc-space-4);
+  background: var(--yc-warning-tonal);
+  color: var(--yc-warning-ink);
+  font-size: var(--yc-size-sm);
+  font-weight: var(--yc-weight-semibold);
+  text-align: center;
+}
+
+/* --- notices ------------------------------------------------------------ */
+
+.notice-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--yc-space-3);
+  padding: var(--yc-space-3) var(--yc-space-4);
+  border-radius: var(--yc-radius-card);
+  background: var(--yc-plane-recess);
+  font-size: var(--yc-size-xs);
+}
+
+.notice-strip--warning {
+  background: var(--yc-warning-tonal);
+  color: var(--yc-warning-ink);
+}
+
+.notice-strip__body {
+  display: grid;
+  gap: 2px;
+}
+
+.notice-strip__title {
+  font-weight: var(--yc-weight-semibold);
+}
+
+.notice-strip__dismiss {
+  margin-inline-start: auto;
+}
+
+/* --- motion ------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-motion="on"] .enter {
+    animation: yc-enter calc(var(--yc-dur-base) * 1.5) var(--yc-ease-entrance) both;
+  }
+
+  .enter-1 {
+    animation-delay: var(--yc-dur-instant);
+  }
+
+  .enter-2 {
+    animation-delay: calc(var(--yc-dur-instant) * 2);
+  }
+
+  .enter-3 {
+    animation-delay: calc(var(--yc-dur-instant) * 3);
+  }
+
+  /* The live marker pulses; the streaming label always carries the state as text. */
+  .status-dot--pending,
+  .status-dot--online {
+    animation: yc-pulse calc(var(--yc-dur-base) * 7.5) var(--yc-ease-standard) infinite;
+  }
+
+  .session-row--active {
+    animation: yc-settle var(--yc-dur-base) var(--yc-ease-standard) both;
+  }
+}
+
+@keyframes yc-enter {
+  from {
+    opacity: 0;
+    translate: 0 18px;
+    filter: blur(5px);
+    scale: 0.985;
+  }
+
+  to {
+    opacity: 1;
+    translate: 0 0;
+    filter: blur(0);
+    scale: 1;
+  }
+}
+
+@keyframes yc-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes yc-settle {
+  from {
+    background-color: var(--yc-plane-hover);
+  }
+
+  to {
+    background-color: var(--yc-accent-tonal);
+  }
+}
+
+/* A theme change is one frame: while `data-theme` flips, transitions are suppressed
+   so no element interpolates from the old palette. */
+.theme-switching,
+.theme-switching * {
+  transition: none !important;
+}
+
+.collapsible {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows var(--yc-motion-spatial-dur) var(--yc-motion-ease), opacity var(--yc-motion-effect-dur) var(--yc-motion-ease);
+}
+
+.collapsible[data-open] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.collapsible__inner {
+  min-block-size: 0;
+  overflow: clip;
+  overflow-clip-margin: var(--yc-space-1);
+}
+
+.motion-enter {
+  animation: yc-motion-fade var(--yc-motion-effect-dur) var(--yc-motion-ease) both, yc-motion-rise var(--yc-motion-spatial-dur) var(--yc-motion-ease) both;
+}
+
+@keyframes yc-motion-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes yc-motion-rise {
+  from {
+    translate: 0 var(--yc-space-2);
+  }
+}
+
+/* Reduced motion removes movement without changing a single track.
+   The equivalent is declared on the universal selector, which is the lowest
+   specificity rule in the cascade, so each declaration is `!important`: a class
+   rule's `transition: …` shorthand would otherwise win and a visible button, input,
+   select, textarea, or switch would keep its 140ms duration. */
+@media (prefers-reduced-motion: reduce) {
+  *:not(.collapsible, .motion-enter),
+  *:not(.collapsible, .motion-enter)::before,
+  *:not(.collapsible, .motion-enter)::after {
+    animation-name: none !important;
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
+  }
+}

@@ -1,0 +1,94 @@
+/* Processing glow (root DESIGN.md R24): while the Session runs, a conic sweep through the six glow
+   hues edges the composer card and a blurred halo of the same hues spills onto the desk. The
+   element is mounted only while running (and briefly while it eases out), and only the custom
+   angle and opacity animate. Reduced motion and Animations off hold a static gradient. */
+
+@property --yc-glow-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: true;
+}
+
+@keyframes yc-glow-sweep {
+  to { --yc-glow-angle: 360deg; }
+}
+
+@keyframes yc-glow-in {
+  from { opacity: 0; }
+}
+
+@property --yc-shimmer-shift {
+  syntax: "<percentage>";
+  initial-value: 0%;
+  inherits: false;
+}
+
+@keyframes yc-glow-shimmer {
+  to { --yc-shimmer-shift: -200%; }
+}
+
+.composer-glow {
+  --yc-glow-sweep: conic-gradient(from var(--yc-glow-angle), var(--yc-glow-pink), var(--yc-glow-orange), var(--yc-glow-yellow), var(--yc-glow-mint), var(--yc-glow-sky), var(--yc-glow-violet), var(--yc-glow-pink));
+  --yc-glow-halo: 0.28;
+  position: absolute;
+  inset: calc(-1 * var(--yc-border-width));
+  border-radius: var(--yc-radius-composer);
+  pointer-events: none;
+  animation: yc-glow-sweep 4.5s linear infinite;
+}
+
+[data-theme="dark"] .composer-glow { --yc-glow-halo: 0.45; }
+
+.composer-glow__ring,
+.composer-glow__halo {
+  position: absolute;
+  border-radius: inherit;
+  background: var(--yc-glow-sweep);
+  animation: yc-glow-in var(--yc-dur-spatial-slow) var(--yc-ease-entrance);
+  transition: opacity var(--yc-dur-spatial-slow) var(--yc-ease-exit);
+}
+
+.composer-glow[data-phase="leaving"] > * { opacity: 0; }
+
+.composer-glow__ring {
+  inset: 0;
+  z-index: 1;
+  padding: 1.5px;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+
+.composer-glow__halo {
+  inset: calc(-1 * var(--yc-space-3)) calc(-1 * var(--yc-space-4));
+  z-index: -1;
+  border-radius: calc(var(--yc-radius-composer) + var(--yc-space-3));
+  filter: blur(16px);
+  opacity: var(--yc-glow-halo);
+  -webkit-mask: radial-gradient(farthest-side, #000 62%, transparent);
+  mask: radial-gradient(farthest-side, #000 62%, transparent);
+}
+
+.composer:has(.composer-glow[data-phase="on"]) .composer__body { border-color: transparent; }
+
+/* The live row's Working label shimmers in the same hues while the Session runs. */
+.working-shimmer {
+  background: linear-gradient(90deg, var(--yc-glow-pink), var(--yc-glow-orange) 18%, var(--yc-glow-yellow) 36%, var(--yc-glow-mint) 54%, var(--yc-glow-sky) 72%, var(--yc-glow-violet) 90%, var(--yc-glow-pink)) var(--yc-shimmer-shift) center / 200% auto;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: yc-glow-shimmer 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-glow, .composer-glow > * { --yc-glow-angle: 45deg; animation: none; transition: none; }
+  .working-shimmer { animation: none; }
+}
+
+:root[data-animations="off"] :is(.composer-glow, .composer-glow > *) { --yc-glow-angle: 45deg; animation: none; transition: none; }
+:root[data-animations="off"] .working-shimmer { animation: none; }
+
+@media (forced-colors: active) {
+  .composer-glow { display: none; }
+  .working-shimmer { background: none; color: CanvasText; }
+}

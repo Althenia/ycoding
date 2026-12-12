@@ -1,0 +1,49 @@
+panel 0 0 80 24
+|
+~80:-/060709
+|   ▌▐ Usage                                            r refresh  escape back
+~3:-/060709 2:2a5944/060709 1:-/060709 5:696969/060709 44:-/060709 1:324c69/060709 1:-/060709 7:324c69/060709 2:-/060709 6:324c69/060709 1:-/060709 4:324c69/060709 3:-/060709
+|
+~80:-/060709
+|
+~80:-/090a0c
+|      Models   │   Daily    │   Hourly   │  Monthly   │  Sessions
+~6:-/090a0c 6:324c69/090a0cb 3:-/090a0c 1:181b20/090a0c 3:-/090a0c 5:3f434a/090a0c 4:-/090a0c 1:181b20/090a0c 3:-/090a0c 6:3f434a/090a0c 3:-/090a0c 1:181b20/090a0c 2:-/090a0c 7:3f434a/090a0c 3:-/090a0c 1:181b20/090a0c 2:-/090a0c 8:3f434a/090a0c 15:-/090a0c
+|
+~80:-/090a0c
+|
+~80:-/1d2027
+|   Usage details                                                         esc
+~3:-/1d2027 5:e0e2ed/1d2027b 1:-/1d2027 7:e0e2ed/1d2027b 57:-/1d2027 3:c2c6d6/1d2027 4:-/1d2027
+|
+~80:-/1d2027
+|   anthropic/claude-opus-4-1 · selected effort high · profile work
+~3:-/1d2027 25:adc6ff/1d2027 1:-/1d2027 1:adc6ff/1d2027 1:-/1d2027 8:adc6ff/1d2027 1:-/1d2027 6:adc6ff/1d2027 1:-/1d2027 4:adc6ff/1d2027 1:-/1d2027 1:adc6ff/1d2027 1:-/1d2027 7:adc6ff/1d2027 1:-/1d2027 4:adc6ff/1d2027 14:-/1d2027
+|   Steps (model calls) 1,000 · provider attempts 1,001
+~3:-/1d2027 5:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 5:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 8:ffffff/1d2027 1:-/1d2027 8:ffffff/1d2027 1:-/1d2027 5:ffffff/1d2027 26:-/1d2027
+|   Helpers 0 · continued 0 · fallback 0
+~3:-/1d2027 7:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 8:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 41:-/1d2027
+|    Input 2,000,000 · Output (excluding reported reasoning) 100,000
+~1:-/090a0c 3:-/1d2027 5:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 10:ffffff/1d2027 1:-/1d2027 8:ffffff/1d2027 1:-/1d2027 10:ffffff/1d2027 1:-/1d2027 7:ffffff/1d2027 12:-/1d2027 1:-/090a0c
+|    Reported reasoning 40,000
+~1:-/090a0c 3:-/1d2027 8:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 50:-/1d2027 1:-/090a0c
+|   Cache read 900,000 · write 12,000
+~3:-/1d2027 5:ffffff/1d2027 1:-/1d2027 4:ffffff/1d2027 1:-/1d2027 7:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 5:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 44:-/1d2027
+|   Total tokens 3,052,000 · Cost $41.50
+~3:-/1d2027 5:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 4:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 41:-/1d2027
+|   Outcomes 1,000 completed · 0 failed · 0 cancelled · error rate 0.0%
+~3:-/1d2027 8:ffffff/1d2027 1:-/1d2027 5:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 9:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 5:ffffff/1d2027 1:-/1d2027 4:ffffff/1d2027 1:-/1d2027 4:ffffff/1d2027 10:-/1d2027
+|   1000 priced · 0 unpriced
+~3:-/1d2027 4:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 1:ffffff/1d2027 1:-/1d2027 8:ffffff/1d2027 53:-/1d2027
+|   Selected effort high
+~3:-/1d2027 8:ffffff/1d2027 1:-/1d2027 6:ffffff/1d2027 1:-/1d2027 4:ffffff/1d2027 57:-/1d2027
+|
+~80:-/1d2027
+|Page Up/Page Down scroll · Escape close
+~4:c2c6d6/1d2027 1:-/1d2027 7:c2c6d6/1d2027 1:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 6:c2c6d6/1d2027 1:-/1d2027 1:c2c6d6/1d2027 1:-/1d2027 6:c2c6d6/1d2027 1:-/1d2027 5:c2c6d6/1d2027 41:-/1d2027
+|
+~80:-/1d2027
+|   bill                        back
+~3:-/060709 4:3f434a/060709 24:-/060709 4:3f434a/060709 45:-/060709
+|
+~80:-/060709

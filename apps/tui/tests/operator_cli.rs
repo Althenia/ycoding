@@ -1,0 +1,110 @@
+use std::process::Command;
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn api_help_and_invalid_requests_do_not_start_the_tui() {
+    let help = cli(&["api", "--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("<operation>"));
+
+    for (args, expected) in [
+        (
+            vec!["api", "session.get", "--server", "http://127.0.0.1:0"],
+            "Missing path parameter: sessionID",
+        ),
+        (
+            vec![
+                "--server",
+                "http://127.0.0.1:0",
+                "api",
+                "session.snapshot",
+                "--param",
+                "sessionID=ses_fixture",
+                "--param",
+                "limit=one",
+            ],
+            "Invalid parameter: limit",
+        ),
+        (
+            vec![
+                "api",
+                "session.autonomy.set",
+                "--server",
+                "http://127.0.0.1:0",
+                "--param",
+                "sessionID=ses_fixture",
+                "--data",
+                "{",
+            ],
+            "Invalid JSON request body",
+        ),
+    ] {
+        let output = cli(&args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
+fn help_lists_update_and_a_missing_starting_directory_is_named() {
+    let help = cli(&["--help"]);
+    assert!(help.status.success());
+    assert!(
+        String::from_utf8_lossy(&help.stdout)
+            .contains("ycoding update [--version <version>] [--force]")
+    );
+
+    let update = cli(&["update", "--help"]);
+    assert!(update.status.success());
+    let usage = String::from_utf8_lossy(&update.stdout);
+    for expected in [
+        "Usage: ycoding update",
+        "--version <version>",
+        "-f, --force",
+    ] {
+        assert!(usage.contains(expected), "{usage}");
+    }
+
+    let service = cli(&["service", "--help"]);
+    assert!(service.status.success());
+    let service_usage = String::from_utf8_lossy(&service.stdout);
+    for expected in [
+        "Usage: ycoding service <start|stop|restart|status|compact>",
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "compact",
+    ] {
+        assert!(service_usage.contains(expected), "{service_usage}");
+    }
+
+    let directory = std::env::temp_dir().join(format!("ycoding-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("notes.txt"), "file").unwrap();
+    for (argument, expected) in [
+        (
+            "meeting",
+            "\"meeting\" is not a ycoding command or an existing directory",
+        ),
+        ("notes.txt", "\"notes.txt\" is not a directory"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ycoding-tui"))
+            .arg(argument)
+            .current_dir(&directory)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}

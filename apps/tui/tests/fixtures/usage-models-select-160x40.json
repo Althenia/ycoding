@@ -1,0 +1,673 @@
+{
+ "now": 1800000000000,
+ "keys": [
+  "right",
+  "right",
+  "down",
+  "down"
+ ],
+ "exchanges": [
+  {
+   "request": {},
+   "response": {
+    "data": {
+     "status": "ready",
+     "asOf": 1790000000000,
+     "revision": "rev-1",
+     "summary": {
+      "logical": 1234,
+      "physical": 1301,
+      "helpers": 9,
+      "continued": 4,
+      "fallback": 1,
+      "cacheReadReported": true,
+      "cost": 48.125,
+      "tokens": {
+       "input": 2345678,
+       "output": 123456,
+       "reasoning": 45678,
+       "cache": {
+        "read": 987654,
+        "write": 12345
+       }
+      },
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "requests": 1000,
+        "tokens": {
+         "input": 2000000,
+         "output": 100000,
+         "reasoning": 40000,
+         "cache": {
+          "read": 900000,
+          "write": 12000
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 41.5,
+        "costProvenance": "recorded"
+       },
+       {
+        "model": {
+         "id": "gpt-5.6",
+         "providerID": "openai"
+        },
+        "requests": 200,
+        "tokens": {
+         "input": 300000,
+         "output": 20000,
+         "reasoning": 5678,
+         "cache": {
+          "read": 87654,
+          "write": 345
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 6.625,
+        "costProvenance": "current_catalog"
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "requests": 34,
+        "tokens": {
+         "input": 45678,
+         "output": 3456,
+         "reasoning": 0,
+         "cache": {
+          "read": 0,
+          "write": 0
+         }
+        }
+       }
+      ]
+     },
+     "quota": {
+      "status": "ready",
+      "providers": [
+       {
+        "providerID": "openai",
+        "label": "OpenAI",
+        "profile": "work",
+        "status": "available",
+        "source": "response_headers",
+        "stability": "observed",
+        "updatedAt": 1790000000000,
+        "windows": [
+         {
+          "id": "five-hour",
+          "label": "5 hours",
+          "group": "Codex",
+          "unit": "percent",
+          "used": 42.5,
+          "limit": 100,
+          "remaining": 57.5,
+          "unlimited": false
+         },
+         {
+          "id": "weekly",
+          "label": "Weekly",
+          "group": "Codex",
+          "unit": "percent",
+          "used": 93,
+          "unlimited": false
+         },
+         {
+          "id": "credits",
+          "label": "Credits",
+          "unit": "usd",
+          "used": 12.5,
+          "limit": 50,
+          "remaining": 37.5,
+          "unlimited": false
+         }
+        ]
+       },
+       {
+        "providerID": "anthropic",
+        "label": "Anthropic",
+        "status": "error",
+        "source": "provider_api",
+        "stability": "best_effort",
+        "updatedAt": 0,
+        "windows": [],
+        "message": "Quota endpoint rejected the request"
+       },
+       {
+        "providerID": "zai",
+        "label": "Z.ai",
+        "status": "unsupported",
+        "source": "provider_api",
+        "stability": "stable",
+        "updatedAt": 0,
+        "windows": []
+       }
+      ],
+      "forecast": {
+       "asOf": 1790000000000,
+       "localScope": "location",
+       "localRates": [
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "modelID": "gpt-5.6",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "tokensPerMinute": 1234.5,
+         "tokensPerMinute5": 900,
+         "tokensPerMinute60": 999.25,
+         "estimatedUSDPerHour": 0.5,
+         "coverage": {
+          "pricedRequests": 3,
+          "unpricedRequests": 1
+         }
+        },
+        {
+         "providerID": "ollama",
+         "modelID": "qwen3-coder",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "tokensPerMinute": 42.25,
+         "coverage": {
+          "pricedRequests": 0,
+          "unpricedRequests": 4
+         }
+        }
+       ],
+       "quotas": [
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "windowID": "five-hour",
+         "unit": "percent",
+         "source": "response_headers",
+         "stability": "observed",
+         "updatedAt": 1790000000000,
+         "state": "estimated",
+         "method": "quota-delta-ema",
+         "evidence": "medium",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "ratePerHour": 3.5,
+         "pace": {
+          "verdict": "cutting-it-close",
+          "projectedUsedAtReset": 88.75
+         }
+        },
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "windowID": "weekly",
+         "unit": "percent",
+         "source": "response_headers",
+         "stability": "observed",
+         "updatedAt": 1790000000000,
+         "state": "insufficient",
+         "evidence": "insufficient",
+         "reason": "No increase observed in the window"
+        }
+       ]
+      }
+     },
+     "live": {
+      "asOf": 9,
+      "active": 2,
+      "streaming": 1,
+      "outputTokensPerSecond": 42.5,
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "active": 2,
+        "streaming": 1,
+        "outputTokensPerSecond": 38.25
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "active": 0,
+        "streaming": 0
+       }
+      ],
+      "history": [
+       {
+        "at": 1,
+        "active": 1,
+        "outputTokensPerSecond": 10
+       },
+       {
+        "at": 2,
+        "active": 2,
+        "outputTokensPerSecond": 40
+       },
+       {
+        "at": 3,
+        "active": 2,
+        "outputTokensPerSecond": 25
+       },
+       {
+        "at": 4,
+        "active": 2
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "request": {
+    "breakdown": {
+     "group": "model",
+     "offset": 0,
+     "limit": 100,
+     "sort": "tokens",
+     "order": "desc"
+    }
+   },
+   "response": {
+    "data": {
+     "status": "ready",
+     "asOf": 1790000000000,
+     "revision": "rev-1",
+     "summary": {
+      "logical": 1234,
+      "physical": 1301,
+      "helpers": 9,
+      "continued": 4,
+      "fallback": 1,
+      "cacheReadReported": true,
+      "cost": 48.125,
+      "tokens": {
+       "input": 2345678,
+       "output": 123456,
+       "reasoning": 45678,
+       "cache": {
+        "read": 987654,
+        "write": 12345
+       }
+      },
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "requests": 1000,
+        "tokens": {
+         "input": 2000000,
+         "output": 100000,
+         "reasoning": 40000,
+         "cache": {
+          "read": 900000,
+          "write": 12000
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 41.5,
+        "costProvenance": "recorded"
+       },
+       {
+        "model": {
+         "id": "gpt-5.6",
+         "providerID": "openai"
+        },
+        "requests": 200,
+        "tokens": {
+         "input": 300000,
+         "output": 20000,
+         "reasoning": 5678,
+         "cache": {
+          "read": 87654,
+          "write": 345
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 6.625,
+        "costProvenance": "current_catalog"
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "requests": 34,
+        "tokens": {
+         "input": 45678,
+         "output": 3456,
+         "reasoning": 0,
+         "cache": {
+          "read": 0,
+          "write": 0
+         }
+        }
+       }
+      ]
+     },
+     "quota": {
+      "status": "ready",
+      "providers": [
+       {
+        "providerID": "openai",
+        "label": "OpenAI",
+        "profile": "work",
+        "status": "available",
+        "source": "response_headers",
+        "stability": "observed",
+        "updatedAt": 1790000000000,
+        "windows": [
+         {
+          "id": "five-hour",
+          "label": "5 hours",
+          "group": "Codex",
+          "unit": "percent",
+          "used": 42.5,
+          "limit": 100,
+          "remaining": 57.5,
+          "unlimited": false
+         },
+         {
+          "id": "weekly",
+          "label": "Weekly",
+          "group": "Codex",
+          "unit": "percent",
+          "used": 93,
+          "unlimited": false
+         },
+         {
+          "id": "credits",
+          "label": "Credits",
+          "unit": "usd",
+          "used": 12.5,
+          "limit": 50,
+          "remaining": 37.5,
+          "unlimited": false
+         }
+        ]
+       },
+       {
+        "providerID": "anthropic",
+        "label": "Anthropic",
+        "status": "error",
+        "source": "provider_api",
+        "stability": "best_effort",
+        "updatedAt": 0,
+        "windows": [],
+        "message": "Quota endpoint rejected the request"
+       },
+       {
+        "providerID": "zai",
+        "label": "Z.ai",
+        "status": "unsupported",
+        "source": "provider_api",
+        "stability": "stable",
+        "updatedAt": 0,
+        "windows": []
+       }
+      ],
+      "forecast": {
+       "asOf": 1790000000000,
+       "localScope": "location",
+       "localRates": [
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "modelID": "gpt-5.6",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "tokensPerMinute": 1234.5,
+         "tokensPerMinute5": 900,
+         "tokensPerMinute60": 999.25,
+         "estimatedUSDPerHour": 0.5,
+         "coverage": {
+          "pricedRequests": 3,
+          "unpricedRequests": 1
+         }
+        },
+        {
+         "providerID": "ollama",
+         "modelID": "qwen3-coder",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "tokensPerMinute": 42.25,
+         "coverage": {
+          "pricedRequests": 0,
+          "unpricedRequests": 4
+         }
+        }
+       ],
+       "quotas": [
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "windowID": "five-hour",
+         "unit": "percent",
+         "source": "response_headers",
+         "stability": "observed",
+         "updatedAt": 1790000000000,
+         "state": "estimated",
+         "method": "quota-delta-ema",
+         "evidence": "medium",
+         "observedFrom": 1789999000000,
+         "observedTo": 1790000000000,
+         "ratePerHour": 3.5,
+         "pace": {
+          "verdict": "cutting-it-close",
+          "projectedUsedAtReset": 88.75
+         }
+        },
+        {
+         "providerID": "openai",
+         "profile": "work",
+         "windowID": "weekly",
+         "unit": "percent",
+         "source": "response_headers",
+         "stability": "observed",
+         "updatedAt": 1790000000000,
+         "state": "insufficient",
+         "evidence": "insufficient",
+         "reason": "No increase observed in the window"
+        }
+       ]
+      }
+     },
+     "live": {
+      "asOf": 9,
+      "active": 2,
+      "streaming": 1,
+      "outputTokensPerSecond": 42.5,
+      "models": [
+       {
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "active": 2,
+        "streaming": 1,
+        "outputTokensPerSecond": 38.25
+       },
+       {
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "active": 0,
+        "streaming": 0
+       }
+      ],
+      "history": [
+       {
+        "at": 1,
+        "active": 1,
+        "outputTokensPerSecond": 10
+       },
+       {
+        "at": 2,
+        "active": 2,
+        "outputTokensPerSecond": 40
+       },
+       {
+        "at": 3,
+        "active": 2,
+        "outputTokensPerSecond": 25
+       },
+       {
+        "at": 4,
+        "active": 2
+       }
+      ]
+     },
+     "breakdown": {
+      "group": "model",
+      "rows": [
+       {
+        "key": "anthropic/claude-opus-4-1/high/work",
+        "label": "Claude Opus",
+        "model": {
+         "id": "claude-opus-4-1",
+         "providerID": "anthropic",
+         "variant": "high",
+         "profile": "work"
+        },
+        "logical": 1000,
+        "physical": 1001,
+        "helpers": 0,
+        "continued": 0,
+        "fallback": 0,
+        "tokens": {
+         "input": 2000000,
+         "output": 100000,
+         "reasoning": 40000,
+         "cache": {
+          "read": 900000,
+          "write": 12000
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 41.5,
+        "costProvenance": "recorded",
+        "costCoverage": {
+         "pricedRequests": 1000,
+         "unpricedRequests": 0
+        },
+        "outcomes": {
+         "completed": 1000,
+         "failed": 0,
+         "cancelled": 0
+        }
+       },
+       {
+        "key": "openai/gpt-5.6",
+        "label": "GPT 5.6",
+        "model": {
+         "id": "gpt-5.6",
+         "providerID": "openai"
+        },
+        "logical": 200,
+        "physical": 201,
+        "helpers": 0,
+        "continued": 0,
+        "fallback": 0,
+        "tokens": {
+         "input": 300000,
+         "output": 20000,
+         "reasoning": 5678,
+         "cache": {
+          "read": 87654,
+          "write": 345
+         }
+        },
+        "cacheReadReported": true,
+        "cost": 6.625,
+        "costProvenance": "recorded",
+        "costCoverage": {
+         "pricedRequests": 200,
+         "unpricedRequests": 0
+        },
+        "outcomes": {
+         "completed": 200,
+         "failed": 0,
+         "cancelled": 0
+        }
+       },
+       {
+        "key": "ollama/qwen3-coder",
+        "label": "Qwen",
+        "model": {
+         "id": "qwen3-coder",
+         "providerID": "ollama"
+        },
+        "logical": 34,
+        "physical": 35,
+        "helpers": 0,
+        "continued": 0,
+        "fallback": 0,
+        "tokens": {
+         "input": 45678,
+         "output": 3456,
+         "reasoning": 0,
+         "cache": {
+          "read": 0,
+          "write": 0
+         }
+        },
+        "cacheReadReported": true,
+        "outcomes": {
+         "completed": 34,
+         "failed": 0,
+         "cancelled": 0
+        }
+       }
+      ],
+      "total": {
+       "logical": 1234,
+       "physical": 1235,
+       "helpers": 0,
+       "continued": 0,
+       "fallback": 0,
+       "tokens": {
+        "input": 2345678,
+        "output": 123456,
+        "reasoning": 45678,
+        "cache": {
+         "read": 987654,
+         "write": 12345
+        }
+       },
+       "cacheReadReported": true,
+       "cost": 48.125,
+       "costProvenance": "recorded",
+       "costCoverage": {
+        "pricedRequests": 1234,
+        "unpricedRequests": 0
+       },
+       "outcomes": {
+        "completed": 1234,
+        "failed": 0,
+        "cancelled": 0
+       }
+      },
+      "rowCount": 3
+     }
+    }
+   }
+  }
+ ]
+}

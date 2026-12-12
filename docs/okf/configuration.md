@@ -1,0 +1,92 @@
+---
+type: Runbook
+title: Configuration Surfaces
+description: YCoding has three independent configuration surfaces for runtime behavior,
+  terminal presentation and managed-service identity, with explicit precedence, fail-closed
+  recovery and a fixed command set.
+tags:
+- configuration-precedence
+- jsonc-recovery
+- runtime-store
+- remote-connector
+- autonomy-modes
+sources:
+- id: config-doc
+  resource: repo:///docs/configuration.md
+- id: repo-resources
+  resource: repo:///docs/repository-resources.md
+- id: migration
+  resource: repo:///docs/ycoding-migration.md
+generated:
+  by: agent:ycoding
+  at: '2026-12-12T16:32:30Z'
+verified: []
+---
+
+## Configuration Surfaces
+
+YCoding has three independent configuration surfaces: runtime configuration in `ycoding.json` or `ycoding.jsonc`, terminal preferences in the global `cli.json`, and managed-service settings in `service.json`, `service-local.json` or `service-<channel-hash>.json`.[^config-doc]
+The obsolete `tui.json` and `kv.json` files have no effect, and a project-local `.ycoding/tui.json` is not a supported configuration source.[^config-doc]
+YCoding resolves global configuration, state, data and cache directories through `xdg-basedir` with a `ycoding` namespace, and `YCODING_CONFIG_DIR` overrides the global configuration directory.[^config-doc]
+
+## Runtime Discovery and Precedence
+
+YCoding assembles runtime configuration from lowest to highest priority: global files, the file named by `YCODING_CONFIG`, project files discovered upward from the working directory, ancestor project `.ycoding` directories, excluding any directory containing global runtime roots, authenticated well-known integration configuration, and `YCODING_CONFIG_CONTENT`.[^config-doc]
+Within one directory, `ycoding.jsonc` loads after `ycoding.json` and wins for the fields it defines.[^config-doc]
+Both formats accept comments, trailing commas, `$schema` metadata, `{env:NAME}` substitution and `{file:path}` substitution, and a missing `{file:...}` reference fails configuration loading for that Location.[^config-doc]
+
+## Invalid Configuration Recovery
+
+YCoding skips only an unparsable JSON or JSONC document as a whole; a parsed document drops removed or unknown keys and the smallest schema-invalid unit while unrelated settings survive.[^config-doc]
+An invalid named MCP server, provider, command or reference value drops only that entry, and MCP servers belong under `mcp.servers`.[^config-doc]
+Invalid permission rules fail closed: a readable nonempty action is denied on every resource, an unreadable action or non-array ruleset denies every action, and valid rules keep their order ahead of the recovered denies.[^config-doc]
+Any invalid `guardrails` value becomes `{ "enabled": true }` with default limits, and the Location-scoped `config.diagnostics` operation reports each dropped item with its path, reason and message, marking security recovery with `failClosed: true`.[^config-doc]
+
+## Terminal Commands and Runtime Store
+
+In terminal Focus and Timeline, `panel_sessions` (F6) toggles Sessions, `panel_evidence` (F7) toggles Changes or Inspector, and `panel_menu` (F8) toggles the Panels menu.[^config-doc]
+
+The `ycoding` executable accepts the interactive form plus `service`, `update`, `api`, `decision` and `mcp`, and it has no `run` command.[^config-doc]
+On installer-managed Apple silicon installations, `/update` checks or offers the exact version for confirmation. Unlike `ycoding update`, it leaves the running service alone. The global `autoupdate: false` setting and `YCODING_DISABLE_AUTOUPDATE` suppress only automatic TUI checks.[^config-doc]
+`ycoding api <operation>` calls one named v5 operation on the selected runtime and prints its result as JSON.[^config-doc]
+A private runtime started with `--standalone` takes its configuration and store from environment variables such as `YCODING_CONFIG`, `YCODING_CONFIG_CONTENT`, the XDG directories and `YCODING_DB`, and `YCODING_DB=:memory:` gives a disposable store with no persisted Sessions.[^config-doc]
+The runtime keeps Sessions in one redb file in the data directory, named `core.redb` on the `latest` and `prod` channels, `ycoding.redb` on the beta channel and `ycoding-<channel>.redb` on other channels.[^config-doc]
+
+Desktop starts new local runtimes with interactive login shell exports so local MCP servers can resolve commands on the user’s PATH. A running shared service keeps its original environment.[^config-doc]
+The Apple Silicon installer installs Desktop and the terminal together unless given `--cli-only`. Desktop’s explicit update action installs both clients and their matching runtime; terminal updates leave Desktop alone.[^config-doc]
+
+At launch, Desktop can fall back once to managed discovery if a saved Shared HTTP loopback endpoint is unavailable, refuses the connection or rejects authentication and no environment password is set. This does not rewrite the saved address or change how manual connections work.[^config-doc]
+
+## Memory and Harness Settings
+
+The YCoding `memory` runtime object defaults to `enabled: true`, `max_concept_bytes: 65536`, `max_bundle_bytes: 8388608` and `max_concepts: 1000`, and `enabled: false` preserves existing files.[^config-doc]
+Enabling memory creates no storage and extracts no transcripts, and when memory is enabled and a request includes the `memory` tool, the runner recalls repository concepts into the request under the permission rule.[^config-doc]
+The YCoding `harness` runtime object configures recursive harness adaptation, and omitting it, setting `"enabled": false` or selecting `"mode": "disabled"` turns adaptation off.[^config-doc]
+[Repository Memory and OKF](./memory.md), [Cue and Recall](./cue-recall.md) and [Harness² Guidance Revisions](./harness.md) describe the behavior behind these settings.
+
+## Remote Access and Autonomy
+
+Remote access is a runtime connector that the TUI command palette's Remote connection toggle or the `remote.get` and `remote.set` operations control, and enabling it grants the signed-in owner access to every existing and future Session on that backend.[^config-doc]
+Permissions, guardrails and answers are independent autonomy categories, each set to `manual` or `auto`, alongside root-family execution mode (`sandboxed` default or `full_access`).[^config-doc]
+Permissions Auto settles every `ask` request once, including explicit-decision requests and prior rejections, while a Project coordinator deny, an explicit deny in configured permission rules, a Session ceiling deny and native spending still apply.[^config-doc]
+Decision judgments use the `decision` tool with `provider: "agent"` and the hidden decision agent, whose model comes from `agents.decision.model`, then `efficiency.helper_models.decision`, then the owner Session or default model, and the top-level `decisions` key is rejected.[^config-doc]
+
+## Repository Resources and Identity
+
+Repository resources load from `.ycoding` directories found while walking upward from the Location directory, and nearer definitions override or extend broader ones according to their domain rules.[^repo-resources]
+The project resource domains are runtime configuration, agents, commands, skills, built-in plugin selection and process extensions, custom guardrail rule files, and references and MCP servers declared in configuration, and YCoding has no generic `.ycoding/tool` loader.[^repo-resources]
+YCoding's canonical identity is the `YCoding` product name, the `ycoding` executable, the `@ycoding-ai/*` package scope, the `YCODING_*` environment prefix, the `.ycoding` directory and the `x-ycoding-directory` and `x-ycoding-workspace` location headers.[^migration]
+
+## Related Concepts
+
+- [Component Architecture and Ownership](./architecture.md)
+- [Repository Resources and Discovery](./repository-resources.md)
+- [Session Guardrails](./session-guardrails.md)
+- [Provider Integration and Cache](./provider-integration.md)
+- [Product Direction](./product-direction.md)
+- [Repository Memory and OKF](./memory.md)
+- [Harness² Guidance Revisions](./harness.md)
+
+[^config-doc]: repo:///docs/configuration.md
+[^repo-resources]: repo:///docs/repository-resources.md
+[^migration]: repo:///docs/ycoding-migration.md

@@ -1,0 +1,164 @@
+import { expect, test } from "bun:test"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+const root = path.resolve(import.meta.dir, "..")
+const json = (file: string) => JSON.parse(readFileSync(path.join(root, file), "utf8"))
+
+test("Rust setup pins tools, skips rustup caching, configures fast Windows Cargo home, and verifies protoc before extraction", () => {
+  const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
+  expect(action).toContain('RUST_VERSION: "1.100.1"')
+  expect(action).toContain('PROTOC_VERSION: "36.2"')
+  expect(action).toContain('test "$actual" = "$sha256"')
+  expect(action).toContain('echo "PROTOC=$executable" >> "$GITHUB_ENV"')
+  expect(action).not.toMatch(/actions\/cache(?:\/[a-z]+)?@(?![a-f0-9]{40}\b)/)
+  expect(action).not.toContain("-rustup-1.100.1")
+  expect(action).not.toContain("~/.rustup/toolchains")
+  const before = action.split("- name: Install Rust toolchain")[0]
+  expect(before).toContain("CARGO_HOME=$cargo_home")
+  expect(before).toContain("YCODING_CARGO_CACHE_HOME=$cache_home")
+  expect(before).toContain('cygpath -w "$RUNNER_TEMP/cargo-home"')
+  expect(before).toContain("Add-MpPreference -ExclusionPath")
+})
+
+test("Cargo registry cache keys on toolchain and lockfile, excludes build artifacts and saves without poisoning the primary key", () => {
+  const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
+  const save = readFileSync(path.join(root, ".github/actions/setup-rust/save/action.yml"), "utf8")
+  const restore = action.split("- name: Restore Cargo registry\n")[1]?.split("\n    - name: ")[0] ?? ""
+  expect(restore).toContain("if: inputs.cache-profile != ''")
+  expect(restore).toContain("id: cargo-cache")
+  expect(restore).toContain("uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+  expect(restore).toContain("key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}\n")
+  expect(restore).toContain("restore-keys: |\n          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-\n")
+  expect(restore).not.toMatch(/^\s+target$/m)
+  expect(action).not.toContain("Normalize vendored source timestamps")
+  expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-hit }}")
+  expect(action).toContain("value: ${{ steps.cargo-cache.outputs.cache-primary-key }}")
+  expect(save).not.toContain("Remove workspace build artifacts")
+  const saveStep = save.split("- name: Save Cargo registry\n")[1]?.split("\n    - name: ")[0] ?? ""
+  expect(saveStep).toContain("if: ${{ !cancelled() && inputs.cache-key != '' && inputs.cache-hit != 'true' }}")
+  expect(saveStep).toContain("uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
+  expect(saveStep).toContain("key: ${{ inputs.build-succeeded == 'true' && inputs.cache-key || format('{0}-partial-{1}-{2}', inputs.cache-key, github.run_id, github.run_attempt) }}")
+  expect(saveStep.match(/path: \|\n([\s\S]+?)\n\s+key:/)?.[1]?.trim().split(/\n\s*/)).toEqual(
+    restore.match(/path: \|\n([\s\S]+?)\s+key:/)?.[1]?.trim().split(/\n\s*/),
+  )
+  expect(save).toContain("uses: ./.github/actions/sccache-stats")
+})
+
+test("sccache is enabled only from complete R2 credentials, pinned, and never required for compilation", () => {
+  const action = Bun.YAML.parse(readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")) as {
+    runs: { steps: Array<{ id?: string; name: string; if?: string; uses?: string; run?: string; "continue-on-error"?: boolean; with?: Record<string, string> }> }
+  }
+  const install = action.runs.steps.find((step) => step.id === "sccache-install")
+  expect(install?.uses).toBe("mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c")
+  expect(install?.with?.version).toBe("v0.21.0")
+  expect(install?.["continue-on-error"]).toBe(true)
+  expect(install?.if).toBe("inputs.sccache-endpoint != '' && inputs.sccache-access-key-id != '' && inputs.sccache-secret-access-key != ''")
+  const enable = action.runs.steps.find((step) => step.name === "Enable sccache")
+  expect(enable?.if).toBe("steps.sccache-install.outcome == 'success'")
+  for (const line of ["RUSTC_WRAPPER=sccache", "SCCACHE_BUCKET=ycoding-rust-cache", "SCCACHE_REGION=auto", "SCCACHE_SKIP_CACHE_CHECK=1", "SCCACHE_BASEDIRS=$basedirs"])
+    expect(enable?.run).toContain(line)
+  expect(enable?.run).toContain('basedirs="$CARGO_HOME/registry/src"')
+  expect(enable?.run).toContain('basedirs="$basedirs:${RUSTUP_HOME:-$HOME/.rustup}"')
+  expect(enable?.run).not.toContain("$GITHUB_WORKSPACE")
+  expect(enable?.run).not.toMatch(/basedirs="[^"]*\$HOME(?:"|:)/)
+  expect(enable?.run).toContain("if ! sccache --version")
+  for (const file of ["test.yml", "release.yml"]) {
+    const workflow = readFileSync(path.join(root, ".github/workflows", file), "utf8")
+    const calls = workflow.split("\n").flatMap((line, index, lines) => (/uses: \.\/\.github\/actions\/setup-rust$/.test(line) ? [lines.slice(index, index + 9).join("\n")] : []))
+    for (const call of calls.filter((call) => !call.includes("install-protoc: \"false\""))) {
+      expect(call).toContain("sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}")
+      const readOnly = call.includes("sccache-read-only: true")
+      const prefix = readOnly ? "SCCACHE_R2_READ_" : "SCCACHE_R2_"
+      expect(call).toContain("sccache-access-key-id: ${{ secrets." + prefix + "ACCESS_KEY_ID }}")
+      expect(call).toContain("sccache-secret-access-key: ${{ secrets." + prefix + "SECRET_ACCESS_KEY }}")
+      if (file === "test.yml") expect(readOnly).toBe(true)
+    }
+  }
+})
+
+test("Rust notices commands remain available", () => {
+  const scripts = json("package.json").scripts
+  expect(scripts["generate:rust-notices"]).toBe("bun script/rust-notices.ts")
+  expect(scripts["check:rust-notices"]).toBe("bun script/rust-notices.ts --check")
+})
+
+
+test("the Apple Silicon runtime producer installs checksum-verified native Rust and protoc", () => {
+  const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
+  for (const platform of ["Linux-X64", "macOS-ARM64", "macOS-X64", "Windows-X64"])
+    expect(action).toContain(`${platform})`)
+  expect(action).toContain("228cc7add4616cc14ca5e80dee83209d44449a7aee95a914ae748fa374efb078")
+  const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: { "build-desktop-runtime": { "runs-on": string; steps: { name: string; uses?: string }[] } }
+  }
+  const build = workflow.jobs["build-desktop-runtime"]
+  expect(build["runs-on"]).toBe("macos-26")
+  expect(build.steps.filter((step) => step.uses === "./.github/actions/setup-rust").map((step) => step.name)).toEqual(["Setup Rust"])
+})
+
+test("the Apple Silicon producer compiles directly without unsigned executable caching and isolates Antigravity and signing secrets", () => {
+  const action = readFileSync(path.join(root, ".github/actions/setup-rust/action.yml"), "utf8")
+  const workflow = readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")
+  const build = workflow.split("\n  build-desktop-runtime:\n")[1]?.split("\n  finalize-release:\n")[0] ?? ""
+  const [producer, packagers] = build.split("\n      - name: Import macOS signing identity\n")
+  if (producer === undefined || packagers === undefined) throw new Error("Missing Apple Silicon runtime or signing steps")
+  const step = (name: string) => producer.split(`- name: ${name}\n`)[1]?.split("\n      - name: ")[0] ?? ""
+  expect(step("Setup Rust")).toContain('cache-profile: release')
+  expect(producer).not.toContain('uses: ./.github/actions/setup-rust/save')
+  const save = packagers.split("\n      - name: Save release dependencies\n")[1] ?? ""
+  expect(save).toContain("uses: ./.github/actions/setup-rust/save")
+  expect(save).toContain("build-succeeded: ${{ steps.compile-runtime.outcome == 'success' }}")
+  expect(build).not.toContain('actions/cache/restore@')
+  expect(build).not.toContain('actions/cache/save@')
+  expect(action).not.toMatch(/release-cache:/i)
+  const order = ["Compile Apple Silicon release runtime", "Compile native release launchers", "Verify unsigned Apple Silicon executables"].map((name) => producer.indexOf(`- name: ${name}\n`))
+  expect(order.every((index) => index >= 0)).toBe(true)
+  expect(order).toEqual([...order].sort((a, b) => a - b))
+  const runtime = step("Compile Apple Silicon release runtime")
+  for (const name of ["CLIENT_ID", "CLIENT_SECRET", "USER_AGENT", "X_GOOG_API_CLIENT"])
+    expect(runtime).toContain(`YCODING_ANTIGRAVITY_${name}: \${{ secrets.YCODING_ANTIGRAVITY_${name} }}`)
+  expect(producer.replace(runtime, "").replace(/secrets\.SCCACHE_R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toMatch(/YCODING_ANTIGRAVITY_|secrets\./)
+  expect(build).not.toMatch(/YCODING_MUSE_(?:CLIENT_ID|CLIENT_SECRET)/)
+  for (const name of ["YCODING_MACOS_SIGNING_P12", "YCODING_MACOS_SIGNING_PASSWORD"]) {
+    expect([...build.matchAll(new RegExp(`secrets\\.${name}`, "g"))]).toHaveLength(1)
+    expect(packagers.split("\n      - name: ")[0]).toContain(`secrets.${name}`)
+  }
+  expect(packagers).not.toContain("actions/cache/save@")
+})
+
+
+test("source verification selects native wire and autonomy contracts", () => {
+  const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: { "verify-source": { steps: { name: string; if?: string; run?: string }[] } }
+  }
+  const steps = workflow.jobs["verify-source"].steps
+  const selected = steps.find((step) => step.name === "Verify native contract boundaries")
+  expect(selected?.if).toBe("matrix.suite == 'tui-runtime'")
+  expect(selected?.run).toContain("-p ycoding-schema")
+  expect(selected?.run).toContain("--test autonomy_review")
+  expect(selected?.run).toContain("-p ycoding-protocol")
+  expect(selected?.run).toContain("--test wire_session")
+  expect(selected?.run).not.toContain("--workspace")
+})
+
+
+test("native contract runtime is built and verified before test feature unification", () => {
+  const workflow = Bun.YAML.parse(readFileSync(path.join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: { "verify-source": { steps: { name: string; if?: string; run?: string }[] } }
+  }
+  const steps = workflow.jobs["verify-source"].steps
+  const build = steps.findIndex((step) => step.name === "Build native runtime")
+  const receipt = steps.findIndex((step) => step.name === "Verify native runtime receipt")
+  const contracts = steps.findIndex((step) => step.name === "Verify native contract boundaries")
+  const project = steps.findIndex((step) => step.name === "Verify native Project orchestration")
+  expect(build).toBeGreaterThanOrEqual(0)
+  expect(build).toBeLessThan(receipt)
+  expect(receipt).toBeLessThan(contracts)
+  expect(build).toBeLessThan(project)
+  expect(steps[build]?.if).toBe("matrix.suite == 'tui-runtime'")
+  expect(steps[build]?.run).toContain("cargo build --locked --manifest-path Cargo.toml -p ycoding-runtime --bin ycoding-runtime")
+  expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh write")
+  expect(steps[receipt]?.run).toContain("script/runtime-receipt.sh verify")
+})

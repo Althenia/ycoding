@@ -1,0 +1,102 @@
+syntax = "proto2";
+package ycoding.v5;
+
+import "ycoding/v5/foundation.proto";
+import "ycoding/v5/operations.proto";
+
+option (ycoding.v5.operation_range) = { first: 4118 last: 4125 };
+
+enum IndexSessionState {
+  INDEX_SESSION_STATE_IDLE = 1;
+  INDEX_SESSION_STATE_RUNNING = 2;
+  INDEX_SESSION_STATE_ATTENTION = 3;
+  INDEX_SESSION_STATE_COMPLETED = 4;
+  INDEX_SESSION_STATE_FAILED = 5;
+  INDEX_SESSION_STATE_DELETED = 6;
+}
+
+enum IndexNoticeKind {
+  INDEX_NOTICE_SESSION_STATE = 1;
+  INDEX_NOTICE_SESSION_LIFECYCLE = 2;
+  INDEX_NOTICE_ATTENTION = 3;
+  INDEX_NOTICE_TASK = 4;
+  INDEX_NOTICE_COORDINATION = 5;
+  INDEX_NOTICE_QUOTA_PACE = 6;
+  INDEX_NOTICE_CHROME_INVALIDATED = 7;
+  INDEX_NOTICE_MCP_INVALIDATED = 8;
+  INDEX_NOTICE_PROJECT_INVALIDATED = 9;
+  INDEX_NOTICE_PTY_CHANGED = 10;
+  INDEX_NOTICE_SHELL_CHANGED = 11;
+  INDEX_NOTICE_GLOBAL_FORM = 12;
+  INDEX_NOTICE_USAGE_UPDATED = 13;
+}
+
+message IndexNotice {
+  required IndexNoticeKind kind = 1;
+  optional string session_id = 2 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional string parent_id = 3 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional string root_session_id = 4 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional IndexSessionState state = 5;
+  optional LosslessString title = 6;
+  optional AttentionNeed attention_need = 7;
+  optional bool unread = 8;
+  optional int64 updated_ms = 9;
+  optional bool task_completed = 10;
+  optional string event_type = 11 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional string request_id = 12 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional string detail = 13 [(ycoding.v5.constraints) = { utf16_max: 256 }];
+  optional uint64 durable_seq = 14;
+  optional LosslessString directory = 15 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 4096 }];
+  optional string workspace_id = 16 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+  optional string secondary_detail = 17 [(ycoding.v5.constraints) = { utf16_max: 512 }];
+}
+
+message IndexSubscribeRequest {}
+
+message IndexSubscribeResult {
+  required LosslessString subscription_id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message IndexUnsubscribeRequest {
+  required LosslessString subscription_id = 1 [(ycoding.v5.constraints) = { utf16_min: 1 utf16_max: 128 }];
+}
+
+message IndexUnsubscribeResult {}
+
+service server_index {
+  rpc index_subscribe(IndexSubscribeRequest) returns (IndexSubscribeResult) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4118
+      diagnostic_name: "index.subscribe"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      event_types: "ycoding.v5.IndexNotice"
+      scope: MACHINE
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: EVENTS
+      sensitivity: PRIVATE
+    };
+  }
+  rpc index_unsubscribe(IndexUnsubscribeRequest) returns (IndexUnsubscribeResult) {
+    option (ycoding.v5.operation) = {
+      operation_id: 4119
+      diagnostic_name: "index.unsubscribe"
+      error_types: "ycoding.v5.UnauthorizedError"
+      error_types: "ycoding.v5.InvalidRequestError"
+      roles: LOCAL_CLIENT
+      roles: REMOTE_CLIENT
+      roles: RELAY
+      scope: MACHINE
+      mutation: MUTATION
+      settlement: COMPLETED
+      paging: UNPAGED
+      streaming: INLINE
+      sensitivity: PRIVATE
+    };
+  }
+}

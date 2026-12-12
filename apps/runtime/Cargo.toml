@@ -1,0 +1,38 @@
+[package]
+name = "ycoding-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+async-broadcast.workspace = true
+async-channel.workspace = true
+async-lock.workspace = true
+axum.workspace = true
+compio = { workspace = true, features = ["ring"] }
+compio-ws.workspace = true
+cyper.workspace = true
+cyper-axum.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+http = "=1.5.0"
+maitake-sync.workspace = true
+prost.workspace = true
+see.workspace = true
+tower-service = "=0.3.3"
+url.workspace = true
+tracing.workspace = true
+ycoding-core = { path = "../core" }
+ycoding-moq = { path = "../moq" }
+ycoding-protocol = { path = "../protocol" }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+redb.workspace = true
+tracing-subscriber.workspace = true
+ycoding-client = { path = "../client" }

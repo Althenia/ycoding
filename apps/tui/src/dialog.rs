@@ -1,0 +1,1549 @@
+use crate::keymap::{Keymap, SelectAction};
+use crate::style::{Attribute, Color, ContentStyle};
+use crate::terminal::{self, Editor, Frame, Key, Line};
+
+pub(crate) const PANEL_WIDTH: usize = 98;
+pub(crate) const INSET_RIGHT: usize = 3;
+const BACKDROP_ALPHA: u16 = 150;
+
+pub(crate) const TEXT: Color = crate::chrome::TEXT;
+pub(crate) const SUBDUED: Color = crate::chrome::SUBDUED;
+pub(crate) const INFO: Color = crate::chrome::INFO;
+pub(crate) const PANEL: Color = rgb(29, 32, 39);
+pub(crate) const FOCUSED: Color = crate::chrome::INFO;
+pub(crate) const FOCUSED_TEXT: Color = rgb(0, 46, 106);
+/// A selected list row or focused control: the raised band under its own inks. Selection is a
+/// band and a cobalt `▌`, never a filled chip.
+pub(crate) const SELECTED: Color = crate::chrome::RAISED;
+
+const fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color::Rgb { r, g, b }
+}
+
+pub(crate) fn style(fg: Color, bg: Color, bold: bool) -> ContentStyle {
+    let mut style = ContentStyle {
+        foreground_color: Some(fg),
+        background_color: Some(bg),
+        ..ContentStyle::default()
+    };
+    if bold {
+        style.attributes.set(Attribute::Bold);
+    }
+    style
+}
+
+pub(crate) struct SelectOption {
+    pub title: String,
+    pub description: Option<String>,
+    pub category: String,
+    pub keywords: String,
+    pub footer: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Layout {
+    Palette,
+    Dialog,
+    /// A management page's sheet, from [`page_geometry`].
+    Page,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Select {
+    pub filter: Editor,
+    pub selected: usize,
+    pub offset: usize,
+}
+
+pub(crate) enum Outcome {
+    None,
+    Close,
+    Submit(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Pad,
+    Blank,
+    Section,
+    Heading(usize),
+    Option(usize),
+}
+
+pub(crate) struct View {
+    pub order: Vec<usize>,
+    pub categories: Vec<String>,
+    groups: Vec<(usize, usize, usize)>,
+    section: Option<(usize, String)>,
+}
+
+impl View {
+    pub fn new(options: &[SelectOption], filter: &str) -> Self {
+        let filtered: Vec<(usize, String)> = if filter.is_empty() {
+            (0..options.len())
+                .map(|index| (index, options[index].category.clone()))
+                .collect()
+        } else {
+            let keys = options
+                .iter()
+                .map(|option| {
+                    vec![
+                        option.title.as_str(),
+                        option.category.as_str(),
+                        option.keywords.as_str(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            crate::fuzzy::command_rank(&filter.to_lowercase(), &keys, |_, scores, _| {
+                scores[0] * 2.0 + scores[1] + scores[2]
+            })
+            .into_iter()
+            .map(|index| (index, options[index].category.clone()))
+            .collect()
+        };
+        let mut categories = Vec::<String>::new();
+        let mut members = Vec::<Vec<usize>>::new();
+        for (index, category) in filtered {
+            match categories.iter().position(|item| *item == category) {
+                Some(at) => members[at].push(index),
+                None => {
+                    categories.push(category);
+                    members.push(vec![index]);
+                }
+            }
+        }
+        let mut order = Vec::new();
+        let mut groups = Vec::new();
+        for (group, items) in members.into_iter().enumerate() {
+            let start = order.len();
+            order.extend(items);
+            groups.push((group, start, order.len()));
+        }
+        Self {
+            order,
+            categories,
+            groups,
+            section: None,
+        }
+    }
+
+    pub fn section_before(&mut self, option: usize, title: &str) {
+        if let Some(index) = self.order.iter().position(|&index| index == option) {
+            self.section = Some((index, title.to_owned()));
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        if self
+            .groups
+            .first()
+            .is_some_and(|(group, ..)| !self.categories[*group].is_empty())
+        {
+            rows.push(Row::Pad);
+        }
+        for (at, &(group, start, end)) in self.groups.iter().enumerate() {
+            if !self.categories[group].is_empty() {
+                if at > 0 {
+                    rows.push(Row::Blank);
+                }
+                if self
+                    .section
+                    .as_ref()
+                    .is_some_and(|(index, _)| *index == start)
+                {
+                    rows.push(Row::Section);
+                }
+                rows.push(Row::Heading(group));
+                rows.push(Row::Blank);
+            }
+            rows.extend((start..end).map(Row::Option));
+        }
+        rows
+    }
+}
+
+impl Select {
+    #[cfg(test)]
+    pub fn key(&mut self, key: Key, view: &View, viewport: usize) -> Outcome {
+        static DEFAULT: std::sync::LazyLock<Keymap> = std::sync::LazyLock::new(Keymap::default);
+        self.bound_key(key, &DEFAULT, view, viewport)
+    }
+
+    pub fn bound_key(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        view: &View,
+        viewport: usize,
+    ) -> Outcome {
+        self.bound_key_in_scope(key, keymap, view, viewport, false)
+    }
+
+    pub fn bound_key_in_scope(
+        &mut self,
+        key: Key,
+        keymap: &Keymap,
+        view: &View,
+        viewport: usize,
+        prefixed: bool,
+    ) -> Outcome {
+        let count = view.order.len();
+        let delta = match keymap.select_in_scope(prefixed, &key) {
+            None if matches!(key, Key::Escape) => return Outcome::Close,
+            Some(SelectAction::Submit) => {
+                return view
+                    .order
+                    .get(self.selected)
+                    .map_or(Outcome::None, |&index| Outcome::Submit(index));
+            }
+            Some(SelectAction::Previous) => Some(-1),
+            Some(SelectAction::Next) => Some(1),
+            Some(SelectAction::PageUp) => Some(-10),
+            Some(SelectAction::PageDown) => Some(10),
+            Some(SelectAction::Home) => {
+                self.move_to(0, view, viewport, false);
+                None
+            }
+            Some(SelectAction::End) => {
+                self.move_to(count.saturating_sub(1), view, viewport, false);
+                None
+            }
+            None => {
+                let before = self.filter.text().clone();
+                self.filter.edit(key);
+                if self.filter.text() != before {
+                    self.selected = 0;
+                    self.offset = 0;
+                }
+                None
+            }
+        };
+        if let Some(delta) = delta
+            && count > 0
+        {
+            let next = self.selected as isize + delta;
+            let next = if next < 0 {
+                count - 1
+            } else if next as usize >= count {
+                0
+            } else {
+                next as usize
+            };
+            self.move_to(next, view, viewport, true);
+        }
+        Outcome::None
+    }
+
+    pub fn move_to(&mut self, index: usize, view: &View, viewport: usize, center: bool) {
+        self.selected = index;
+        let rows = view.rows();
+        let Some(row) = rows.iter().position(|row| *row == Row::Option(index)) else {
+            return;
+        };
+        let max = rows.len().saturating_sub(viewport);
+        let offset = if center {
+            row.saturating_sub(viewport / 2)
+        } else if row >= self.offset + viewport {
+            row + 1 - viewport
+        } else if row < self.offset {
+            if index == 0 { 0 } else { row }
+        } else {
+            self.offset
+        };
+        self.offset = offset.min(max);
+    }
+
+    pub fn hit(&self, view: &View, panel_row: usize, viewport: usize) -> Option<usize> {
+        let row = panel_row.checked_sub(LIST_TOP)?;
+        if row >= viewport {
+            return None;
+        }
+        match view.rows().get(self.offset + row)? {
+            Row::Option(at) => Some(*at),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) const LIST_TOP: usize = 7;
+
+pub(crate) struct Panel {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub lines: Vec<Line>,
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl Panel {
+    /// Anchors the panel as a management page's sheet: at the sheet's origin, each row widened
+    /// with the panel fill to the sheet's width and the rows extended to its height.
+    pub(crate) fn paged(mut self, size: (usize, usize)) -> Self {
+        let (x, y, width, height) = page_geometry(size);
+        self.cursor = self.cursor.map(|(column, row)| {
+            (
+                x + column.saturating_sub(self.x),
+                y + row.saturating_sub(self.y),
+            )
+        });
+        if width > self.width {
+            let from = self.width;
+            for line in &mut self.lines {
+                let mut cells = terminal::cells(line, from);
+                cells.resize(width, (style(TEXT, PANEL, false), " ".into()));
+                *line = from_cells(line, cells);
+            }
+            self.width = width;
+        }
+        let blank = || row(self.width, Vec::new());
+        self.lines.resize_with(height.max(1), blank);
+        self.x = x;
+        self.y = y;
+        self
+    }
+
+    pub(crate) fn inspect(
+        &mut self,
+        size: (usize, usize),
+        title: &str,
+        subject: &str,
+        fields: &[(&str, &str)],
+    ) {
+        if size.0 < 136 || self.lines.len() < 9 {
+            return;
+        }
+        let list = self.width;
+        self.width = (size.0 - 4).min(list + 64);
+        let mut rows = vec![
+            vec![(0, title.to_owned(), style(INFO, PANEL, true))],
+            Vec::new(),
+        ];
+        let room = self.width - list - 3 - INSET_RIGHT;
+        let body = |text: &str, bold: bool| {
+            terminal::wrap(&terminal::safe(text), room)
+                .into_iter()
+                .map(move |line| vec![(0, line, style(TEXT, PANEL, bold))])
+        };
+        rows.extend(body(subject, true).take(3));
+        for (label, value) in fields.iter().filter(|(_, value)| !value.trim().is_empty()) {
+            rows.push(Vec::new());
+            rows.push(vec![(
+                0,
+                label.to_string(),
+                style(crate::chrome::LABEL, PANEL, false),
+            )]);
+            rows.extend(body(value, false));
+        }
+        detail_pane(self, list, 2, rows);
+        for line in self.lines.iter_mut().take(2) {
+            *line = crate::chrome::line(std::mem::take(&mut line.spans), self.width, PANEL);
+        }
+    }
+
+    pub(crate) fn centered(mut self, size: (usize, usize)) -> Self {
+        let (x, y) = centered_origin(size, self.width, self.lines.len());
+        self.cursor = self.cursor.map(|(column, row)| {
+            (
+                x + column.saturating_sub(self.x),
+                y + row.saturating_sub(self.y),
+            )
+        });
+        self.x = x;
+        self.y = y;
+        self
+    }
+}
+
+/// A management page's sheet: from the row under the desk row to the padding row over the
+/// status footer, two cells in from each edge. A terminal too small for the page chrome gives
+/// the sheet the palette's near-full-screen frame instead.
+pub(crate) fn page_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    if size.0 < 60 || size.1 < 20 {
+        return palette_geometry(size);
+    }
+    let bars = crate::atelier::bar_rows(size.1);
+    (2, bars, size.0 - 4, size.1 - 2 * bars)
+}
+
+/// The list pane's width on a page sheet `width` cells wide, when the sheet has room for a
+/// detail pane beside the list.
+pub(crate) fn pane(width: usize) -> Option<usize> {
+    (width >= 110).then(|| (width * 2 / 5).clamp(44, 64))
+}
+
+/// One row of a detail pane: cells at columns from the pane's text edge.
+pub(crate) type PaneRow = Vec<(usize, String, ContentStyle)>;
+
+/// Draws a page sheet's detail pane: from row `top` to the sheet's last row, right of the list
+/// pane `left` cells wide, a hairline at the pane's edge and `rows` three cells in from it.
+pub(crate) fn detail_pane(panel: &mut Panel, left: usize, top: usize, rows: Vec<PaneRow>) {
+    let width = panel.width;
+    let fill = style(TEXT, PANEL, false);
+    let mut rows = rows.into_iter();
+    for line in panel.lines.iter_mut().skip(top) {
+        let mut cells = terminal::cells(line, width);
+        for cell in cells.iter_mut().skip(left) {
+            *cell = (fill, " ".into());
+        }
+        if let Some(cell) = cells.get_mut(left) {
+            *cell = (style(crate::chrome::BORDER, PANEL, false), "│".into());
+        }
+        for (column, text, ink) in rows.next().unwrap_or_default() {
+            let mut at = left + 3 + column;
+            for grapheme in
+                unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true)
+            {
+                let wide = terminal::cell_width(grapheme);
+                if at + wide > width.saturating_sub(INSET_RIGHT) {
+                    break;
+                }
+                cells[at] = (ink, grapheme.to_owned());
+                for rest in 1..wide {
+                    cells[at + rest] = (ink, String::new());
+                }
+                at += wide.max(1);
+            }
+        }
+        *line = from_cells(line, cells);
+    }
+}
+
+/// A line rebuilt from its cells, keeping the line's other fields.
+fn from_cells(line: &Line, cells: Vec<(ContentStyle, String)>) -> Line {
+    let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+    for (style, text) in cells.into_iter().filter(|(_, text)| !text.is_empty()) {
+        match spans.last_mut() {
+            Some((last, value)) if *last == style => value.push_str(&text),
+            _ => spans.push((style, text)),
+        }
+    }
+    Line {
+        text: spans.iter().map(|(_, text)| text.as_str()).collect(),
+        spans,
+        ..line.clone()
+    }
+}
+
+pub(crate) fn bounded_width(available: usize, max: usize) -> usize {
+    (if available >= 3 {
+        available - 2
+    } else {
+        available
+    })
+    .min(max)
+}
+
+pub(crate) fn bounded_height(available: usize, max: usize) -> usize {
+    (if available >= 3 {
+        available - 2
+    } else {
+        available
+    })
+    .min(max)
+}
+
+pub(crate) fn centered_origin(size: (usize, usize), width: usize, height: usize) -> (usize, usize) {
+    (
+        size.0.saturating_sub(width).div_ceil(2),
+        size.1.saturating_sub(height).div_ceil(2),
+    )
+}
+
+pub(crate) struct CompactOption {
+    pub title: String,
+    pub description: Option<String>,
+    pub value: Option<(String, Color)>,
+    pub detail: Option<String>,
+}
+
+impl From<String> for CompactOption {
+    fn from(title: String) -> Self {
+        Self {
+            title,
+            description: None,
+            value: None,
+            detail: None,
+        }
+    }
+}
+
+pub(crate) struct CompactPanel {
+    pub panel: Panel,
+    /// The option index on each selectable panel row, excluding inline details.
+    pub options: Vec<(usize, usize)>,
+    pub close_row: usize,
+}
+
+pub(crate) fn compact_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, size.1);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
+}
+
+pub(crate) fn compact_panel(
+    title: &str,
+    options: &[CompactOption],
+    selected: usize,
+    empty: &str,
+    footer: &[String],
+    size: (usize, usize),
+) -> CompactPanel {
+    let (x, y, width, height) = compact_geometry(size);
+    let right = width.saturating_sub(INSET_RIGHT + 1);
+    let blank = || row(width, Vec::new());
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let header_pad = 2.min(height.saturating_sub(2));
+    lines.resize_with(header_pad, blank);
+    if lines.len() < height {
+        let esc = right.saturating_sub(3);
+        let title = clip(&terminal::safe(title), esc.saturating_sub(4));
+        lines.push(row(
+            width,
+            vec![
+                (3, title, style(TEXT, PANEL, true)),
+                (esc, "esc".into(), style(SUBDUED, PANEL, false)),
+            ],
+        ));
+    }
+
+    let room = height.saturating_sub(lines.len());
+    let minimum_options = usize::from(room > 0);
+    let footer_rows = footer.len().min(room.saturating_sub(minimum_options));
+    let complete_rows = options.len().max(1);
+    let whitespace = room.saturating_sub(complete_rows + footer_rows).min(3);
+    let option_rows = room.saturating_sub(footer_rows + whitespace);
+    if whitespace > 0 {
+        lines.push(blank());
+    }
+    let first = if selected < options.len() {
+        selected.saturating_sub(option_rows.saturating_sub(1))
+    } else {
+        0
+    };
+    if options.is_empty() && option_rows > 0 {
+        lines.push(row(
+            width,
+            vec![(
+                6,
+                clip(&terminal::safe(empty), right.saturating_sub(6)),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+    } else {
+        let end = first.saturating_add(option_rows).min(options.len());
+        let detail_width = right.saturating_sub(6);
+        let details = options[first..end]
+            .iter()
+            .map(|option| {
+                option
+                    .detail
+                    .as_ref()
+                    .map(|detail| terminal::wrap(&terminal::safe(detail), detail_width.max(1)))
+            })
+            .collect::<Vec<_>>();
+        for (relative, option) in options[first..end].iter().enumerate() {
+            let index = first + relative;
+            let active = selected == index;
+            hits.push((lines.len(), index));
+            lines.push(compact_option(width, right, option, active));
+            if let Some(details) = &details[relative] {
+                let budget = height.saturating_sub(
+                    lines.len() + footer_rows + (end - index - 1) + usize::from(whitespace > 0),
+                );
+                for detail in details.iter().take(budget) {
+                    lines.push(row(
+                        width,
+                        vec![(
+                            6,
+                            clip(detail, detail_width),
+                            style(crate::chrome::WARNING, PANEL, false),
+                        )],
+                    ));
+                }
+            }
+        }
+    }
+
+    if footer_rows > 0 && whitespace > 1 {
+        lines.push(blank());
+    }
+    for text in footer.iter().take(footer_rows) {
+        lines.push(row(
+            width,
+            vec![(
+                6,
+                clip(text, right.saturating_sub(6)),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+    }
+    let trailing = whitespace
+        .saturating_sub(1)
+        .saturating_sub(usize::from(footer_rows > 0));
+    let padding = trailing.min(height.saturating_sub(lines.len()));
+    lines.resize_with(lines.len() + padding, blank);
+    CompactPanel {
+        panel: Panel {
+            x,
+            y,
+            width,
+            lines,
+            cursor: None,
+        }
+        .centered(size),
+        options: hits,
+        close_row: header_pad,
+    }
+}
+
+fn compact_option(width: usize, right: usize, option: &CompactOption, active: bool) -> Line {
+    let bg = if active { SELECTED } else { PANEL };
+    let value = option
+        .value
+        .as_ref()
+        .map(|(text, ink)| (terminal::trim_cells(text, right.saturating_sub(10)), *ink));
+    let end = value.as_ref().map_or(right, |(text, _)| {
+        right.saturating_sub(terminal::cell_width(text))
+    });
+    let text_end = end.saturating_sub(usize::from(value.is_some()));
+    let title = clip(&terminal::safe(&option.title), text_end.saturating_sub(6));
+    let next = 6 + terminal::cell_width(&title);
+    let mut cells = Vec::new();
+    if active {
+        cells.push((1, "▌".into(), style(crate::chrome::ACTIVE, bg, false)));
+    }
+    cells.push((6, title, style(TEXT, bg, active)));
+    if let Some(description) = &option.description {
+        let desc = clip(
+            &format!(" {}", terminal::safe(description)),
+            text_end.saturating_sub(next),
+        );
+        cells.push((next, desc, style(SUBDUED, bg, false)));
+    }
+    if let Some((text, ink)) = value {
+        cells.push((end, text, style(ink, bg, false)));
+    }
+    let mut line = row(width, cells);
+    if active {
+        for (style, _) in &mut line.spans {
+            style.background_color = Some(SELECTED);
+        }
+    }
+    line
+}
+
+pub(crate) fn palette_geometry(size: (usize, usize)) -> (usize, usize, usize, usize) {
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, 34);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
+}
+
+pub(crate) fn palette_viewport(height: usize) -> usize {
+    bounded_height(height, 34).saturating_sub(8)
+}
+
+pub(crate) fn dialog_viewport(size: (usize, usize), view: &View) -> usize {
+    let height = size.1;
+    let maximum = bounded_height(height, height).saturating_sub(LIST_TOP + 1);
+    let rows = view.rows().len();
+    let budget = (height / 2).saturating_sub(6);
+    let tallest = if view.categories.iter().any(|category| !category.is_empty()) {
+        4
+    } else {
+        1
+    };
+    rows.min(budget.max(tallest.min(height.saturating_sub(14))))
+        .max(1)
+        .min(maximum)
+}
+
+pub(crate) fn dialog_geometry(
+    size: (usize, usize),
+    viewport: usize,
+) -> (usize, usize, usize, usize) {
+    let width = bounded_width(size.0, PANEL_WIDTH);
+    let height = bounded_height(size.1, LIST_TOP + viewport + 1);
+    let (x, y) = centered_origin(size, width, height);
+    (x, y, width, height)
+}
+
+/// A page sheet's list rows: every row the view has, up to the sheet's height less the list's
+/// header and four rows for the hints under it.
+fn page_viewport(size: (usize, usize), view: &View) -> usize {
+    view.rows()
+        .len()
+        .min(page_geometry(size).3.saturating_sub(LIST_TOP + 5))
+        .max(1)
+}
+
+pub(crate) fn viewport(layout: Layout, size: (usize, usize), view: &View) -> usize {
+    match layout {
+        Layout::Palette => palette_viewport(size.1),
+        Layout::Dialog => dialog_viewport(size, view),
+        Layout::Page => page_viewport(size, view),
+    }
+}
+
+pub(crate) fn geometry(
+    layout: Layout,
+    size: (usize, usize),
+    view: &View,
+) -> (usize, usize, usize, usize) {
+    match layout {
+        Layout::Palette => palette_geometry(size),
+        Layout::Dialog => dialog_geometry(size, dialog_viewport(size, view)),
+        Layout::Page => {
+            let (x, y, width, _) = page_geometry(size);
+            (x, y, width, LIST_TOP + page_viewport(size, view) + 1)
+        }
+    }
+}
+
+pub(crate) fn search_field(
+    lines: &mut Vec<Line>,
+    (x, y, width): (usize, usize, usize),
+    filter: &Editor,
+    matches: usize,
+) -> Option<(usize, usize)> {
+    let right = width.saturating_sub(INSET_RIGHT + 1);
+    lines.push(row(
+        width,
+        vec![
+            (3, "━━━".into(), style(crate::chrome::ACTIVE, PANEL, false)),
+            (
+                6,
+                "─".repeat(right.saturating_sub(6)),
+                style(crate::chrome::BORDER, PANEL, false),
+            ),
+        ],
+    ));
+    lines.push(row(width, Vec::new()));
+    let text = terminal::safe(&filter.text());
+    let room = right.saturating_sub(6);
+    let empty = text.is_empty();
+    let value = if empty {
+        "Search".to_owned()
+    } else {
+        terminal::trim_cells(&text, room)
+    };
+    let mut field = vec![
+        (
+            3,
+            "▌".to_owned(),
+            style(crate::chrome::ACTIVE, PANEL, false),
+        ),
+        (
+            6,
+            value,
+            style(if empty { SUBDUED } else { TEXT }, PANEL, false),
+        ),
+    ];
+    if !empty && matches > 0 {
+        let count = format!("{matches} match{}", if matches == 1 { "" } else { "es" });
+        if terminal::cell_width(&text) + count.len() + 2 <= room {
+            field.push((right - count.len(), count, style(SUBDUED, PANEL, false)));
+        }
+    }
+    let cursor =
+        (!empty && width > 6).then(|| (x + 6 + filter.cursor_cells().min(room), y + lines.len()));
+    lines.push(inset_well(width, field));
+    lines.push(row(width, Vec::new()));
+    cursor
+}
+
+fn inset_well(width: usize, field: Vec<(usize, String, ContentStyle)>) -> Line {
+    let right = width.saturating_sub(INSET_RIGHT + 1);
+    let line = row(width, field);
+    let mut cells = terminal::cells(&line, width);
+    for (ink, _) in cells.iter_mut().take(right + 1).skip(3) {
+        ink.background_color = Some(crate::chrome::BAND);
+    }
+    from_cells(&line, cells)
+}
+
+pub(crate) fn select_panel(
+    title: &str,
+    select: &Select,
+    options: &[SelectOption],
+    view: &View,
+    size: (usize, usize),
+    layout: Layout,
+) -> Panel {
+    let (x, y, width, height) = geometry(layout, size, view);
+    let viewport = viewport(layout, size, view);
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![blank(), blank()];
+    let content = width.saturating_sub(1);
+    let mut header = vec![(3, title.to_owned(), style(TEXT, PANEL, true))];
+    header.push((
+        content.saturating_sub(INSET_RIGHT + 3),
+        "esc".into(),
+        style(SUBDUED, PANEL, false),
+    ));
+    if layout == Layout::Palette && !view.order.is_empty() {
+        let position = format!("{} / {}", select.selected + 1, view.order.len());
+        let at = content.saturating_sub(INSET_RIGHT + 6 + position.len());
+        if at > terminal::cell_width(title) + 4 {
+            header.insert(1, (at, position, style(INFO, PANEL, false)));
+        }
+    }
+    lines.push(row(width, header));
+    let cursor = search_field(&mut lines, (x, y, width), &select.filter, view.order.len());
+    if view.order.is_empty() {
+        let message = if select.filter.text().is_empty() {
+            "No items available"
+        } else {
+            "No results found"
+        };
+        lines.push(inset_well(
+            width,
+            vec![(
+                6,
+                clip(message, width.saturating_sub(6 + INSET_RIGHT)),
+                style(SUBDUED, PANEL, false),
+            )],
+        ));
+    } else {
+        let rows = view.rows();
+        for at in select.offset..select.offset + viewport {
+            lines.push(match rows.get(at) {
+                Some(Row::Section) => row(
+                    width,
+                    view.section
+                        .iter()
+                        .map(|(_, title)| (3, title.clone(), style(INFO, PANEL, true)))
+                        .collect(),
+                ),
+                Some(Row::Heading(group)) => row(
+                    width,
+                    vec![(
+                        3,
+                        crate::chrome::small_caps(&view.categories[*group]),
+                        style(crate::chrome::LABEL, PANEL, false),
+                    )],
+                ),
+                Some(Row::Option(index)) => {
+                    let option = &options[view.order[*index]];
+                    option_row(
+                        width,
+                        content,
+                        option,
+                        *index == select.selected,
+                        &select.filter.text(),
+                    )
+                }
+                _ => blank(),
+            });
+        }
+    }
+    while lines.len() < height {
+        lines.push(blank());
+    }
+    lines.truncate(height);
+    if let Some(last) = lines.last_mut()
+        && height > LIST_TOP + viewport
+    {
+        let action = if layout == Layout::Palette {
+            "run"
+        } else {
+            "select"
+        };
+        let mut hints = Vec::new();
+        let mut at = 3;
+        for (key, verb) in [("↑↓", "move"), ("enter", action), ("esc", "close")] {
+            let end = at + terminal::cell_width(key) + 1 + verb.len();
+            if end > width.saturating_sub(INSET_RIGHT) {
+                break;
+            }
+            if at > 3 {
+                hints.push((
+                    at - 3,
+                    " · ".into(),
+                    style(crate::chrome::LABEL, PANEL, false),
+                ));
+            }
+            hints.push((at, key.into(), style(TEXT, PANEL, true)));
+            hints.push((end - verb.len(), verb.into(), style(SUBDUED, PANEL, false)));
+            at = end + 3;
+        }
+        *last = row(width, hints);
+    }
+    Panel {
+        x,
+        y,
+        width,
+        lines,
+        cursor: cursor.filter(|(_, row)| *row < y + height && width > 6),
+    }
+}
+
+/// The title's cells with the letters a typed query matched, in order, bold cobalt.
+fn matched(
+    title: &str,
+    query: &str,
+    ink: Color,
+    bg: Color,
+    bold: bool,
+) -> Vec<(String, ContentStyle)> {
+    let mut wanted = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .peekable();
+    title
+        .chars()
+        .map(|glyph| {
+            let hit = wanted
+                .peek()
+                .is_some_and(|next| glyph.to_lowercase().next() == Some(*next));
+            if hit {
+                wanted.next();
+            }
+            (
+                glyph.to_string(),
+                if hit {
+                    style(INFO, bg, true)
+                } else {
+                    style(ink, bg, bold)
+                },
+            )
+        })
+        .collect()
+}
+
+/// A list row: the selected one on the raised band behind a cobalt `▌`, the title with the typed
+/// letters in bold cobalt, the description in its own column and the key or status at the right.
+fn option_row(
+    width: usize,
+    content: usize,
+    option: &SelectOption,
+    active: bool,
+    query: &str,
+) -> Line {
+    let bg = if active { SELECTED } else { PANEL };
+    let title_fg = if option.current { INFO } else { TEXT };
+    let right = content.saturating_sub(INSET_RIGHT);
+    let footer = terminal::trim_cells(&terminal::safe(&option.footer), right.saturating_sub(8));
+    let footer_at = right.saturating_sub(terminal::cell_width(&footer));
+    let title = terminal::trim_cells(
+        &truncate(&terminal::safe(&option.title), 61),
+        footer_at.saturating_sub(6 + usize::from(!footer.is_empty())),
+    );
+    let mut cells = Vec::new();
+    if active {
+        cells.push((1, "▌".to_owned(), style(crate::chrome::ACTIVE, bg, false)));
+    }
+    if option.current {
+        cells.push((3, "●".into(), style(INFO, bg, false)));
+    }
+    let mut at = 6;
+    for (glyph, ink) in matched(&title, query, title_fg, bg, active) {
+        let cells_wide = terminal::cell_width(&glyph);
+        cells.push((at, glyph, ink));
+        at += cells_wide;
+    }
+    if let Some(description) = &option.description {
+        let start = (at + 2).max(content * 2 / 5);
+        let room = footer_at.saturating_sub(start + 1);
+        let text = clip(&terminal::safe(description), room);
+        if !text.is_empty() {
+            cells.push((start, text, style(SUBDUED, bg, false)));
+        }
+    }
+    if !footer.is_empty() {
+        cells.push((footer_at, footer, style(SUBDUED, bg, false)));
+    }
+    let mut line = row(width, cells);
+    if active {
+        for (span, _) in &mut line.spans {
+            span.background_color = Some(SELECTED);
+        }
+    }
+    line
+}
+
+pub(crate) fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let mut kept = text
+        .chars()
+        .take(limit.saturating_sub(1))
+        .collect::<String>();
+    kept.push('…');
+    kept
+}
+
+fn clip(text: &str, room: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut used = 0;
+    let mut kept = String::new();
+    for part in text.graphemes(true) {
+        let cells = terminal::cell_width(part);
+        if used + cells > room {
+            break;
+        }
+        used += cells;
+        kept.push_str(part);
+    }
+    kept
+}
+
+pub(crate) fn row(width: usize, cells: Vec<(usize, String, ContentStyle)>) -> Line {
+    let fill = style(TEXT, PANEL, false);
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (column, text, style) in cells {
+        if column >= width {
+            break;
+        }
+        if column > at {
+            spans.push((fill, " ".repeat(column - at)));
+            at = column;
+        }
+        let text = clip(&text, width - at);
+        at += terminal::cell_width(&text);
+        spans.push((style, text));
+    }
+    if at < width {
+        spans.push((fill, " ".repeat(width - at)));
+    }
+    let mut line = Line::new(
+        spans
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<String>(),
+        terminal::Ink::Composer,
+    );
+    line.spans = spans;
+    line
+}
+
+const CHROME_CONNECTION: [&str; 4] = [
+    "In chrome://extensions, turn on Developer mode and use Load unpacked to select ycoding-chrome-extension beside ycoding. Reload the extension after an update if it still shows the old popup.",
+    "Open the YCoding Interaction popup and choose Connect. When your Mac asks about this Chrome profile, check that it shows the same match code as the popup, then choose Allow. If YCoding listens on another local address, set it under Advanced first.",
+    "Chrome reconnects on its own after that. Use Forget this profile under Advanced in the popup to disconnect it.",
+    "Connecting needs the signed macOS package with YCoding listening on 127.0.0.1. Session control and site access require separate approval.",
+];
+
+pub(crate) fn chrome_panel(scroll: usize, size: (usize, usize)) -> Panel {
+    let (x, _, width, _) = palette_geometry(size);
+    let body = chrome_body(width);
+    let viewport = chrome_viewport(size, body.len());
+    let blank = || row(width, Vec::new());
+    let mut lines = vec![
+        blank(),
+        row(
+            width,
+            vec![
+                (3, "Chrome connection".into(), style(TEXT, PANEL, true)),
+                (
+                    width.saturating_sub(1 + INSET_RIGHT + 3),
+                    "esc".into(),
+                    style(SUBDUED, PANEL, false),
+                ),
+            ],
+        ),
+    ];
+    lines.extend(
+        body.into_iter()
+            .skip(scroll)
+            .take(viewport)
+            .map(|text| row(width, vec![(4, text, style(TEXT, PANEL, false))])),
+    );
+    lines.push(row(
+        width,
+        vec![(
+            4,
+            "Page Up/Page Down scroll · Escape close".into(),
+            style(SUBDUED, PANEL, false),
+        )],
+    ));
+    lines.push(blank());
+    lines.truncate(bounded_height(size.1, size.1));
+    Panel {
+        x,
+        y: 0,
+        width,
+        lines,
+        cursor: None,
+    }
+    .centered(size)
+}
+
+pub(crate) fn chrome_scroll(scroll: usize, down: bool, size: (usize, usize)) -> usize {
+    let rows = chrome_body(palette_geometry(size).2).len();
+    let viewport = chrome_viewport(size, rows);
+    if down {
+        return (scroll + viewport).min(rows.saturating_sub(viewport));
+    }
+    scroll.saturating_sub(viewport)
+}
+
+fn chrome_body(width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for (at, paragraph) in CHROME_CONNECTION.iter().enumerate() {
+        if at > 0 {
+            lines.push(String::new());
+        }
+        lines.extend(crate::projects::wrap(paragraph, width.saturating_sub(8)));
+    }
+    lines.push(String::new());
+    lines
+}
+
+fn chrome_viewport(size: (usize, usize), rows: usize) -> usize {
+    rows.min(bounded_height(size.1, size.1).saturating_sub(4))
+}
+
+pub(crate) fn overlay(frame: &mut Frame, panel: Panel) {
+    lay(frame, panel, true);
+}
+
+/// A management page's sheet: the panel over the undimmed page, with half-block caps on the
+/// desk rows just above and below it when they are clear of the top bar and the status footer.
+pub(crate) fn sheet(frame: &mut Frame, panel: Panel) {
+    let height = frame.lines.len();
+    let bottom = panel.y + panel.lines.len();
+    let caps = [
+        (
+            panel
+                .y
+                .checked_sub(1)
+                .filter(|row| *row >= crate::atelier::bar_rows(height)),
+            false,
+        ),
+        (
+            Some(bottom).filter(|row| row + crate::atelier::bar_rows(height) < height),
+            true,
+        ),
+    ];
+    for (row, below) in caps {
+        let Some(row) = row else {
+            continue;
+        };
+        frame.lines[row] = crate::atelier::overlay(
+            &frame.lines[row],
+            frame.width,
+            panel.x,
+            &crate::atelier::edge(panel.width, below),
+            style(PANEL, crate::chrome::BACKGROUND, false),
+        );
+    }
+    lay(frame, panel, false);
+}
+
+fn lay(frame: &mut Frame, panel: Panel, backdrop: bool) {
+    let width = frame.width;
+    for (index, line) in frame.lines.iter_mut().enumerate() {
+        let mut cells = terminal::cells(line, width)
+            .into_iter()
+            .map(|(style, text)| (if backdrop { dim(style) } else { style }, text))
+            .collect::<Vec<_>>();
+        if let Some(panel_line) = index
+            .checked_sub(panel.y)
+            .and_then(|at| panel.lines.get(at))
+        {
+            let over = terminal::cells(panel_line, panel.width);
+            for (offset, cell) in over.into_iter().enumerate() {
+                if let Some(slot) = cells.get_mut(panel.x + offset) {
+                    *slot = cell;
+                }
+            }
+        }
+        let mut spans: Vec<(ContentStyle, String)> = Vec::new();
+        for (style, text) in cells {
+            match spans.last_mut() {
+                Some((last, value)) if *last == style => value.push_str(&text),
+                _ => spans.push((style, text)),
+            }
+        }
+        line.text = spans.iter().map(|(_, text)| text.as_str()).collect();
+        line.spans = spans;
+        line.hit = None;
+        line.images.clear();
+        line.mark = None;
+    }
+    frame.cursor = panel
+        .cursor
+        .map(|(column, row)| (column as u16, row as u16));
+}
+
+fn dim(style: ContentStyle) -> ContentStyle {
+    dim_by(style, BACKDROP_ALPHA)
+}
+
+pub(crate) fn dim_by(mut style: ContentStyle, alpha: u16) -> ContentStyle {
+    let scale = |color: Option<Color>| match color {
+        Some(Color::Rgb { r, g, b }) => {
+            let f = |v: u8| ((u16::from(v) * (255 - alpha) + 127) / 255) as u8;
+            Some(Color::Rgb {
+                r: f(r),
+                g: f(g),
+                b: f(b),
+            })
+        }
+        other => other,
+    };
+    style.foreground_color = scale(style.foreground_color);
+    style.background_color = scale(style.background_color);
+    style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::{Frame, Ink};
+    use crate::testing::{encode, fixture};
+
+    #[test]
+    fn compact_dialog_separates_heading_rows_and_footer() {
+        for size in [(80, 24), (32, 12)] {
+            let options = vec![CompactOption::from("Inspect request".to_owned())];
+            let panel = compact_panel(
+                "Pending decisions",
+                &options,
+                0,
+                "Empty",
+                &["Esc close".into()],
+                size,
+            );
+            let heading = panel.close_row;
+            let option = panel.options[0].0;
+            let footer = panel
+                .panel
+                .lines
+                .iter()
+                .position(|line| line.text.contains("Esc close"))
+                .unwrap();
+            assert!(option > heading + 1, "{size:?}: no space after heading");
+            assert!(footer > option + 1, "{size:?}: no space before footer");
+            assert!(panel.panel.lines[heading + 1].text.trim().is_empty());
+            let text = &panel.panel.lines[option].text;
+            let start = text.find("Inspect request").unwrap();
+            assert_eq!(terminal::cell_width(&text[..start]), 6);
+            let mut frame = Frame {
+                width: size.0,
+                lines: vec![Line::new("", Ink::Normal); size.1],
+                cursor: None,
+            };
+            let position = (panel.panel.x, panel.panel.y);
+            overlay(&mut frame, panel.panel);
+            let buffer = &crate::testing::draw(&frame, true);
+            assert_eq!(
+                buffer
+                    .cell(((position.0 + 6) as u16, (position.1 + option) as u16))
+                    .unwrap()
+                    .symbol(),
+                "I"
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_select_keeps_the_shortcut_and_keyboard_selection() {
+        let options = vec![SelectOption {
+            title: "Open the selected Session's full context breakdown".into(),
+            description: Some("Inspect usage and model metadata".into()),
+            category: "Session".into(),
+            keywords: String::new(),
+            footer: "⌃x c".into(),
+            current: false,
+        }];
+        let select = Select::default();
+        let view = View::new(&options, "");
+        let size = (32, 24);
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        let frame = Frame {
+            width: size.0,
+            lines: panel.lines,
+            cursor: None,
+        };
+        let buffer = &crate::testing::draw(&frame, true);
+        let row = (0..32)
+            .map(|x| buffer.cell((x, 10)).unwrap().symbol())
+            .collect::<String>();
+        assert!(row.contains("Open the selec…"), "{row}");
+        assert!(row.ends_with("⌃x c      "), "{row}");
+        assert_eq!(buffer.cell((1, 10)).unwrap().symbol(), "▌");
+        assert_eq!(select.hit(&view, 10, palette_viewport(size.1)), Some(0));
+        let mut select = select;
+        assert!(matches!(
+            select.key(Key::Enter, &view, palette_viewport(size.1)),
+            Outcome::Submit(0)
+        ));
+    }
+
+    fn catalog(source: &str) -> Vec<SelectOption> {
+        source
+            .lines()
+            .map(|line| {
+                let fields = line.split('\t').collect::<Vec<_>>();
+                SelectOption {
+                    category: fields[0].into(),
+                    title: fields[1].into(),
+                    description: (!fields[2].is_empty()).then(|| fields[2].into()),
+                    footer: fields[3].into(),
+                    keywords: fields.get(4).copied().unwrap_or_default().into(),
+                    current: false,
+                }
+            })
+            .collect::<Vec<_>>()
+    }
+
+    fn render(source: &str, size: (usize, usize), keys: &[Key]) -> String {
+        let options = catalog(source);
+        let mut select = Select::default();
+        for key in keys {
+            let view = View::new(&options, &select.filter.text());
+            select.key(key.clone(), &view, palette_viewport(size.1));
+        }
+        let view = View::new(&options, &select.filter.text());
+        let mut frame = Frame {
+            width: size.0,
+            lines: (0..size.1).map(|_| Line::new("", Ink::Normal)).collect(),
+            cursor: None,
+        };
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        overlay(&mut frame, panel);
+        encode(&frame, palette_geometry(size))
+    }
+
+    fn typed(text: &str) -> Vec<Key> {
+        text.chars().map(Key::Char).collect()
+    }
+
+    fn column(line: &Line, needle: &str) -> Option<usize> {
+        line.text
+            .find(needle)
+            .map(|at| terminal::cell_width(&line.text[..at]))
+    }
+
+    #[test]
+    fn signal_structure_palette_position() {
+        let options = catalog(&fixture("palette-catalog-session.tsv"));
+        let view = View::new(&options, "");
+        let mut select = Select::default();
+        select.key(Key::Down, &view, palette_viewport(50));
+        let panel = select_panel(
+            "Commands",
+            &select,
+            &options,
+            &view,
+            (110, 50),
+            Layout::Palette,
+        );
+        assert!(
+            panel.lines[2]
+                .text
+                .contains(&format!("2 / {}", view.order.len()))
+        );
+    }
+
+    #[test]
+    fn signal_selection_follows_navigation_and_search_recovers() {
+        let options = catalog(&fixture("palette-catalog-session.tsv"));
+        for size in [(32, 24), (110, 50)] {
+            let mut select = Select::default();
+            let draw = |select: &Select| {
+                let view = View::new(&options, &select.filter.text());
+                select_panel("Commands", select, &options, &view, size, Layout::Palette)
+            };
+            let press = |select: &mut Select, key| {
+                let view = View::new(&options, &select.filter.text());
+                select.key(key, &view, palette_viewport(size.1));
+            };
+            press(&mut select, Key::Down);
+            let panel = draw(&select);
+            let current = panel
+                .lines
+                .iter()
+                .find(|line| column(line, "▌") == Some(1))
+                .unwrap();
+            let cells = terminal::cells(current, panel.width);
+            assert!(cells[6].0.attributes.has(Attribute::Bold));
+            assert_eq!(
+                cells[1].0.foreground_color,
+                Some(Color::Rgb {
+                    r: 77,
+                    g: 142,
+                    b: 255
+                })
+            );
+            let hints = panel.lines.last().unwrap();
+            assert!(
+                terminal::cells(hints, panel.width)[3]
+                    .0
+                    .attributes
+                    .has(Attribute::Bold)
+            );
+            assert!(hints.text.trim_end().ends_with(if size.0 == 32 {
+                "enter run"
+            } else {
+                "esc close"
+            }));
+            for key in typed("zzqx") {
+                press(&mut select, key);
+            }
+            let empty = draw(&select);
+            let row = empty
+                .lines
+                .iter()
+                .find(|line| line.text.contains("No results found"))
+                .unwrap();
+            assert_eq!(
+                terminal::cells(row, empty.width)[6].0.background_color,
+                Some(crate::chrome::BAND)
+            );
+            for _ in 0..4 {
+                press(&mut select, Key::Backspace);
+            }
+            assert!(
+                draw(&select)
+                    .lines
+                    .iter()
+                    .any(|line| column(line, "▌") == Some(1))
+            );
+        }
+    }
+
+    #[test]
+    fn centered_palette_preserves_backdrop_and_reference_cell_insets() {
+        let source = fixture("palette-catalog-session.tsv");
+        let options = catalog(&source);
+        let size = (80, 24);
+        let view = View::new(&options, "");
+        let mut select = Select::default();
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert_eq!(
+            (panel.x, panel.y, panel.width, panel.lines.len()),
+            (1, 1, 78, 22)
+        );
+        assert_eq!(column(&panel.lines[2], "Commands"), Some(3));
+        assert!(panel.lines[2].text.trim_end().ends_with("esc"));
+        assert_eq!(column(&panel.lines[5], "▌"), Some(3));
+        assert_eq!(column(&panel.lines[5], "Search"), Some(6));
+        assert!(
+            !panel
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Suggested"))
+        );
+        assert_eq!(
+            column(&panel.lines[8], &crate::chrome::small_caps("View")),
+            Some(3)
+        );
+        assert_eq!(column(&panel.lines[10], "▌"), Some(1));
+        assert_eq!(column(&panel.lines[10], "Board"), Some(6));
+        assert!(
+            terminal::cells(&panel.lines[10], 78)
+                .iter()
+                .all(|(style, _)| style.background_color == Some(SELECTED)),
+            "the selected row is the raised band"
+        );
+        assert!(
+            panel.lines.iter().all(|line| line
+                .spans
+                .iter()
+                .all(|(style, _)| style.background_color != Some(FOCUSED))),
+            "no row or chip is filled cobalt"
+        );
+        assert!(
+            panel.lines[21]
+                .text
+                .contains("↑↓ move · enter run · esc close")
+        );
+
+        let mut frame = Frame {
+            width: size.0,
+            lines: (0..size.1)
+                .map(|_| Line::new("background", Ink::Normal))
+                .collect(),
+            cursor: None,
+        };
+        overlay(&mut frame, panel);
+        assert_eq!(frame.lines[0].text.trim_end(), "background");
+        assert_eq!(frame.lines[23].text.trim_end(), "background");
+        assert!(frame.lines[11].text.starts_with('b'));
+
+        for _ in 0..30 {
+            select.key(Key::Down, &view, palette_viewport(size.1));
+        }
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert!(panel.lines.iter().any(|line| {
+            terminal::cells(line, panel.width)
+                .iter()
+                .all(|(style, _)| style.background_color == Some(SELECTED))
+        }));
+        assert_eq!(palette_geometry((204, 50)), (53, 8, 98, 34));
+        assert_eq!(palette_geometry((50, 9)), (1, 1, 48, 7));
+    }
+
+    #[test]
+    fn typed_letters_light_up_in_the_matching_titles() {
+        let source = fixture("palette-catalog-session.tsv");
+        let options = catalog(&source);
+        let size = (110, 50);
+        let mut select = Select::default();
+        for key in typed("swse") {
+            let view = View::new(&options, &select.filter.text());
+            select.key(key, &view, palette_viewport(size.1));
+        }
+        let view = View::new(&options, &select.filter.text());
+        let panel = select_panel("Commands", &select, &options, &view, size, Layout::Palette);
+        assert!(panel.lines[5].text.contains("swse"));
+        assert!(panel.lines[5].text.contains("match"));
+        let row = panel
+            .lines
+            .iter()
+            .find(|line| line.text.contains("Switch session"))
+            .expect("the matching command");
+        let lit = row
+            .spans
+            .iter()
+            .filter(|(style, _)| {
+                style.foreground_color == Some(INFO) && style.attributes.has(Attribute::Bold)
+            })
+            .map(|(_, text)| text.as_str())
+            .collect::<String>();
+        assert_eq!(lit.to_lowercase(), "swse");
+    }
+
+    #[test]
+    fn palette_cells_match_the_bun_oracle() {
+        let down = |n: usize| vec![Key::Down; n];
+        let home = fixture("palette-catalog-home.tsv");
+        let session = fixture("palette-catalog-session.tsv");
+        type Case<'a> = (&'a str, &'a str, (usize, usize), Vec<Key>);
+        let cases: Vec<Case> = vec![
+            ("home-189x69", &home, (189, 69), vec![]),
+            ("catalog-home-110x50", &home, (110, 50), vec![]),
+            ("session-189x69", &session, (189, 69), vec![]),
+            ("session-110x50", &session, (110, 50), vec![]),
+            ("session-down1-189x69", &session, (189, 69), down(1)),
+            ("session-down5-189x69", &session, (189, 69), down(5)),
+            ("session-down12-189x69", &session, (189, 69), down(12)),
+            ("session-down13-189x69", &session, (189, 69), down(13)),
+            ("session-down14-189x69", &session, (189, 69), down(14)),
+            ("session-down20-189x69", &session, (189, 69), down(20)),
+            ("session-down50-189x69", &session, (189, 69), down(50)),
+            ("session-down-1-189x69", &session, (189, 69), vec![Key::Up]),
+            ("filter-mod-189x69", &session, (189, 69), typed("mod")),
+            ("filter-none-110x50", &session, (110, 50), typed("zzqx")),
+            ("filter-slash-189x69", &session, (189, 69), typed("/new")),
+            ("filter-space-189x69", &session, (189, 69), typed("sw se")),
+        ];
+        let mut failures = Vec::new();
+        for (name, source, size, keys) in cases {
+            let expected = fixture(&format!("palette-{name}.panel"));
+            let actual = render(source, size, &keys);
+            failures.extend(crate::testing::compare(name, &expected, &actual));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+}

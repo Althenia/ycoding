@@ -1,0 +1,6778 @@
+mod antigravity;
+pub use antigravity::AntigravityHost;
+pub(crate) use antigravity::{
+    HostError as AntigravityHostError, launch_context as antigravity_launch_context,
+};
+mod auth_refresh;
+mod compaction;
+mod diagnostics;
+pub mod harness_hooks;
+mod helper;
+mod ingress;
+mod max_steps;
+pub(crate) mod messages;
+mod notifier;
+mod publication;
+mod publisher;
+pub mod react;
+mod stall;
+mod title;
+pub mod unfinished_ending;
+
+use crate::resources::recall::candidate::{Method as RecallMethod, Reason as RecallReason};
+use futures_util::FutureExt;
+pub use ingress::{CommandInput, IngressError, ShellInput};
+pub use notifier::mcp_notifier;
+pub use ycoding_ai::route::Executor;
+use ycoding_schema::recall as recall_schema;
+
+use super::{
+    cache_diagnostics, compaction_gate, context_pressure, continuation, execution, harness_events,
+    history, live_state, orchestration, projector, prompt_cache, provider_request,
+    run_coordinator::{Drain, DrainRequest, Error, Outcome, RunFuture},
+    skill,
+    store::Service,
+    usage,
+    usage_attribution::Attribution,
+};
+use crate::{
+    instructions::Source,
+    resources::{agent, attachment_store, credential, domain_state::DomainState, model},
+    tools::{
+        code_mode,
+        context::{Context, Progress},
+        materialization,
+        registry::{Failure, Registry},
+    },
+};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+};
+use ycoding_ai::{llm, provider_error};
+use ycoding_schema::{
+    DomainDecode, JsonObject, JsonValue, LosslessString, ObjectEncoder, event, harness::RunOutcome,
+    instruction, session, session_message, session_pending, skill as skill_schema,
+};
+use ycoding_store::analytics::operations::{self, Metric};
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> i64;
+    fn nanos(&self) -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_nanos() as u64
+    }
+    fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+}
+pub struct WallClock;
+impl Clock for WallClock {
+    fn now(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+    fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(crate::exec::sleep(std::time::Duration::from_millis(
+            milliseconds,
+        )))
+    }
+}
+
+pub struct Services {
+    pub store: Service,
+    pub events: crate::event_feed::Feed,
+    pub location: ycoding_schema::location::Ref,
+    pub models: Arc<model::Resolver>,
+    pub agents: DomainState<agent::Service>,
+    pub credentials: credential::Service,
+    pub tools: Arc<Registry>,
+    pub attachments: Arc<attachment_store::Store>,
+    pub instructions: Vec<Source>,
+    pub analysis: Option<Arc<super::analysis::Analysis>>,
+    pub clock: Arc<dyn Clock>,
+    pub generation: crate::generation_activity::Service,
+    pub executor: Arc<Executor>,
+    pub compaction: super::compaction_policy::Resolved,
+    pub guardrails: crate::process::guardrails::Guardrails,
+    pub helpers: crate::tools::policy::helper::Settings,
+    pub claude: Option<model::ClaudeHost>,
+    pub auth: Option<crate::resources::auth::Preparation>,
+    pub skill_resolver: Option<Arc<dyn skill::Resolver>>,
+    pub snapshots: Option<Arc<dyn super::revert::Snapshots + Send + Sync>>,
+    pub configuration: Option<Arc<crate::resources::config::Configuration>>,
+    pub image_analyzer: Option<super::image_analyzer::Service>,
+    pub extensions: Vec<Arc<crate::extension::Extension>>,
+    pub session_tools: Option<crate::tools::context::consumers::SessionTools>,
+}
+
+struct Work {
+    attribution: Attribution,
+    async_shells: Option<react::AsyncShells>,
+    assistant: session_message::Id,
+    tasks: maitake_sync::Mutex<crate::exec::JoinSet<Outcome>>,
+    cancellation: code_mode::Cancellation,
+    progress_error: Mutex<Option<Error>>,
+    usage: Mutex<Option<JsonValue>>,
+    context_breakdown:
+        std::sync::OnceLock<ycoding_schema::session_cache_diagnostics::ContextBreakdown>,
+    latest_usage: Mutex<Option<llm::Usage>>,
+    abandoned_usage: Mutex<AttemptUsage>,
+    prior_route_usage: AttemptUsage,
+    attempts: std::sync::atomic::AtomicU32,
+    timing: Mutex<Timing>,
+    meter: Mutex<Option<super::generation_meter::Meter>>,
+    recording: Mutex<Option<Recording>>,
+    continuation_used: bool,
+    continuation_generation: Mutex<Option<i64>>,
+    fallback: std::sync::atomic::AtomicBool,
+    model_fallback: Mutex<Option<(Metric, bool)>>,
+    overflow: std::sync::atomic::AtomicBool,
+    reroutable: std::sync::atomic::AtomicBool,
+    spend_limited: std::sync::atomic::AtomicBool,
+    auth_rejected: std::sync::atomic::AtomicBool,
+    text_only: bool,
+    start_snapshot: Option<ycoding_schema::snapshot::Id>,
+    queue: publication::Queue,
+}
+impl Work {
+    fn new(
+        assistant: session_message::Id,
+        attribution: Attribution,
+        attempts: u32,
+        continuation_used: bool,
+        text_only: bool,
+        start_snapshot: Option<ycoding_schema::snapshot::Id>,
+    ) -> Self {
+        Self {
+            attribution,
+            async_shells: None,
+            assistant,
+            tasks: maitake_sync::Mutex::new(crate::exec::JoinSet::new()),
+            cancellation: code_mode::Cancellation::default(),
+            progress_error: Mutex::new(None),
+            usage: Mutex::new(None),
+            context_breakdown: std::sync::OnceLock::new(),
+            latest_usage: Mutex::new(None),
+            abandoned_usage: Mutex::new(AttemptUsage::default()),
+            prior_route_usage: AttemptUsage::default(),
+            attempts: std::sync::atomic::AtomicU32::new(attempts),
+            timing: Mutex::new(Timing {
+                started: std::time::Instant::now(),
+                first_output: None,
+                ended: None,
+                waiting: None,
+                retry_wait: std::time::Duration::ZERO,
+            }),
+            meter: Mutex::new(None),
+            recording: Mutex::new(None),
+            continuation_used,
+            continuation_generation: Mutex::new(None),
+            fallback: std::sync::atomic::AtomicBool::new(false),
+            model_fallback: Mutex::new(None),
+            overflow: std::sync::atomic::AtomicBool::new(false),
+            reroutable: std::sync::atomic::AtomicBool::new(false),
+            spend_limited: std::sync::atomic::AtomicBool::new(false),
+            auth_rejected: std::sync::atomic::AtomicBool::new(false),
+            text_only,
+            start_snapshot,
+            queue: publication::Queue::default(),
+        }
+    }
+
+    fn settle_model_fallback(&self, outcome: super::generation_meter::Outcome) {
+        if let Some((metric, true)) = self
+            .model_fallback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
+            let outcome = match outcome {
+                super::generation_meter::Outcome::Completed => operations::Outcome::Ok,
+                super::generation_meter::Outcome::Failed => operations::Outcome::Failed,
+                super::generation_meter::Outcome::Cancelled => operations::Outcome::Cancelled,
+            };
+            operations::record(metric, 1, outcome);
+        }
+    }
+}
+struct Restart {
+    assistant: session_message::Id,
+    attempts: u32,
+    pending: Option<provider_request::Pending>,
+    usage: AttemptUsage,
+}
+#[derive(Default)]
+struct Route {
+    primary: Option<ycoding_schema::model::Ref>,
+    current: Option<ycoding_schema::model::Ref>,
+    tried: Vec<ycoding_schema::model::Ref>,
+    fallback_metric: Option<Metric>,
+}
+struct Reroute<'a> {
+    session: &'a session::Id,
+    agent: &'a ycoding_schema::agent::Id,
+    assistant: &'a session_message::Id,
+    from: &'a ycoding_schema::model::Ref,
+    to: &'a ycoding_schema::model::Ref,
+    failure: &'a Error,
+    abandoned: Option<(&'a Tracked, &'a Work)>,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Overflow {
+    Pending,
+    Used,
+}
+struct Timing {
+    started: std::time::Instant,
+    first_output: Option<std::time::Instant>,
+    ended: Option<std::time::Instant>,
+    waiting: Option<std::time::Instant>,
+    retry_wait: std::time::Duration,
+}
+struct EndOnExit {
+    work: Arc<Work>,
+    clock: Arc<dyn Clock>,
+    outcome: super::generation_meter::Outcome,
+}
+impl Drop for EndOnExit {
+    fn drop(&mut self) {
+        if let Some(meter) = self
+            .work
+            .meter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            meter.settle(self.outcome, self.clock.nanos());
+        }
+    }
+}
+struct Recording {
+    tracked: Tracked,
+    agent: ycoding_schema::agent::Id,
+    costs: Vec<ycoding_schema::model::Cost>,
+    route_id: String,
+    api_model_id: String,
+}
+#[derive(Clone)]
+struct Tracked {
+    begin: provider_request::Begin,
+    pending: provider_request::Pending,
+    continuation: ContinuationPlan,
+}
+#[derive(Clone)]
+struct ContinuationPlan {
+    fingerprint: continuation::Fingerprint,
+    eligible: bool,
+    used: bool,
+}
+struct Inner {
+    services: Services,
+    antigravity: Option<Arc<AntigravityHost>>,
+    refresh: Option<Refresh>,
+    instructions: Option<super::instruction_assembly::Context>,
+    recall: Option<super::recall::Context>,
+    harness: std::sync::OnceLock<harness_hooks::Hooks>,
+    harness_runs: Mutex<BTreeMap<session::Id, ActiveHarnessRun>>,
+    title: Option<Arc<super::title::Service>>,
+    titles: Mutex<BTreeMap<session::Id, TitleTask>>,
+    providers: Result<Option<model::ProviderContext>, model::Error>,
+    standalone: Option<Arc<super::standalone::State>>,
+    shell_jobs: Option<crate::job::Jobs>,
+    advisory: Option<Arc<crate::tools::builtin::conversation_compact::Advisor>>,
+    active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
+    active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
+    ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<maitake_sync::Mutex<()>>>>,
+}
+type ActiveHarnessRun = Arc<maitake_sync::Mutex<HarnessRun>>;
+type ActiveAcpRun = Arc<maitake_sync::Mutex<antigravity::Run>>;
+
+/// A Session's ACP connection, kept between drains so follow-up turns reuse the live agent
+/// session instead of relaunching it. `idle_since` is set while no drain owns the run.
+struct AcpSlot {
+    run: ActiveAcpRun,
+    idle_since: Option<std::time::Instant>,
+}
+
+/// Parked ACP connections are closed after this idle period, oldest first beyond the cap.
+const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const ACP_PARKED: usize = 32;
+const MAX_COMPACTION_RESTARTS: usize = 8;
+
+struct ToolMeasurement {
+    started: std::time::Instant,
+    outcome: Option<ycoding_store::analytics::operations::Outcome>,
+}
+
+impl ToolMeasurement {
+    fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            outcome: Some(ycoding_store::analytics::operations::Outcome::Cancelled),
+        }
+    }
+}
+
+impl Drop for ToolMeasurement {
+    fn drop(&mut self) {
+        ycoding_store::analytics::operations::record(
+            ycoding_store::analytics::operations::Metric::ToolMicros,
+            self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            self.outcome
+                .take()
+                .unwrap_or(ycoding_store::analytics::operations::Outcome::Cancelled),
+        );
+    }
+}
+
+struct HarnessRun {
+    id: event::Id,
+    phase: HarnessRunPhase,
+}
+
+enum HarnessRunPhase {
+    Before(ycoding_store::Receipt<()>),
+    Prepared { failed: bool },
+    After(ycoding_store::Receipt<()>),
+}
+pub(crate) struct CommandCue(pub(crate) Vec<String>);
+#[derive(Default)]
+pub(crate) struct InputCue {
+    pub command: Option<CommandCue>,
+    pub paths: Vec<super::attachment_admission::VerifiedPath>,
+}
+type CommandCues = Mutex<BTreeMap<(session::Id, session_message::Id, i64, i64), InputCue>>;
+pub(crate) fn command_cues() -> &'static CommandCues {
+    static CUES: std::sync::OnceLock<CommandCues> = std::sync::OnceLock::new();
+    CUES.get_or_init(Default::default)
+}
+struct TitleTask {
+    cancellation: code_mode::Cancellation,
+    done: see::sync::Receiver<bool>,
+    task: crate::exec::TaskHandle<Result<(), String>>,
+}
+#[derive(Clone)]
+pub struct Local(Arc<Inner>);
+
+pub struct Refreshed {
+    pub runner: Local,
+    pub generate: Arc<super::generate::Service>,
+    pub owner: Arc<dyn Send + Sync>,
+}
+
+pub struct SessionMcpTools {
+    pub agent: ycoding_schema::agent::Id,
+    pub entries: BTreeMap<String, crate::tools::registry::Entry>,
+}
+pub type Refresh =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Refreshed, Error>> + Send>> + Send + Sync>;
+
+enum AttemptError {
+    Provider {
+        failure: ycoding_ai::Error,
+        stream: bool,
+    },
+    Local(Error),
+}
+impl AttemptError {
+    fn opening(failure: ycoding_ai::Error) -> Self {
+        Self::Provider {
+            failure,
+            stream: false,
+        }
+    }
+}
+
+enum AttemptEnd {
+    Finished,
+    Unfinished(Error),
+}
+
+#[derive(Clone, Copy)]
+struct AttemptUsage {
+    counts: [f64; 5],
+    cost: Option<f64>,
+    cost_complete: bool,
+    usage_reported: bool,
+}
+impl Default for AttemptUsage {
+    fn default() -> Self {
+        Self {
+            counts: [0.0; 5],
+            cost: None,
+            cost_complete: true,
+            usage_reported: true,
+        }
+    }
+}
+impl AttemptUsage {
+    fn missing() -> Self {
+        Self {
+            cost_complete: false,
+            usage_reported: false,
+            ..Self::default()
+        }
+    }
+
+    fn reported(
+        report: &llm::Usage,
+        costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        context_used: Option<f64>,
+    ) -> Self {
+        let tokens = usage::tokens(Some(report));
+        let normalized = ycoding_schema::token_usage::Info::decode(&tokens)
+            .expect("normalized usage encodes tokens");
+        let counts = [
+            normalized.input.get(),
+            normalized.output.get(),
+            normalized.reasoning.get(),
+            normalized.cache.read.get(),
+            normalized.cache.write.get(),
+        ];
+        let cost = usage::estimated_cost_from_llm(costs, report, &tokens, route_id, context_used);
+        let has_tokens = counts.iter().any(|&count| count > 0.0);
+        Self {
+            counts,
+            cost,
+            cost_complete: usage::reported(Some(report)) && (cost.is_some() || !has_tokens),
+            usage_reported: usage::reported(Some(report)),
+        }
+    }
+    fn add(self, next: Self) -> Self {
+        let cost_complete = self.cost_complete && next.cost_complete;
+        Self {
+            counts: std::array::from_fn(|index| self.counts[index] + next.counts[index]),
+            cost: if !cost_complete {
+                None
+            } else {
+                match (self.cost, next.cost) {
+                    (Some(left), Some(right)) => Some(left + right),
+                    (left, right) => left.or(right),
+                }
+            },
+            cost_complete,
+            usage_reported: self.usage_reported && next.usage_reported,
+        }
+    }
+    fn tokens(self) -> JsonValue {
+        let [input, output, reasoning, read, write] = self.counts;
+        ObjectEncoder::new()
+            .field("input", &input)
+            .field("output", &output)
+            .field("reasoning", &reasoning)
+            .field(
+                "cache",
+                &ObjectEncoder::new()
+                    .field("read", &read)
+                    .field("write", &write)
+                    .finish(),
+            )
+            .finish()
+    }
+    fn fields(self, encoder: ObjectEncoder) -> ObjectEncoder {
+        encoder
+            .field("cost", &self.cost.unwrap_or_default())
+            .optional("costReported", &self.cost.is_none().then_some(false))
+            .field("tokens", &self.tokens())
+    }
+}
+
+impl Work {
+    fn request_usage(
+        &self,
+        current: Option<&llm::Usage>,
+        costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        context_used: Option<f64>,
+    ) -> AttemptUsage {
+        let latest = self
+            .latest_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let prior = *self
+            .abandoned_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prior.add(
+            current
+                .or(latest.as_ref())
+                .map_or_else(AttemptUsage::missing, |report| {
+                    AttemptUsage::reported(report, costs, route_id, context_used)
+                }),
+        )
+    }
+}
+impl From<Error> for AttemptError {
+    fn from(error: Error) -> Self {
+        Self::Local(error)
+    }
+}
+struct Consumption<'a> {
+    ids: &'a [session_message::Id],
+    observed: bool,
+}
+
+struct Resolution {
+    resolved: model::Resolved,
+    model: llm::Model,
+    account_identity: Option<String>,
+    connection: Option<credential::Info>,
+    binding: Option<ycoding_schema::session_event::ProfileBinding>,
+}
+
+struct Unresolved {
+    error: Error,
+    unavailable: bool,
+}
+impl Unresolved {
+    fn other(error: Error) -> Self {
+        Self {
+            error,
+            unavailable: false,
+        }
+    }
+    fn model(
+        selection: &ycoding_schema::model::Ref,
+        cause: model::Error,
+        package: Option<&LosslessString>,
+    ) -> Self {
+        Self {
+            unavailable: matches!(
+                cause,
+                model::Error::ModelUnavailable
+                    | model::Error::VariantUnavailable
+                    | model::Error::UnsupportedPackage
+            ),
+            error: model_resolution_error(selection, cause, package),
+        }
+    }
+}
+
+struct SelectedModel {
+    resolved: model::Resolved,
+    account_identity: Option<String>,
+    connection: Option<credential::Info>,
+    binding: Option<ycoding_schema::session_event::ProfileBinding>,
+}
+
+fn external_materialization_digest(materialization: &materialization::Materialization) -> String {
+    prompt_cache::sha256(&ycoding_schema::stringify_json(&JsonValue::Array(
+        materialization
+            .definitions
+            .iter()
+            .map(|definition| {
+                ObjectEncoder::new()
+                    .field("name", &definition.name)
+                    .field("description", &definition.description)
+                    .field("input", &definition.input_schema)
+                    .optional("output", &definition.output_schema)
+                    .finish()
+            })
+            .collect(),
+    )))
+}
+
+impl Local {
+    async fn off_reactor<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Local) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let local = self.clone();
+        crate::exec::spawn_blocking(move || read(&local))
+            .await
+            .map_err(|_| Error::from(ycoding_store::Error::Closed))?
+    }
+
+    async fn read_session<T: Send + 'static>(
+        &self,
+        id: &session::Id,
+        read: impl FnOnce(&Service, &session::Id) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let store = self.0.services.store.clone();
+        let id = id.clone();
+        crate::exec::spawn_read_blocking(move || read(&store, &id))
+            .await
+            .map_err(|_| Error::from(ycoding_store::Error::Closed))?
+    }
+
+    fn tool_ceiling(
+        &self,
+        session: &session::Info,
+    ) -> Result<super::instruction_assembly::Ceiling, Error> {
+        let saved = session.permission_ceiling.as_deref().unwrap_or_default();
+        match &self.0.instructions {
+            Some(context) => context.ceiling(&session.id, saved).map_err(|_| {
+                error(
+                    "instructions",
+                    "Session Project access could not be resolved",
+                )
+            }),
+            None => Ok(super::instruction_assembly::project_ceiling(saved, false)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn external_current(
+        &self,
+        session: &session::Info,
+        selected_agent: Option<ycoding_schema::agent::Id>,
+        agent: ycoding_schema::agent::Id,
+        ceiling: super::instruction_assembly::Ceiling,
+        permissions: Vec<ycoding_schema::permission::Rule>,
+        materialization: String,
+        current: crate::tools::context::CurrentCheck,
+    ) -> crate::tools::context::CurrentCheck {
+        let runner = self.clone();
+        let session_id = session.id.clone();
+        let location = session.location.clone();
+        Arc::new(move || {
+            let runner = runner.clone();
+            let session_id = session_id.clone();
+            let location = location.clone();
+            let selected_agent = selected_agent.clone();
+            let agent = agent.clone();
+            let ceiling = ceiling.clone();
+            let permissions = permissions.clone();
+            let materialization = materialization.clone();
+            let current = current.clone();
+            Box::pin(async move {
+                current().await?;
+                let session = runner
+                    .0
+                    .services
+                    .store
+                    .get_async(&session_id)
+                    .await
+                    .map_err(|_| Failure::Defect("Session state is unavailable".into()))?
+                    .ok_or(Failure::Cancelled)?;
+                let expected = session.clone();
+                let current_ceiling = runner
+                    .off_reactor(move |local| local.tool_ceiling(&expected))
+                    .await
+                    .map_err(|_| Failure::Cancelled)?;
+                if session.location != location
+                    || session.agent != selected_agent
+                    || session.time.archived.is_some()
+                    || current_ceiling != ceiling
+                {
+                    return Err(Failure::Cancelled);
+                }
+                let agents = runner.0.services.agents.snapshot();
+                let current_agent = agents
+                    .resolve(session.agent.as_ref())
+                    .ok_or(Failure::Cancelled)?;
+                if current_agent.id != agent {
+                    return Err(Failure::Cancelled);
+                }
+                let current_permissions =
+                    super::instruction_assembly::tool_permissions(current_agent, &ceiling);
+                if current_permissions != permissions
+                    || external_materialization_digest(
+                        &runner
+                            .0
+                            .services
+                            .tools
+                            .materialize_external(&current_permissions),
+                    ) != materialization
+                {
+                    return Err(Failure::Cancelled);
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub fn native_mcp_tools(&self, session: &session::Info) -> Result<SessionMcpTools, Error> {
+        let agents = self.0.services.agents.snapshot();
+        let agent = agents
+            .resolve(session.agent.as_ref())
+            .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+        let ceiling = self.tool_ceiling(session)?;
+        let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
+        Ok(SessionMcpTools {
+            agent: agent.id.clone(),
+            entries: self.0.services.tools.mcp_tools(&permissions),
+        })
+    }
+
+    pub fn external_scope(
+        &self,
+        session: &session::Info,
+        source: ycoding_schema::tool_invocation::Source,
+        current: crate::tools::context::CurrentCheck,
+        cancellation: code_mode::Cancellation,
+    ) -> Result<crate::tools::external::Scope, Error> {
+        let agents = self.0.services.agents.snapshot();
+        let agent = agents
+            .resolve(session.agent.as_ref())
+            .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+        let ceiling = self.tool_ceiling(session)?;
+        let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
+        let materialization = self.0.services.tools.materialize_external(&permissions);
+        let current = self.external_current(
+            session,
+            session.agent.clone(),
+            agent.id.clone(),
+            ceiling,
+            permissions,
+            external_materialization_digest(&materialization),
+            current,
+        );
+        let invocation_id = source.call_id().clone();
+        Ok(crate::tools::external::Scope {
+            target: session.id.clone(),
+            materialization,
+            context: Context {
+                session_id: session.id.clone(),
+                agent: agent.id.clone(),
+                source,
+                invocation_id,
+                current: Some(current),
+                invocation_settled: None,
+                attribution: Attribution::Unset,
+                progress: None,
+                cancellation,
+            },
+        })
+    }
+    pub fn external_catalog(
+        &self,
+        session: &session::Info,
+        current: crate::tools::context::CurrentCheck,
+    ) -> Result<crate::tools::external::CatalogScope, Error> {
+        let agents = self.0.services.agents.snapshot();
+        let agent = agents
+            .resolve(session.agent.as_ref())
+            .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+        let ceiling = self.tool_ceiling(session)?;
+        let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
+        let materialization = self.0.services.tools.materialize_external(&permissions);
+        let current = self.external_current(
+            session,
+            session.agent.clone(),
+            agent.id.clone(),
+            ceiling,
+            permissions,
+            external_materialization_digest(&materialization),
+            current,
+        );
+        Ok(crate::tools::external::CatalogScope {
+            target: session.id.clone(),
+            materialization,
+            current,
+        })
+    }
+    pub fn new(services: Services) -> Self {
+        let providers = services
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.providers.clone())
+            .map(Ok)
+            .unwrap_or_else(|| {
+                model::ProviderContext::new(std::env::vars().collect(), env!("CARGO_PKG_VERSION"))
+            });
+        Self(Arc::new(Inner {
+            services,
+            antigravity: None,
+            refresh: None,
+            instructions: None,
+            recall: None,
+            harness: std::sync::OnceLock::new(),
+            harness_runs: Mutex::default(),
+            title: None,
+            titles: Mutex::new(BTreeMap::new()),
+            providers: providers.map(Some),
+            standalone: None,
+            shell_jobs: None,
+            advisory: None,
+            active: Mutex::new(BTreeMap::new()),
+            active_acp: Mutex::new(BTreeMap::new()),
+            ingress: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    pub fn with_refresh(mut self, refresh: Refresh) -> Self {
+        Arc::get_mut(&mut self.0).expect("unshared runner").refresh = Some(refresh);
+        self
+    }
+
+    pub fn standalone(services: Services, state: Arc<super::standalone::State>) -> Self {
+        let advisory = services.session_tools.is_none().then(|| {
+            Arc::new(crate::tools::builtin::conversation_compact::Advisor::new(
+                services.store.clone(),
+                services.compaction,
+            ))
+        });
+        Self(Arc::new(Inner {
+            services,
+            antigravity: None,
+            refresh: None,
+            instructions: None,
+            recall: None,
+            harness: std::sync::OnceLock::new(),
+            harness_runs: Mutex::default(),
+            title: None,
+            titles: Mutex::new(BTreeMap::new()),
+            providers: Ok(None),
+            standalone: Some(state),
+            shell_jobs: None,
+            advisory,
+            active: Mutex::new(BTreeMap::new()),
+            active_acp: Mutex::new(BTreeMap::new()),
+            ingress: Mutex::new(BTreeMap::new()),
+        }))
+    }
+
+    pub fn with_instructions(mut self, context: super::instruction_assembly::Context) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("unshared runner")
+            .instructions = Some(context);
+        self
+    }
+
+    pub fn with_recall(mut self, context: super::recall::Context) -> Self {
+        Arc::get_mut(&mut self.0).expect("unshared runner").recall = Some(context);
+        self
+    }
+
+    pub fn install_harness(&self, hooks: harness_hooks::Hooks) -> bool {
+        self.0.harness.set(hooks).is_ok()
+    }
+
+    pub fn with_title(mut self, title: Arc<super::title::Service>) -> Self {
+        Arc::get_mut(&mut self.0).expect("unshared runner").title = Some(title);
+        self
+    }
+
+    pub fn with_shell_jobs(mut self, jobs: crate::job::Jobs) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("unshared runner")
+            .shell_jobs = Some(jobs);
+        self
+    }
+
+    fn select_model(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+        saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+    ) -> Result<SelectedModel, Error> {
+        self.select_attempt(selection, saved, saved_binding)
+            .map_err(|failure| failure.error)
+    }
+
+    fn select_attempt(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+        saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+    ) -> Result<SelectedModel, Unresolved> {
+        if selection.provider_id.is_retired() {
+            return Err(Unresolved::model(
+                selection,
+                model::Error::ProviderRetired,
+                None,
+            ));
+        }
+        let services = &self.0.services;
+        if let Some(state) = &self.0.standalone {
+            let selected = state
+                .select(selection, saved_binding)
+                .map_err(Unresolved::other)?;
+            return Ok(SelectedModel {
+                account_identity: Some(
+                    model::account_identity(&selected.connection)
+                        .to_utf8()
+                        .map_err(|_| {
+                            Unresolved::other(error(
+                                "model.profile",
+                                "Selected profile identity is invalid",
+                            ))
+                        })?,
+                ),
+                resolved: selected.resolved,
+                connection: Some(selected.connection),
+                binding: Some(selected.binding),
+            });
+        }
+        let catalog = services.models.catalog();
+        let provider = catalog
+            .provider(&selection.provider_id)
+            .ok_or_else(|| Unresolved::model(selection, model::Error::ModelUnavailable, None))?;
+        let integration = provider
+            .integration_id
+            .as_ref()
+            .map(|id| id.as_lossless())
+            .unwrap_or(&provider.id.0);
+        let binding = selection
+            .profile
+            .as_ref()
+            .map(|profile| {
+                if let Some(binding) = saved_binding.filter(|binding| {
+                    binding.provider_id == selection.provider_id && binding.profile == *profile
+                }) {
+                    return Ok(credential::Binding::from_domain(binding.clone()));
+                }
+                services.credentials.bind(
+                    selection.provider_id.0.clone(),
+                    integration.clone(),
+                    profile.0.clone(),
+                )
+            })
+            .transpose()
+            .map_err(|_| {
+                Unresolved::other(error(
+                    "model.profile",
+                    "Selected profile is unavailable; select the profile again",
+                ))
+            })?;
+        let connection = if let (Some(binding), Some(profile)) = (&binding, &selection.profile) {
+            Some(
+                services
+                    .credentials
+                    .resolve_selection(&selection.provider_id.0, integration, &profile.0, binding)
+                    .map_err(|_| {
+                        Unresolved::other(error(
+                            "model.profile",
+                            "Selected profile is unavailable; select the profile again",
+                        ))
+                    })?,
+            )
+        } else {
+            services.credentials.active(integration).map_err(|_| {
+                Unresolved::other(error("provider.auth", "Provider account is unavailable"))
+            })?
+        };
+        let resolved = model::resolve_catalog(&catalog, selection, saved, connection.as_ref())
+            .map_err(|cause| {
+                let selected = catalog.get(
+                    &selection.provider_id,
+                    &selection.id,
+                    selection.profile.as_ref(),
+                    saved,
+                );
+                Unresolved::model(
+                    selection,
+                    cause,
+                    selected.as_ref().and_then(|model| model.package.as_ref()),
+                )
+            })?;
+        let account_identity =
+            account_identity_digest(connection.as_ref(), &resolved.info, integration);
+        let binding = binding
+            .map(|binding| binding.domain())
+            .transpose()
+            .map_err(|_| {
+                Unresolved::other(error(
+                    "model.profile",
+                    "Selected profile binding is invalid",
+                ))
+            })?;
+        Ok(SelectedModel {
+            resolved,
+            account_identity,
+            connection,
+            binding,
+        })
+    }
+
+    async fn resolve_model(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+        saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+    ) -> Result<Resolution, Error> {
+        self.resolve_attempt(
+            selection,
+            saved,
+            saved_binding,
+            None,
+            &mut antigravity::Run::default(),
+        )
+        .await
+        .map_err(|failure| failure.error)
+    }
+
+    async fn resolve_attempt(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+        saved_binding: Option<&ycoding_schema::session_event::ProfileBinding>,
+        context: Option<&Context>,
+        antigravity_run: &mut antigravity::Run,
+    ) -> Result<Resolution, Unresolved> {
+        if self.uses_antigravity_cli(selection) {
+            let context = context.ok_or_else(|| {
+                Unresolved::other(error(
+                    "model.antigravity",
+                    "Antigravity requires an active Session step.",
+                ))
+            })?;
+            return self
+                .resolve_antigravity(selection, context, antigravity_run)
+                .await;
+        }
+        let services = &self.0.services;
+        let (candidate, saved, saved_binding) =
+            (selection.clone(), saved.to_vec(), saved_binding.cloned());
+        let local = self.clone();
+        let selected = crate::exec::spawn_blocking(move || {
+            local.select_attempt(&candidate, &saved, saved_binding.as_ref())
+        })
+        .await
+        .map_err(|_| {
+            Unresolved::other(error(
+                "provider.auth",
+                "Provider selection could not be read",
+            ))
+        })??;
+        let SelectedModel {
+            resolved,
+            account_identity,
+            connection,
+            binding,
+        } = selected;
+        if let Some(state) = &self.0.standalone {
+            let selected = super::standalone::Selected {
+                resolved,
+                connection: connection.ok_or_else(|| {
+                    Unresolved::other(error("model.profile", "Standalone profile is missing"))
+                })?,
+                binding: binding.ok_or_else(|| {
+                    Unresolved::other(error("model.profile", "Standalone binding is missing"))
+                })?,
+            };
+            let model = state.model(&selected).map_err(Unresolved::other)?;
+            return Ok(Resolution {
+                resolved: selected.resolved,
+                model,
+                account_identity,
+                connection: Some(selected.connection),
+                binding: Some(selected.binding),
+            });
+        }
+        let tool_context = context;
+        let providers = self
+            .0
+            .providers
+            .as_ref()
+            .map_err(|_| {
+                Unresolved::other(error("provider.auth", "Provider context is unavailable"))
+            })?
+            .as_ref()
+            .ok_or_else(|| {
+                Unresolved::other(error("provider.auth", "Provider context is unavailable"))
+            })?;
+        let located;
+        let providers = match services.location.directory.as_lossless().as_str() {
+            Some(directory) => {
+                located = providers.at(std::path::Path::new(directory));
+                &located
+            }
+            None => providers,
+        };
+        if let Some(mut model) = providers
+            .language_model(&resolved.info)
+            .await
+            .map_err(|cause| Unresolved::other(ai_error(cause)))?
+        {
+            model.supports_temperature &= resolved.supports_temperature;
+            return Ok(Resolution {
+                resolved,
+                model,
+                account_identity,
+                connection,
+                binding,
+            });
+        }
+        let is_claude_acp = resolved
+            .info
+            .package
+            .as_ref()
+            .and_then(LosslessString::as_str)
+            == Some(crate::resources::auth::claude::sdk::PACKAGE);
+        let preparation = services.auth.clone().unwrap_or_default();
+        let secret = if is_claude_acp {
+            None
+        } else {
+            match &connection {
+                Some(connection) => {
+                    let prepared = preparation
+                        .prepare_value(
+                            &services.credentials,
+                            connection.clone(),
+                            services.clock.now(),
+                            services.claude.as_ref().map(|host| &host.accounts),
+                        )
+                        .await
+                        .map_err(|_| {
+                            Unresolved::other(error(
+                                "model.profile",
+                                if connection.integration_id().as_str() == Some("anthropic") {
+                                    ycoding_ai::claude_code::RECONNECT
+                                } else {
+                                    "Selected profile requires reconnect. Sign in to this profile again."
+                                },
+                            ))
+                        })?;
+                    Some(prepared.domain().map_err(|_| {
+                        Unresolved::other(error(
+                            "provider.auth",
+                            "Provider credentials are invalid",
+                        ))
+                    })?)
+                }
+                None => None,
+            }
+        };
+        let mut model = providers
+            .selected_model_with_context(
+                &resolved.info,
+                secret.as_ref(),
+                connection.as_ref(),
+                services.claude.as_ref(),
+                tool_context.cloned(),
+            )
+            .await
+            .map_err(|cause| match cause {
+                model::Error::ProfileUnavailable => Unresolved::other(error(
+                    "model.profile",
+                    "Selected profile requires reconnect. Sign in to this profile again.",
+                )),
+                cause => Unresolved::model(selection, cause, resolved.info.package.as_ref()),
+            })?;
+        model.supports_temperature &= resolved.supports_temperature;
+        Ok(Resolution {
+            resolved,
+            model,
+            account_identity,
+            connection,
+            binding,
+        })
+    }
+
+    async fn resolve_requested_skills(
+        &self,
+        session: &session::Info,
+        agent: &ycoding_schema::agent::Info,
+        ceiling: &super::instruction_assembly::Ceiling,
+        inputs: &[ycoding_store::session::Pending],
+        lifecycle: &[skill::LifecycleCue],
+        trace: &mut super::activation::Trace,
+    ) -> Result<Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>, Error> {
+        let services = &self.0.services;
+        let mut requested = Vec::new();
+        for input in inputs
+            .iter()
+            .filter(|input| input.type_.as_str() == Some("user"))
+        {
+            let data = session_pending::UserData::decode(&input.data)
+                .map_err(|_| error("skill.unavailable", "Pending skill metadata is invalid"))?;
+            requested.extend(skill::selected(data.metadata.as_ref()));
+        }
+        if inputs.is_empty() {
+            requested.extend(
+                lifecycle
+                    .iter()
+                    .flat_map(|cue| cue.explicit.iter().cloned()),
+            );
+        }
+        let Some(resolver) = &services.skill_resolver else {
+            if requested.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Err(error(
+                "skill.unavailable",
+                "Session skill catalog is unavailable",
+            ));
+        };
+        let mut catalog = resolver
+            .list()
+            .await
+            .map_err(|_| error("skill.unavailable", "Session skills could not be listed"))?;
+        catalog.sort_by(|a, b| a.id.cmp(&b.id));
+        let available = catalog
+            .iter()
+            .map(|skill| skill.id.clone())
+            .collect::<Vec<_>>();
+        for input in inputs
+            .iter()
+            .filter(|input| input.type_.as_str() == Some("user"))
+        {
+            let data = session_pending::UserData::decode(&input.data)
+                .map_err(|_| error("skill.unavailable", "Pending skill metadata is invalid"))?;
+            requested.extend(skill::selected(data.metadata.as_ref()));
+            requested.extend(skill::mentions(
+                &super::shared_context::task_text(&data.text, data.metadata.as_ref()),
+                &available,
+            ));
+        }
+        if requested.is_empty() {
+            requested.extend(
+                lifecycle
+                    .iter()
+                    .flat_map(|cue| cue.explicit.iter().cloned()),
+            );
+        }
+        if requested.is_empty() {
+            let permissions = super::instruction_assembly::tool_permissions(agent, ceiling);
+            let active = self
+                .read_session(&session.id, |store, id| Ok(store.skills(id, &[])?))
+                .await?;
+            let mut automatic = Vec::new();
+            let mut remaining = super::recall::AUTOMATIC_TOKEN_LIMIT;
+            let mut candidates = Vec::new();
+            for info in &catalog {
+                let in_location = skill::in_scope(info, session, services.configuration.as_deref());
+                if info.autoinvoke != Some(true)
+                    || !in_location
+                    || crate::tools::policy::evaluate(&"skill".into(), &info.id, &permissions)
+                        .effect
+                        .0
+                        .as_str()
+                        != Some("allow")
+                {
+                    continue;
+                }
+                let Some(metadata) = resolver.activation_metadata(info).await else {
+                    continue;
+                };
+                if !skill::valid_automatic(&metadata) {
+                    continue;
+                }
+                let matched = cue_match(session, inputs, lifecycle, &metadata);
+                candidates.push((info, metadata, matched));
+            }
+            let query = inputs
+                .iter()
+                .filter(|input| input.type_.as_str() == Some("user"))
+                .filter_map(|input| session_pending::UserData::decode(&input.data).ok())
+                .map(|data| {
+                    super::shared_context::task_text(&data.text, data.metadata.as_ref())
+                        .to_utf8()
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let implicit = candidates
+                .iter()
+                .map(|(info, metadata, _)| (*info, metadata))
+                .collect::<Vec<_>>();
+            let mut ordered = Vec::new();
+            for (index, (info, _, matched)) in candidates.iter().enumerate() {
+                if let Some((reason, kind, subject)) = matched {
+                    trace.cue(*kind, subject.clone());
+                    ordered.push((
+                        super::activation::candidate(
+                            info.id.as_str().unwrap_or_default(),
+                            RecallMethod::Cue,
+                            *reason,
+                            1.0,
+                            &info.content.to_utf8().unwrap_or_default(),
+                        ),
+                        index,
+                    ));
+                }
+            }
+            for (index, method, reason, score) in
+                skill::ranked_implicit(&implicit, &query, resolver.semantic())
+            {
+                if !ordered.iter().any(|(_, existing)| *existing == index) {
+                    ordered.push((
+                        super::activation::candidate(
+                            candidates[index].0.id.as_str().unwrap_or_default(),
+                            method,
+                            reason,
+                            score,
+                            &candidates[index].0.content.to_utf8().unwrap_or_default(),
+                        ),
+                        index,
+                    ));
+                }
+            }
+            super::activation::order(&mut ordered);
+            for (candidate, index) in ordered {
+                let info = candidates[index].0;
+                let text = info.content.to_utf8().unwrap_or_default();
+                let source = super::activation::source(&candidate.id, &text);
+                let mut tokens = super::context_pressure::estimate(&text);
+                let active_skill = |id: &skill_schema::Id| {
+                    active.iter().find(|status| {
+                        status.id == *id
+                            && status.state == ycoding_schema::session_skill_status::State::Active
+                    })
+                };
+                let mut rejection = if let Some(status) = active_skill(&info.id) {
+                    trace
+                        .activations
+                        .insert(info.id.clone(), status.activation_message_id.clone());
+                    Some(recall_schema::Rejection::Duplicate)
+                } else if info.conflicts.as_ref().is_some_and(|conflicts| {
+                    !conflicts.instructions.is_empty()
+                        || conflicts.skills.iter().any(|id| {
+                            active_skill(id).is_some()
+                                || automatic.iter().any(
+                                    |(other, _, _): &(skill_schema::Info, LosslessString, bool)| {
+                                        other.id == *id
+                                    },
+                                )
+                        })
+                }) || active.iter().any(|status| {
+                    status.state == ycoding_schema::session_skill_status::State::Active
+                        && status.declarations.skills.contains(&info.id)
+                }) || automatic.iter().any(
+                    |(other, _, _): &(skill_schema::Info, LosslessString, bool)| {
+                        other
+                            .conflicts
+                            .as_ref()
+                            .is_some_and(|conflicts| conflicts.skills.contains(&info.id))
+                    },
+                ) {
+                    Some(recall_schema::Rejection::Conflict)
+                } else {
+                    None
+                };
+                let mut loaded = None;
+                if rejection.is_none() {
+                    let content = resolver.instructions(info).await.map_err(|_| {
+                        error(
+                            "skill.unavailable",
+                            "Skill instructions could not be loaded",
+                        )
+                    })?;
+                    let size = super::recall::message_tokens(&llm::Message::user(content.clone()));
+                    tokens = size as i64;
+                    if size > remaining {
+                        rejection = Some(recall_schema::Rejection::OverBudget);
+                    } else {
+                        remaining -= size;
+                        loaded = Some(content);
+                    }
+                }
+                trace.items.push(super::activation::item(
+                    &candidate, source, rejection, tokens,
+                ));
+                if let Some(content) = loaded {
+                    automatic.push((info.clone(), content, true));
+                }
+            }
+            return Ok(automatic);
+        }
+        let mut ids = Vec::new();
+        for id in requested {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut permissions = agent.permissions.clone();
+        permissions.extend(
+            session
+                .permission_ceiling
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .cloned(),
+        );
+        let mut resolved = Vec::new();
+        for id in ids {
+            let Some(info) = catalog.iter().find(|info| info.id == id) else {
+                return Err(error(
+                    "skill.unavailable",
+                    &format!("Skill unavailable: {}", id.to_utf8().unwrap_or_default()),
+                ));
+            };
+            if crate::tools::policy::evaluate(&"skill".into(), &id, &permissions)
+                .effect
+                .0
+                .as_str()
+                == Some("deny")
+            {
+                return Err(error(
+                    "permission.rejected",
+                    &format!(
+                        "Permission denied: skill ({})",
+                        id.to_utf8().unwrap_or_default()
+                    ),
+                ));
+            }
+            let content = resolver.instructions(info).await.map_err(|_| {
+                error(
+                    "skill.unavailable",
+                    "Skill instructions could not be loaded",
+                )
+            })?;
+            let text = info.content.to_utf8().unwrap_or_default();
+            trace.cue(
+                recall_schema::CueKind::Explicit,
+                id.to_utf8().ok().map(|id| id.to_string()),
+            );
+            trace.items.push(super::activation::item(
+                &super::activation::candidate(
+                    info.id.as_str().unwrap_or_default(),
+                    RecallMethod::Explicit,
+                    RecallReason::ExplicitId,
+                    1.0,
+                    &text,
+                ),
+                super::activation::source(info.id.as_str().unwrap_or_default(), &text),
+                None,
+                super::context_pressure::estimate(&text),
+            ));
+            resolved.push((info.clone(), content, false));
+        }
+        Ok(resolved)
+    }
+
+    async fn activate_skills(
+        &self,
+        session: &session::Info,
+        assembly: &super::instruction_assembly::Assembly,
+        skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)>,
+        mut trace: Option<&mut super::activation::Trace>,
+    ) -> Outcome {
+        let services = &self.0.services;
+        let lock = self.ingress_lock(crate::instructions::join(
+            &["skill:".into(), session.id.as_lossless().clone()],
+            "",
+        ));
+        let _guard = lock.lock().await;
+        let instruction_keys = assembly
+            .current
+            .iter()
+            .filter_map(|(key, _)| instruction::Key::decode(&JsonValue::String(key.clone())).ok())
+            .collect::<Vec<_>>();
+        for (info, content, automatic) in skills {
+            let keys = instruction_keys.clone();
+            if let Some(active) = self
+                .read_session(&session.id, move |store, id| Ok(store.skills(id, &keys)?))
+                .await?
+                .iter()
+                .find(|status| {
+                    status.id == info.id
+                        && status.state == ycoding_schema::session_skill_status::State::Active
+                })
+            {
+                if let Some(item) = trace
+                    .as_deref_mut()
+                    .and_then(|trace| trace.items.iter_mut().find(|item| item.id == info.id))
+                {
+                    item.stage = recall_schema::Stage::Rejected;
+                    item.rejection = Some(recall_schema::Rejection::Duplicate);
+                }
+                if !automatic {
+                    let key = skill::automatic_key(&session.id, &active.activation_message_id);
+                    let now = services.clock.now();
+                    services
+                        .store
+                        .client
+                        .submit(move |tx| {
+                            ycoding_store::resources::set_kv(
+                                tx,
+                                &key,
+                                &ycoding_store::session::Document::new(JsonValue::Bool(false))?,
+                                now,
+                            )
+                        })?
+                        .await?;
+                }
+                continue;
+            }
+            let directory =
+                std::path::Path::new(info.location.as_lossless().as_str().unwrap_or_default())
+                    .parent()
+                    .map(|directory| directory.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            let message = super::skill::activate_with_origin(
+                &services.store,
+                &session.id,
+                ObjectEncoder::new()
+                    .field("id", &info.id)
+                    .field("name", &info.name)
+                    .field("text", &content)
+                    .field("directory", directory.as_str())
+                    .optional("conflicts", &info.conflicts)
+                    .finish(),
+                services.clock.now(),
+                automatic,
+            )
+            .await?;
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.activations.insert(info.id, message);
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(&self, request: DrainRequest) -> Outcome {
+        let Some(hooks) = self.0.harness.get().cloned() else {
+            return Box::pin(self.run_steps(request, &mut None)).await;
+        };
+        let id = request.session_id.clone();
+        let Some(session) = self.0.services.store.get_async(&id).await? else {
+            return Box::pin(self.run_steps(request, &mut None)).await;
+        };
+        let lifecycle = self.start_harness_run(&id)?;
+        let before = {
+            let mut lifecycle = lifecycle.lock().await;
+            let HarnessRunPhase::Before(receipt) = &mut lifecycle.phase else {
+                unreachable!("new Harness run has a before receipt");
+            };
+            let result = receipt.await;
+            lifecycle.phase = HarnessRunPhase::Prepared { failed: false };
+            result
+        };
+        if let Err(error) = before {
+            self.remove_harness_run(&id);
+            return Err(error.into());
+        }
+        let pending = self
+            .read_session(&id, |store, id| Ok(Self::pending_text(store, id)))
+            .await
+            .unwrap_or_default();
+        let task = harness_hooks::task(
+            &id,
+            session
+                .agent
+                .as_ref()
+                .and_then(|agent| agent.as_str())
+                .unwrap_or(""),
+            &pending,
+        );
+        let mut run = harness_hooks::prepare(&hooks, task.clone()).await;
+        lifecycle.lock().await.phase = HarnessRunPhase::Prepared {
+            failed: run.is_none(),
+        };
+        let after = self
+            .read_session(&id, |store, id| {
+                Ok(super::history::latest_seq(&store.client.snapshot()?, id)?)
+            })
+            .await
+            .ok()
+            .flatten();
+        let outcome = Box::pin(self.run_steps(request, &mut run)).await;
+        if let Some(run) = run {
+            let evidence = self
+                .read_session(&task.session, move |store, id| {
+                    Ok(Self::evidence(store, id, after))
+                })
+                .await
+                .unwrap_or_default();
+            let ran = outcome
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            if let Err(error) = harness_hooks::reflect(&hooks, task, run, evidence, ran).await {
+                tracing::warn!(%error, "harness reflection failed");
+            }
+        }
+        let recorded = self.finish_harness_run(&id, &lifecycle, &outcome).await;
+        self.remove_harness_run(&id);
+        recorded.and(outcome)
+    }
+
+    fn start_harness_run(&self, session: &session::Id) -> Result<ActiveHarnessRun, Error> {
+        let mut active = self
+            .0
+            .harness_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let std::collections::btree_map::Entry::Vacant(entry) = active.entry(session.clone())
+        else {
+            return Err(error("harness.active", "Harness run is already active"));
+        };
+        let id = projector::random_event_id()?;
+        let receipt = harness_events::record_lifecycle(
+            &self.0.services.store,
+            session,
+            &id,
+            self.0.services.clock.now(),
+            None,
+        )?;
+        Ok(entry
+            .insert(Arc::new(maitake_sync::Mutex::new(HarnessRun {
+                id,
+                phase: HarnessRunPhase::Before(receipt),
+            })))
+            .clone())
+    }
+
+    fn remove_harness_run(&self, id: &session::Id) -> Option<ActiveHarnessRun> {
+        self.0
+            .harness_runs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id)
+    }
+
+    async fn finish_harness_run(
+        &self,
+        session: &session::Id,
+        active: &ActiveHarnessRun,
+        outcome: &Outcome,
+    ) -> Outcome {
+        let mut run = active.lock().await;
+        let preparation_failed = match &mut run.phase {
+            HarnessRunPhase::After(receipt) => return receipt.await.map_err(Into::into),
+            HarnessRunPhase::Before(receipt) => {
+                receipt.await?;
+                false
+            }
+            HarnessRunPhase::Prepared { failed } => *failed,
+        };
+        let outcome = match outcome {
+            Err(Error::Interrupted(_)) => RunOutcome::Interrupted,
+            Err(_) => RunOutcome::Failed,
+            Ok(()) if preparation_failed => RunOutcome::PreparationFailed,
+            Ok(()) => RunOutcome::Succeeded,
+        };
+        run.phase = HarnessRunPhase::After(harness_events::record_lifecycle(
+            &self.0.services.store,
+            session,
+            &run.id,
+            self.0.services.clock.now(),
+            Some(outcome),
+        )?);
+        let HarnessRunPhase::After(receipt) = &mut run.phase else {
+            unreachable!("closing Harness run has an after receipt");
+        };
+        receipt.await.map_err(Into::into)
+    }
+
+    fn evidence(store: &Service, id: &session::Id, after: Option<i64>) -> crate::harness::Evidence {
+        let Ok(snapshot) = store.client.snapshot() else {
+            return crate::harness::Evidence::default();
+        };
+        let entries = super::history::entries_after(&snapshot, id, after).unwrap_or_default();
+        let mut evidence =
+            crate::harness::Evidence::from_messages(entries.iter().map(|entry| &entry.message));
+        let goals = super::autonomy::Service::new(store.client.clone());
+        let owner = goals
+            .goal_owner(id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| id.clone());
+        evidence.goal = goals
+            .get(&owner)
+            .ok()
+            .and_then(|state| state.goal)
+            .map(|goal| goal.status.as_str().to_owned());
+        evidence
+    }
+
+    fn pending_text(store: &Service, id: &session::Id) -> String {
+        store
+            .pending_list(id)
+            .unwrap_or_default()
+            .iter()
+            .filter(|input| input.type_.as_str() == Some("user"))
+            .filter_map(|input| session_pending::UserData::decode(&input.data).ok())
+            .filter_map(|data| data.text.as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    async fn run_steps(
+        &self,
+        request: DrainRequest,
+        harness: &mut Option<harness_hooks::Run>,
+    ) -> Outcome {
+        let mut step = 1u64;
+        let mut force = request.force;
+        let mut recovery = false;
+        let mut recovery_used = false;
+        let mut continuation = false;
+        let mut overflow = None;
+        let mut reloading_compaction = false;
+        let mut auth_refreshed = false;
+        let mut restart: Option<Restart> = None;
+        let mut compaction_restarts = 0usize;
+        let mut prior_route_usage = AttemptUsage::default();
+        let mut route = Route::default();
+        let mut request_skills: Vec<(skill_schema::Info, ycoding_schema::LosslessString, bool)> =
+            Vec::new();
+        let mut current_input_ids = Vec::new();
+        let mut promoted_input_ids = Vec::new();
+        let mut skill_traces = Vec::new();
+        let mut active_acp = None;
+        let mut step_guard = None;
+        loop {
+            if !force
+                && !self
+                    .read_session(&request.session_id, |store, id| {
+                        Ok(store.has_eligible_pending(id)?)
+                    })
+                    .await?
+            {
+                return Ok(());
+            }
+            let refreshed = match &self.0.refresh {
+                Some(refresh) => Some(refresh().await?),
+                None => None,
+            };
+            let local = refreshed.as_ref().map_or(self, |current| &current.runner);
+            let services = &local.0.services;
+            let (pending, eligible) = local
+                .read_session(&request.session_id, |store, id| {
+                    Ok((store.pending_list(id)?, store.has_eligible_pending(id)?))
+                })
+                .await?;
+            if !force && !eligible {
+                return Ok(());
+            }
+            if step_guard.is_none() {
+                step_guard = Some(
+                    super::step_boundary::for_client(&services.store.client)
+                        .step_guard(&request.session_id)
+                        .await,
+                );
+            }
+            let session = services
+                .store
+                .get_async(&request.session_id)
+                .await?
+                .ok_or_else(|| error("not_found", "Session not found"))?;
+            if session.location != services.location {
+                return Err(error("location", "Session belongs to another Location"));
+            }
+            if let Some(state) = local.0.standalone.clone() {
+                let owner = session.id.clone();
+                local.off_reactor(move |_| state.session(&owner)).await?;
+                for input in pending
+                    .iter()
+                    .filter(|input| input.type_.as_str() == Some("user"))
+                {
+                    let data = session_pending::UserData::decode(&input.data)
+                        .map_err(|_| error("scope.unavailable", "Standalone input is invalid"))?;
+                    if data.files.as_ref().is_some_and(|files| !files.is_empty()) {
+                        return Err(error(
+                            "scope.unavailable",
+                            "Attachments are unavailable in standalone scope",
+                        ));
+                    }
+                }
+            }
+            let agents = services.agents.snapshot();
+            let agent = agents
+                .resolve(session.agent.as_ref())
+                .ok_or_else(|| error("agent.not-found", "Selected agent is unavailable"))?;
+            let owner = session.clone();
+            let (saved, model_override, entry_sources, ceiling) = local
+                .off_reactor(move |local| {
+                    let services = &local.0.services;
+                    let saved = services
+                        .credentials
+                        .all()
+                        .map_err(|_| error("provider.auth", "Credentials could not be read"))?;
+                    Ok((
+                        saved,
+                        super::coordination_model::current(&services.store, &owner.id)?,
+                        services.store.instruction_entry_sources(&owner.id)?,
+                        local.tool_ceiling(&owner)?,
+                    ))
+                })
+                .await?;
+            let guidance = model_override
+                .clone()
+                .or_else(|| session.model.clone())
+                .or_else(|| services.models.catalog().default_selection(&saved));
+            let sources = crate::instructions::combine(vec![
+                services.instructions.clone(),
+                entry_sources,
+                guidance
+                    .filter(|_| local.0.instructions.is_some() || services.configuration.is_some())
+                    .map(|model| {
+                        let clock = services.clock.clone();
+                        crate::model_incident::guidance::source(
+                            services.store.client.clone(),
+                            crate::model_incident::ModelKey {
+                                provider: model.provider_id,
+                                model: model.id,
+                            },
+                            Arc::new(move || clock.now()),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            ])
+            .map_err(|_| error("instructions", "Instruction source keys are duplicated"))?;
+            let sources = match &local.0.instructions {
+                Some(context) => Box::pin(context.sources(sources, agent, &ceiling))
+                    .await
+                    .map_err(|_| {
+                        error(
+                            "instructions",
+                            "Session instruction catalogs could not be prepared",
+                        )
+                    })?,
+                None => services.configuration.as_ref().map_or_else(
+                    || sources.clone(),
+                    |configuration| {
+                        super::instruction_assembly::select_sources(
+                            &sources,
+                            agent,
+                            &ceiling,
+                            configuration,
+                            &services.tools,
+                        )
+                    },
+                ),
+            };
+            let restarting = restart.is_some();
+            if !restarting
+                || local
+                    .read_session(&session.id, |store, id| {
+                        Ok(
+                            super::instruction_state::read(&store.client.snapshot()?, id)?
+                                .is_none(),
+                        )
+                    })
+                    .await?
+            {
+                services
+                    .store
+                    .prepare_instructions(&session.id, &sources, services.clock.now())
+                    .await
+                    .map_err(|_| {
+                        error("instructions", "Session instructions could not be prepared")
+                    })?;
+            }
+            let assembly = local
+                .read_session(&session.id, move |store, id| {
+                    store.assemble_instructions(id, &sources).map_err(|_| {
+                        error(
+                            "instructions",
+                            "Session instructions could not be assembled",
+                        )
+                    })
+                })
+                .await?;
+            let mut to_promote = if eligible && !continuation {
+                pending
+                    .iter()
+                    .find(|pending| {
+                        pending
+                            .delivery
+                            .as_ref()
+                            .and_then(|delivery| delivery.as_str())
+                            == Some("queue")
+                    })
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            to_promote.extend(
+                pending
+                    .iter()
+                    .filter(|pending| {
+                        pending
+                            .delivery
+                            .as_ref()
+                            .and_then(|delivery| delivery.as_str())
+                            == Some("steer")
+                    })
+                    .cloned(),
+            );
+            to_promote.sort_by(|left, right| {
+                left.admitted_seq
+                    .cmp(&right.admitted_seq)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            let promoting = !to_promote.is_empty()
+                && !restarting
+                && !local
+                    .read_session(&session.id, |store, id| {
+                        Ok(store.has_pending_compaction(id)?)
+                    })
+                    .await?;
+            let model_override = match to_promote
+                .iter()
+                .rev()
+                .find(|input| input.type_.as_str() == Some("user"))
+            {
+                Some(input) if promoting => super::coordination_model::requested(&input.data),
+                _ => model_override,
+            };
+            let selection = model_override
+                .as_ref()
+                .or(session.model.as_ref())
+                .or(agent.model.as_ref())
+                .cloned()
+                .or_else(|| services.models.catalog().default_selection(&saved))
+                .ok_or_else(|| error("model.not-selected", "No model is selected"))?;
+            let saved_binding = local
+                .read_session(&session.id, |store, id| Ok(store.profile_binding(id)?))
+                .await?;
+            if route
+                .primary
+                .as_ref()
+                .is_some_and(|primary| primary != &selection)
+            {
+                route = Route::default();
+            }
+            let primary = route.primary.clone().unwrap_or_else(|| selection.clone());
+            let selection = route.current.clone().unwrap_or(selection);
+            let uses_antigravity_cli = local.uses_antigravity_cli(&selection);
+            if uses_antigravity_cli && active_acp.is_none() {
+                active_acp = Some(self.claim_acp_run(&session.id));
+            }
+            let mut bound_acp = match &active_acp {
+                Some(run) => Some(run.lock().await),
+                None => None,
+            };
+            // A new user turn reuses the live Antigravity CLI session; the run itself rebinds
+            // when the selection changes, and is closed only when the Session leaves CLI routes.
+            if !uses_antigravity_cli {
+                if let Some(run) = bound_acp.as_mut() {
+                    run.cancel().await;
+                } else if let Some(run) = self.release_acp_run(&session.id, true) {
+                    run.lock().await.cancel().await;
+                }
+            }
+            let mut empty_acp = antigravity::Run::default();
+            let antigravity_run = bound_acp.as_deref_mut().unwrap_or(&mut empty_acp);
+            let catalog = services.models.catalog();
+            let is_claude_cli = [&primary, &selection].into_iter().any(|selected| {
+                if selected.provider_id.0.as_str()
+                    != Some(crate::resources::auth::claude::PROVIDER_ID)
+                {
+                    return false;
+                }
+                let relevant = saved
+                    .iter()
+                    .filter(|row| {
+                        row.integration_id().as_str()
+                            == Some(crate::resources::auth::claude::PROVIDER_ID)
+                    })
+                    .collect::<Vec<_>>();
+                let matched = match selected.profile.as_ref() {
+                    Some(profile) => relevant
+                        .into_iter()
+                        .filter(|row| row.label() == &profile.0)
+                        .collect::<Vec<_>>(),
+                    None => relevant
+                        .iter()
+                        .find(|row| row.active())
+                        .copied()
+                        .or_else(|| relevant.last().copied())
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                };
+                // A named profile that disappeared cannot authorize a different route.
+                if selected.profile.is_some() && matched.is_empty() {
+                    return true;
+                }
+                if matched.iter().any(|row| {
+                    matches!(
+                        row.secret().domain(),
+                        Ok(ycoding_schema::credential::Value::Key(_))
+                    )
+                }) {
+                    return false;
+                }
+                let has_managed = matched.iter().any(|row| {
+                    row.secret().domain().ok().is_some_and(|value| {
+                        crate::resources::auth::claude::credential_source(&value).is_some()
+                    })
+                });
+                if catalog.uses_anthropic_acp() && has_managed {
+                    return true;
+                }
+                catalog
+                    .get(
+                        &selected.provider_id,
+                        &selected.id,
+                        selected.profile.as_ref(),
+                        &saved,
+                    )
+                    .is_some_and(|model| {
+                        model.package.as_ref().and_then(LosslessString::as_str)
+                            == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                    })
+            });
+            let next =
+                if recovery || model_override.is_some() || is_claude_cli || uses_antigravity_cli {
+                    None
+                } else {
+                    local.next_fallback(&primary, &selection, &route.tried, &saved)
+                };
+            let provider_context = if uses_antigravity_cli || is_claude_cli {
+                let message_id = match &restart {
+                    Some(restart) => restart.assistant.clone(),
+                    None => session_message::Id::from_event(&projector::random_event_id()?),
+                };
+                let mut context = antigravity::launch_context(&session.id, &agent.id, message_id);
+                if is_claude_cli {
+                    let message_id = context
+                        .assistant()
+                        .expect("provider context is assistant-owned")
+                        .message_id
+                        .as_lossless()
+                        .clone();
+                    context.invocation_id =
+                        crate::instructions::join(&["claude-agent-acp".into(), message_id], ":");
+                    if let ycoding_schema::tool_invocation::Source::Assistant(source) =
+                        &mut context.source
+                    {
+                        source.call_id = context.invocation_id.clone();
+                    }
+                }
+                Some(context)
+            } else {
+                None
+            };
+            let resolution = if let Some(context) = &provider_context {
+                let mut cancellation = request.cancellation.clone();
+                futures_util::select_biased! {
+                    reason = cancellation.cancelled().fuse() => {
+                        context.cancellation.cancel();
+                        return Err(Error::Interrupted(reason));
+                    }
+                    resolved = Box::pin(local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context), antigravity_run)).fuse() => resolved,
+                }
+            } else {
+                Box::pin(local.resolve_attempt(
+                    &selection,
+                    &saved,
+                    saved_binding.as_ref(),
+                    None,
+                    antigravity_run,
+                ))
+                .await
+            };
+            drop(bound_acp);
+            let (resolution, unavailable) = match resolution {
+                Ok(resolution) => (Some(resolution), None),
+                Err(failure) if failure.unavailable && next.is_some() => {
+                    (None, Some(failure.error))
+                }
+                Err(failure) => return Err(failure.error),
+            };
+            let mut promoted = 0;
+            let mut promoted_skills = Vec::new();
+            if promoting {
+                for input in to_promote {
+                    if services
+                        .store
+                        .reject_retired_pending(&session.id, &input.id, services.clock.now())
+                        .await?
+                    {
+                        continue;
+                    }
+                    let lifecycle = local
+                        .read_session(&session.id, |store, id| {
+                            Ok(skill::lifecycle_cues(&store.client.snapshot()?, id)?)
+                        })
+                        .await?;
+                    let mut trace = super::activation::Trace::new();
+                    let prepared = Box::pin(local.resolve_requested_skills(
+                        &session,
+                        agent,
+                        &ceiling,
+                        std::slice::from_ref(&input),
+                        &lifecycle,
+                        &mut trace,
+                    ))
+                    .await?;
+                    match services
+                        .store
+                        .promote_input_with_cues(
+                            &session.id,
+                            &input.id,
+                            services.clock.now(),
+                            lifecycle.clone(),
+                            prepared
+                                .iter()
+                                .filter(|(_, _, automatic)| !automatic)
+                                .map(|(info, _, _)| info.id.clone())
+                                .collect(),
+                            false,
+                        )
+                        .await?
+                    {
+                        super::pending::Promotion::Promoted => {
+                            promoted += 1;
+                            if input.type_.as_str() == Some("user")
+                                && session.parent_id.is_none()
+                                && let Some(title) = &local.0.title
+                                && services
+                                    .store
+                                    .first_user_message_if_only(&session.id)?
+                                    .is_some_and(|user| user.id.as_lossless() == &input.id)
+                            {
+                                self.start_title(
+                                    title.clone(),
+                                    session.clone(),
+                                    request.cancellation.clone(),
+                                    refreshed.as_ref().map(|current| current.owner.clone()),
+                                );
+                            }
+                        }
+                        super::pending::Promotion::Reconciled => promoted += 1,
+                        super::pending::Promotion::Rejected => continue,
+                        super::pending::Promotion::Missing => continue,
+                    }
+                    promoted_input_ids.push(input.id.clone());
+                    promoted_skills.extend(prepared.clone());
+                    local
+                        .activate_skills(&session, &assembly, prepared, Some(&mut trace))
+                        .await?;
+                    let identity = format!("skill:{}", input.id.as_str().unwrap_or_default());
+                    let message = session_message::Id::new(input.id.clone()).ok();
+                    let cue = super::activation::detect_cues(
+                        &services.store,
+                        &session.id,
+                        &identity,
+                        message.as_ref(),
+                        &trace,
+                        services.clock.now(),
+                    )
+                    .await?;
+                    if !trace.items.is_empty() {
+                        skill_traces.push((identity, cue, trace));
+                    }
+                    services
+                        .store
+                        .client
+                        .submit(move |tx| skill::acknowledge_cues(tx, &lifecycle))?
+                        .await?;
+                    if let Ok(message) = session_message::Id::new(input.id.clone()) {
+                        command_cues()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&(
+                                session.id.clone(),
+                                message,
+                                input.admitted_seq,
+                                input.time_created,
+                            ));
+                    }
+                }
+            }
+            if promoted > 0 {
+                request_skills = promoted_skills;
+                step = 1;
+                recovery = false;
+                recovery_used = false;
+                if local
+                    .read_session(&session.id, |store, id| {
+                        Ok(super::coordination_model::current(store, id)?)
+                    })
+                    .await?
+                    != model_override
+                {
+                    continuation = true;
+                    force = true;
+                    continue;
+                }
+            }
+            if let (Some(failure), Some(next)) = (&unavailable, &next) {
+                let assistant = match restart.take() {
+                    Some(restart) => restart.assistant,
+                    None => {
+                        self.start_step(local, &session.id, &agent.id, &selection)
+                            .await?
+                    }
+                };
+                route.fallback_metric = local
+                    .reroute(Reroute {
+                        session: &session.id,
+                        agent: &agent.id,
+                        assistant: &assistant,
+                        from: &selection,
+                        to: next,
+                        failure,
+                        abandoned: None,
+                    })
+                    .await?;
+                route.tried.push(selection.clone());
+                route.current = Some(next.clone());
+                route.primary = Some(primary.clone());
+                restart = Some(Restart {
+                    assistant,
+                    attempts: 0,
+                    pending: None,
+                    usage: AttemptUsage::default(),
+                });
+                force = true;
+                continue;
+            }
+            let Some(Resolution {
+                resolved,
+                mut model,
+                account_identity,
+                connection,
+                binding,
+            }) = resolution
+            else {
+                unreachable!("an unresolved attempt either reroutes or fails")
+            };
+            if !restarting {
+                if !promoting {
+                    let lifecycle = local
+                        .read_session(&session.id, |store, id| {
+                            Ok(skill::lifecycle_cues(&store.client.snapshot()?, id)?)
+                        })
+                        .await?;
+                    if !lifecycle.is_empty() {
+                        let mut trace = super::activation::Trace::new();
+                        let prepared = Box::pin(local.resolve_requested_skills(
+                            &session,
+                            agent,
+                            &ceiling,
+                            &[],
+                            &lifecycle,
+                            &mut trace,
+                        ))
+                        .await?;
+                        local
+                            .activate_skills(&session, &assembly, prepared, Some(&mut trace))
+                            .await?;
+                        let identity = lifecycle
+                            .iter()
+                            .map(|cue| cue.identity.as_str().unwrap_or_default())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let identity = format!("skill-lifecycle:{identity}");
+                        let cue = super::activation::detect_cues(
+                            &services.store,
+                            &session.id,
+                            &identity,
+                            None,
+                            &trace,
+                            services.clock.now(),
+                        )
+                        .await?;
+                        if !trace.items.is_empty() {
+                            skill_traces.push((identity, cue, trace));
+                        }
+                        services
+                            .store
+                            .client
+                            .submit(move |tx| skill::acknowledge_cues(tx, &lifecycle))?
+                            .await?;
+                    }
+                }
+                local
+                    .activate_skills(&session, &assembly, request_skills.clone(), None)
+                    .await?;
+            }
+            if std::mem::take(&mut reloading_compaction) || !restarting {
+                local
+                    .observe_context(
+                        &session.id,
+                        agent.steps.as_ref().map(|maximum| maximum.get() as u64),
+                        step,
+                        recovery,
+                    )
+                    .await?;
+            }
+            if let Some(daybreak) = &session.daybreak
+                && resolved.info.provider_id.0 == "openai".into()
+                && matches!(
+                    model.route.id.as_str(),
+                    ycoding_ai::openai_codex::ROUTE_ID
+                        | ycoding_ai::openai_codex::WEBSOCKET_ROUTE_ID
+                )
+                && resolved
+                    .info
+                    .daybreak
+                    .as_ref()
+                    .is_some_and(|programs| programs.contains(daybreak))
+            {
+                let route = Arc::make_mut(&mut model.route);
+                route.defaults.http.body = Some(crate::resources::catalog::merge_json(
+                    route
+                        .defaults
+                        .http
+                        .body
+                        .as_ref()
+                        .unwrap_or(&crate::resources::catalog::object(&[])),
+                    &crate::resources::catalog::object(&[(
+                        "access_programs",
+                        crate::resources::catalog::object(&[(
+                            "cyber",
+                            JsonValue::String(daybreak.0.clone()),
+                        )]),
+                    )]),
+                ));
+            }
+            let mut prepared = llm::Request::new(model);
+            for (name, value) in agent.request.headers.iter() {
+                let invalid = || {
+                    error(
+                        "agent.request",
+                        "Selected agent request headers are invalid",
+                    )
+                };
+                let name = name.to_utf8().map_err(|_| invalid())?;
+                let JsonValue::String(value) = value else {
+                    return Err(invalid());
+                };
+                let value = value.to_utf8().map_err(|_| invalid())?;
+                prepared
+                    .model
+                    .defaults
+                    .http
+                    .headers
+                    .retain(|key, _| !key.eq_ignore_ascii_case(&name));
+                prepared.http.headers.insert(name, value);
+            }
+            let body = &agent.request.body.0;
+            for (name, target) in [
+                ("max_tokens", &mut prepared.generation.max_tokens),
+                ("temperature", &mut prepared.generation.temperature),
+                ("top_p", &mut prepared.generation.top_p),
+                ("top_k", &mut prepared.generation.top_k),
+                (
+                    "frequency_penalty",
+                    &mut prepared.generation.frequency_penalty,
+                ),
+                (
+                    "presence_penalty",
+                    &mut prepared.generation.presence_penalty,
+                ),
+                ("seed", &mut prepared.generation.seed),
+            ] {
+                if let Some(value) = body.get(&name.into()) {
+                    let JsonValue::Number(value) = value else {
+                        return Err(error(
+                            "agent.request",
+                            "Selected agent generation options are invalid",
+                        ));
+                    };
+                    *target = Some(*value);
+                }
+            }
+            if let Some(value) = body.get(&"stop".into()) {
+                let JsonValue::Array(values) = value else {
+                    return Err(error(
+                        "agent.request",
+                        "Selected agent stop sequences are invalid",
+                    ));
+                };
+                prepared.generation.stop = Some(
+                    values
+                        .iter()
+                        .map(|value| match value {
+                            JsonValue::String(value) => Ok(value.clone()),
+                            _ => Err(error(
+                                "agent.request",
+                                "Selected agent stop sequences are invalid",
+                            )),
+                        })
+                        .collect::<Result<_, _>>()?,
+                );
+            }
+            let mut overlay = ycoding_schema::JsonObject::new();
+            for (name, value) in body.iter().filter(|(name, _)| {
+                !matches!(
+                    name.as_str(),
+                    Some(
+                        "max_tokens"
+                            | "temperature"
+                            | "top_p"
+                            | "top_k"
+                            | "frequency_penalty"
+                            | "presence_penalty"
+                            | "seed"
+                            | "stop"
+                    )
+                )
+            }) {
+                overlay.insert(name.clone(), value.clone());
+            }
+            prepared.http.body = (!overlay.is_empty()).then_some(JsonValue::Object(overlay));
+            if route.current.is_none() && model_override.is_none() && saved_binding != binding {
+                publish(
+                    &services.store,
+                    &session.id,
+                    None,
+                    "session.profile.bound",
+                    ObjectEncoder::new().optional("binding", &binding).finish(),
+                    services.clock.now(),
+                )
+                .await?;
+            }
+            let updates = assembly.updates;
+            let current_sources = assembly.current.clone();
+            let restart_assistant = restart.as_ref().map(|active| active.assistant.clone());
+            let resolve_skills = services.skill_resolver.is_some();
+            let recall_enabled = local.0.recall.is_some();
+            let (after, sequences, mut loaded, skill_origins, mut recall_selections, covered) = local
+                .read_session(&session.id, move |store, id| {
+                    let snapshot = store.client.snapshot()?;
+                    let mut entries = super::model_history::select(&snapshot, id)?;
+                    entries.extend(updates);
+                    entries.sort_by_key(|entry| entry.seq);
+                    if let Some(active) = &restart_assistant {
+                        entries.retain(|entry| {
+                            message_id(&entry.message).as_ref() != Some(active.as_lossless())
+                        });
+                    }
+                    let after = entries.last().map(|entry| entry.seq);
+                    let sequences = entries
+                        .iter()
+                        .filter_map(|entry| Some((message_id(&entry.message)?, entry.seq)))
+                        .collect::<BTreeMap<_, _>>();
+                    let mut loaded = entries
+                        .into_iter()
+                        .map(|entry| entry.message)
+                        .collect::<Vec<_>>();
+                    let covered = snapshot
+                        .get::<ycoding_store::session::ContextStateTable>(&super::key(
+                            id.as_lossless(),
+                        ))?
+                        .filter(|state| state.status.as_str() == Some("active"))
+                        .and_then(|state| state.covered_through_seq);
+                    if covered.is_some() {
+                        let instruction_keys = current_sources
+                            .iter()
+                            .filter_map(|(key, _)| {
+                                instruction::Key::decode(&JsonValue::String(key.clone())).ok()
+                            })
+                            .collect::<Vec<_>>();
+                        let statuses = store.skills(id, &instruction_keys)?;
+                        let mut restored = Vec::new();
+                        for status in &statuses {
+                            let eligible = status.conflicts.is_empty()
+                                && match &status.state {
+                                    ycoding_schema::session_skill_status::State::Active => true,
+                                    ycoding_schema::session_skill_status::State::Inactive {
+                                        inactive_reason,
+                                    } => inactive_reason.as_str() == Some("compacted"),
+                                };
+                            if !eligible
+                                || loaded.iter().any(|existing| {
+                                    matches!(
+                                        existing,
+                                        session_message::Info::Skill(current)
+                                            if current.id == status.activation_message_id
+                                                || current.skill == status.id
+                                    )
+                                })
+                            {
+                                continue;
+                            }
+                            let Some(row) = snapshot.get::<ycoding_store::session::MessageTable>(
+                                &super::key(status.activation_message_id.as_lossless()),
+                            )?
+                            else {
+                                continue;
+                            };
+                            if row.session_id != *id.as_lossless() {
+                                continue;
+                            }
+                            let message = row.info()?;
+                            let session_message::Info::Skill(item) = &message else {
+                                continue;
+                            };
+                            if matches!(
+                                ycoding_store::resources::get_kv(
+                                    &snapshot,
+                                    &skill::automatic_key(id, &item.id),
+                                )?
+                                .as_ref()
+                                .map(|document| document.value()),
+                                Some(JsonValue::Bool(_))
+                            ) {
+                                restored.push((row.seq, message));
+                            }
+                        }
+                        restored.sort_by_key(|(seq, _)| *seq);
+                        let restored = restored.into_iter().map(|(_, message)| message);
+                        let insert_at = usize::from(
+                            matches!(
+                                loaded.first(),
+                                Some(session_message::Info::Synthetic(message))
+                                    if message
+                                        .metadata
+                                        .as_ref()
+                                        .and_then(|meta| meta.get(&"compactionCheckpoint".into()))
+                                        .is_some()
+                            ) || matches!(
+                                loaded.first(),
+                                Some(session_message::Info::Compaction(_))
+                            ),
+                        );
+                        loaded.splice(insert_at..insert_at, restored);
+                    }
+                    let mut skill_origins = BTreeMap::new();
+                    let mut recall_selections = BTreeMap::new();
+                    for message in &loaded {
+                        match message {
+                            session_message::Info::Skill(item) if resolve_skills => {
+                                if let Some(JsonValue::Bool(automatic)) =
+                                    ycoding_store::resources::get_kv(
+                                        &snapshot,
+                                        &skill::automatic_key(id, &item.id),
+                                    )?
+                                    .as_ref()
+                                    .map(|document| document.value())
+                                {
+                                    skill_origins.insert(item.id.clone(), *automatic);
+                                }
+                            }
+                            session_message::Info::User(user) if recall_enabled => {
+                                if let Some(selection) =
+                                    super::recall::replay::Selection::read(&snapshot, id, &user.id)?
+                                {
+                                    recall_selections.insert(user.id.clone(), selection);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok((
+                        after,
+                        sequences,
+                        loaded,
+                        skill_origins,
+                        recall_selections,
+                        covered,
+                    ))
+                })
+                .await?;
+            let history_had_skills = loaded
+                .iter()
+                .any(|message| matches!(message, session_message::Info::Skill(_)));
+            let mut automatic_skill_ids = std::collections::BTreeSet::new();
+            if history_had_skills && let Some(resolver) = &services.skill_resolver {
+                let catalog = resolver.list().await.map_err(|_| {
+                    error("skill.unavailable", "Session skills could not be listed")
+                })?;
+                let rules = super::instruction_assembly::tool_permissions(agent, &ceiling);
+                let mut allowed = std::collections::BTreeSet::new();
+                for item in loaded.iter().filter_map(|message| match message {
+                    session_message::Info::Skill(item) => Some(item),
+                    _ => None,
+                }) {
+                    let Some(info) = catalog.iter().find(|info| info.id == item.skill) else {
+                        continue;
+                    };
+                    let directory = info
+                        .location
+                        .as_lossless()
+                        .as_str()
+                        .and_then(|path| std::path::Path::new(path).parent());
+                    if directory.is_none()
+                        || directory
+                            != item
+                                .directory
+                                .as_ref()
+                                .and_then(|directory| directory.as_str())
+                                .map(std::path::Path::new)
+                    {
+                        continue;
+                    }
+                    if crate::tools::policy::evaluate(&"skill".into(), &item.skill, &rules)
+                        .effect
+                        .0
+                        .as_str()
+                        != Some("allow")
+                    {
+                        continue;
+                    }
+                    let Some(automatic) = skill_origins.get(&item.id).copied() else {
+                        continue;
+                    };
+                    if automatic {
+                        if info.autoinvoke != Some(true)
+                            || !skill::in_scope(info, &session, services.configuration.as_deref())
+                        {
+                            continue;
+                        }
+                        let Some(metadata) = resolver.activation_metadata(info).await else {
+                            continue;
+                        };
+                        if !skill::valid_automatic(&metadata) {
+                            continue;
+                        }
+                    }
+                    let current = resolver.instructions(info).await.map_err(|_| {
+                        error(
+                            "skill.unavailable",
+                            "Skill instructions could not be loaded",
+                        )
+                    })?;
+                    if current == item.text {
+                        allowed.insert(item.id.clone());
+                        if automatic {
+                            automatic_skill_ids.insert(item.id.as_lossless().clone());
+                        }
+                    }
+                }
+                loaded.retain(|message| {
+                    !matches!(message, session_message::Info::Skill(item) if !allowed.contains(&item.id))
+                });
+            } else if history_had_skills {
+                loaded.retain(|message| !matches!(message, session_message::Info::Skill(_)));
+            }
+            if local.0.standalone.is_some() {
+                super::standalone::check_history(&loaded)?;
+            }
+            if prepared.model.route.id == ycoding_ai::openai_codex::ROUTE_ID
+                && let Some(user) = loaded.iter().rev().find_map(|message| match message {
+                    session_message::Info::User(user) => Some(user),
+                    _ => None,
+                })
+            {
+                prepared
+                    .current_input_ids
+                    .push(user.id.as_lossless().clone());
+            }
+            let inputs = loaded
+                .iter()
+                .filter_map(|message| {
+                    if let session_message::Info::User(user) = message {
+                        user.time.consumed.is_none().then(|| user.id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let permissions = super::instruction_assembly::tool_permissions(agent, &ceiling);
+            let materialized = Arc::new(services.tools.materialize_for_provider(
+                &permissions,
+                prepared.model.route.protocol.uses_mcp_tools(),
+            ));
+            if !matches!(
+                prepared.model.route.id.as_str(),
+                ycoding_ai::openai_codex::ROUTE_ID | ycoding_ai::openai_codex::WEBSOCKET_ROUTE_ID
+            ) {
+                prepared.http.headers.extend(
+                    helper::session_headers(
+                        &session.id,
+                        &session.project_id,
+                        session.parent_id.as_ref(),
+                        account_identity.as_deref(),
+                    )
+                    .into_iter()
+                    .filter(|(name, _)| {
+                        matches!(name.as_str(), "x-ycoding-session" | "x-session-id")
+                    }),
+                );
+            }
+            let standalone_paths = local.0.standalone.as_ref().and_then(|_| {
+                services.configuration.as_ref().map(|configuration| {
+                    super::generate::SystemPromptPaths {
+                        configuration: configuration.roots().config.clone(),
+                        repository: None,
+                    }
+                })
+            });
+            // Claude Code subscription plan limits require the `claude_code`
+            // system prompt preset with YCoding's agent role, instructions, and
+            // downstream behavioral contract appended; overriding the entire
+            // system prompt with a third-party coding-agent prompt triggers
+            // Anthropic's extra-usage third-party gate.
+            let is_claude_agent = prepared.model.route.id.as_str() == "claude-agent";
+            prepared.system = if is_claude_agent {
+                agent
+                    .system
+                    .as_ref()
+                    .filter(|system| !system.is_empty())
+                    .map(|system| {
+                        crate::instructions::join(
+                            &["# Agent role (from YCoding)".into(), system.clone()],
+                            "\n",
+                        )
+                    })
+                    .into_iter()
+                    .chain(Some(assembly.initial).filter(|initial| !initial.is_empty()))
+                    .map(Into::into)
+                    .collect()
+            } else {
+                super::generate::system_with_paths(
+                    agent,
+                    &services.models.catalog(),
+                    &selection,
+                    &saved,
+                    assembly.initial,
+                    local
+                        .0
+                        .instructions
+                        .as_ref()
+                        .and_then(|context| context.system_prompt_paths.as_ref())
+                        .or(standalone_paths.as_ref()),
+                )
+                .map_err(|failure| error("prompt.unavailable", &failure.to_string()))?
+            };
+            let metadata_key = prepared
+                .model
+                .route
+                .provider_metadata_key
+                .clone()
+                .unwrap_or_else(|| prepared.model.provider.0.to_utf8().unwrap_or_default());
+            let direct_responses = prepared.model.provider.0.as_str() == Some("openai")
+                && continuation::is_responses_route(&prepared.model.route.id);
+            let efficiency = prompt_cache::Settings::read(services.configuration.as_deref());
+            if direct_responses {
+                prepared.provider_options = Some(with_openai(
+                    ObjectEncoder::new()
+                        .field("openai", &JsonObject::new())
+                        .finish(),
+                    &[("store", JsonValue::Bool(efficiency.responses_stored))],
+                ));
+            }
+            if is_claude_agent {
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "claudeAgent",
+                    "systemPromptMode",
+                    JsonValue::String("preset".into()),
+                );
+            }
+            let account = account_identity.clone();
+            let provider = prepared.model.provider.0.clone();
+            let model = text(&selection.id);
+            let replay_state = stateless(&prepared);
+            let (accounts, states) = local
+                .read_session(&session.id, move |store, id| {
+                    let accounts = match &account {
+                        Some(digest) => store.provider_accounts(id, digest)?,
+                        None => Default::default(),
+                    };
+                    let states = if replay_state {
+                        store.provider_states(id, &provider, &model, &accounts)?
+                    } else {
+                        Default::default()
+                    };
+                    Ok((accounts, states))
+                })
+                .await?;
+            let replay = messages::Replay {
+                model: selection.clone(),
+                metadata_key: metadata_key.clone(),
+                accounts,
+                states,
+                cache_shared_context: prompt_cache::shared_context_marker_support(
+                    &prepared.model.provider.0,
+                    &prepared.model.route.id,
+                    prepared.model.id.as_str().unwrap_or_default(),
+                    efficiency.openai_mode,
+                    &prepared.model.route.endpoint.base_url,
+                ),
+            };
+            let descriptions =
+                if super::image_analyzer::is_multimodal(Some(&resolved.info.capabilities)) {
+                    None
+                } else if let Some(analyzer) = &services.image_analyzer {
+                    let mut image_session = session.clone();
+                    image_session.model = Some(selection.clone());
+                    Box::pin(analyzer.descriptions_for_history(
+                        &loaded,
+                        &services.attachments,
+                        &image_session,
+                        Some(&resolved.info.capabilities),
+                        &code_mode::Cancellation::default(),
+                    ))
+                    .await
+                    .map_err(|_| error("image.analysis", "Image analysis cancelled"))?
+                } else {
+                    let collected = super::image_analyzer::collect(&loaded, &services.attachments);
+                    let reason = if services
+                        .configuration
+                        .as_ref()
+                        .and_then(|config| config.latest("image_analyzer"))
+                        .is_none()
+                    {
+                        "image analyzer not configured"
+                    } else {
+                        "vision analyzer unavailable"
+                    };
+                    let descriptions = collected
+                        .inputs
+                        .iter()
+                        .map(|input| {
+                            (
+                                input.file.digest.clone(),
+                                super::image_analyzer::failure_block(&input.file, reason),
+                            )
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    let tools = collected
+                        .tool_uris
+                        .into_iter()
+                        .filter_map(|(uri, digest)| {
+                            descriptions
+                                .get(&digest)
+                                .map(|description| (uri, description.clone()))
+                        })
+                        .collect();
+                    Some(super::image_analyzer::Descriptions {
+                        attachments: descriptions,
+                        tools,
+                    })
+                };
+            let mut lowered = loaded
+                .iter()
+                .map(|message| {
+                    messages::convert(
+                        std::slice::from_ref(message),
+                        &services.attachments,
+                        &replay,
+                        descriptions.as_ref(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            prepared.messages = lowered.iter().flatten().cloned().collect();
+            let mut recall_slots = BTreeMap::new();
+            let mut new_recall = None;
+            if local.0.recall.is_some() {
+                let mut slots = Vec::new();
+                let mut offset = 0;
+                let offsets = loaded
+                    .iter()
+                    .zip(&lowered)
+                    .filter_map(|(message, group)| {
+                        offset += group.len();
+                        Some((*sequences.get(&message_id(message)?)?, offset))
+                    })
+                    .collect::<Vec<_>>();
+                for (ordinal, user) in loaded
+                    .iter()
+                    .rev()
+                    .filter_map(|message| match message {
+                        session_message::Info::User(user) => Some(user),
+                        _ => None,
+                    })
+                    .enumerate()
+                {
+                    let latest = ordinal == 0;
+                    let Some(sequence) = sequences.get(user.id.as_lossless()) else {
+                        continue;
+                    };
+                    let slot = recall_selections.remove(&user.id);
+                    if let Some(selection) = slot {
+                        if covered.is_some_and(|covered| covered >= *sequence) {
+                            continue;
+                        }
+                        if selection.is_empty() {
+                            continue;
+                        }
+                        let index = offsets
+                            [..offsets.partition_point(|(seq, _)| *seq <= selection.after)]
+                            .last()
+                            .map_or(0, |(_, offset)| *offset);
+                        let id: ycoding_schema::LosslessString = format!(
+                            "recall-slot:{}",
+                            ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(
+                                &user.id
+                            ))
+                        )
+                        .into();
+                        recall_slots
+                            .insert(id.clone(), (selection, latest.then(|| user.id.clone())));
+                        slots.push((index.min(prepared.messages.len()), *sequence, id));
+                    } else if latest && user.time.consumed.is_none() {
+                        new_recall = Some(user.id.clone());
+                    }
+                }
+                slots.sort_by_key(|(index, sequence, _)| (*index, *sequence));
+                for (index, _, id) in slots.into_iter().rev() {
+                    let mut marker = llm::Message::context("");
+                    marker.id = Some(id);
+                    marker.volatile = true;
+                    prepared.messages.insert(index, marker);
+                }
+            }
+            let text_only = recovery
+                || agent
+                    .steps
+                    .as_ref()
+                    .is_some_and(|maximum| step >= maximum.get() as u64);
+            prepared.tools = if text_only && !retains_disabled_tool_definitions(&prepared.model) {
+                Vec::new()
+            } else {
+                materialized.definitions.clone()
+            };
+            if let Some(tools) = services
+                .session_tools
+                .as_ref()
+                .filter(|_| !prepared.tools.is_empty())
+            {
+                let context = Context {
+                    session_id: session.id.clone(),
+                    agent: agent.id.clone(),
+                    source: ycoding_schema::tool_invocation::Source::Assistant(
+                        ycoding_schema::tool_invocation::AssistantSource {
+                            message_id: match inputs.last() {
+                                Some(message) => message.clone(),
+                                None => {
+                                    session_message::Id::from_event(&projector::random_event_id()?)
+                                }
+                            },
+                            call_id: "session.tools".into(),
+                        },
+                    ),
+                    invocation_id: "session.tools".into(),
+                    current: None,
+                    invocation_settled: None,
+                    attribution: Attribution::Unset,
+                    progress: None,
+                    cancellation: Default::default(),
+                };
+                tools.decorate(&context, &mut prepared.tools).map_err(|_| {
+                    error("session.tools", "Session tool definitions are unavailable")
+                })?;
+            }
+            if text_only {
+                prepared.tool_choice = Some(llm::ToolChoice::None);
+            }
+            if !services.extensions.is_empty() {
+                let context = Context {
+                    session_id: session.id.clone(),
+                    agent: agent.id.clone(),
+                    source: ycoding_schema::tool_invocation::Source::Assistant(
+                        ycoding_schema::tool_invocation::AssistantSource {
+                            message_id: match inputs.last() {
+                                Some(message) => message.clone(),
+                                None => {
+                                    session_message::Id::from_event(&projector::random_event_id()?)
+                                }
+                            },
+                            call_id: "session.context".into(),
+                        },
+                    ),
+                    invocation_id: "session.context".into(),
+                    current: None,
+                    invocation_settled: None,
+                    attribution: Attribution::Unset,
+                    progress: None,
+                    cancellation: code_mode::Cancellation::default(),
+                };
+                prepared = crate::extension::context::prepare(
+                    &prepared,
+                    &selection,
+                    Some(&prepared.model.route.id),
+                    &context,
+                    &services
+                        .extensions
+                        .iter()
+                        .map(Arc::as_ref)
+                        .collect::<Vec<_>>(),
+                )
+                .await
+                .map_err(|error_| error("extension.context", &error_.to_string()))?;
+            }
+            prompt_cache::canonical_tools(&mut prepared.tools);
+            if let Some(analysis) = &services.analysis {
+                analysis.restrict(&session.id, &mut prepared)?;
+            }
+            if text_only {
+                if !retains_disabled_tool_definitions(&prepared.model) {
+                    prepared.tools.clear();
+                }
+                prepared.tool_choice = Some(llm::ToolChoice::None);
+            }
+            let system_parts = prepared.system.len();
+            if let Some(run) = harness.as_ref() {
+                prepared.system =
+                    harness_hooks::apply(&prepared.system, &run.version, &run.lessons);
+            }
+            let guided = prepared.system.len() > system_parts;
+            prepared.generation.max_tokens = prepared
+                .generation
+                .max_tokens
+                .or(prepared.model.defaults.output_limit);
+            let context_window = context_pressure::effective_input_window(&resolved.info);
+            let input_limit = context_window - services.compaction.context_safety_margin_tokens;
+            let mut local_skills = std::collections::BTreeSet::new();
+            if session.parent_id.is_some() && (!recall_slots.is_empty() || new_recall.is_some()) {
+                let visible = prepared
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.id.as_ref())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let results = prepared
+                    .messages
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter_map(|part| match part {
+                        llm::Part::ToolResult(result) => Some(&result.id),
+                        _ => None,
+                    })
+                    .collect();
+                local_skills.extend(loaded.iter().filter_map(|message| match message {
+                    session_message::Info::Skill(item)
+                        if visible.contains(item.id.as_lossless()) =>
+                    {
+                        Some(item.skill.clone())
+                    }
+                    _ => None,
+                }));
+                local_skills.extend(super::skill_status::delivered_tools(&loaded, &results));
+            }
+            let replay_opportunity = !recall_slots.is_empty();
+            let mut replayed_blocks = BTreeMap::new();
+            if let Some(recall) = &local.0.recall
+                && !recall_slots.is_empty()
+            {
+                let memory_tool = prepared
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name.as_str() == Some("memory"));
+                let delegation = super::recall::Delegation {
+                    store: &services.store,
+                    child: &session,
+                    agent: &agent.id,
+                    resolver: services.skill_resolver.as_deref(),
+                    local_skills: &local_skills,
+                    configuration: services.configuration.as_deref(),
+                    input_limit,
+                    automatic_budget: 0,
+                };
+                let mut restorations = BTreeMap::new();
+                for (index, message) in prepared.messages.iter().enumerate() {
+                    if let Some((selection, latest)) =
+                        message.id.as_ref().and_then(|id| recall_slots.remove(id))
+                    {
+                        restorations.insert(
+                            index,
+                            (
+                                selection.resolve(recall, &delegation, memory_tool).await,
+                                latest,
+                            ),
+                        );
+                    }
+                }
+                for (index, message) in std::mem::take(&mut prepared.messages)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let Some((selection, latest)) = restorations.remove(&index) else {
+                        prepared.messages.push(message);
+                        continue;
+                    };
+                    let restored = selection.restore(recall, &delegation);
+                    if restored.invalidated
+                        && let Some(prompt) = latest
+                    {
+                        new_recall = Some(prompt);
+                        continue;
+                    }
+                    for block in restored.blocks {
+                        replayed_blocks.insert(prepared.messages.len(), block.memories);
+                        prepared.messages.push(block.message);
+                    }
+                }
+            }
+            let (automatic_budget, omitted, mut recall_context) = super::recall::fit_automatic(
+                &mut prepared,
+                &automatic_skill_ids,
+                &mut replayed_blocks,
+                input_limit,
+            );
+            let replayed = !replayed_blocks.is_empty();
+            let replayed_memories = replayed_blocks.into_values().flatten().collect::<Vec<_>>();
+            if !omitted.is_empty() {
+                let keep = |message: &session_message::Info| !matches!(message, session_message::Info::Skill(item) if omitted.contains(item.id.as_lossless()));
+                let mut entries = loaded.iter();
+                lowered
+                    .retain(|_| keep(entries.next().expect("one lowered group per history entry")));
+                loaded.retain(keep);
+            }
+            let mut recall_record = None;
+            let newly_recalled = match (&local.0.recall, new_recall, after) {
+                (Some(recall), Some(user), Some(after)) => {
+                    let started = std::time::Instant::now();
+                    let mut automatic_remaining = automatic_budget;
+                    let mut delivered = replayed_memories.clone();
+                    let mut delegated = if session.parent_id.is_some()
+                        && !loaded.iter().any(|message| {
+                            matches!(
+                                message,
+                                session_message::Info::Assistant(assistant)
+                                    if assistant.time.completed.is_some()
+                            )
+                        }) {
+                        let delegated = recall
+                            .restore_delegation(
+                                &mut prepared,
+                                super::recall::Delegation {
+                                    store: &services.store,
+                                    child: &session,
+                                    agent: &agent.id,
+                                    resolver: services.skill_resolver.as_deref(),
+                                    local_skills: &local_skills,
+                                    configuration: services.configuration.as_deref(),
+                                    input_limit,
+                                    automatic_budget: automatic_remaining,
+                                },
+                            )
+                            .await?;
+                        if delegated.injected {
+                            delivered.extend(
+                                delegated
+                                    .items
+                                    .iter()
+                                    .filter(|item| {
+                                        item.kind == recall_schema::Kind::Memory
+                                            && item.stage == recall_schema::Stage::Restored
+                                    })
+                                    .map(|item| {
+                                        (
+                                            item.id.to_utf8().unwrap_or_default(),
+                                            item.source.revision.to_utf8().unwrap_or_default(),
+                                        )
+                                    }),
+                            );
+                        }
+                        recall_context.delegated = delegated.context_tokens;
+                        automatic_remaining =
+                            automatic_remaining.saturating_sub(delegated.context_tokens);
+                        delegated
+                    } else {
+                        super::recall::Appended::none()
+                    };
+                    let mut appended = recall
+                        .append(
+                            &session.id,
+                            &agent.id,
+                            &loaded,
+                            &mut prepared,
+                            super::recall::Window {
+                                input_limit,
+                                automatic_budget: automatic_remaining,
+                            },
+                            &delivered,
+                        )
+                        .await;
+                    recall_context.fresh_memory = appended.context_tokens;
+                    let opportunity = appended.opportunity;
+                    for item in &mut appended.items {
+                        if item.rejection == Some(recall_schema::Rejection::Duplicate)
+                            && replayed_memories.iter().any(|(id, revision)| {
+                                item.id.as_str() == Some(id.as_str())
+                                    && item.source.revision.as_str() == Some(revision.as_str())
+                            })
+                        {
+                            item.stage = recall_schema::Stage::Restored;
+                            item.rejection = None;
+                        }
+                    }
+                    let now = services.clock.now();
+                    let mut recordings = Vec::new();
+                    for (identity, trigger, items) in [
+                        (
+                            "delegation".to_owned(),
+                            recall_schema::Trigger::Delegation,
+                            std::mem::take(&mut delegated.items),
+                        ),
+                        (
+                            format!("memory:{}", user.as_lossless().as_str().unwrap_or_default()),
+                            recall_schema::Trigger::Prompt,
+                            std::mem::take(&mut appended.items),
+                        ),
+                    ] {
+                        if items.is_empty() {
+                            continue;
+                        }
+                        recordings.push(super::activation::recorded(
+                            super::activation::Recording {
+                                session: &session.id,
+                                identity: &identity,
+                                trigger,
+                                cue: None,
+                                items,
+                                elapsed_ms: started.elapsed().as_millis() as i64,
+                                budget: Some(automatic_budget),
+                            },
+                            now,
+                        )?);
+                    }
+                    let recalled = delegated.injected || appended.injected;
+                    let selection = super::recall::replay::Selection::capture(
+                        &session,
+                        after,
+                        &mut [delegated, appended],
+                    );
+                    recall_record = Some((user, selection, recordings, now, opportunity));
+                    recalled
+                }
+                _ => false,
+            };
+            let recalled = newly_recalled || replayed;
+            let input_cap =
+                context_pressure::hard_input_cap_tokens(&context_pressure::Capabilities {
+                    context_window_tokens: context_window,
+                    max_output_tokens: prepared
+                        .generation
+                        .max_tokens
+                        .map_or(resolved.info.limit.output.get(), |tokens| tokens as i64),
+                    context_safety_margin_tokens: services.compaction.context_safety_margin_tokens,
+                });
+            {
+                let gate = Box::pin(local.ensure_within_limit(compaction::GateInput {
+                    agent: &agent.id,
+                    session: &session,
+                    selection: &selection,
+                    context_window,
+                    request: &prepared,
+                    history: &loaded,
+                    output_limit: resolved.info.limit.output.get(),
+                    force: overflow == Some(Overflow::Pending),
+                    fallback: route.current.is_some(),
+                }))
+                .await?;
+                match gate {
+                    compaction::Gate::Proceed => (),
+                    compaction::Gate::Restart if compaction_restarts < MAX_COMPACTION_RESTARTS => {
+                        compaction_restarts += 1;
+                        reloading_compaction = true;
+                        if overflow == Some(Overflow::Pending) {
+                            overflow = Some(Overflow::Used);
+                        }
+                        force = true;
+                        continue;
+                    }
+                    compaction::Gate::Restart | compaction::Gate::Exceeded(_) => {
+                        let failure = match gate {
+                            compaction::Gate::Exceeded(failure) => failure,
+                            _ => error(
+                                "context.limit",
+                                "Session context exceeds the model input limit after repeated compaction restarts",
+                            ),
+                        };
+                        if route.current.is_some()
+                            && let Some(next) = &next
+                        {
+                            let assistant = match restart.take() {
+                                Some(restart) => restart.assistant,
+                                None => {
+                                    self.start_step(local, &session.id, &agent.id, &selection)
+                                        .await?
+                                }
+                            };
+                            route.fallback_metric = local
+                                .reroute(Reroute {
+                                    session: &session.id,
+                                    agent: &agent.id,
+                                    assistant: &assistant,
+                                    from: &selection,
+                                    to: next,
+                                    failure: &failure,
+                                    abandoned: None,
+                                })
+                                .await?;
+                            route.tried.push(selection.clone());
+                            route.current = Some(next.clone());
+                            route.primary = Some(primary.clone());
+                            restart = Some(Restart {
+                                assistant,
+                                attempts: 0,
+                                pending: None,
+                                usage: AttemptUsage::default(),
+                            });
+                            force = true;
+                            continue;
+                        }
+                        if restart.take().is_none() {
+                            self.start_step(local, &session.id, &agent.id, &selection)
+                                .await?;
+                        }
+                        let work = self
+                            .0
+                            .active
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .get(&session.id)
+                            .cloned();
+                        if let Some(work) = work {
+                            local.fail(&session.id, &work, &failure).await?;
+                        }
+                        self.remove(&session.id);
+                        return Err(failure);
+                    }
+                }
+            }
+            if overflow == Some(Overflow::Pending) {
+                overflow = Some(Overflow::Used);
+            }
+            if let Some((user, selection, recordings, now, opportunity)) = recall_record {
+                super::activation::record_recall_selection(
+                    &services.store,
+                    session.id.clone(),
+                    user,
+                    selection,
+                    recordings,
+                    now,
+                )
+                .await?;
+                if let Some(opportunity) = opportunity {
+                    opportunity.record();
+                }
+            }
+            if !skill_traces.is_empty() {
+                let visible: BTreeMap<_, _> = prepared
+                    .messages
+                    .iter()
+                    .filter_map(|message| Some((message.id.as_ref()?, message)))
+                    .collect();
+                for (identity, cue, mut trace) in skill_traces.drain(..) {
+                    trace.resolve_delivery(&visible, &automatic_skill_ids, &omitted);
+                    super::activation::publish(
+                        &services.store,
+                        &session.id,
+                        &identity,
+                        cue.as_deref(),
+                        trace,
+                        services.clock.now(),
+                    )
+                    .await?;
+                }
+            }
+            let begin = provider_request::Begin {
+                session: session.id.clone(),
+                model: selection.clone(),
+                route_id: prepared.model.route.id.clone(),
+                connection_identity_digest: account_identity.clone(),
+                prompt_cache_key: prompt_cache::namespace(&prompt_cache::Namespace {
+                    scope: None,
+                    project_id: text(&session.project_id),
+                    directory: text(&session.location.directory),
+                    workspace_id: session.location.workspace_id.as_ref().map(text),
+                    provider_id: text(&selection.provider_id),
+                    model_id: text(&selection.id),
+                    account_identity_digest: account_identity.as_deref(),
+                    permissions: &permissions,
+                    system: &prepared.system,
+                    tools: &prepared.tools,
+                }),
+                system_digest: prompt_cache::system_digest(&prepared.system),
+                tool_digest: prompt_cache::tool_digest(&prepared.tools),
+            };
+            let project_id = text(&session.project_id);
+            let provider_id = text(&selection.provider_id);
+            let session_text = session.id.as_lossless().clone();
+            let mut cache = prompt_cache::provider_options(&prompt_cache::OptionsInput {
+                route_id: &prepared.model.route.id,
+                api_model_id: prepared.model.id.as_str().unwrap_or_default(),
+                session_id: &session_text,
+                project_id: &project_id,
+                provider_id: &provider_id,
+                baseline_key: &begin.prompt_cache_key,
+                endpoint_base_url: Some(&prepared.model.route.endpoint.base_url),
+                interactive: session.parent_id.is_none(),
+                settings: &efficiency,
+            });
+            let mut openai_options = vec![];
+            if direct_responses {
+                openai_options.push(("store", JsonValue::Bool(efficiency.responses_stored)));
+            }
+            prepared.provider_options =
+                Some(with_openai(cache.provider_options.clone(), &openai_options));
+            if let Some(policy) = cache.cache.clone() {
+                prepared.cache = policy;
+            }
+            let authority = if direct_responses {
+                let authority = services.store.continuation_authority(&session.id).await?;
+                (authority.generation, authority.context_revision)
+            } else {
+                (0, 0)
+            };
+            let owner = session.id.clone();
+            let effort_selection = selection.clone();
+            let effort_account = account_identity.clone();
+            let effort_cache_key = begin.prompt_cache_key.clone();
+            let effort_saved = saved.clone();
+            let effort_connection = connection.clone();
+            let (mut prepared, effort_updates) = local
+                .off_reactor(move |local| {
+                    let updates = super::effort::prepare(
+                        &local.0.services.store.client.snapshot()?,
+                        &owner,
+                        &effort_selection,
+                        effort_account.as_deref(),
+                        &effort_cache_key,
+                        &mut prepared,
+                        |historical| {
+                            let resolved = model::resolve_catalog(
+                                &local.0.services.models.catalog(),
+                                historical,
+                                &effort_saved,
+                                effort_connection.as_ref(),
+                            )
+                            .ok()?;
+                            model::from_catalog_model(&resolved.info, None).ok()
+                        },
+                    )?;
+                    Ok((prepared, updates))
+                })
+                .await?;
+            // Keep the reconstructed effort baseline when family keys or continuation options are added.
+            cache.provider_options = prepared.provider_options.clone().unwrap_or(JsonValue::Null);
+            let volatile = prepared
+                .messages
+                .iter()
+                .filter(|message| message.volatile)
+                .cloned()
+                .collect::<Vec<_>>();
+            let fingerprint = continuation::Fingerprint {
+                session: session_text.clone(),
+                context_revision: authority.1,
+                continuation_generation: authority.0,
+                provider: prepared.model.provider.0.to_utf8().unwrap_or_default(),
+                route_id: prepared.model.route.id.clone(),
+                model_id: text(&selection.id).to_utf8().unwrap_or_default(),
+                variant: selection
+                    .variant
+                    .as_ref()
+                    .map(|variant| text(variant).to_utf8().unwrap_or_default()),
+                connection_identity_digest: connection_identity_digest(
+                    &resolved.info,
+                    &selection,
+                    &prepared.model.route.id,
+                    &prepared.model.route.endpoint.base_url,
+                    account_identity.as_deref(),
+                    connection.as_ref(),
+                ),
+                represented_through_message_id: loaded.last().and_then(message_id),
+                represented_message_count: loaded.len() as i64,
+                prompt_cache_key: begin.prompt_cache_key.clone(),
+                instructions_digest: continuation::instructions_digest(
+                    &prepared.system,
+                    &prepared
+                        .messages
+                        .iter()
+                        .filter(|message| message.role == llm::Role::System)
+                        .collect::<Vec<_>>(),
+                ),
+                tools_digest: begin.tool_digest.clone(),
+                options_digest: continuation::options_digest(&prepared),
+                volatile_context_digest: continuation::volatile_digest(&volatile),
+            };
+            if efficiency.family_experiment
+                && replay.cache_shared_context
+                && let Some(shared) = loaded
+                    .iter()
+                    .find_map(|message| match message {
+                        session_message::Info::User(user) => Some(super::shared_context::split(
+                            &user.text,
+                            user.metadata.as_ref(),
+                        )),
+                        _ => None,
+                    })
+                    .flatten()
+                && let Some(account) = account_identity.as_deref()
+                && let Some(root) = services.store.root_id_of(session.id.as_lossless())?
+                && let Some(key) =
+                    prompt_cache::family_experiment_key(&prompt_cache::FamilyExperiment {
+                        root_session_id: &root,
+                        baseline_key: &begin.prompt_cache_key,
+                        account_identity_digest: account,
+                        api_model_id: prepared.model.id.as_str().unwrap_or_default(),
+                        variant: selection.variant.as_ref().map(text).as_ref(),
+                        route_id: &prepared.model.route.id,
+                        connection_identity_digest: &fingerprint.connection_identity_digest,
+                        semantic_options_digest: &fingerprint.options_digest,
+                        snapshot_digest: &shared.digest,
+                    })
+            {
+                cache.wire_key = key.clone();
+                cache.provider_options = with_openai(
+                    cache.provider_options,
+                    &[("promptCacheKey", JsonValue::String(key.into()))],
+                );
+                prepared.provider_options =
+                    Some(with_openai(cache.provider_options.clone(), &openai_options));
+            }
+            let eligible = direct_responses
+                && !recalled
+                && !history_had_skills
+                && route.current.is_none()
+                && account_identity.is_some()
+                && efficiency.responses_stored
+                && efficiency.responses_continuation
+                && !stateless(&prepared)
+                && !recovery
+                && !services
+                    .analysis
+                    .as_ref()
+                    .is_some_and(|analysis| analysis.contains(&session.id));
+            let state = if eligible {
+                services
+                    .store
+                    .select_continuation(
+                        &fingerprint,
+                        &loaded.iter().filter_map(message_id).collect::<Vec<_>>(),
+                    )?
+                    .filter(|state| {
+                        usize::try_from(state.fingerprint.represented_message_count)
+                            .ok()
+                            .and_then(|count| loaded.get(count))
+                            .is_some_and(|message| {
+                                matches!(message, session_message::Info::Assistant(_))
+                            })
+                    })
+            } else {
+                None
+            };
+            if let Some(state) = &state {
+                let count = state.fingerprint.represented_message_count as usize;
+                let prefix_len = lowered.iter().take(count).map(Vec::len).sum::<usize>();
+                let assistant_skip = usize::from(
+                    lowered
+                        .get(count)
+                        .and_then(|group| group.first())
+                        .is_some_and(|message| message.role == llm::Role::Assistant),
+                );
+                let start = prefix_len + assistant_skip;
+                openai_options.push((
+                    "previousResponseId",
+                    JsonValue::String(state.response_id.clone()),
+                ));
+                openai_options.push((
+                    "continuationInputStart",
+                    JsonValue::Number(effort_updates.input_start(start) as f64),
+                ));
+                prepared.provider_options =
+                    Some(with_openai(cache.provider_options, &openai_options));
+            }
+            if matches!(
+                prepared.model.route.id.as_str(),
+                "openai-codex-websocket-responses" | "openai-responses-websocket"
+            ) {
+                let ws_fingerprint = prompt_cache::sha256(&prompt_cache::canonical_json(
+                    &ObjectEncoder::new()
+                        .field(
+                            "connectionIdentityDigest",
+                            fingerprint.connection_identity_digest.as_str(),
+                        )
+                        .field(
+                            "instructionsDigest",
+                            fingerprint.instructions_digest.as_str(),
+                        )
+                        .field("toolsDigest", fingerprint.tools_digest.as_str())
+                        .field("optionsDigest", fingerprint.options_digest.as_str())
+                        .finish(),
+                ));
+                let ws_meta = ObjectEncoder::new()
+                    .field("sessionKey", cache.wire_key.as_str())
+                    .field("fingerprint", ws_fingerprint.as_str())
+                    .field("messageBoundary", &(prepared.messages.len() as f64))
+                    .field("fullReplay", &(recovery || recalled))
+                    .finish();
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "openai",
+                    "responsesWebSocket",
+                    ws_meta,
+                );
+            }
+            if is_claude_agent {
+                with_provider_field(
+                    &mut prepared.provider_options,
+                    "claudeAgent",
+                    "systemPromptMode",
+                    JsonValue::String("preset".into()),
+                );
+            }
+            let continuation_plan = ContinuationPlan {
+                fingerprint,
+                eligible,
+                used: state.is_some(),
+            };
+            let resumed = restart.take();
+            let assistant = match &resumed {
+                Some(restart) => restart.assistant.clone(),
+                None => match &provider_context {
+                    Some(context) => context
+                        .assistant()
+                        .expect("provider context is assistant-owned")
+                        .message_id
+                        .clone(),
+                    None => session_message::Id::from_event(&projector::random_event_id()?),
+                },
+            };
+            prepared.caller = Some(llm::Caller {
+                session_id: session.id.as_lossless().clone(),
+                agent: agent.id.clone(),
+                message_id: assistant.as_lossless().clone(),
+            });
+            let async_shells = if ycoding_ai::anthropic::async_shell(&prepared) {
+                let shells = match &local.0.shell_jobs {
+                    Some(jobs) => react::AsyncShells::restore(
+                        &mut prepared.messages,
+                        &loaded,
+                        jobs,
+                        &session.id,
+                    ),
+                    None => react::AsyncShells::default(),
+                };
+                shells
+                    .record_lost(&services.store, &session.id, services.clock.now())
+                    .await?;
+                Some(shells)
+            } else {
+                None
+            };
+            if !promoted_input_ids.is_empty() {
+                current_input_ids = std::mem::take(&mut promoted_input_ids);
+            }
+            if provider_context.is_some() {
+                current_input_ids = resolve_provider_current_input_ids(
+                    &current_input_ids,
+                    &inputs,
+                    &loaded,
+                    &prepared.messages,
+                );
+                prepared.current_input_ids = current_input_ids.clone();
+            }
+            if uses_antigravity_cli {
+                prepared.history_anchor_id = loaded
+                    .iter()
+                    .find(|message| super::model_history::is_checkpoint(message))
+                    .map(|message| message.id().as_lossless().clone())
+                    .or_else(|| {
+                        loaded.iter().find_map(|message| match message {
+                            session_message::Info::User(user)
+                                if messages::meaningful(&user.text) =>
+                            {
+                                Some(user.id.as_lossless().clone())
+                            }
+                            _ => None,
+                        })
+                    });
+            }
+            let tracked = Tracked {
+                pending: match resumed.as_ref().and_then(|restart| restart.pending.clone()) {
+                    Some(pending) => pending,
+                    None => services.store.begin_provider_request(&begin).await?,
+                },
+                begin,
+                continuation: continuation_plan,
+            };
+            let mut work = Work::new(
+                assistant.clone(),
+                Attribution::explicit(tracked.pending.usage_anchor.clone()),
+                resumed.as_ref().map_or(0, |restart| restart.attempts),
+                tracked.continuation.used,
+                text_only,
+                if resumed.is_some() {
+                    services
+                        .store
+                        .message(&assistant)?
+                        .and_then(|(_, message)| match message {
+                            session_message::Info::Assistant(assistant) => {
+                                assistant.snapshot.and_then(|snapshot| snapshot.start)
+                            }
+                            _ => None,
+                        })
+                } else {
+                    services
+                        .snapshots
+                        .as_ref()
+                        .and_then(|snapshots| snapshots.capture())
+                },
+            );
+            work.async_shells = async_shells;
+            work.prior_route_usage = prior_route_usage;
+            work.model_fallback = Mutex::new(route.fallback_metric.map(|metric| (metric, false)));
+            work.abandoned_usage = Mutex::new(
+                resumed
+                    .as_ref()
+                    .map_or_else(AttemptUsage::default, |restart| restart.usage),
+            );
+            let work = Arc::new(work);
+            self.0
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(session.id.clone(), work.clone());
+            if resumed.is_none() {
+                publish(
+                    &services.store,
+                    &session.id,
+                    Some(&assistant),
+                    "session.step.started",
+                    ObjectEncoder::new()
+                        .field("agent", &agent.id)
+                        .field("model", &selection)
+                        .optional("snapshot", &work.start_snapshot)
+                        .finish(),
+                    services.clock.now(),
+                )
+                .await?;
+            }
+            *work
+                .recording
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(Recording {
+                tracked: tracked.clone(),
+                agent: agent.id.clone(),
+                costs: resolved.info.cost.clone(),
+                route_id: prepared.model.route.id.clone(),
+                api_model_id: prepared.model.id.as_str().unwrap_or_default().to_owned(),
+            });
+            let mut publisher = publisher::Publisher::new(
+                services.store.clone(),
+                services.events.clone(),
+                services.location.clone(),
+                session.id.clone(),
+                assistant.clone(),
+                metadata_key.clone(),
+                work.queue.clone(),
+            );
+            publisher.reject_local_tools = recovery;
+            if replay_opportunity {
+                use ycoding_store::analytics::operations::recall::Opportunity;
+
+                if replayed {
+                    Opportunity::ReplayDelivered.record();
+                } else {
+                    Opportunity::ReplayDropped.record();
+                }
+            }
+            recall_context.record();
+            let mut publisher = Arc::new(publisher);
+            let result = Box::pin(local.attempt(
+                &prepared,
+                &mut publisher,
+                &inputs,
+                materialized,
+                &agent.id,
+                &work,
+            ))
+            .await;
+            let mut publisher =
+                Arc::into_inner(publisher).expect("provider attempt has released its publisher");
+            let tools = local.join_tools(&work).await;
+            let result = result.and_then(|end| tools.map(|()| end));
+            let result = result.and_then(|end| {
+                match publisher.settlement.as_ref().map(|finish| finish.reason) {
+                    Some(llm::FinishReason::ContentFilter) => Err(error(
+                        "provider.content-filter",
+                        "Response blocked by content policy",
+                    )),
+                    Some(llm::FinishReason::Error) => {
+                        let failure = error(
+                            "provider.invalid-output",
+                            "Provider ended the response with an error",
+                        );
+                        if unfinished_ending::can_retry_stream(&prepared, &publisher) {
+                            Ok(AttemptEnd::Unfinished(failure))
+                        } else {
+                            Err(failure)
+                        }
+                    }
+                    _ if !publisher.continuation && publisher.has_unsettled_provider_tool() => {
+                        Err(error(
+                            "provider.invalid-output",
+                            "Provider ended the response with an unsettled provider tool call",
+                        ))
+                    }
+                    _ => Ok(end),
+                }
+            });
+            let flushed = publisher.flush(services.clock.now()).await;
+            let settled = publisher.settle().await;
+            let result = result.and_then(|end| flushed.and(settled).map(|()| end));
+            let result = match (&work.async_shells, result) {
+                (Some(shells), Ok(AttemptEnd::Finished)) if !publisher.waits.is_empty() => {
+                    publisher
+                        .answer_waits(shells, services.clock.as_ref())
+                        .await
+                        .map(|()| AttemptEnd::Finished)
+                }
+                (_, result) => result,
+            };
+            let served = usage::served_costs(
+                &resolved.info.cost,
+                &prepared,
+                publisher.settlement.as_ref(),
+                services.clock.now(),
+            );
+            if let Some(settlement) = publisher.settlement.as_ref() {
+                let context = diagnostics::context(&prepared, settlement)
+                    .0
+                    .map(|value| value.get() as f64);
+                let cost = settlement.usage.as_ref().and_then(|report| {
+                    usage::estimated_cost_from_llm(
+                        &served,
+                        report,
+                        &usage::tokens(Some(report)),
+                        &prepared.model.route.id,
+                        context,
+                    )
+                });
+                diagnostics::record_provider_context(
+                    &prepared,
+                    settlement,
+                    local.is_subscription_selection(&selection, &saved),
+                    recalled,
+                    guided,
+                    cost,
+                );
+                *work.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(
+                    with_usage(
+                        ObjectEncoder::new(),
+                        settlement,
+                        &served,
+                        &prepared,
+                        selection.provider_id.0.as_str().unwrap_or_default(),
+                        &work,
+                    )
+                    .finish(),
+                );
+            }
+            let mut observed_finish = publisher.settlement.as_ref().map(|finish| finish.reason);
+            match result {
+                Err(failure) => {
+                    let mut failure = failure;
+                    if !is_claude_cli
+                        && work
+                            .auth_rejected
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        && local.0.standalone.is_none()
+                    {
+                        match auth_refresh::recover(
+                            services,
+                            &selection,
+                            connection.as_ref(),
+                            &mut auth_refreshed,
+                        )
+                        .await
+                        {
+                            Some(auth_refresh::Recovery::Restart) => {
+                                restart = Some(Restart {
+                                    assistant: assistant.clone(),
+                                    attempts: work
+                                        .attempts
+                                        .load(std::sync::atomic::Ordering::Relaxed),
+                                    pending: Some(tracked.pending.clone()),
+                                    usage: work.request_usage(
+                                        None,
+                                        &served,
+                                        &prepared.model.route.id,
+                                        None,
+                                    ),
+                                });
+                                force = true;
+                                continue;
+                            }
+                            Some(auth_refresh::Recovery::Reconnect(reconnect)) => {
+                                failure = reconnect;
+                            }
+                            None => (),
+                        }
+                    }
+                    let overflowed = work.overflow.load(std::sync::atomic::Ordering::Relaxed);
+                    if overflowed
+                        && overflow.is_none()
+                        && compaction_gate::can_reduce(&prepared, &loaded, input_cap)
+                    {
+                        overflow = Some(Overflow::Pending);
+                        restart = Some(Restart {
+                            assistant: assistant.clone(),
+                            attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+                            pending: Some(tracked.pending.clone()),
+                            usage: work.request_usage(
+                                None,
+                                &served,
+                                &prepared.model.route.id,
+                                None,
+                            ),
+                        });
+                        force = true;
+                        continue;
+                    }
+                    let mut next = next;
+                    if work
+                        .spend_limited
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        while let Some(candidate) = next.as_ref().filter(|candidate| {
+                            candidate.provider_id == selection.provider_id
+                                && (candidate.profile.is_none()
+                                    || candidate.profile == selection.profile
+                                    || connection.as_ref().is_some_and(|selected| {
+                                        candidate
+                                            .profile
+                                            .as_ref()
+                                            .is_some_and(|profile| &profile.0 == selected.label())
+                                    }))
+                        }) {
+                            route.tried.push(candidate.clone());
+                            next = local.next_fallback(&primary, &selection, &route.tried, &saved);
+                        }
+                    }
+                    if work.reroutable.load(std::sync::atomic::Ordering::Relaxed)
+                        && let Some(next) = &next
+                    {
+                        prior_route_usage = prior_route_usage.add(work.request_usage(
+                            None,
+                            &served,
+                            &prepared.model.route.id,
+                            None,
+                        ));
+                        route.fallback_metric = local
+                            .reroute(Reroute {
+                                session: &session.id,
+                                agent: &agent.id,
+                                assistant: &assistant,
+                                from: &selection,
+                                to: next,
+                                failure: &failure,
+                                abandoned: Some((&tracked, work.as_ref())),
+                            })
+                            .await?;
+                        work.recording
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take();
+                        work.usage
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .take();
+                        route.tried.push(selection.clone());
+                        route.current = Some(next.clone());
+                        route.primary = Some(primary.clone());
+                        restart = Some(Restart {
+                            assistant: assistant.clone(),
+                            attempts: 0,
+                            pending: None,
+                            usage: AttemptUsage::default(),
+                        });
+                        force = true;
+                        continue;
+                    }
+                    let failure = if overflowed && overflow == Some(Overflow::Used) {
+                        error(
+                            "context.limit",
+                            "The provider still rejected the request for context overflow after one compaction rebase",
+                        )
+                    } else {
+                        failure
+                    };
+                    local.fail(&session.id, &work, &failure).await?;
+                    // Recording is best effort after a failed Step; the Step failure stays the cause.
+                    let _ = local
+                        .record_request(
+                            &tracked,
+                            &agent.id,
+                            &work,
+                            (
+                                publisher.settlement.as_ref(),
+                                super::generation_meter::Outcome::Failed,
+                            ),
+                            &served,
+                            &prepared.model.route.id,
+                            prepared.model.id.as_str().unwrap_or_default(),
+                            publisher.settlement.as_ref().and_then(|settlement| {
+                                diagnostics::context(&prepared, settlement)
+                                    .0
+                                    .map(|value| value.get() as f64)
+                            }),
+                        )
+                        .await;
+                    self.remove(&session.id);
+                    return Err(failure);
+                }
+                Ok(end) => {
+                    let settlement = publisher.settlement.as_ref();
+                    let malformed = match end {
+                        AttemptEnd::Unfinished(failure) => Some(failure),
+                        AttemptEnd::Finished => None,
+                    };
+                    if malformed.is_some()
+                        || (observed_finish == Some(llm::FinishReason::ToolCalls)
+                            && !publisher.continuation
+                            && !publisher.has_tool_call()
+                            && !publisher.rejected_local_tool)
+                    {
+                        observed_finish = Some(llm::FinishReason::Incomplete);
+                    }
+                    let failure = malformed.or_else(|| {
+                        unfinished_ending::step_error(
+                            observed_finish,
+                            publisher.assistant_text,
+                            publisher.continuation,
+                            recovery,
+                            publisher.rejected_local_tool,
+                        )
+                        .map(|message| error("provider.invalid-output", message))
+                    });
+                    if let Some(failure) = failure {
+                        if publisher.rejected_local_tool
+                            && observed_finish == Some(llm::FinishReason::Stop)
+                        {
+                            observed_finish = Some(llm::FinishReason::Incomplete);
+                        }
+                        local.fail(&session.id, &work, &failure).await?;
+                        let _ = local
+                            .record_request(
+                                &tracked,
+                                &agent.id,
+                                &work,
+                                (settlement, super::generation_meter::Outcome::Failed),
+                                &served,
+                                &prepared.model.route.id,
+                                prepared.model.id.as_str().unwrap_or_default(),
+                                settlement.and_then(|settlement| {
+                                    diagnostics::context(&prepared, settlement)
+                                        .0
+                                        .map(|value| value.get() as f64)
+                                }),
+                            )
+                            .await;
+                        if recovery && publisher.continuation {
+                            self.remove(&session.id);
+                            return Err(failure);
+                        }
+                    } else if let Some(settlement) = settlement {
+                        local
+                            .fail_unsettled(
+                                &session.id,
+                                &work,
+                                &ycoding_schema::session_error::Error {
+                                    r#type: "tool.execution".into(),
+                                    message: "Tool did not return a result".into(),
+                                },
+                            )
+                            .await?;
+                        let terminal = event(
+                            &session.id,
+                            Some(&assistant),
+                            "session.step.ended",
+                            with_usage(
+                                local.snapshot_end(
+                                    &work,
+                                    ObjectEncoder::new().field("finish", finish(settlement.reason)),
+                                ),
+                                settlement,
+                                &served,
+                                &prepared,
+                                selection.provider_id.0.as_str().unwrap_or_default(),
+                                &work,
+                            )
+                            .finish(),
+                            services.clock.now(),
+                        )?;
+                        let refreshed_generation = *work
+                            .continuation_generation
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        let continuation = tracked
+                            .continuation
+                            .eligible
+                            .then(|| response_id(settlement, &metadata_key))
+                            .flatten()
+                            .map(|response_id| {
+                                let mut fingerprint = tracked.continuation.fingerprint.clone();
+                                if let Some(generation) = refreshed_generation {
+                                    fingerprint.continuation_generation = generation;
+                                }
+                                continuation::State {
+                                    fingerprint,
+                                    response_id,
+                                }
+                            });
+                        if let Err(failure) = services
+                            .store
+                            .publish_step_end(
+                                terminal,
+                                prepared.model.provider.0.clone(),
+                                text(&selection.id),
+                                std::mem::take(&mut publisher.captures),
+                                continuation,
+                            )
+                            .await
+                        {
+                            let failure = Error::from(failure);
+                            local.fail(&session.id, &work, &failure).await?;
+                            self.remove(&session.id);
+                            return Err(failure);
+                        }
+                        local
+                            .record_request(
+                                &tracked,
+                                &agent.id,
+                                &work,
+                                (
+                                    Some(settlement),
+                                    super::generation_meter::Outcome::Completed,
+                                ),
+                                &served,
+                                &prepared.model.route.id,
+                                prepared.model.id.as_str().unwrap_or_default(),
+                                diagnostics::context(&prepared, settlement)
+                                    .0
+                                    .map(|value| value.get() as f64),
+                            )
+                            .await?;
+                        if local.0.standalone.is_none() {
+                            super::autonomy::Service::new(services.store.client.clone())
+                                .resolve_failure(&session.id, None)
+                                .await
+                                .map_err(|cause| error("goal.state", &cause.to_string()))?;
+                        }
+                    }
+                }
+            }
+            self.remove(&session.id);
+            route.fallback_metric = None;
+            prior_route_usage = AttemptUsage::default();
+            compaction_restarts = 0;
+            step += 1;
+            overflow = None;
+            auth_refreshed = false;
+            let verdict = react::evaluate(
+                &react::Observation {
+                    finish: observed_finish,
+                    assistant_text: publisher.assistant_text,
+                    continuation: publisher.continuation,
+                    recovering: recovery,
+                },
+                recovery_used
+                    || (observed_finish == Some(llm::FinishReason::Stop)
+                        && work
+                            .async_shells
+                            .as_ref()
+                            .is_some_and(|shells| !shells.running.is_empty())),
+            );
+            let decision = verdict.decision;
+            if let Some(run) = harness.as_mut() {
+                run.observe(
+                    publisher
+                        .settlement
+                        .as_ref()
+                        .and_then(|settlement| settlement.usage.as_ref())
+                        .and_then(|usage| usage.total_tokens),
+                );
+            }
+            if local.0.standalone.is_none() {
+                react::record(
+                    &services.store,
+                    react::Step {
+                        session: &session.id,
+                        number: step as i64 - 1,
+                        verdict,
+                        recovery,
+                        recalled,
+                    },
+                    services.clock.now(),
+                )
+                .await?;
+            }
+            force = decision != react::Decision::Complete;
+            recovery = decision == react::Decision::Recover;
+            recovery_used |= recovery;
+            continuation = force;
+            drop(step_guard.take());
+        }
+    }
+
+    async fn attempt(
+        &self,
+        request: &llm::Request,
+        publisher: &mut Arc<publisher::Publisher>,
+        inputs: &[session_message::Id],
+        tools: Arc<materialization::Materialization>,
+        agent: &ycoding_schema::agent::Id,
+        work: &Arc<Work>,
+    ) -> Result<AttemptEnd, Error> {
+        let mut consumption = Consumption {
+            ids: inputs,
+            observed: false,
+        };
+        let mut current = std::borrow::Cow::Borrowed(request);
+        let mut attempt = 0;
+        let mut observed_output = false;
+        loop {
+            attempt += 1;
+            work.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            work.timing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .ended = None;
+            match Box::pin(self.physical(
+                &current,
+                publisher,
+                tools.clone(),
+                agent,
+                work,
+                &mut consumption,
+            ))
+            .await
+            {
+                Ok(()) => return Ok(AttemptEnd::Finished),
+                Err(AttemptError::Local(error)) => {
+                    if matches!(&error, Error::Runner(failure) if failure.r#type.as_str() == Some("provider.invalid-output"))
+                        && unfinished_ending::can_retry_stream(&current, publisher)
+                    {
+                        return Ok(AttemptEnd::Unfinished(error));
+                    }
+                    return Err(error);
+                }
+                Err(AttemptError::Provider { failure, stream }) => {
+                    if stream && failure.is_missing_terminal() {
+                        if publisher.settlement.is_none()
+                            && unfinished_ending::can_retry_stream(&current, publisher)
+                        {
+                            return Ok(AttemptEnd::Finished);
+                        }
+                        return Err(error("provider.invalid-output", &failure.message));
+                    }
+                    if stream
+                        && failure.reason == provider_error::Reason::InvalidProviderOutput
+                        && failure.should_retry != Some(false)
+                        && unfinished_ending::can_retry_stream(&current, publisher)
+                    {
+                        return Ok(AttemptEnd::Unfinished(ai_error(failure)));
+                    }
+                    observed_output |= publisher.evidence;
+                    if work.continuation_used
+                        && !observed_output
+                        && !work.fallback.load(std::sync::atomic::Ordering::Relaxed)
+                        && stale_continuation(&failure)
+                    {
+                        work.fallback
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        let authority = self
+                            .0
+                            .services
+                            .store
+                            .clear_continuation(&publisher.session, self.0.services.clock.now())
+                            .await?;
+                        *work
+                            .continuation_generation
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()) =
+                            Some(authority.generation);
+                        current = std::borrow::Cow::Owned(without_continuation(&current));
+                        self.account_abandoned_attempt(work);
+                        attempt -= 1;
+                        continue;
+                    }
+                    let interrupted_stream = stream
+                        && matches!(
+                            failure.reason,
+                            provider_error::Reason::Transport
+                                | provider_error::Reason::ProviderInternal
+                        );
+                    let downstream_route = matches!(
+                        current.model.route.transport,
+                        ycoding_ai::route::Transport::Language(_)
+                    ) || matches!(
+                        current.model.route.id.as_str(),
+                        "antigravity-acp" | "claude-agent"
+                    );
+                    let replay_safe = !matches!(
+                        failure.transport_kind,
+                        Some("unknown-outcome" | "websocket-permanent")
+                    ) && !(downstream_route
+                        && (stream || failure.transport_kind == Some("read")));
+                    let safe = replay_safe
+                        && !publisher.has_unsettled_provider_tool()
+                        && !publisher.has_tool_call()
+                        && ((!stream && failure.transport_kind != Some("write"))
+                            || (!downstream_route
+                                && (current.tool_choice == Some(llm::ToolChoice::None)
+                                    || current.tools.iter().all(|tool| tool.native.is_none()))));
+                    if attempt >= 10
+                        || !safe
+                        || failure.should_retry == Some(false)
+                        || (publisher.evidence && !interrupted_stream)
+                        || !matches!(
+                            failure.reason,
+                            provider_error::Reason::RateLimit
+                                | provider_error::Reason::ProviderInternal
+                                | provider_error::Reason::Transport
+                        )
+                        || failure
+                            .retry_after_ms
+                            .is_some_and(|delay| delay > 120_000.0)
+                    {
+                        work.overflow.store(
+                            failure.context_overflow && !observed_output,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        work.spend_limited.store(
+                            matches!(
+                                failure.code.as_deref(),
+                                Some(
+                                    "organization_spend_limit_exceeded"
+                                        | "project_spend_limit_exceeded"
+                                        | "api_key_spend_limit_exceeded"
+                                        | "organization_usage_limit_exceeded"
+                                )
+                            ),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        work.reroutable.store(
+                            safe && !observed_output && reroutable(&failure, attempt),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        work.auth_rejected.store(
+                            !observed_output && auth_refresh::rejected(&failure),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        return Err(ai_error(failure));
+                    }
+                    self.account_abandoned_attempt(work);
+                    Arc::get_mut(publisher)
+                        .expect("publisher is exclusive between diagnostics")
+                        .flush(self.0.services.clock.now())
+                        .await?;
+                    let exponential = (2000 * 2u64.pow(attempt - 1)).min(120_000);
+                    let delay = failure
+                        .retry_after_ms
+                        .filter(|delay| delay.is_finite() && *delay >= 0.0)
+                        .map_or(exponential, |delay| exponential.max(delay as u64));
+                    let at = self.0.services.clock.now().saturating_add(delay as i64);
+                    let Error::Runner(failure) = ai_error(failure) else {
+                        unreachable!("provider errors map to Session errors")
+                    };
+                    publisher
+                        .event(
+                            "session.retry.scheduled",
+                            ObjectEncoder::new()
+                                .field("attempt", &((attempt + 1) as f64))
+                                .field("at", &(at as f64))
+                                .field("error", &failure)
+                                .finish(),
+                            self.0.services.clock.now(),
+                        )
+                        .await?;
+                    work.timing
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .waiting = Some(std::time::Instant::now());
+                    self.0.services.clock.sleep(delay).await;
+                    let mut timing = work
+                        .timing
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    if let Some(waiting) = timing.waiting.take() {
+                        timing.retry_wait += waiting.elapsed();
+                    }
+                    drop(timing);
+                    let reject_local_tools = publisher.reject_local_tools;
+                    let mut replacement = publisher::Publisher::new(
+                        publisher.store.clone(),
+                        self.0.services.events.clone(),
+                        self.0.services.location.clone(),
+                        publisher.session.clone(),
+                        publisher.assistant.clone(),
+                        publisher.metadata_key.clone(),
+                        publisher.queue.clone(),
+                    );
+                    replacement.reject_local_tools = reject_local_tools;
+                    *publisher = Arc::new(replacement);
+                }
+            }
+        }
+    }
+
+    async fn join_tools(&self, work: &Work) -> Outcome {
+        let mut tasks = work.tasks.lock().await;
+        let mut failure = None;
+        while let Some(result) = tasks.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => failure = Some(error),
+                Err(_) => failure = Some(error("tool.execution", "Tool task panicked")),
+            }
+        }
+        drop(tasks);
+        work.progress_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+            .or(failure)
+            .map_or(Ok(()), Err)
+    }
+
+    fn account_abandoned_attempt(&self, work: &Work) {
+        let recording = work
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (costs, route_id) = recording.as_ref().map_or((&[][..], ""), |recording| {
+            (recording.costs.as_slice(), recording.route_id.as_str())
+        });
+        let report = work
+            .latest_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let mut abandoned = work
+            .abandoned_usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *abandoned = abandoned.add(
+            report
+                .as_ref()
+                .map_or_else(AttemptUsage::missing, |report| {
+                    AttemptUsage::reported(report, costs, route_id, None)
+                }),
+        );
+    }
+
+    async fn physical(
+        &self,
+        request: &llm::Request,
+        publisher: &mut Arc<publisher::Publisher>,
+        tools: Arc<materialization::Materialization>,
+        agent: &ycoding_schema::agent::Id,
+        work: &Arc<Work>,
+        consumption: &mut Consumption<'_>,
+    ) -> Result<(), AttemptError> {
+        let services = &self.0.services;
+        let (request_id, model) = work
+            .recording
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|recording| {
+                (
+                    recording.tracked.pending.id.clone(),
+                    recording.tracked.begin.model.clone(),
+                )
+            })
+            .ok_or_else(|| {
+                AttemptError::Local(error("unknown", "Provider attempt has no request record"))
+            })?;
+        let stall = if self.0.standalone.is_some() {
+            None
+        } else {
+            stall::Stall::new(
+                &services.store,
+                &publisher.session,
+                services
+                    .configuration
+                    .as_ref()
+                    .map_or(600, |configuration| configuration.stall_timeout_seconds()),
+            )
+            .await?
+        };
+        let waits = stall
+            .as_ref()
+            .map(|_| {
+                stall::Requests::new(
+                    &services.events,
+                    services.store.client.clone(),
+                    publisher.session.clone(),
+                )
+            })
+            .transpose()?;
+        let model_unit = format!(
+            "model/{}/{}",
+            model.provider_id.0.to_utf8().unwrap_or_default(),
+            model.id.to_utf8().unwrap_or_default()
+        );
+        let clock = services.clock.clone();
+        let mut meter = services.generation.start(
+            publisher.session.clone(),
+            request_id,
+            work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+            model,
+            Arc::new(move || clock.nanos()),
+        );
+        meter.waiting(services.clock.nanos());
+        *work.meter.lock().unwrap_or_else(|error| error.into_inner()) = Some(meter);
+        let mut ended = EndOnExit {
+            work: work.clone(),
+            clock: services.clock.clone(),
+            outcome: super::generation_meter::Outcome::Cancelled,
+        };
+        let result = async {
+            if let Some((_, dispatched)) = work
+                .model_fallback
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_mut()
+            {
+                *dispatched = true;
+            }
+            let opening = Box::pin(services.executor.stream(request));
+            let mut async_shells = work.async_shells.clone();
+            let provider_stalled = async || {
+                let stall = stall.as_ref().expect("goal stall enabled");
+                stall.record("provider.stalled", &model_unit).await?;
+                Ok::<_, AttemptError>(ycoding_ai::Error::transport(format!("Provider stream stalled: no events for {} seconds", stall.seconds), "read"))
+            };
+            let mut stream = match &stall {
+                Some(stall) => match stall::Activity::new(services.clock.clone()).watch(opening, stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result.map_err(AttemptError::opening)?, None => return Err(AttemptError::opening(provider_stalled().await?)) },
+                None => opening.await.map_err(AttemptError::opening)?,
+            };
+            loop {
+                let event = match &stall {
+                    Some(stall) => match stall::Activity::new(services.clock.clone()).watch(stream.next(), stall.seconds.saturating_mul(1000), || std::future::ready(Ok(false)), None).await? { Some(result) => result, None => Err(provider_stalled().await?) },
+                    None => stream.next().await,
+                };
+                let reported = match &event {
+                    Ok(Some(llm::Event::StepFinish { finish, .. } | llm::Event::Finish(finish))) => finish.usage.clone(),
+                    _ => None,
+                }.or_else(|| stream.reported_usage());
+                if let Some(reported) = reported {
+                    *work.latest_usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(reported);
+                }
+                let event = event.map_err(|failure| AttemptError::Provider {
+                    failure,
+                    stream: true,
+                })?;
+                let Some(event) = event else { break };
+                if let Some(meter) = work
+                    .meter
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_mut()
+                {
+                    meter.observe(&event, services.clock.nanos());
+                }
+                {
+                    let mut timing = work
+                        .timing
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let output = match &event {
+                        llm::Event::TextDelta(delta) | llm::Event::ReasoningDelta(delta) => {
+                            !delta.text.is_empty()
+                        }
+                        llm::Event::ToolInputDelta { text, .. } => !text.is_empty(),
+                        llm::Event::ToolCall(_) => true,
+                        _ => false,
+                    };
+                    if output {
+                        timing
+                            .first_output
+                            .get_or_insert_with(std::time::Instant::now);
+                    }
+                    if matches!(event, llm::Event::StepFinish { .. } | llm::Event::Finish(_)) {
+                        timing.ended.get_or_insert_with(std::time::Instant::now);
+                    }
+                }
+                if work.continuation_used
+                    && !publisher.evidence
+                    && let llm::Event::ProviderError {
+                        message,
+                        context_overflow: false,
+                        ..
+                    } = &event
+                {
+                    return Err(AttemptError::opening(ycoding_ai::Error::new(
+                        provider_error::Reason::InvalidRequest,
+                        message.to_utf8().unwrap_or_default(),
+                    )));
+                }
+                let local_tool_event = match &event {
+                    llm::Event::ToolInputStart(input) => input.provider_executed != Some(true),
+                    llm::Event::ToolInputDelta { id, .. }
+                    | llm::Event::ToolInputError { id, .. } => !publisher.provider_tool(id),
+                    llm::Event::ToolInputEnd(input) => !publisher.provider_tool(&input.id),
+                    llm::Event::ToolCall(call) => call.provider_executed != Some(true),
+                    _ => false,
+                };
+                if work.text_only && !publisher.reject_local_tools && local_tool_event {
+                    return Err(error(
+                        "provider.invalid-output",
+                        "Provider called a tool during a text-only step",
+                    )
+                    .into());
+                }
+                if !consumption.observed && !consumption.ids.is_empty() {
+                    consumption.observed = true;
+                    publisher
+                        .enqueue_event(
+                            None,
+                            "session.input.consumed",
+                            ObjectEncoder::new()
+                                .field("inputIDs", &consumption.ids.to_vec())
+                                .finish(),
+                            services.clock.now(),
+                        )
+                        .await?;
+                }
+                if matches!(
+                    event,
+                    llm::Event::ProviderError {
+                        context_overflow: true,
+                        ..
+                    }
+                ) && !publisher.evidence
+                {
+                    work.overflow
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                let settled = matches!(event, llm::Event::StepFinish { .. });
+                let output = Arc::get_mut(publisher).expect("publisher is exclusive between diagnostics");
+                let call = Box::pin(output.push(event, services.clock.now())).await?;
+                if let (Some(shells), Some(call)) = (&mut async_shells, &call) {
+                    if shells.duplicate(call) {
+                        output.enqueue("session.tool.failed", ObjectEncoder::new()
+                            .field("callID", &call.id)
+                            .field("executed", &false)
+                            .field("error", &ycoding_schema::session_error::Error {
+                                r#type: "tool.execution".into(),
+                                message: "Duplicate call or background command; the work was not started again.".into(),
+                            }).finish(), services.clock.now()).await?;
+                        continue;
+                    }
+                    if call.name.as_str() == Some("wait") {
+                        output.waits.push(call.clone());
+                        continue;
+                    }
+                }
+                if settled {
+                    let (request, work, publisher) = (request.clone(), work.clone(), publisher.clone());
+                    let local = self.clone();
+                    crate::exec::spawn_read_blocking(move || local.publish_diagnostics(&request, &publisher, &work))
+                        .await.map_err(|_| Error::from(ycoding_store::Error::Closed))??;
+                }
+                if let Some(call) = call {
+                    if request.tools.is_empty() {
+                        return Err(error(
+                            "provider.invalid-output",
+                            "Provider called a tool while tools were disabled",
+                        )
+                        .into());
+                    }
+                    let tools = tools.clone();
+                    let store = services.store.clone();
+                    let clock = services.clock.clone();
+                    let session = publisher.session.clone();
+                    let assistant = publisher.assistant.clone();
+                    let cancellation = work.cancellation.clone();
+                    let stall = stall.clone();
+                    let waits = waits.clone();
+                    let agent = agent.clone();
+                    let progress_work = work.clone();
+                    let attribution = work.attribution.clone();
+                    let progress_events = self.0.services.events.clone();
+                    let progress_location = self.0.services.location.clone();
+                    let shell_jobs = self.0.shell_jobs.clone().filter(|_| async_shells.is_some() && react::background_shell(&call));
+                    work.tasks.lock().await.spawn(async move {
+                        let activity = stall::Activity::new(clock.clone());
+                        let progress_activity = activity.clone();
+                        let call_cancellation = code_mode::Cancellation::default();
+                        let _cancel_on_drop = stall::CancelOnDrop(call_cancellation.clone());
+                        let progress_session = session.clone();
+                        let progress_assistant = assistant.clone();
+                        let progress_call = call.id.clone();
+                        let invocations = (call.name.as_str() == Some("execute")).then(|| {
+                            Arc::new(publisher::Invocations::new(
+                                store.clone(),
+                                session.clone(),
+                                assistant.clone(),
+                                call.id.clone(),
+                            ))
+                        });
+                        let invocation_settled = invocations.as_ref().map(|invocations| {
+                            let invocations = invocations.clone();
+                            let clock = clock.clone();
+                            Arc::new(move |invocation| {
+                                let invocations = invocations.clone();
+                                let now = clock.now();
+                                Box::pin(async move {
+                                    invocations.settle(invocation, now).await.map_err(|_| {
+                                        "Unable to persist nested tool settlement".to_owned()
+                                    })
+                                })
+                                    as crate::tools::context::InvocationFuture
+                            }) as crate::tools::context::InvocationSink
+                        });
+                        let context = Context {
+                            session_id: session.clone(),
+                            agent,
+                            source: ycoding_schema::tool_invocation::Source::Assistant(
+                                ycoding_schema::tool_invocation::AssistantSource {
+                                    message_id: assistant.clone(),
+                                    call_id: call.id.clone(),
+                                },
+                            ),
+                            invocation_id: call.id.clone(),
+                            current: None,
+                            invocation_settled,
+                            attribution,
+                            cancellation: call_cancellation.clone(),
+                            progress: Some(Arc::new(move |progress: Progress| {
+                                let events = progress_events.clone();
+                                let location = progress_location.clone();
+                                let session = progress_session.clone();
+                                let assistant = progress_assistant.clone();
+                                let call = progress_call.clone();
+                                let work = progress_work.clone();
+                                let activity = progress_activity.clone();
+                                Box::pin(async move {
+                                    activity.touch();
+                                    if let Err(failure) = events.emit(
+                                        crate::event_feed::Data::SessionToolProgress(Box::new(
+                                            crate::event_feed::ephemeral::ToolProgress {
+                                                session_id: session,
+                                                assistant_message_id: assistant,
+                                                call_id: call,
+                                                structured: progress.structured,
+                                                content: progress.content,
+                                            },
+                                        )),
+                                        Some(location),
+                                    ) {
+                                        *work
+                                            .progress_error
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner()) =
+                                            Some(error("event.progress", &failure));
+                                    }
+                                })
+                            })),
+                        };
+                        let mut measurement = ToolMeasurement::new();
+                        let invocation = tools
+                            .invoke(
+                                call.name.as_str().ok_or_else(|| {
+                                    error("tool.unknown", "Tool name is not UTF-8")
+                                })?,
+                                call.input,
+                                context,
+                            );
+                        let result = match &stall {
+                            Some(stall) => {
+                                let wake = waits.as_ref().map(|waits| waits.lock().unwrap_or_else(|error| error.into_inner()).wake.clone());
+                                let result = futures_util::select! {
+                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || { let waits = waits.clone(); async move { match &waits { Some(waits) => stall::Requests::waiting(waits).await, None => Ok(false) } } }, wake.as_deref()).fuse() => result?,
+                                    () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)),
+                                };
+                                match result {
+                                    Some(result) => result,
+                                    None => {
+                                        measurement.outcome = Some(ycoding_store::analytics::operations::Outcome::Timeout);
+                                        drop(measurement);
+                                        call_cancellation.cancel();
+                                        let name = call.name.to_utf8().unwrap_or_default();
+                                        stall.record("tool.stalled", &format!("tool/{name}")).await?;
+                                        return publish(&store, &session, Some(&assistant), "session.tool.failed", ObjectEncoder::new().field("callID", &call.id).field("executed", &false).field("error", &ycoding_schema::session_error::Error { r#type: "tool.stalled".into(), message: format!("Tool {name} stopped after {} seconds without progress; its effects are unknown. Inspect the current state before retrying it.", stall.seconds).into() }).finish(), clock.now()).await;
+                                    }
+                                }
+                            }
+                            None => futures_util::select! { result = invocation.fuse() => result, () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)), },
+                        };
+                        measurement.outcome = Some(match &result {
+                            Ok(settlement) if settlement.error.is_none() && settlement.output.is_some() => ycoding_store::analytics::operations::Outcome::Ok,
+                            Err(materialization::Error::Execution(crate::tools::registry::Failure::Cancelled)) => ycoding_store::analytics::operations::Outcome::Cancelled,
+                            _ => ycoding_store::analytics::operations::Outcome::Failed,
+                        });
+                        drop(measurement);
+                        match result {
+                            Ok(settlement) => {
+                                if let Some(failure) = settlement.error {
+                                    return publish(
+                                        &store,
+                                        &session,
+                                        Some(&assistant),
+                                        "session.tool.failed",
+                                        ObjectEncoder::new()
+                                            .field("callID", &call.id)
+                                            .field("executed", &false)
+                                            .field("error", &failure)
+                                            .finish(),
+                                        clock.now(),
+                                    )
+                                    .await;
+                                }
+                                let output = settlement.output.ok_or_else(|| {
+                                    error("tool.execution", "Tool result has no output")
+                                })?;
+                                let structured = match output.structured {
+                                    JsonValue::Object(structured) => structured,
+                                    value => {
+                                        let mut wrapped = ycoding_schema::JsonObject::new();
+                                        wrapped.insert("value".into(), value);
+                                        wrapped
+                                    }
+                                };
+                                let result =
+                                    invocations.is_none().then(|| settlement.result.to_json());
+                                let structured = match invocations {
+                                    Some(invocations) => {
+                                        invocations.finish(structured, clock.now()).await?
+                                    }
+                                    None => structured,
+                                };
+                                let result_state = shell_jobs.as_ref().and_then(|jobs| react::shell_state(jobs, &session, &call.id, &structured));
+                                publish(
+                                    &store,
+                                    &session,
+                                    Some(&assistant),
+                                    "session.tool.success",
+                                    ObjectEncoder::new()
+                                        .field("callID", &call.id)
+                                        .field("executed", &false)
+                                        .field("structured", &structured)
+                                        .field("content", &output.content)
+                                        .optional("result", &result)
+                                        .optional("resultState", &result_state)
+                                        .finish(),
+                                    clock.now(),
+                                )
+                                .await?;
+                                if let Some(stall) = &stall { stall.resolve(call.name.as_str()).await?; }
+                                Ok(())
+                            }
+                            Err(materialization::Error::Execution(
+                                crate::tools::registry::Failure::Cancelled,
+                            )) => Err(Error::Interrupted(
+                                super::run_coordinator::InterruptReason::User,
+                            )),
+                            Err(materialization::Error::Execution(failure)) => {
+                                publish(
+                                    &store,
+                                    &session,
+                                    Some(&assistant),
+                                    "session.tool.failed",
+                                    ObjectEncoder::new()
+                                        .field("callID", &call.id)
+                                        .field("executed", &false)
+                                        .field(
+                                            "error",
+                                            &ycoding_schema::session_error::Error {
+                                                r#type: "tool.execution".into(),
+                                                message: format!("{failure:?}").into(),
+                                            },
+                                        )
+                                        .finish(),
+                                    clock.now(),
+                                )
+                                .await
+                            }
+                            Err(materialization::Error::Storage(_)) => {
+                                Err(error("unknown", "Tool output storage failed"))
+                            }
+                        }
+                    });
+                }
+            }
+            Ok(())
+        }
+        .await;
+        ended.outcome = if result.is_ok() {
+            super::generation_meter::Outcome::Completed
+        } else {
+            super::generation_meter::Outcome::Failed
+        };
+        result
+    }
+
+    fn timing(&self, work: &Work, usage: Option<&llm::Usage>) -> Result<Option<JsonValue>, Error> {
+        let mut timing = match usage::timing(usage) {
+            Some(JsonValue::Object(fields)) => fields,
+            _ => ycoding_schema::JsonObject::new(),
+        };
+        if let Some(JsonValue::Object(generation)) = work
+            .meter
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(super::generation_meter::Meter::timing)
+        {
+            for (name, value) in generation.iter() {
+                timing.insert(name.clone(), value.clone());
+            }
+        }
+        if self.0.services.store.telemetry_enabled()? {
+            let state = work
+                .timing
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let now = std::time::Instant::now();
+            let millis =
+                |duration: std::time::Duration| JsonValue::Number(duration.as_millis() as f64);
+            if let Some(first) = state.first_output {
+                timing.insert(
+                    "firstOutputMs".into(),
+                    millis(first.duration_since(state.started)),
+                );
+            }
+            timing.insert(
+                "totalMs".into(),
+                millis(state.ended.unwrap_or(now).duration_since(state.started)),
+            );
+            timing.insert(
+                "retryWaitMs".into(),
+                millis(
+                    state.retry_wait
+                        + state
+                            .waiting
+                            .map_or(std::time::Duration::ZERO, |waiting| waiting.elapsed()),
+                ),
+            );
+        }
+        let populated = timing.iter().next().is_some();
+        Ok(populated.then_some(JsonValue::Object(timing)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_request(
+        &self,
+        tracked: &Tracked,
+        agent: &ycoding_schema::agent::Id,
+        work: &Arc<Work>,
+        (settlement, outcome): (Option<&llm::Finish>, super::generation_meter::Outcome),
+        costs: &[ycoding_schema::model::Cost],
+        route_id: &str,
+        api_model_id: &str,
+        context_used: Option<f64>,
+    ) -> Outcome {
+        let services = &self.0.services;
+        let usage = settlement.and_then(|settlement| settlement.usage.as_ref());
+        let timing_work = work.clone();
+        let timing_usage = usage.cloned();
+        let timing = self
+            .off_reactor(move |local| local.timing(&timing_work, timing_usage.as_ref()))
+            .await?;
+        let totals = work.request_usage(usage, costs, route_id, context_used);
+        let tokens = totals.tokens();
+        let reported = settlement.map(|_| {
+            cache_diagnostics::reported(
+                route_id,
+                tracked
+                    .begin
+                    .model
+                    .provider_id
+                    .0
+                    .as_str()
+                    .unwrap_or_default(),
+                usage,
+            )
+        });
+        let cache_read = usage
+            .and_then(|usage| usage.cache_read_input_tokens)
+            .unwrap_or(0.0);
+        let eligible = usage.and_then(|usage| usage.input_tokens);
+        let below_minimum = cache_read == 0.0
+            && reported.as_ref().is_some_and(|reported| reported.read)
+            && eligible.is_some_and(|input| {
+                input.is_finite()
+                    && input >= 0.0
+                    && ycoding_ai::cache::profile(api_model_id)
+                        .is_some_and(|profile| input < profile.minimum_tokens as f64)
+            });
+        let invalidation = {
+            if settlement.is_none() {
+                "provider-not-reported"
+            } else if work.fallback.load(std::sync::atomic::Ordering::Relaxed) {
+                "retry-fallback"
+            } else if tracked.pending.default_invalidation == "compaction-reset" {
+                "compaction-reset"
+            } else if matches!(
+                tracked.pending.default_invalidation,
+                "system-prefix-changed"
+                    | "tool-prefix-changed"
+                    | "model-switched"
+                    | "model-variant-switched"
+                    | "prefix-changed"
+            ) {
+                tracked.pending.default_invalidation
+            } else if tracked.pending.instruction_reset {
+                "prefix-changed"
+            } else if settlement.is_some() && cache_read > 0.0 {
+                "stable-hit"
+            } else if reported
+                .as_ref()
+                .is_some_and(|reported| reported.mechanism == "none")
+            {
+                "cache-disabled"
+            } else if reported.as_ref().is_some_and(|reported| !reported.read) {
+                "provider-not-reported"
+            } else if below_minimum
+                && tracked.pending.default_invalidation == "provider-not-reported"
+            {
+                "below-minimum"
+            } else {
+                tracked.pending.default_invalidation
+            }
+        };
+        let fields = provider_request::recorded_fields(
+            &tracked.begin,
+            &tracked.pending,
+            &provider_request::Completion {
+                outcome,
+                source: "step",
+                agent,
+                invalidation,
+                continuation: if work.fallback.load(std::sync::atomic::Ordering::Relaxed) {
+                    "fallback"
+                } else if tracked.continuation.used {
+                    "continued"
+                } else {
+                    "full"
+                },
+                attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+                cache_read_reported: reported.as_ref().map(|reported| reported.read),
+                timing,
+                usage_reported: totals.usage_reported,
+                cost: totals.cost,
+                tokens: &tokens,
+                time: services.clock.now(),
+            },
+        )?;
+        publish(
+            &services.store,
+            &tracked.begin.session,
+            Some(&work.assistant),
+            "session.provider.request.recorded",
+            fields,
+            services.clock.now(),
+        )
+        .await?;
+        work.settle_model_fallback(outcome);
+        Ok(())
+    }
+
+    fn is_subscription_selection(
+        &self,
+        selection: &ycoding_schema::model::Ref,
+        saved: &[credential::Info],
+    ) -> bool {
+        let catalog = self.0.services.models.catalog();
+        if selection.provider_id.0.as_str() == Some("antigravity")
+            || catalog.uses_antigravity_cli(selection)
+        {
+            return true;
+        }
+        let integration = catalog
+            .provider(&selection.provider_id)
+            .and_then(|provider| provider.integration_id.as_ref().map(|id| id.as_lossless()))
+            .unwrap_or(&selection.provider_id.0);
+        let matched_secret = |integration_id: &str| -> Option<ycoding_schema::credential::Value> {
+            let relevant = saved
+                .iter()
+                .filter(|row| row.integration_id().as_str() == Some(integration_id))
+                .collect::<Vec<_>>();
+            let chosen = match selection.profile.as_ref() {
+                Some(profile) => relevant.into_iter().find(|row| row.label() == &profile.0),
+                None => relevant
+                    .iter()
+                    .find(|row| row.active())
+                    .copied()
+                    .or_else(|| relevant.last().copied()),
+            };
+            chosen.and_then(|row| row.secret().domain().ok())
+        };
+        if integration.as_str() == Some("openai")
+            && matches!(
+                matched_secret("openai"),
+                Some(ycoding_schema::credential::Value::OAuth(oauth))
+                    if matches!(
+                        oauth.method_id.as_lossless().as_str(),
+                        Some("chatgpt-browser" | "chatgpt-headless")
+                    )
+            )
+        {
+            return true;
+        }
+        if integration.as_str() == Some(crate::resources::auth::claude::PROVIDER_ID) {
+            if let Some(secret) = matched_secret(crate::resources::auth::claude::PROVIDER_ID)
+                && crate::resources::auth::claude::credential_source(&secret).is_some()
+            {
+                return true;
+            }
+            if catalog
+                .get(
+                    &selection.provider_id,
+                    &selection.id,
+                    selection.profile.as_ref(),
+                    saved,
+                )
+                .is_some_and(|model| {
+                    model.package.as_ref().and_then(LosslessString::as_str)
+                        == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn next_fallback(
+        &self,
+        primary: &ycoding_schema::model::Ref,
+        attempted: &ycoding_schema::model::Ref,
+        tried: &[ycoding_schema::model::Ref],
+        saved: &[credential::Info],
+    ) -> Option<ycoding_schema::model::Ref> {
+        if self.0.standalone.is_some() {
+            return None;
+        }
+        let JsonValue::Object(chains) = self
+            .0
+            .services
+            .configuration
+            .as_ref()?
+            .latest("model_fallbacks")?
+        else {
+            return None;
+        };
+        let JsonValue::Array(entries) = chains.get(&crate::instructions::join(
+            &[primary.provider_id.0.clone(), primary.id.clone()],
+            "/",
+        ))?
+        else {
+            return None;
+        };
+        let primary_subscription = self.is_subscription_selection(primary, saved);
+        entries.iter().filter_map(fallback_entry).find(|candidate| {
+            candidate != attempted
+                && !tried.contains(candidate)
+                && (!primary_subscription || self.is_subscription_selection(candidate, saved))
+        })
+    }
+
+    async fn start_step(
+        &self,
+        local: &Local,
+        id: &session::Id,
+        agent: &ycoding_schema::agent::Id,
+        model: &ycoding_schema::model::Ref,
+    ) -> Result<session_message::Id, Error> {
+        let services = &local.0.services;
+        let assistant = session_message::Id::from_event(&projector::random_event_id()?);
+        let work = Arc::new(Work::new(
+            assistant.clone(),
+            Attribution::Unset,
+            0,
+            false,
+            false,
+            services
+                .snapshots
+                .as_ref()
+                .and_then(|snapshots| snapshots.capture()),
+        ));
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(id.clone(), work.clone());
+        publish(
+            &services.store,
+            id,
+            Some(&assistant),
+            "session.step.started",
+            ObjectEncoder::new()
+                .field("agent", agent)
+                .field("model", model)
+                .optional("snapshot", &work.start_snapshot)
+                .finish(),
+            services.clock.now(),
+        )
+        .await?;
+        Ok(assistant)
+    }
+
+    async fn reroute(&self, input: Reroute<'_>) -> Result<Option<Metric>, Error> {
+        let services = &self.0.services;
+        let now = services.clock.now();
+        let failure = match input.failure {
+            Error::Runner(error) => error.clone(),
+            failure => ycoding_schema::session_error::Error {
+                r#type: "unknown".into(),
+                message: failure.to_string().into(),
+            },
+        };
+        let abandoned = match input.abandoned {
+            Some((tracked, work)) => {
+                let (costs, route_id) = work
+                    .recording
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|recording| (recording.costs.clone(), recording.route_id.clone()))
+                    .unwrap_or_default();
+                let totals = work.request_usage(None, &costs, &route_id, None);
+                let begin = provider_request::Begin {
+                    connection_identity_digest: None,
+                    ..tracked.begin.clone()
+                };
+                Some(event(
+                    input.session,
+                    Some(input.assistant),
+                    "session.provider.request.recorded",
+                    provider_request::recorded_fields(
+                        &begin,
+                        &tracked.pending,
+                        &provider_request::Completion {
+                            outcome: super::generation_meter::Outcome::Failed,
+                            source: "step",
+                            agent: input.agent,
+                            invalidation: "retry-fallback",
+                            continuation: "fallback",
+                            attempts: work.attempts.load(std::sync::atomic::Ordering::Relaxed),
+                            cache_read_reported: None,
+                            timing: None,
+                            usage_reported: totals.usage_reported,
+                            cost: totals.cost,
+                            tokens: &totals.tokens(),
+                            time: now,
+                        },
+                    )?,
+                    now,
+                )?)
+            }
+            None => None,
+        };
+        let rerouted = event(
+            input.session,
+            Some(input.assistant),
+            "session.step.rerouted",
+            ObjectEncoder::new()
+                .field("model", input.to)
+                .field("error", &failure)
+                .finish(),
+            now,
+        )?;
+        let incident = crate::model_incident::record::FallbackInput {
+            session_id: input.session.clone(),
+            agent: input.agent.clone(),
+            from: input.from.clone(),
+            to: input.to.clone(),
+            category: failure.r#type.clone(),
+            time: now,
+        };
+        let metric = if failure.r#type.as_str() == Some("provider.quota") {
+            Metric::QuotaModelFallback
+        } else {
+            Metric::ModelFallback
+        };
+        let id: ycoding_schema::model_incident::Id =
+            crate::tools::policy::state::decode_id("inc_", 0);
+        let recorded = services
+            .store
+            .client
+            .submit(move |tx| {
+                if let Some(abandoned) = &abandoned {
+                    projector::append(tx, abandoned)?;
+                }
+                projector::append(tx, &rerouted)?;
+                crate::model_incident::record::fallback(tx, &id, &incident)
+            })?
+            .await?;
+        if let Some((_, work)) = input.abandoned {
+            work.settle_model_fallback(super::generation_meter::Outcome::Failed);
+        }
+        Ok(recorded.then_some(metric))
+    }
+
+    fn remove(&self, id: &session::Id) {
+        self.0
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(id);
+    }
+    async fn fail(&self, id: &session::Id, work: &Work, failure: &Error) -> Outcome {
+        let services = &self.0.services;
+        let assistant_id = work.assistant.clone();
+        let Some((_, session_message::Info::Assistant(assistant))) = self
+            .off_reactor(move |local| Ok(local.0.services.store.message(&assistant_id)?))
+            .await?
+        else {
+            return Ok(());
+        };
+        if assistant.time.completed.is_some() {
+            return Ok(());
+        }
+        let failure = match failure {
+            Error::Runner(error) => error.clone(),
+            Error::Interrupted(_) => ycoding_schema::session_error::Error {
+                r#type: "aborted".into(),
+                message: "Step interrupted".into(),
+            },
+            _ => ycoding_schema::session_error::Error {
+                r#type: "unknown".into(),
+                message: failure.to_string().into(),
+            },
+        };
+        self.fail_unsettled(id, work, &failure).await?;
+        let mut fields = self
+            .snapshot_end(work, ObjectEncoder::new().field("error", &failure))
+            .finish();
+        let settled = work
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let totals = settled.or_else(|| {
+            let recording = work
+                .recording
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let (costs, route_id) = recording.as_ref().map_or((&[][..], ""), |recording| {
+                (recording.costs.as_slice(), recording.route_id.as_str())
+            });
+            let totals = work
+                .prior_route_usage
+                .add(work.request_usage(None, costs, route_id, None));
+            (totals.cost.is_some() || totals.counts != [0.0; 5])
+                .then(|| totals.fields(ObjectEncoder::new()).finish())
+        });
+        if let (JsonValue::Object(fields), Some(JsonValue::Object(usage))) = (&mut fields, totals) {
+            for (key, value) in usage.iter() {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        publish(
+            &services.store,
+            id,
+            Some(&work.assistant),
+            "session.step.failed",
+            fields,
+            services.clock.now(),
+        )
+        .await
+    }
+
+    fn snapshot_end(&self, work: &Work, fields: ObjectEncoder) -> ObjectEncoder {
+        let snapshot = self
+            .0
+            .services
+            .snapshots
+            .as_ref()
+            .and_then(|snapshots| snapshots.capture());
+        let files = work
+            .start_snapshot
+            .as_ref()
+            .zip(snapshot.as_ref())
+            .and_then(|(from, to)| self.0.services.snapshots.as_ref()?.files(from, to).ok());
+        fields
+            .optional("snapshot", &snapshot)
+            .optional("files", &files)
+    }
+
+    async fn observe_context(
+        &self,
+        id: &session::Id,
+        limit: Option<u64>,
+        step: u64,
+        recovery: bool,
+    ) -> Outcome {
+        let services = &self.0.services;
+        let observed = self
+            .read_session(id, |store, id| Ok(store.observation_state(id)?))
+            .await?;
+        let (state, team) = if services
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.contains(id))
+        {
+            (None, None)
+        } else {
+            let shells = if let Some(jobs) = &self.0.shell_jobs {
+                let sessions = services.store.index_snapshot()?;
+                Some(jobs.shell_observation(|owner| {
+                    owner == id
+                        || sessions.root_id_of(owner.as_lossless()) == Some(id.as_lossless())
+                }))
+            } else {
+                None
+            };
+            let owner = id.clone();
+            let state = self
+                .off_reactor(move |local| {
+                    live_state::load_with_shell_jobs(
+                        &local.0.services.store.client,
+                        &owner,
+                        || {
+                            local
+                                .0
+                                .services
+                                .guardrails
+                                .snapshot(&owner)
+                                .map(|snapshot| live_state::Source {
+                                    sequence: snapshot.sequence,
+                                    digest: snapshot.digest,
+                                })
+                        },
+                        shells.as_ref(),
+                    )
+                    .map_err(|_| error("session.state", "Session state could not be loaded"))
+                })
+                .await?;
+            let text = state.model_text();
+            let team = match state.team_view {
+                Some(view) => Some(view.text),
+                None if observed.has(history::Source::TeamView) => Some(
+                    orchestration::render_team_observation(&[], orchestration::TEAM_VIEW_BYTES)
+                        .text,
+                ),
+                None => None,
+            };
+            (Some(text), team)
+        };
+        let step_limit = if recovery {
+            None
+        } else if limit.is_some_and(|limit| step >= limit) {
+            Some(max_steps::PROMPT)
+        } else if observed.has(history::Source::StepLimit) {
+            Some(max_steps::RESET_PROMPT)
+        } else {
+            None
+        };
+        let observations = [
+            (history::Source::SessionState, state),
+            (history::Source::TeamView, team),
+            (history::Source::StepLimit, step_limit.map(str::to_owned)),
+        ];
+        for (source, text) in observations {
+            let Some(text) = text.filter(|text| {
+                observed
+                    .text(source)
+                    .and_then(|latest| latest.to_utf8().ok())
+                    .as_deref()
+                    != Some(text.as_str())
+            }) else {
+                continue;
+            };
+            publish(
+                &services.store,
+                id,
+                None,
+                "session.context.observed",
+                ObjectEncoder::new()
+                    .field("source", source.as_str())
+                    .field("text", text.as_str())
+                    .finish(),
+                services.clock.now(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+    async fn fail_unsettled(
+        &self,
+        id: &session::Id,
+        work: &Work,
+        failure: &ycoding_schema::session_error::Error,
+    ) -> Outcome {
+        let services = &self.0.services;
+        let assistant_id = work.assistant.clone();
+        let Some((_, session_message::Info::Assistant(assistant))) = self
+            .off_reactor(move |local| Ok(local.0.services.store.message(&assistant_id)?))
+            .await?
+        else {
+            return Ok(());
+        };
+        for part in &assistant.content {
+            if let session_message::AssistantContent::Tool(tool) = part
+                && matches!(
+                    tool.state,
+                    session_message::ToolState::Streaming(_)
+                        | session_message::ToolState::Running(_)
+                )
+            {
+                publish(
+                    &services.store,
+                    id,
+                    Some(&work.assistant),
+                    "session.tool.failed",
+                    ObjectEncoder::new()
+                        .field("callID", &tool.id)
+                        .field("executed", &(tool.executed == Some(true)))
+                        .field("error", failure)
+                        .finish(),
+                    services.clock.now(),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+    fn cleanup(&self, id: session::Id, outcome: Outcome) -> RunFuture {
+        let local = self.clone();
+        Box::pin(async move {
+            let failed = outcome.is_err();
+            let lifecycle = local.remove_harness_run(&id);
+            let abandoned = failed
+                || local
+                    .0
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .contains_key(&id);
+            let acp = local.release_acp_run(&id, abandoned);
+            let cancel_acp = async {
+                if let Some(run) = acp {
+                    run.lock().await.cancel().await;
+                }
+            };
+            let cancel_claude = async {
+                if abandoned
+                    && let Some(sdk) = local
+                        .0
+                        .services
+                        .claude
+                        .as_ref()
+                        .and_then(|host| host.accounts.sdk())
+                {
+                    sdk.cancel(id.as_lossless()).await;
+                }
+            };
+            let cleanup = async {
+                let work = local
+                    .0
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                if let Some(work) = work {
+                    work.cancellation.cancel();
+                    let mut tasks = work.tasks.lock().await;
+                    tasks.abort_all();
+                    let mut failure = outcome.clone().err().unwrap_or_else(|| {
+                        error("aborted", "Step ownership ended before settlement")
+                    });
+                    while let Some(result) = tasks.join_next().await {
+                        match result {
+                            Ok(Err(error)) if !matches!(error, Error::Interrupted(_)) => {
+                                failure = error
+                            }
+                            Err(error_) if !error_.is_cancelled() => failure = Error::Panicked,
+                            _ => {}
+                        }
+                    }
+                    drop(tasks);
+                    if let Err(error) = work.queue.settle().await
+                        && !failed
+                    {
+                        failure = error;
+                    }
+                    local.fail(&id, &work, &failure).await?;
+                    let recording = work
+                        .recording
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    if let Some(recording) = recording {
+                        // The interrupted Step stays the cause; recording its request is best effort.
+                        let _ = local
+                            .record_request(
+                                &recording.tracked,
+                                &recording.agent,
+                                &work,
+                                (
+                                    None,
+                                    if matches!(failure, Error::Interrupted(_)) {
+                                        super::generation_meter::Outcome::Cancelled
+                                    } else {
+                                        super::generation_meter::Outcome::Failed
+                                    },
+                                ),
+                                &recording.costs,
+                                &recording.route_id,
+                                &recording.api_model_id,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+                Ok(())
+            };
+            let (cleanup, (), ()) = futures_util::join!(cleanup, cancel_acp, cancel_claude);
+            let title = local.settle_title(&id, failed).await;
+            let cleaned = cleanup.and(title);
+            let recorded = match lifecycle {
+                Some(lifecycle) => {
+                    local
+                        .finish_harness_run(&id, &lifecycle, &outcome.and(cleaned.clone()))
+                        .await
+                }
+                None => Ok(()),
+            };
+            cleaned.and(recorded)
+        })
+    }
+}
+
+impl Local {
+    /// Take ownership of the Session's ACP run for one drain, closing parked runs that
+    /// exceeded the idle period or the parked-connection cap.
+    fn claim_acp_run(&self, id: &session::Id) -> ActiveAcpRun {
+        let mut slots = self
+            .0
+            .active_acp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let run = slots.entry(id.clone()).or_insert_with(|| AcpSlot {
+            run: Arc::new(maitake_sync::Mutex::new(antigravity::Run::default())),
+            idle_since: None,
+        });
+        run.idle_since = None;
+        let run = run.run.clone();
+        let mut parked = slots
+            .iter()
+            .filter_map(|(id, slot)| slot.idle_since.map(|since| (since, id.clone())))
+            .collect::<Vec<_>>();
+        parked.sort();
+        let excess = parked.len().saturating_sub(ACP_PARKED);
+        let evicted = parked
+            .into_iter()
+            .enumerate()
+            .filter(|(index, (since, _))| *index < excess || since.elapsed() >= ACP_IDLE)
+            .filter_map(|(_, (_, id))| slots.remove(&id))
+            .collect::<Vec<_>>();
+        drop(slots);
+        if !evicted.is_empty() {
+            crate::exec::spawn(async move {
+                for slot in evicted {
+                    slot.run.lock().await.cancel().await;
+                }
+            })
+            .detach();
+        }
+        run
+    }
+
+    /// End a drain's ownership of the ACP run: a settled drain parks it for the next turn,
+    /// while a failed or interrupted drain returns it to be closed.
+    fn release_acp_run(&self, id: &session::Id, abandoned: bool) -> Option<ActiveAcpRun> {
+        let mut slots = self
+            .0
+            .active_acp
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if abandoned {
+            return slots.remove(id).map(|slot| slot.run);
+        }
+        if let Some(slot) = slots.get_mut(id) {
+            slot.idle_since = Some(std::time::Instant::now());
+        }
+        None
+    }
+
+    pub async fn shutdown(&self) {
+        let slots = {
+            let mut active = self
+                .0
+                .active_acp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *active)
+        };
+        for (_, slot) in slots {
+            slot.run.lock().await.cancel().await;
+        }
+    }
+
+    pub async fn prune_idle_acp(&self) {
+        let evicted = {
+            let mut slots = self
+                .0
+                .active_acp
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let expired = slots
+                .iter()
+                .filter_map(|(id, slot)| {
+                    slot.idle_since
+                        .filter(|since| since.elapsed() >= ACP_IDLE)
+                        .map(|_| id.clone())
+                })
+                .collect::<Vec<_>>();
+            expired
+                .into_iter()
+                .filter_map(|id| slots.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for slot in evicted {
+            slot.run.lock().await.cancel().await;
+        }
+        if let Some(host) = &self.0.services.claude {
+            host.accounts.prune_idle().await;
+        }
+    }
+
+    pub async fn retire_session(&self, id: &session::Id) {
+        let acp = self.release_acp_run(id, true);
+        let cancel_acp = async {
+            if let Some(run) = acp {
+                run.lock().await.cancel().await;
+            }
+        };
+        let cancel_claude = async {
+            if let Some(sdk) = self
+                .0
+                .services
+                .claude
+                .as_ref()
+                .and_then(|host| host.accounts.sdk())
+            {
+                sdk.cancel(id.as_lossless()).await;
+            }
+        };
+        futures_util::join!(cancel_acp, cancel_claude);
+    }
+}
+
+impl execution::Runner for Local {
+    fn prepare_input(&self, input: session_pending::Message) -> execution::PrepareInputFuture<'_> {
+        let resolver = self.0.services.skill_resolver.clone();
+        let standalone = self.0.standalone.clone();
+        Box::pin(async move {
+            if let Some(state) = standalone {
+                self.off_reactor(move |_| state.assert_current()).await?;
+                if let session_pending::Message::User(user) = &input
+                    && user
+                        .data
+                        .files
+                        .as_ref()
+                        .is_some_and(|files| !files.is_empty())
+                {
+                    return Err(error(
+                        "scope.unavailable",
+                        "Attachments are unavailable in standalone scope",
+                    ));
+                }
+                return Ok(input);
+            }
+            let session_pending::Message::User(mut user) = input else {
+                return Ok(input);
+            };
+            let Some(resolver) = resolver else {
+                return Ok(session_pending::Message::User(user));
+            };
+            let catalog = resolver
+                .list()
+                .await
+                .map_err(|_| error("skill.unavailable", "Session skills could not be listed"))?;
+            let available = catalog
+                .iter()
+                .map(|skill| skill.id.clone())
+                .collect::<Vec<_>>();
+            let mentioned = skill::mentions(
+                &super::shared_context::task_text(&user.data.text, user.data.metadata.as_ref()),
+                &available,
+            );
+            if mentioned.is_empty() {
+                return Ok(session_pending::Message::User(user));
+            }
+            let selected = skill::selected(user.data.metadata.as_ref());
+            let additions = mentioned
+                .iter()
+                .filter(|id| !selected.contains(id))
+                .filter_map(|id| catalog.iter().find(|candidate| &candidate.id == id))
+                .map(|skill| {
+                    ObjectEncoder::new()
+                        .field("id", &skill.id)
+                        .field("name", &skill.name)
+                        .finish()
+                })
+                .filter_map(|value| match value {
+                    JsonValue::Object(object) => Some(JsonValue::Object(object)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if additions.is_empty() {
+                return Ok(session_pending::Message::User(user));
+            }
+            let metadata = user.data.metadata.get_or_insert_with(JsonObject::new);
+            let skills = match metadata.get(&"skills".into()) {
+                Some(JsonValue::Array(skills)) => skills.clone(),
+                _ => Vec::new(),
+            };
+            let mut skills = skills;
+            skills.extend(additions);
+            metadata.insert("skills".into(), JsonValue::Array(skills));
+            Ok(session_pending::Message::User(user))
+        })
+    }
+    fn drain(&self, request: DrainRequest) -> RunFuture {
+        let local = self.clone();
+        Box::pin(async move {
+            let id = request.session_id.clone();
+            let outcome = local.run(request).await;
+            if outcome.is_ok() {
+                local.wait_title(&id).await;
+            }
+            outcome
+        })
+    }
+    fn settled(&self, id: session::Id, outcome: Outcome) -> RunFuture {
+        self.cleanup(id, outcome)
+    }
+}
+impl Drain for Local {
+    fn drain(&self, request: DrainRequest) -> RunFuture {
+        execution::Runner::drain(self, request)
+    }
+    fn settled(&self, id: session::Id, outcome: Outcome) -> RunFuture {
+        self.cleanup(id, outcome)
+    }
+}
+
+fn model_resolution_error(
+    selection: &ycoding_schema::model::Ref,
+    cause: model::Error,
+    package: Option<&LosslessString>,
+) -> Error {
+    let identity = crate::instructions::join(
+        &[selection.provider_id.0.clone(), selection.id.clone()],
+        "/",
+    );
+    let (kind, message) = match cause {
+        model::Error::ProviderRetired => (
+            "model.unsupported",
+            crate::instructions::join(
+                &[
+                    ycoding_schema::provider::RETIRED_DIAGNOSTIC.into(),
+                    identity,
+                ],
+                ": ",
+            ),
+        ),
+        model::Error::ModelUnavailable => (
+            "model.unavailable",
+            crate::instructions::join(&["Model unavailable: ".into(), identity], ""),
+        ),
+        model::Error::VariantUnavailable => (
+            "model.variant",
+            crate::instructions::join(
+                &[
+                    "Variant unavailable for ".into(),
+                    identity,
+                    ": ".into(),
+                    selection
+                        .variant
+                        .as_ref()
+                        .expect("variant failure requires a selected variant")
+                        .clone(),
+                ],
+                "",
+            ),
+        ),
+        model::Error::UnsupportedPackage => (
+            "model.unsupported",
+            crate::instructions::join(
+                &[
+                    "Unsupported package for ".into(),
+                    identity,
+                    ": ".into(),
+                    package.cloned().unwrap_or_else(|| "unknown".into()),
+                ],
+                "",
+            ),
+        ),
+        model::Error::ClaudeCliUnavailable => (
+            "model.unsupported",
+            crate::resources::auth::claude::CLI_REQUIRED.into(),
+        ),
+        model::Error::ProfileUnavailable => (
+            "model.profile",
+            match selection.profile.as_ref() {
+                Some(profile) => crate::instructions::join(
+                    &[
+                        "Profile unavailable for ".into(),
+                        selection.provider_id.0.clone(),
+                        ": ".into(),
+                        profile.0.clone(),
+                        ". Select the profile again.".into(),
+                    ],
+                    "",
+                ),
+                None => crate::instructions::join(
+                    &[
+                        "The active profile is unavailable for ".into(),
+                        identity,
+                        ". Select a compatible profile or model.".into(),
+                    ],
+                    "",
+                ),
+            },
+        ),
+        model::Error::InvalidSettings => (
+            "model.unavailable",
+            "Selected model route is unavailable".into(),
+        ),
+    };
+    Error::Runner(ycoding_schema::session_error::Error {
+        r#type: kind.into(),
+        message,
+    })
+}
+
+pub(crate) fn error(kind: &str, message: &str) -> Error {
+    Error::Runner(ycoding_schema::session_error::Error {
+        r#type: kind.into(),
+        message: message.into(),
+    })
+}
+fn ai_error(error_: ycoding_ai::Error) -> Error {
+    let request_id = error_
+        .http
+        .as_deref()
+        .and_then(|http| http.request_id.as_deref())
+        .filter(|id| !id.trim().is_empty());
+    tracing::warn!(
+        reason = ?error_.reason,
+        status = ?error_.status,
+        code = ?error_.code,
+        request_id = ?request_id,
+        "Provider step failure"
+    );
+    let kind = match error_.reason {
+        provider_error::Reason::Authentication => "provider.auth",
+        provider_error::Reason::RateLimit => "provider.rate-limit",
+        provider_error::Reason::QuotaExceeded => "provider.quota",
+        provider_error::Reason::Transport => "provider.transport",
+        provider_error::Reason::ProviderInternal => "provider.internal",
+        provider_error::Reason::InvalidProviderOutput => "provider.invalid-output",
+        provider_error::Reason::ContentPolicy => "provider.content-filter",
+        provider_error::Reason::Interrupted => "provider.interrupted",
+        provider_error::Reason::UnknownProvider => "provider.unknown",
+        _ => "provider.invalid-request",
+    };
+    let base = if !error_.message.trim().is_empty() {
+        error_.message.as_str()
+    } else {
+        match error_.reason {
+            provider_error::Reason::Authentication => "Provider authentication failed",
+            provider_error::Reason::RateLimit => "Provider rate limit reached",
+            provider_error::Reason::QuotaExceeded => "Provider quota exhausted",
+            _ => error_.message.as_str(),
+        }
+    };
+    let mut details = Vec::new();
+    if let Some(status) = error_.status {
+        let code_text = status.to_string();
+        if !base.contains(&code_text) {
+            details.push(format!("HTTP {status}"));
+        }
+    }
+    if let Some(code) = error_
+        .code
+        .as_deref()
+        .filter(|code| !code.trim().is_empty())
+        && !base.contains(code)
+    {
+        details.push(format!("code: {code}"));
+    }
+    if let Some(id) = request_id
+        && !base.contains(id)
+    {
+        details.push(format!("request_id: {id}"));
+    }
+    let message = if details.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base} ({})", details.join(", "))
+    };
+    error(kind, &message)
+}
+pub(crate) async fn publish(
+    store: &Service,
+    id: &session::Id,
+    assistant: Option<&session_message::Id>,
+    kind: &str,
+    fields: JsonValue,
+    now: i64,
+) -> Outcome {
+    store
+        .publish(event(id, assistant, kind, fields, now)?)
+        .await?;
+    Ok(())
+}
+
+fn cue_match(
+    session: &session::Info,
+    inputs: &[ycoding_store::session::Pending],
+    lifecycle: &[skill::LifecycleCue],
+    metadata: &JsonObject,
+) -> Option<(RecallReason, recall_schema::CueKind, Option<String>)> {
+    if let Some(cue) = lifecycle
+        .iter()
+        .find(|cue| skill::triggered(metadata, cue.event, None))
+    {
+        let kind = match cue.event {
+            "session.compacted" => recall_schema::CueKind::Compaction,
+            "session.recovered" => recall_schema::CueKind::Recovery,
+            _ => recall_schema::CueKind::Lifecycle,
+        };
+        return Some((RecallReason::Event, kind, Some(cue.event.to_string())));
+    }
+    let directory = std::path::Path::new(
+        session
+            .location
+            .directory
+            .as_lossless()
+            .as_str()
+            .unwrap_or_default(),
+    );
+    for input in inputs
+        .iter()
+        .filter(|input| input.type_.as_str() == Some("user"))
+    {
+        let Ok(message) = session_message::Id::new(input.id.clone()) else {
+            continue;
+        };
+        let cues = command_cues().lock().unwrap_or_else(|e| e.into_inner());
+        let cue = cues.get(&(
+            session.id.clone(),
+            message,
+            input.admitted_seq,
+            input.time_created,
+        ));
+        let command = cue.and_then(|cue| cue.command.as_ref());
+        let words = command.map(|cue| cue.0.as_slice());
+        if let Some(path) = cue.and_then(|cue| {
+            cue.paths
+                .iter()
+                .filter_map(|path| path.relative(directory))
+                .find(|path| skill::path_triggered(metadata, path))
+        }) {
+            return Some((RecallReason::Path, recall_schema::CueKind::Path, Some(path)));
+        }
+        if command.is_some() && skill::triggered(metadata, "command.invoked", words) {
+            return Some((
+                RecallReason::Command,
+                recall_schema::CueKind::Command,
+                words.map(|words| words.join(" ")),
+            ));
+        }
+        if skill::triggered(metadata, "session.input.promoted", words) {
+            return Some((
+                RecallReason::Event,
+                recall_schema::CueKind::Lifecycle,
+                Some("session.input.promoted".to_string()),
+            ));
+        }
+    }
+    None
+}
+fn event(
+    id: &session::Id,
+    assistant: Option<&session_message::Id>,
+    kind: &str,
+    fields: JsonValue,
+    now: i64,
+) -> Result<ycoding_store::session::NewEvent, Error> {
+    let JsonValue::Object(fields) = fields else {
+        return Err(error("unknown", "Session event fields must be an object"));
+    };
+    let JsonValue::Object(mut data) = ObjectEncoder::new()
+        .field("sessionID", id)
+        .optional("assistantMessageID", &assistant.cloned())
+        .finish()
+    else {
+        unreachable!("event data encodes an object")
+    };
+    for (key, value) in fields.iter() {
+        data.insert(key.clone(), value.clone());
+    }
+    Ok(ycoding_store::session::NewEvent {
+        id: projector::random_event_id()?.as_lossless().clone(),
+        aggregate_id: id.as_lossless().clone(),
+        created: now,
+        type_: if kind == "session.provider.request.recorded" {
+            "session.provider.request.recorded.2".into()
+        } else {
+            format!("{kind}.1").into()
+        },
+        data: JsonValue::Object(data),
+    })
+}
+fn finish(reason: llm::FinishReason) -> &'static str {
+    match reason {
+        llm::FinishReason::Stop => "stop",
+        llm::FinishReason::Length => "length",
+        llm::FinishReason::ToolCalls => "tool-calls",
+        llm::FinishReason::ContentFilter => "content-filter",
+        llm::FinishReason::Error | llm::FinishReason::Incomplete => "error",
+        llm::FinishReason::Unknown => "unknown",
+    }
+}
+
+fn with_usage(
+    encoder: ObjectEncoder,
+    settlement: &llm::Finish,
+    costs: &[ycoding_schema::model::Cost],
+    request: &llm::Request,
+    provider: &str,
+    work: &Work,
+) -> ObjectEncoder {
+    let (used, limit) = diagnostics::context(request, settlement);
+    let totals = work.prior_route_usage.add(work.request_usage(
+        settlement.usage.as_ref(),
+        costs,
+        &request.model.route.id,
+        used.map(|value| value.get() as f64),
+    ));
+    let mut provider_cache = cache_diagnostics::provider_cache(
+        &request.model.route.id,
+        provider,
+        settlement.usage.as_ref(),
+    );
+    if !cache_diagnostics::cache_read_within_context(
+        totals.counts[3],
+        used.map(|value| value.get()),
+        limit.map(|value| value.get()),
+    ) && let JsonValue::Object(ref mut map) = provider_cache
+    {
+        map.insert("readReported".into(), JsonValue::Bool(false));
+    }
+    totals
+        .fields(encoder)
+        .optional("contextLimit", &limit)
+        .optional("contextUsed", &used)
+        .optional("contextBreakdown", &work.context_breakdown.get().cloned())
+        .field("providerCache", &provider_cache)
+}
+
+fn text<T: ycoding_schema::DomainEncode>(value: &T) -> ycoding_schema::LosslessString {
+    match value.encode() {
+        JsonValue::String(text) => text,
+        _ => unreachable!("identifier encodes a string"),
+    }
+}
+fn account_identity_digest(
+    connection: Option<&credential::Info>,
+    info: &ycoding_schema::model::Info,
+    integration: &ycoding_schema::LosslessString,
+) -> Option<String> {
+    if let Some(connection) = connection {
+        return Some(prompt_cache::sha256(&ycoding_schema::stringify_json(
+            &ObjectEncoder::new()
+                .field("integrationID", connection.integration_id())
+                .field("credentialID", connection.id())
+                .field(
+                    "accountGeneration",
+                    &(connection.account_generation() as f64),
+                )
+                .finish(),
+        )));
+    }
+    let settings = info.settings.as_ref().map(|settings| &settings.0)?;
+    let key = settings
+        .get(&"apiKey".into())
+        .and_then(|value| match value {
+            JsonValue::String(key) if key.as_str() != Some("") => Some(value.clone()),
+            _ => None,
+        })?;
+    Some(prompt_cache::sha256(&ycoding_schema::stringify_json(
+        &ObjectEncoder::new()
+            .field("namespace", "captured-auth/v1")
+            .field("providerID", &info.provider_id)
+            .field("integrationID", integration)
+            .field(
+                "material",
+                &ObjectEncoder::new()
+                    .field("type", "key")
+                    .field("value", &key)
+                    .finish(),
+            )
+            .optional(
+                "organization",
+                &settings.get(&"organization".into()).cloned(),
+            )
+            .optional("project", &settings.get(&"project".into()).cloned())
+            .finish(),
+    )))
+}
+fn retains_disabled_tool_definitions(model: &llm::Model) -> bool {
+    matches!(
+        model.route.protocol.id(),
+        "openai-responses"
+            | "openrouter-responses"
+            | "anthropic-messages"
+            | "gemini"
+            | "google-interactions"
+    ) || ["ai-sdk:@ai-sdk/google", "ai-sdk:@ai-sdk/openai"].contains(&model.route.id.as_str())
+}
+
+fn message_id(message: &session_message::Info) -> Option<ycoding_schema::LosslessString> {
+    Some(message.id().as_lossless().clone())
+}
+fn stateless(request: &llm::Request) -> bool {
+    let Some(JsonValue::Object(options)) = request.resolved().provider_options else {
+        return false;
+    };
+    matches!(
+        options.get(&"openai".into()),
+        Some(JsonValue::Object(provider))
+            if provider.get(&"store".into()) == Some(&JsonValue::Bool(false))
+    )
+}
+
+fn with_provider_field(
+    target: &mut Option<JsonValue>,
+    namespace: &str,
+    key: &str,
+    value: JsonValue,
+) {
+    let mut root = match target.take() {
+        Some(JsonValue::Object(map)) => map,
+        _ => ycoding_schema::JsonObject::new(),
+    };
+    let mut entry = match root.get(&namespace.into()) {
+        Some(JsonValue::Object(map)) => map.clone(),
+        _ => ycoding_schema::JsonObject::new(),
+    };
+    entry.insert(key.into(), value);
+    root.insert(namespace.into(), JsonValue::Object(entry));
+    *target = Some(JsonValue::Object(root));
+}
+
+fn with_openai(options: JsonValue, entries: &[(&str, JsonValue)]) -> JsonValue {
+    let JsonValue::Object(fields) = options else {
+        return options;
+    };
+    let mut result = ycoding_schema::JsonObject::new();
+    for (name, value) in fields.iter() {
+        let value = match (name.as_str(), value) {
+            (Some("openai"), JsonValue::Object(openai)) => {
+                let mut openai = openai.clone();
+                for (key, entry) in entries {
+                    openai.insert((*key).into(), entry.clone());
+                }
+                JsonValue::Object(openai)
+            }
+            _ => value.clone(),
+        };
+        result.insert(name.clone(), value);
+    }
+    JsonValue::Object(result)
+}
+fn response_id(settlement: &llm::Finish, key: &str) -> Option<ycoding_schema::LosslessString> {
+    let JsonValue::Object(metadata) = settlement.provider_metadata.as_ref()? else {
+        return None;
+    };
+    let JsonValue::Object(state) = metadata.get(&key.into())? else {
+        return None;
+    };
+    match state.get(&"responseId".into())? {
+        JsonValue::String(id) if id.as_str().is_some_and(|id| !id.is_empty()) => Some(id.clone()),
+        _ => None,
+    }
+}
+fn connection_identity_digest(
+    info: &ycoding_schema::model::Info,
+    selection: &ycoding_schema::model::Ref,
+    route_id: &str,
+    base_url: &str,
+    account_identity: Option<&str>,
+    connection: Option<&credential::Info>,
+) -> String {
+    let setting = |name: &str| {
+        info.settings
+            .as_ref()
+            .and_then(|settings| settings.0.get(&name.into()))
+            .and_then(|value| match value {
+                JsonValue::String(text) => Some(text.clone()),
+                _ => None,
+            })
+    };
+    let normalized = |url: &str| url.trim_end_matches('/').to_string();
+    prompt_cache::sha256(&ycoding_schema::stringify_json(
+        &ObjectEncoder::new()
+            .field("provider", &info.provider_id)
+            .field("model", &info.id)
+            .field("apiModel", &info.model_id)
+            .optional("variant", &selection.variant)
+            .optional(
+                "accountIdentityDigest",
+                &account_identity.map(ycoding_schema::LosslessString::from),
+            )
+            .field("route", route_id)
+            .field("endpoint", normalized(base_url).as_str())
+            .optional("organization", &setting("organization"))
+            .optional("project", &setting("project"))
+            .optional(
+                "connection",
+                &connection.map(|connection| {
+                    ObjectEncoder::new()
+                        .field("type", "credential")
+                        .field("integrationID", connection.integration_id())
+                        .field("id", connection.id())
+                        .field(
+                            "accountGeneration",
+                            &(connection.account_generation() as f64),
+                        )
+                        .field("generation", &(connection.generation() as f64))
+                        .finish()
+                }),
+            )
+            .field(
+                "catalog",
+                &ObjectEncoder::new()
+                    .optional("package", &info.package)
+                    .optional(
+                        "baseURL",
+                        &setting("baseURL")
+                            .and_then(|url| url.to_utf8().ok())
+                            .map(|url| {
+                                ycoding_schema::LosslessString::from(normalized(&url).as_str())
+                            }),
+                    )
+                    .finish(),
+            )
+            .finish(),
+    ))
+}
+fn reroutable(failure: &ycoding_ai::Error, attempt: u32) -> bool {
+    let beyond_ceiling = failure
+        .retry_after_ms
+        .is_some_and(|delay| delay > 120_000.0);
+    !failure.context_overflow
+        && match failure.reason {
+            provider_error::Reason::QuotaExceeded => true,
+            provider_error::Reason::RateLimit | provider_error::Reason::ProviderInternal => {
+                attempt == 10 || beyond_ceiling
+            }
+            provider_error::Reason::Transport => attempt == 10 && !beyond_ceiling,
+            _ => false,
+        }
+}
+
+fn fallback_entry(value: &JsonValue) -> Option<ycoding_schema::model::Ref> {
+    let JsonValue::Object(entry) = value else {
+        return None;
+    };
+    ycoding_schema::model::Ref::decode(
+        &ObjectEncoder::new()
+            .field("providerID", entry.get(&"providerID".into())?)
+            .field("id", entry.get(&"model".into())?)
+            .optional("variant", &entry.get(&"variant".into()).cloned())
+            .optional("profile", &entry.get(&"profile".into()).cloned())
+            .finish(),
+    )
+    .ok()
+}
+
+fn stale_continuation(failure: &ycoding_ai::Error) -> bool {
+    let message = failure.message.to_lowercase();
+    let code = failure
+        .code
+        .as_deref()
+        .map(str::to_lowercase)
+        .unwrap_or_default();
+    let previous = message.contains("previous_response")
+        || message.contains("previous response")
+        || code.contains("previous_response");
+    (previous
+        && [
+            "invalid",
+            "expired",
+            "not found",
+            "not_found",
+            "unknown",
+            "missing",
+        ]
+        .iter()
+        .any(|word| message.contains(word) || code.contains(word)))
+        || (failure.reason == provider_error::Reason::InvalidRequest
+            && !failure.context_overflow
+            && (message.contains("invalid_prompt") || code == "invalid_prompt"))
+}
+fn without_continuation(request: &llm::Request) -> llm::Request {
+    let mut request = request.clone();
+    if let Some(JsonValue::Object(fields)) = &request.provider_options {
+        let mut options = ycoding_schema::JsonObject::new();
+        for (name, value) in fields.iter() {
+            let value = match (name.as_str(), value) {
+                (Some("openai"), JsonValue::Object(openai)) => {
+                    let mut openai_options = ycoding_schema::JsonObject::new();
+                    for (key, entry) in openai.iter().filter(|(key, _)| {
+                        !matches!(
+                            key.as_str(),
+                            Some("previousResponseId" | "continuationInputStart")
+                        )
+                    }) {
+                        if key.as_str() == Some("responsesWebSocket")
+                            && let JsonValue::Object(ws) = entry
+                        {
+                            let mut ws = ws.clone();
+                            ws.insert("fullReplay".into(), JsonValue::Bool(true));
+                            openai_options.insert(key.clone(), JsonValue::Object(ws));
+                        } else {
+                            openai_options.insert(key.clone(), entry.clone());
+                        }
+                    }
+                    JsonValue::Object(openai_options)
+                }
+                _ => value.clone(),
+            };
+            options.insert(name.clone(), value);
+        }
+        request.provider_options = Some(JsonValue::Object(options));
+    }
+    request
+}
+
+fn resolve_provider_current_input_ids(
+    current_input_ids: &[ycoding_schema::LosslessString],
+    unconsumed_user_ids: &[session_message::Id],
+    loaded: &[session_message::Info],
+    messages: &[llm::Message],
+) -> Vec<ycoding_schema::LosslessString> {
+    let visible_users: std::collections::BTreeSet<&ycoding_schema::LosslessString> = messages
+        .iter()
+        .filter(|message| message.role == llm::Role::User)
+        .filter_map(|message| message.id.as_ref())
+        .collect();
+    let retained: Vec<_> = current_input_ids
+        .iter()
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !retained.is_empty() {
+        return retained;
+    }
+    let unconsumed: Vec<_> = unconsumed_user_ids
+        .iter()
+        .map(session_message::Id::as_lossless)
+        .filter(|id| visible_users.contains(id))
+        .cloned()
+        .collect();
+    if !unconsumed.is_empty() {
+        return unconsumed;
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| match message {
+        session_message::Info::User(user) if visible_users.contains(user.id.as_lossless()) => {
+            Some(user.id.as_lossless().clone())
+        }
+        _ => None,
+    }) {
+        return vec![id];
+    }
+    if let Some(checkpoint) = loaded.iter().rev().find(|message| {
+        super::model_history::is_checkpoint(message)
+            && visible_users.contains(message.id().as_lossless())
+    }) {
+        return vec![checkpoint.id().as_lossless().clone()];
+    }
+    if let Some(id) = loaded.iter().rev().find_map(|message| {
+        if matches!(message, session_message::Info::Skill(_)) {
+            return None;
+        }
+        let id = message_id(message)?;
+        visible_users.contains(&id).then_some(id)
+    }) {
+        return vec![id];
+    }
+    messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == llm::Role::User)
+        .find_map(|message| message.id.clone())
+        .into_iter()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ai_error, retains_disabled_tool_definitions};
+    use ycoding_ai::provider_error::{Error, Reason};
+
+    #[test]
+    fn subscription_context_uses_only_the_matching_route_sample() {
+        use ycoding_ai::llm::{Finish, FinishReason, Request, Usage};
+        use ycoding_ai::route::Route;
+        use ycoding_schema::parse_json;
+
+        let metadata = parse_json(
+            r#"{"claude":{"context":{"used":0}},"antigravity":{"context":{"used":15,"size":80}}}"#,
+        )
+        .unwrap();
+        for (id, used, limit) in [("claude-agent", 0, 100), ("antigravity-acp", 15, 80)] {
+            let mut route = Route::openai_responses();
+            route.id = id.into();
+            let mut model = route.model("fixture");
+            model.defaults.context_limit = Some(100.0);
+            let request = Request::new(model);
+            let mut finish = Finish {
+                reason: FinishReason::Stop,
+                usage: Some(Usage {
+                    total_tokens: Some(1000.0),
+                    ..Default::default()
+                }),
+                provider_metadata: Some(metadata.clone()),
+            };
+            let counts = |finish: &Finish| {
+                let (used, size) = super::diagnostics::context(&request, finish);
+                (used.map(|value| value.get()), size.map(|value| value.get()))
+            };
+            assert_eq!(counts(&finish), (Some(used), Some(limit)));
+            finish.provider_metadata = None;
+            assert_eq!(counts(&finish), (None, Some(100)));
+        }
+    }
+
+    #[test]
+    fn disabled_tool_definitions_are_retained_only_on_listed_routes() {
+        let model = |route: ycoding_ai::route::Route| route.model("model");
+        assert!(retains_disabled_tool_definitions(&model(
+            ycoding_ai::route::Route::openai_responses()
+        )));
+        assert!(retains_disabled_tool_definitions(&model(
+            ycoding_ai::google::route(ycoding_ai::google::Config::default())
+        )));
+        assert!(!retains_disabled_tool_definitions(&model(
+            ycoding_ai::route::Route::openai_chat()
+        )));
+        let google = |provider: &str, route_id: &str| {
+            let mut route = ycoding_ai::route::Route::openai_chat();
+            route.id = route_id.into();
+            route.provider = ycoding_schema::provider::Id(provider.into());
+            route.model("model")
+        };
+        assert!(retains_disabled_tool_definitions(&google(
+            "google",
+            "ai-sdk:@ai-sdk/google"
+        )));
+        assert!(retains_disabled_tool_definitions(&google(
+            "openai",
+            "ai-sdk:@ai-sdk/openai"
+        )));
+        let mut route = ycoding_ai::route::Route::openai_responses();
+        route.id = "openrouter-responses".into();
+        route.protocol = std::sync::Arc::new(ycoding_ai::providers::OpenRouterResponses);
+        assert!(retains_disabled_tool_definitions(&route.model("model")));
+    }
+
+    #[test]
+    fn provider_failure_categories_distinguish_unknown_errors_from_invalid_requests_and_output() {
+        for (reason, expected) in [
+            (Reason::InvalidRequest, "provider.invalid-request"),
+            (Reason::InvalidProviderOutput, "provider.invalid-output"),
+            (Reason::UnknownProvider, "provider.unknown"),
+        ] {
+            let super::Error::Runner(actual) =
+                ai_error(Error::new(reason, "Synthetic provider failure"))
+            else {
+                panic!("provider failure must become a runner error");
+            };
+            assert_eq!(actual.r#type.as_str(), Some(expected), "{reason:?}");
+            assert_eq!(actual.message.as_str(), Some("Synthetic provider failure"));
+        }
+    }
+
+    #[test]
+    fn ai_error_preserves_safe_diagnostics_and_falls_back_when_empty() {
+        for (reason, expected_kind, fallback) in [
+            (
+                Reason::Authentication,
+                "provider.auth",
+                "Provider authentication failed",
+            ),
+            (
+                Reason::RateLimit,
+                "provider.rate-limit",
+                "Provider rate limit reached",
+            ),
+            (
+                Reason::QuotaExceeded,
+                "provider.quota",
+                "Provider quota exhausted",
+            ),
+        ] {
+            let mut detailed = Error::new(reason, "Upstream account suspended");
+            detailed.status = Some(429);
+            detailed.code = Some("rate_limit_exceeded".into());
+            detailed.http = Some(Box::new(ycoding_ai::provider_error::HttpContext {
+                method: "POST".into(),
+                url: "https://example.invalid/v1".into(),
+                request_headers: Default::default(),
+                status: Some(429),
+                response_headers: Default::default(),
+                body: None,
+                body_truncated: false,
+                request_id: Some("req_diag_42".into()),
+                rate_limit: None,
+            }));
+            let super::Error::Runner(actual) = ai_error(detailed) else {
+                panic!("expected runner error");
+            };
+            assert_eq!(actual.r#type.as_str(), Some(expected_kind));
+            let text = actual.message.to_utf8().unwrap();
+            assert!(text.contains("Upstream account suspended"), "{text}");
+            assert!(text.contains("HTTP 429"), "{text}");
+            assert!(text.contains("code: rate_limit_exceeded"), "{text}");
+            assert!(text.contains("request_id: req_diag_42"), "{text}");
+
+            let super::Error::Runner(empty) = ai_error(Error::new(reason, "   ")) else {
+                panic!("expected runner error");
+            };
+            assert_eq!(empty.message.as_str(), Some(fallback));
+        }
+    }
+
+    #[test]
+    fn stale_continuation_matches_codes_and_missing_responses() {
+        let mut by_code = Error::new(Reason::InvalidRequest, "Bad request");
+        by_code.code = Some("previous_response_not_found".into());
+        assert!(super::stale_continuation(&by_code));
+
+        let mut missing_code = Error::new(Reason::InvalidRequest, "Bad request");
+        missing_code.code = Some("previous_response_missing".into());
+        assert!(super::stale_continuation(&missing_code));
+
+        let missing_message = Error::new(
+            Reason::InvalidRequest,
+            "previous_response_id is missing on server",
+        );
+        assert!(super::stale_continuation(&missing_message));
+    }
+
+    #[test]
+    fn attempt_usage_marks_combined_cost_incomplete_when_nonzero_attempt_is_unpriced() {
+        use ycoding_schema::{DomainDecode, model, parse_json};
+
+        let costs = vec![
+            model::Cost::decode(
+                &parse_json(r#"{"input":1,"output":2,"cache":{"read":0,"write":0}}"#).unwrap(),
+            )
+            .unwrap(),
+        ];
+        let report = ycoding_ai::llm::Usage {
+            non_cached_input_tokens: Some(100.0),
+            output_tokens: Some(50.0),
+            ..Default::default()
+        };
+        let priced = super::AttemptUsage::reported(&report, &costs, "openai-responses", None);
+        let unpriced = super::AttemptUsage::reported(&report, &[], "openai-responses", None);
+        let combined = unpriced.add(priced);
+        assert!(priced.cost.is_some());
+        assert_eq!(unpriced.cost, None);
+        assert_eq!(combined.cost, None);
+        assert_eq!(combined.counts[0], 200.0);
+    }
+
+    #[test]
+    fn google_interactions_retains_disabled_tool_definitions_and_ws_excluded_from_options_digest() {
+        let route =
+            ycoding_ai::google_interactions::route(ycoding_ai::google_interactions::Config {
+                access_token: ycoding_ai::auth::Credential::value("fixture"),
+                identity: ycoding_ai::google_interactions::Identity {
+                    user_agent: "fixture".into(),
+                    google_api_client: "fixture".into(),
+                },
+                defaults: Default::default(),
+            });
+        assert!(retains_disabled_tool_definitions(
+            &route.model("gemini-4-neon")
+        ));
+
+        let mut base = ycoding_ai::llm::Request::new(
+            ycoding_ai::route::Route::openai_responses().model("gpt-5.6"),
+        );
+        base.provider_options =
+            Some(ycoding_schema::parse_json(r#"{"openai":{"store":false}}"#).unwrap());
+        let mut with_ws = base.clone();
+        with_ws.provider_options = Some(
+            ycoding_schema::parse_json(
+                r#"{"openai":{"store":false,"responsesWebSocket":{"sessionKey":"k","fingerprint":"f","messageBoundary":3,"fullReplay":false}}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            super::continuation::options_digest(&base),
+            super::continuation::options_digest(&with_ws)
+        );
+    }
+
+    #[test]
+    fn provider_current_input_ids_survive_consumed_resumes_and_compaction_with_skills() {
+        use super::resolve_provider_current_input_ids;
+        use ycoding_ai::llm;
+        use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+        let user_msg = |id: &str, consumed: Option<u64>| {
+            let time = match consumed {
+                Some(consumed) => format!(r#"{{"created":1,"consumed":{consumed}}}"#),
+                None => r#"{"created":1}"#.to_owned(),
+            };
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"user","id":"{id}","text":"hello","time":{time}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let skill_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"skill","id":"{id}","skill":"rust-developer","name":"Rust Developer","text":"skill body","time":{{"created":2}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let checkpoint_msg = |id: &str| {
+            session_message::Info::decode(
+                &parse_json(&format!(
+                    r#"{{"type":"synthetic","id":"{id}","text":"<conversation-checkpoint>summary</conversation-checkpoint>","metadata":{{"compactionCheckpoint":{{}}}},"time":{{"created":1}}}}"#
+                ))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let llm_user = |id: &str| {
+            let mut message = llm::Message::user("body");
+            message.id = Some(id.into());
+            message
+        };
+
+        let resumed_loaded = vec![
+            user_msg("msg_old", Some(2)),
+            user_msg("msg_active", Some(3)),
+        ];
+        let resumed_messages = vec![llm_user("msg_old"), llm_user("msg_active")];
+        assert_eq!(
+            resolve_provider_current_input_ids(&[], &[], &resumed_loaded, &resumed_messages),
+            vec!["msg_active".into()]
+        );
+
+        let compacted_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+            session_message::Info::decode(&parse_json(r#"{"type":"synthetic","id":"msg_observation","text":"Tool shell: completed.","time":{"created":3}}"#).unwrap()).unwrap(),
+        ];
+        let compacted_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm_user("msg_observation"),
+            llm::Message::new(llm::Role::Tool, vec![]),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_compacted_away".into()],
+                &[],
+                &compacted_loaded,
+                &compacted_messages,
+            ),
+            vec!["msg_compaction_abc".into()]
+        );
+
+        let follow_up_loaded = vec![
+            checkpoint_msg("msg_compaction_abc"),
+            skill_msg("msg_skill_1"),
+            user_msg("msg_new", None),
+            skill_msg("msg_skill_2"),
+        ];
+        let follow_up_messages = vec![
+            llm_user("msg_compaction_abc"),
+            llm_user("msg_skill_1"),
+            llm_user("msg_new"),
+            llm_user("msg_skill_2"),
+        ];
+        assert_eq!(
+            resolve_provider_current_input_ids(
+                &["msg_new".into()],
+                &[],
+                &follow_up_loaded,
+                &follow_up_messages,
+            ),
+            vec!["msg_new".into()]
+        );
+    }
+}

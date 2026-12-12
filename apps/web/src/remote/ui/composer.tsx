@@ -1,0 +1,852 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type JSX } from "solid-js"
+import { Portal } from "solid-js/web"
+import { createDebouncer, createThrottler } from "@tanstack/solid-pacer"
+import { appUpdate } from "../../pwa/update"
+import { Icon } from "../../ui/icon"
+import { Modal } from "../../ui/modal"
+import { watchVisualViewport } from "../../ui/visual-viewport"
+import { catalogKey, type CatalogTarget, type CatalogView, type FileOption } from "../catalog"
+import { autonomyCategories, nextApprovalMode, nextExecutionMode, type AutonomyMode } from "../autonomy"
+import { useRemote } from "../context"
+import { defaultComposerModel, readPreferredModel, readRecentModels, rememberRecentModel, writePreferredModel } from "../preferences"
+import { contextWindowDisplay, generationSpeedDisplay } from "../projection"
+import { processingGlowActive } from "./status-footer-model"
+import { nextMessagePrediction, acceptNextMessagePrediction, heldModelSwitch } from "../view-model"
+import type { ModelRefView } from "../projection"
+import { applyMention, autocompleteBound, effortLabel, footerModelName, modelSelection, modelSelectionKey, modelSpeeds, needsCatalogRead, optionsForTrigger, promptGenerateModes, queuedDraftDelivery, queuedPromptIndicator, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, type MentionPart, type PromptGenerateMode } from "./composer-logic"
+import { ComposerPicker } from "./composer-picker"
+import { attachmentCapacitySummary, attachmentIsImage, attachmentLimit, encodeAttachment, type ComposerAttachment } from "./composer-attachment"
+import { ModelControl } from "./model-control"
+import { ComposerStatus } from "./status-bar"
+import { ComposerToolbar } from "./composer-toolbar"
+import { composerDockCollapsed, composerReserve, type ComposerDockEvent } from "./composer-dock"
+import { SharedComposerSurface } from "./shared-workspace"
+import { PendingTray } from "./pending-tray"
+import type { PaletteModelBinding } from "./command-palette-model"
+import "./composer.css"
+import "./processing-glow.css"
+
+const composerDockStorageKey = "ycoding.remote.composer-collapsed"
+
+function readComposerDockCollapsed() {
+  try { return localStorage.getItem(composerDockStorageKey) === "true" } catch { return false }
+}
+
+export type ComposerSubmission = ReturnType<typeof submission>
+
+export function MiniComposer(props: {
+  readonly target?: CatalogTarget
+  readonly modelPreviewWorkspaceID?: string
+  readonly text: string
+  readonly onText: (text: string) => void
+  readonly disabled?: boolean
+  readonly sendDisabled?: boolean
+  readonly sendDescription?: string
+  readonly running?: boolean
+  readonly allowEmpty?: boolean
+  readonly onSubmit: (value: ComposerSubmission) => void | boolean | Promise<void | boolean>
+  readonly interruptPending?: boolean
+  readonly onInterrupt?: () => void
+  readonly onCycleApproval?: () => void
+  readonly phoneSummary?: boolean
+  readonly metadataMount?: HTMLElement
+  readonly companionContextOpen?: boolean
+  readonly onOpenContext?: () => void
+  readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void
+  readonly footer?: JSX.Element
+  readonly glow?: boolean
+}): JSX.Element {
+  const remote = useRemote()
+  const [drafts, setDrafts] = createSignal<Record<string, { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }>>({})
+  const emptyAttachments: readonly ComposerAttachment[] = []
+  const emptyParts: readonly MentionPart[] = []
+  const targetKey = createMemo(() => props.target ? catalogKey(props.target) : undefined)
+  const draftKey = createMemo(() => props.allowEmpty ? "landing" : targetKey() === undefined ? undefined : JSON.stringify([targetKey(), remote.state().activeDeviceID ?? null]))
+  const draft = () => drafts()[draftKey() ?? ""]
+  const updateDraft = (update: (current: { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => { readonly agent?: string; readonly attachments: readonly ComposerAttachment[]; readonly parts: readonly MentionPart[] }) => {
+    const key = draftKey()
+    if (key) setDrafts((current) => ({ ...current, [key]: update(current[key] ?? { attachments: emptyAttachments, parts: emptyParts }) }))
+  }
+  const agent = () => draft()?.agent
+  const setAgent = (value: string | undefined) => updateDraft((current) => ({ ...current, agent: value }))
+  const [modelsByTarget, setModelsByTarget] = createSignal<Record<string, ModelRefView>>({})
+  const [forcedModelSwitches, setForcedModelSwitches] = createSignal<Record<string, { readonly revision: number }>>({})
+  const [recentModels, setRecentModels] = createSignal(readRecentModels())
+  const rememberedVariants = new Map<string, string>()
+  const [delivery, setDelivery] = createSignal<"steer" | "queue">("steer")
+  const attachments = () => draft()?.attachments ?? emptyAttachments
+  const setAttachments = (value: readonly ComposerAttachment[] | ((current: readonly ComposerAttachment[]) => readonly ComposerAttachment[])) => updateDraft((current) => ({ ...current, attachments: typeof value === "function" ? value(current.attachments) : value }))
+  const [attachmentError, setAttachmentError] = createSignal<string>()
+  const [reading, setReading] = createSignal(0)
+  onCleanup(appUpdate.holdWhile(() => reading() > 0 || Object.values(drafts()).some(item => item.attachments.length > 0)))
+  const hasSubmission = () => props.allowEmpty === true || props.text.trim() !== "" || attachments().length > 0
+  const interruptAction = () => props.running && props.onInterrupt && !hasSubmission()
+  const sendUnavailable = () => props.sendDisabled || reading() > 0 || !hasSubmission()
+  const [dragging, setDragging] = createSignal(false)
+  const parts = () => draft()?.parts ?? emptyParts
+  const setParts = (value: readonly MentionPart[]) => updateDraft((current) => ({ ...current, parts: value }))
+  const [cursor, setCursor] = createSignal(0)
+  const [fileResult, setFileResult] = createSignal<readonly FileOption[]>([])
+  const [fileError, setFileError] = createSignal<string>()
+  const [fileSearching, setFileSearching] = createSignal(false)
+  const [active, setActive] = createSignal(0)
+  const [dismissed, setDismissed] = createSignal<string>()
+  const [bound, setBound] = createSignal<number>()
+  const [mobileOpen, setMobileOpen] = createSignal(false)
+  const [phone, setPhone] = createSignal(false)
+  const [contextOpen, setContextOpen] = createSignal(false)
+  const [contextPinned, setContextPinned] = createSignal(false)
+  const [contextLeaving, setContextLeaving] = createSignal(false)
+  const [dockCollapsed, setDockCollapsed] = createSignal(readComposerDockCollapsed())
+  const [promptGenerate, setPromptGenerate] = createSignal<{ readonly intent: string; readonly returnFocus: HTMLElement }>()
+  let input: HTMLTextAreaElement | undefined
+  let dockToggle: HTMLButtonElement | undefined
+  let inputWrap: HTMLDivElement | undefined
+  let autocomplete: HTMLDivElement | undefined
+  let fileInput: HTMLInputElement | undefined
+  let mobileTrigger: HTMLButtonElement | undefined
+  let mobileSheet: HTMLElement | undefined
+  let contextTrigger: HTMLButtonElement | undefined
+  const contextClose = createDebouncer(() => { if (!contextPinned()) closeContext() }, { wait: 100 })
+  let request = 0
+  let attachmentGeneration = 0
+
+  const catalogTarget = () => props.target ?? (props.modelPreviewWorkspaceID ? { workspaceID: props.modelPreviewWorkspaceID } : undefined)
+  const modelKey = createMemo(() => modelSelectionKey(catalogTarget(), remote.state().activeDeviceID, remote.state().generation))
+  const draftModelKey = () => props.allowEmpty ? draftKey() : modelKey()
+  const model = () => draftModelKey() ? modelsByTarget()[draftModelKey()!] : undefined
+  const setModel = (selected: ModelRefView | undefined) => {
+    const key = draftModelKey()
+    if (key && selected === undefined) setForcedModelSwitches((forced) => { const copy = { ...forced }; delete copy[key]; return copy })
+    if (key) setModelsByTarget((current) => {
+      if (selected === undefined) {
+        const next = { ...current }
+        delete next[key]
+        return next
+      }
+      return { ...current, [key]: selected }
+    })
+  }
+  const catalog = (): CatalogView | undefined => catalogTarget() ? remote.state().catalogs[catalogKey(catalogTarget()!)] : undefined
+  const targetCatalog = () => props.target ? catalog() : undefined
+  const current = () => props.target && "sessionID" in props.target && remote.state().selectedSessionInfo?.id === props.target.sessionID ? remote.state().selectedSessionInfo : undefined
+  const sessionTarget = () => props.target !== undefined && "sessionID" in props.target
+  const queuedDraft = () => {
+    const target = props.target
+    if (!target || !("sessionID" in target)) return undefined
+    return remote.state().queuedPromptDrafts?.[target.sessionID]
+  }
+  const heldSwitches = createMemo(() => {
+    const target = props.target
+    if (!target || !("sessionID" in target)) return []
+    return remote.state().mutations.filter(item => item.sessionID === target.sessionID && (item.kind === "prompt" || item.kind === "command") && heldModelSwitch(item))
+  })
+  const collapsed = () => dockCollapsed() && sessionTarget()
+  const predictionView = () => props.target && "sessionID" in props.target && remote.state().view?.id === props.target.sessionID ? remote.state().view : undefined
+  const predictionSource = () => predictionView()?.prediction?.sourceMessageID
+  const dismissedSource = () => remote.state().dismissedPredictions.find((item) => item.scope === modelKey())?.source
+  const prediction = createMemo(() => !props.disabled && !collapsed() && remote.state().transport.kind === "open" ? nextMessagePrediction(predictionView(), props.text, dismissedSource()) : undefined)
+  const dismissPrediction = () => {
+    const scope = modelKey()
+    const source = predictionSource()
+    const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+    if (scope === undefined || source === undefined || sessionID === undefined) return
+    remote.store.dismissPrediction(sessionID, scope, source)
+  }
+  const usePrediction = () => {
+    const text = acceptNextMessagePrediction(predictionView(), props.text, dismissedSource())
+    if (!prediction() || text === props.text) return
+    dismissPrediction()
+    props.onText(text)
+    setCursor(text.length)
+    queueMicrotask(() => { input?.focus({ preventScroll: true }); input?.setSelectionRange(text.length, text.length) })
+  }
+  createEffect(() => { if (props.text !== "") dismissPrediction() })
+  const promptDraftFocus = remote.select((current) => current.promptDraftFocus, (left, right) => left?.sessionID === right?.sessionID && left?.revision === right?.revision)
+  createEffect(() => {
+    const focus = promptDraftFocus()
+    const target = props.target
+    const sessionID = target && "sessionID" in target ? target.sessionID : undefined
+    if (!focus || sessionID !== focus.sessionID) return
+    const revision = focus.revision
+    const length = untrack(() => props.text.length)
+    queueMicrotask(() => {
+      if (promptDraftFocus()?.revision !== revision) return
+      input?.focus({ preventScroll: true })
+      input?.setSelectionRange(length, length)
+      setCursor(length)
+    })
+  })
+  const upload = () => props.target && "sessionID" in props.target && remote.state().upload?.sessionID === props.target.sessionID ? remote.state().upload : undefined
+  const currentModel = () => {
+    if (!current()) return undefined
+    if (current()?.model) return current()?.model
+    return catalog()?.defaultModel
+  }
+  let observedDeviceID = remote.state().activeDeviceID
+  let observedModelScope = JSON.stringify([observedDeviceID, remote.state().generation])
+  createEffect(() => {
+    const deviceID = remote.state().activeDeviceID
+    const scope = JSON.stringify([deviceID, remote.state().generation])
+    if (scope === observedModelScope) return
+    observedModelScope = scope
+    setModelsByTarget({})
+    setForcedModelSwitches({})
+    if (deviceID !== observedDeviceID) {
+      observedDeviceID = deviceID
+      attachmentGeneration++
+      setDrafts({})
+    }
+  })
+  createEffect(() => {
+    const key = modelKey()
+    const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+    const forced = key === undefined ? undefined : forcedModelSwitches()[key]
+    const confirmed = sessionID === undefined ? undefined : remote.state().confirmedModelSwitches?.[sessionID]
+    if (key !== undefined && forced !== undefined && confirmed !== undefined && confirmed.revision > forced.revision && sameModel(confirmed.model, model()))
+      setForcedModelSwitches((values) => { const next = { ...values }; delete next[key]; return next })
+  })
+  const selectedAgent = () => agent() ?? current()?.agent
+  const requestedModel = () => model() ?? (sessionTarget() ? currentModel() : defaultComposerModel(catalog(), readPreferredModel()))
+  const modelChoice = createMemo<ReturnType<typeof modelSelection>>(() => {
+    if (sessionTarget() && (!current() || requestedModel() === undefined)) return { model: model() }
+    return catalog()?.status === "ready" ? modelSelection(catalog()!.models, requestedModel()) : { model: requestedModel() }
+  })
+  const selectedModel = () => modelChoice().model
+  const variantKey = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => JSON.stringify([chosen.providerID, chosen.id, profile])
+  const rememberedVariant = (chosen: { readonly providerID: string; readonly id: string }, profile?: string) => rememberedVariants.get(variantKey(chosen, profile))
+  const chooseModel = (chosen: ModelRefView) => {
+    if (chosen.variant !== undefined) rememberedVariants.set(variantKey(chosen, chosen.profile), chosen.variant)
+    if (chosen.variant === undefined) rememberedVariants.delete(variantKey(chosen, chosen.profile))
+    const key = modelKey()
+    if (key) setForcedModelSwitches((values) => {
+      if (!sessionTarget() || current() === undefined || chosen.profile === undefined || !sameModel(chosen, currentModel())) {
+        const next = { ...values }
+        delete next[key]
+        return next
+      }
+      const sessionID = current()!.id
+      return { ...values, [key]: { revision: remote.state().confirmedModelSwitches?.[sessionID]?.revision ?? 0 } }
+    })
+    setModel(chosen)
+    writePreferredModel(undefined, chosen)
+    setRecentModels(rememberRecentModel(undefined, chosen))
+  }
+  const activeView = () => {
+    const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+    const view = remote.state().view
+    return sessionID && remote.state().activeSessionID === sessionID && view?.id === sessionID ? view : undefined
+  }
+  createEffect(() => {
+    const key = modelKey()
+    if (!key || targetCatalog()?.status !== "ready" || !props.registerPaletteModel) return
+    const release = props.registerPaletteModel({
+      key,
+      selected: selectedModel,
+      recent: recentModels,
+      rememberedVariant,
+      choose: (chosen) => {
+        if (key !== modelKey() || catalog()?.status !== "ready" || props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected") return
+        const selection = modelSelection(catalog()!.models, chosen)
+        if (!selection.blocked && selection.model) chooseModel(selection.model)
+      },
+    })
+    onCleanup(release)
+  })
+  const setDock = (event: ComposerDockEvent) => {
+    const next = composerDockCollapsed(dockCollapsed(), event)
+    setDockCollapsed(next)
+    try { localStorage.setItem(composerDockStorageKey, String(next)) } catch {}
+  }
+  const speed = () => generationSpeedDisplay(activeView(), diagnosticsModel())
+  const contextWindow = () => contextWindowDisplay(activeView(), diagnosticsModel())
+  const primaryAgents = () => (targetCatalog()?.agents ?? []).filter((item) => item.mode !== "subagent" && !item.hidden)
+  const agentPending = () => !!current() && selectedAgent() !== current()?.agent
+  const modelPending = () => !modelChoice().blocked && current() !== undefined && selectedModel() !== undefined && model() !== undefined &&
+    (forcedModelSwitches()[modelKey() ?? ""] !== undefined || !sameModel(selectedModel(), currentModel()))
+  const diagnosticsModel = () => modelPending() ? selectedModel() : current()?.model ?? selectedModel()
+  const speeds = createMemo(() => modelSpeeds(catalog()?.models ?? [], selectedModel()))
+  const modelName = () => footerModelName(selectedModel(), speeds()?.base)
+  const mobileLabel = () => `${primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"} · ${modelName()}${selectedModel()?.variant ? ` · ${effortLabel(selectedModel()!.variant!)}` : ""}${selectedModel()?.profile ? ` · profile ${selectedModel()?.profile}` : ""}`
+  const contextLabel = () => {
+    const value = contextWindow()
+    return value ? `${value.usedPercent}% used · ${value.leftPercent}% left` : ""
+  }
+  const contextAccessible = () => {
+    const value = contextWindow()
+    return value ? `Context window: ${[contextLabel(), value.tokens, value.provenance].filter(Boolean).join(", ")}` : ""
+  }
+  const agentName = () => primaryAgents().find((item) => item.id === selectedAgent())?.name ?? selectedAgent() ?? "Default agent"
+  const modelText = () => `${modelName()}${selectedModel()?.variant ? ` ${effortLabel(selectedModel()!.variant!).toLowerCase()}` : ""}`
+  const speedTier = () => speeds()?.active ?? "standard"
+  const glowWanted = () => props.glow === true && !collapsed() && processingGlowActive(activeView())
+  const [glow, setGlow] = createSignal<"on" | "leaving">()
+  createEffect(() => {
+    if (glowWanted()) { setGlow("on"); return }
+    if (untrack(glow) !== "on") return
+    if (document.documentElement.dataset.motion !== "on" || document.documentElement.dataset.animations === "off") { setGlow(undefined); return }
+    setGlow("leaving")
+    const timer = setTimeout(() => { if (glow() === "leaving") setGlow(undefined) }, 600)
+    onCleanup(() => clearTimeout(timer))
+  })
+  const closeContext = () => {
+    contextClose.cancel()
+    setContextPinned(false)
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) { setContextLeaving(false); setContextOpen(false) }
+    else if (contextOpen()) setContextLeaving(true)
+  }
+  const showContext = () => { contextClose.cancel(); setContextLeaving(false); setContextOpen(true) }
+  const finishContext = (event: AnimationEvent) => {
+    if (event.target !== event.currentTarget || event.animationName !== "composer-context-out" || !contextLeaving()) return
+    setContextOpen(false)
+    setContextLeaving(false)
+  }
+  const queueContextClose = () => contextClose.maybeExecute()
+  const trigger = createMemo(() => suggestionTrigger(props.text, cursor(), dismissed()))
+  const options = () => trigger() && !(trigger()!.trigger === "@" && fileError()) ? optionsForTrigger(trigger()!.trigger, trigger()!.query, targetCatalog(), fileResult(), !!props.target && "sessionID" in props.target) : []
+  const searchingFiles = () => trigger()?.trigger === "@" && !!trigger()?.query.trim()
+  const suggesting = () => options().length > 0 || searchingFiles()
+  const dismissSuggestions = (returnFocus = true) => {
+    const match = trigger()
+    if (!match) return
+    setDismissed(tokenKey(match))
+    if (returnFocus) queueMicrotask(() => input?.focus())
+  }
+  const measureBound = () => {
+    if (!inputWrap) return
+    const viewport = window.visualViewport
+    const region = inputWrap.closest<HTMLElement>(".workspace__scroll") ?? inputWrap.closest(".workspace__main")?.querySelector<HTMLElement>(":scope > .workspace__scroll")
+    const top = Math.max(viewport?.offsetTop ?? 0, region?.getBoundingClientRect().top ?? 0)
+    const card = inputWrap.closest(".composer__body") ?? inputWrap
+    setBound(autocompleteBound(card.getBoundingClientRect().top - top, viewport?.height ?? window.innerHeight, window.matchMedia("(max-width: 767px)").matches))
+  }
+  const pacedBound = createThrottler(measureBound, { wait: 50 })
+  createEffect(() => {
+    void props.text
+    if (suggesting()) pacedBound.maybeExecute()
+  })
+  let previousDockSession = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+  createEffect(() => {
+    const sessionID = props.target && "sessionID" in props.target ? props.target.sessionID : undefined
+    if (sessionID !== previousDockSession) {
+      previousDockSession = sessionID
+      setDock("new-session")
+    }
+  })
+  // Expand once when a request arrives, not on every render while it stays pending, so the
+  // reader can collapse the dock again while a review waits.
+  let previousRequestCount = activeView()?.requests.length ?? 0
+  createEffect(() => {
+    const count = activeView()?.requests.length ?? 0
+    const arrived = count > previousRequestCount
+    previousRequestCount = count
+    if (arrived) setDock("pending-request")
+  })
+  createEffect(() => {
+    if (!suggesting()) return
+    measureBound()
+    const card = inputWrap?.closest(".composer__body")
+    const resize = new ResizeObserver(measureBound)
+    if (card) resize.observe(card)
+    const viewport = window.visualViewport
+    viewport?.addEventListener("resize", pacedBound.maybeExecute)
+    viewport?.addEventListener("scroll", pacedBound.maybeExecute)
+    window.addEventListener("resize", pacedBound.maybeExecute)
+    onCleanup(() => {
+      resize.disconnect()
+      viewport?.removeEventListener("resize", pacedBound.maybeExecute)
+      viewport?.removeEventListener("scroll", pacedBound.maybeExecute)
+      window.removeEventListener("resize", pacedBound.maybeExecute)
+      pacedBound.cancel()
+    })
+  })
+  createEffect(() => {
+    draftKey()
+    attachmentGeneration++
+    onCleanup(() => { attachmentGeneration++ })
+  })
+  createEffect(() => {
+    const key = modelKey()
+    if (key) untrack(() => void remote.store.loadCatalog(catalogTarget()!))
+    rememberedVariants.clear()
+    setFileResult([])
+    setAttachmentError(undefined)
+    setMobileOpen(false)
+    untrack(() => closeContext())
+  })
+  createEffect(() => {
+    const target = catalogTarget()
+    if (needsCatalogRead(target, catalog(), remote.state().transport.kind === "open")) untrack(() => void remote.store.loadCatalog(target!))
+  })
+  createEffect(() => {
+    const chosen = selectedModel()
+    if (catalog()?.status === "ready" && !modelChoice().blocked && chosen?.variant !== undefined && rememberedVariant(chosen, chosen.profile) === undefined)
+      rememberedVariants.set(variantKey(chosen, chosen.profile), chosen.variant)
+    if (model() !== undefined && !modelChoice().blocked && forcedModelSwitches()[modelKey() ?? ""] === undefined && sameModel(chosen, currentModel())) setModel(undefined)
+  })
+  onMount(() => {
+    if (!props.phoneSummary) return
+    const media = window.matchMedia("(max-width: 767px)")
+    const follow = () => {
+      setPhone(media.matches)
+      if (!media.matches) setMobileOpen(false)
+    }
+    const releaseViewport = watchVisualViewport(follow)
+    media.addEventListener("change", follow)
+    onCleanup(() => { media.removeEventListener("change", follow); releaseViewport() })
+  })
+  onMount(() => {
+    const resident = inputWrap?.closest<HTMLElement>(".composer-resident")
+    const main = resident?.parentElement
+    if (!resident || !main?.classList.contains("workspace__main")) return
+    let reserve = -1
+    const measure = () => {
+      const children = [...main.children]
+      const scroll = children.findIndex((child) => child.classList.contains("workspace__scroll"))
+      const tops = children.slice(scroll + 1).filter((child) => child.getClientRects().length > 0).map((child) => child.getBoundingClientRect().top)
+      const next = scroll < 0 || resident.getClientRects().length === 0 || resident.classList.contains("route-panel--idle") || tops.length === 0 ? 0 : composerReserve(Math.min(...tops), main.getBoundingClientRect().bottom)
+      if (next === reserve) return
+      reserve = next
+      main.style.setProperty("--yc-composer-reserve", `${next}px`)
+      window.dispatchEvent(new CustomEvent("ycoding:composer-reserve"))
+    }
+    const resize = new ResizeObserver(measure)
+    const observeRows = () => {
+      resize.disconnect()
+      resize.observe(main)
+      for (const child of main.children) resize.observe(child)
+      measure()
+    }
+    const rows = new MutationObserver(observeRows)
+    rows.observe(main, { childList: true })
+    const idle = new MutationObserver(measure)
+    idle.observe(resident, { attributes: true, attributeFilter: ["class"] })
+    observeRows()
+    onCleanup(() => {
+      resize.disconnect()
+      rows.disconnect()
+      idle.disconnect()
+      main.style.removeProperty("--yc-composer-reserve")
+    })
+  })
+  onMount(() => {
+    const expand = () => setDock("palette-draft")
+    window.addEventListener("ycoding:composer-expand", expand)
+    onCleanup(() => window.removeEventListener("ycoding:composer-expand", expand))
+  })
+  onMount(() => {
+    const outside = (event: PointerEvent) => {
+      if (!(event.target instanceof Node)) return
+      if (contextOpen() && !contextTrigger?.parentElement?.contains(event.target)) closeContext()
+      if (suggesting() && !inputWrap?.contains(event.target)) dismissSuggestions(false)
+    }
+    document.addEventListener("pointerdown", outside)
+    onCleanup(() => { document.removeEventListener("pointerdown", outside) })
+  })
+  createEffect(() => { if (!contextWindow() && contextOpen()) closeContext() })
+  createEffect(() => {
+    if (mobileOpen()) queueMicrotask(() => mobileSheet?.querySelector<HTMLButtonElement>('.mini-picker__trigger')?.focus())
+  })
+  const findFiles = createDebouncer((query: string, id: number) => {
+    void remote.store.findFiles(props.target!, query, 50).then((result) => {
+      if (id !== request) return
+      setFileSearching(false)
+      if (result.status === "ok") setFileResult(result.files)
+      else setFileError(result.message)
+    }, () => {
+      if (id === request) { setFileSearching(false); setFileError("File search failed") }
+    })
+  }, { wait: 220 })
+  createEffect(() => {
+    const match = trigger()
+    const key = targetKey()
+    const id = ++request
+    findFiles.cancel()
+    setActive(0)
+    setFileResult([])
+    setFileError(undefined)
+    setFileSearching(false)
+    if (!key || match?.trigger !== "@" || !match.query.trim()) return
+    setFileSearching(true)
+    findFiles.maybeExecute(match.query, id)
+  })
+  const retryFiles = () => {
+    const match = trigger()
+    if (match?.trigger !== "@" || !match.query.trim() || !targetKey()) return
+    findFiles.cancel()
+    setFileError(undefined)
+    setFileResult([])
+    setFileSearching(true)
+    findFiles.maybeExecute(match.query, ++request)
+  }
+  const edit = (text: string, position: number) => {
+    dismissPrediction()
+    setParts(reconcileMentions(props.text, text, parts()))
+    props.onText(text)
+    setAttachmentError(undefined)
+    setCursor(position)
+    if (autocomplete) autocomplete.scrollTop = 0
+    const next = triggerAt(text, position)
+    if (!next || tokenKey(next) !== dismissed()) setDismissed(undefined)
+  }
+  const select = (index: number) => {
+    const option = options()[index]
+    const match = trigger()
+    if (!option || !match) return
+    const result = applyMention(props.text, match.start, cursor(), option, parts())
+    props.onText(result.text)
+    setParts(result.parts)
+    setCursor(result.cursor)
+    queueMicrotask(() => { input?.focus(); input?.setSelectionRange(result.cursor, result.cursor) })
+  }
+  const addFiles = async (files: readonly File[]) => {
+    if (props.disabled || !files.length) return
+    const error = attachmentLimit([...attachments(), ...files])
+    if (error) { setAttachmentError(error); return }
+    const generation = attachmentGeneration
+    setReading((count) => count + 1)
+    try {
+      const encoded = await Promise.all(files.map(encodeAttachment))
+      if (generation !== attachmentGeneration) return
+      const combined = [...attachments(), ...encoded]
+      const invalid = attachmentLimit(combined)
+      if (invalid) { setAttachmentError(invalid); return }
+      setAttachments(combined)
+      setAttachmentError(undefined)
+    } catch (cause) {
+      if (generation === attachmentGeneration) setAttachmentError(cause instanceof Error ? cause.message : "Could not read the attachment.")
+    } finally {
+      setReading((count) => Math.max(0, count - 1))
+    }
+  }
+  const receiveFiles = (data: DataTransfer, event: ClipboardEvent | DragEvent) => {
+    const items = Array.from(data.items).filter((item) => item.kind === "file")
+    const files = data.files.length ? Array.from(data.files) : items.flatMap((item) => item.getAsFile() ?? [])
+    if (!files.length && !items.length && !data.types.includes("Files")) return false
+    event.preventDefault()
+    if (!input || input.disabled || collapsed() || input.closest("[inert]") || !input.getClientRects().length) return true
+    if (!files.length || files.length < items.length) {
+      setAttachmentError(`Could not read the ${event.type === "paste" ? "clipboard" : "dropped"} files. Try Attach files instead.`)
+      return true
+    }
+    input.focus({ preventScroll: true })
+    void addFiles(files)
+    return true
+  }
+  onMount(() => {
+    const field = input
+    const form = field?.form
+    if (!field || !form) return
+    const focus = (event: MouseEvent) => {
+      if (event.target instanceof Element && event.target.matches(".composer__body, .composer__body-inner, .mini-composer__input-wrap")) field.focus({ preventScroll: true })
+    }
+    const paste = (event: ClipboardEvent) => {
+      const data = event.clipboardData
+      const target = event.target
+      if (!data || event.defaultPrevented || field.disabled || collapsed()) return
+      const pageTarget = target === document || target === document.body || target === document.documentElement
+      const origin = pageTarget ? document.activeElement : target
+      if (!(origin instanceof Element) || !form.contains(origin) || field.closest("[inert]") || !field.getClientRects().length) return
+      if (origin !== field && origin.closest("input, textarea, select, [contenteditable], [role=textbox]")) return
+      if (receiveFiles(data, event)) return
+      if (target === field) return
+      const text = data.getData("text/plain")
+      if (!text) return
+      event.preventDefault()
+      field.focus({ preventScroll: true })
+      field.setRangeText(text.replace(/\r\n?/g, "\n"), field.selectionStart, field.selectionEnd, "end")
+      edit(field.value, field.selectionStart)
+    }
+    form.addEventListener("click", focus)
+    document.addEventListener("paste", paste)
+    onCleanup(() => {
+      form.removeEventListener("click", focus)
+      document.removeEventListener("paste", paste)
+    })
+  })
+  const send = async () => {
+    if (props.disabled || sendUnavailable()) return
+    const chosenAgent = selectedAgent()
+    const chosenModel = selectedModel()
+    const pendingAgent = current()?.agent === chosenAgent ? undefined : chosenAgent
+    const pendingModel = current() === undefined || modelPending() ? chosenModel : undefined
+    const requested = submission(props.text, parts(), targetCatalog(), queuedDraftDelivery(props.text, queuedDraft(), delivery()), pendingAgent, pendingModel, modelPending() && forcedModelSwitches()[modelKey() ?? ""] !== undefined)
+    if (requested.kind === "invalid") { setAttachmentError(requested.message); return }
+    if (requested.kind === "promptGenerate") {
+      const intent = requested.input.intent
+      if (!intent) {
+        void remote.store.requestPromptGenerate({ mode: "start", intent: "", memory: [] })
+        return
+      }
+      const active = document.activeElement
+      const returnFocus = active instanceof HTMLElement && active !== document.body ? active : input
+      if (!returnFocus) return
+      setPromptGenerate({ intent, returnFocus })
+      props.onText("")
+      setParts([])
+      setCursor(0)
+      return
+    }
+    if ((requested.kind === "prompt" || requested.kind === "command") && modelChoice().blocked) { setAttachmentError(modelChoice().warning); return }
+    if (requested.kind !== "prompt" && requested.kind !== "command" && (!props.target || !("sessionID" in props.target))) {
+      setAttachmentError("Open a session to use this slash action.")
+      return
+    }
+    if (requested.kind !== "prompt" && requested.kind !== "command" && (attachments().length || parts().some((part) => part.kind === "file" || part.kind === "agent"))) {
+      setAttachmentError("Remove attachments and mentions before running this slash action.")
+      return
+    }
+    const files = [...("input" in requested && requested.input && "files" in requested.input ? requested.input.files ?? [] : []), ...attachments().map((item) => ({ uri: item.uri, name: item.name }))]
+    if (files.length > 64) { setAttachmentError("A message can contain at most 64 files. Remove an attachment before sending."); return }
+    const generation = attachmentGeneration
+    const submittedParts = parts()
+    const submittedAttachments = attachments()
+    const submittedAgent = agent()
+    const submittedKey = draftKey()
+    const submittedDeviceID = observedDeviceID
+    try {
+      const accepted = requested.kind === "command"
+        ? await props.onSubmit({ kind: "command", input: { ...requested.input, ...(files.length ? { files } : {}) } })
+        : requested.kind === "prompt"
+          ? await props.onSubmit({ kind: "prompt", input: { ...requested.input, ...(files.length ? { files } : {}) } })
+          : await props.onSubmit(requested)
+      if (accepted === false) {
+        if (generation === attachmentGeneration && files.length && remote.state().transport.kind === "open" && remote.state().uploadError) setAttachmentError(remote.state().uploadError)
+        return
+      }
+      if (submittedKey && submittedDeviceID === observedDeviceID) setDrafts((current) => {
+        const draft = current[submittedKey]
+        if (!draft) return current
+        return { ...current, [submittedKey]: { ...draft, parts: draft.parts === submittedParts ? emptyParts : draft.parts, attachments: draft.attachments === submittedAttachments ? emptyAttachments : draft.attachments, agent: draft.agent === submittedAgent ? undefined : draft.agent } }
+      })
+      if (generation === attachmentGeneration) setAttachmentError(undefined)
+    } catch (cause) {
+      if (generation === attachmentGeneration) setAttachmentError(cause instanceof Error ? cause.message : "The attachment could not be sent.")
+    }
+  }
+  const keyDown: JSX.EventHandler<HTMLTextAreaElement, KeyboardEvent> = (event) => {
+    if (event.isComposing || event.keyCode === 229) return
+    if (options().length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+      event.preventDefault()
+      setActive((active() + (event.key === "ArrowDown" ? 1 : -1) + options().length) % options().length)
+      queueMicrotask(() => autocomplete?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }))
+      return
+    }
+    if (options().length && (event.key === "Enter" || event.key === "Tab")) {
+      event.preventDefault()
+      select(active())
+      return
+    }
+    if (event.key === "Escape" && suggesting()) {
+      event.preventDefault()
+      dismissSuggestions()
+      return
+    }
+    if (prediction() && (event.key === "Tab" || event.key === "ArrowRight") && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      event.preventDefault()
+      usePrediction()
+      return
+    }
+    if (event.key === "Escape") {
+      if (prediction()) event.preventDefault()
+      dismissPrediction()
+      return
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault()
+      if (!props.allowEmpty && !props.text.trim() && !attachments().length) {
+        window.dispatchEvent(new CustomEvent("ycoding:reopen-decision-dock"))
+        return
+      }
+      void send()
+    }
+  }
+  return <>
+    <Show when={mobileOpen()}><Portal>
+        <Modal class="overlay--sheet overlay--agent-model" label="Choose agent and model" returnFocus={mobileTrigger!} onClose={() => setMobileOpen(false)}>
+        <section ref={mobileSheet} class="composer__selection-sheet">
+          <Show when={contextWindow()}>{(value) => <div class="composer__context-summary"><strong>Context window</strong><div class="composer__context-bar" aria-hidden="true"><span class="composer__context-bar-fill" style={{ width: `${Math.min(100, value().fraction * 100)}%` }} /></div><span>{contextLabel()}</span><span>{value().tokens}</span></div>}</Show>
+          <div class="composer__selection-options"><ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} /><ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} /></div>
+        </section>
+        </Modal>
+    </Portal></Show>
+    <SharedComposerSurface classList={{ "composer--collapsed": collapsed(), "composer--phone-summary": props.phoneSummary === true, "composer--metadata-in-transcript": props.metadataMount !== undefined, "composer--footer": props.footer !== undefined }} collapsed={collapsed()} dragging={dragging()} onSubmit={(event) => event.preventDefault()}
+      onDragOver={(event) => {
+        if (!event.dataTransfer?.types.includes("Files")) return
+        event.preventDefault()
+        setDragging(!props.disabled && !collapsed())
+      }}
+      onDragLeave={(event) => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false) }}
+      onDrop={(event) => {
+        setDragging(false)
+        if (!event.defaultPrevented && event.dataTransfer) receiveFiles(event.dataTransfer, event)
+      }}
+      tray={<Show when={attachments().length}><div class="composer__attachments" aria-label="Attachments"><For each={attachments()}>{(item) => <div class="composer__attachment" classList={{ "composer__attachment--image": attachmentIsImage(item) }}><Show when={attachmentIsImage(item)}><img src={item.uri} alt={`${item.name} preview`} draggable={false} /></Show><span class="composer__attachment-name">{item.name}</span><span class="composer__attachment-size">{item.size < 1024 ? `${item.size} B` : `${(item.size / 1024).toFixed(1)} KiB`}</span><button type="button" aria-label={`Remove ${item.name}`} onClick={() => { setAttachments((items) => items.filter((entry) => entry.id !== item.id)); setAttachmentError(undefined) }}><Icon name="close" /></button></div>}</For><span class="composer__attachments-summary">{attachmentCapacitySummary(attachments())}</span></div></Show>}
+      fieldRef={(element) => { inputWrap = element }} accessories={<Show when={!props.allowEmpty}><PendingTray /></Show>} field={<>
+        <Show when={glow()}>{(phase) => <span class="composer-glow" data-phase={phase()} aria-hidden="true"><span class="composer-glow__halo" /><span class="composer-glow__ring" /></span>}</Show>
+        <input ref={fileInput} class="composer__file-input" type="file" multiple aria-label="Choose files" onChange={(event) => { void addFiles(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "" }} />
+        <textarea ref={input} class="composer__input" rows={1} wrap="off" aria-label="Message your agent" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded={suggesting()} aria-controls={suggesting() ? "composer-autocomplete" : undefined} aria-activedescendant={options().length ? `composer-option-${active()}` : undefined}
+          placeholder={prediction()?.text ?? (props.allowEmpty ? "Describe a task, paste a stack trace, or reference @files…" : props.running ? "Steer or reply to the agent…" : "Ask YCoding…")} disabled={props.disabled} value={props.text}
+          onInput={(event) => edit(event.currentTarget.value, event.currentTarget.selectionStart)}
+          onClick={(event) => setCursor(event.currentTarget.selectionStart)}
+          onKeyUp={(event) => { if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) setCursor(event.currentTarget.selectionStart) }} onKeyDown={keyDown} />
+        <Show when={queuedPromptIndicator(props.text, queuedDraft())}>{(label) => <p class="composer__queue-indicator" role="status">{label()}</p>}</Show>
+        <Show when={suggesting()}><div class="mini-composer__suggestions" style={{ "--composer-suggest-max": bound() === undefined ? undefined : `${bound()}px` }}>
+          <div class="mini-composer__suggestions-head"><strong>Suggestions</strong><button type="button" aria-label="Close suggestions" onPointerDown={(event) => event.preventDefault()} onClick={() => dismissSuggestions()}><Icon name="close" size={16} />Close</button></div>
+          <div ref={autocomplete} class="mini-composer__autocomplete" id="composer-autocomplete" role="listbox" aria-label="Suggestions" style={{ "--composer-name-width": `${Math.min(20, Math.max(9, ...options().map((item) => item.label.length)))}ch` }}>
+            <For each={options()}>{(option, index) => <button id={`composer-option-${index()}`} type="button" role="option" aria-selected={index() === active()} classList={{ "mini-composer__option--active": index() === active(), "mini-composer__option--label-only": !option.description }} onPointerDown={(event) => event.preventDefault()} onClick={() => select(index())}>
+              <span>{option.label}</span><Show when={option.description}><small>{option.description}</small></Show>
+            </button>}</For>
+          </div>
+          <Show when={fileSearching()}><p class="mini-composer__suggestions-status" role="status">Searching project files…</p></Show>
+          <Show when={searchingFiles() && !fileSearching() && !fileError() && fileResult().length === 0}><p class="mini-composer__suggestions-status" role="status">No matching files in this workspace.</p></Show>
+          <Show when={fileError()}><p class="mini-composer__suggestions-status" role="status">{fileError()}</p><button type="button" class="mini-composer__suggestions-retry" aria-label="Retry file search" onPointerDown={(event) => event.preventDefault()} onClick={retryFiles}>Retry</button></Show>
+        </div></Show>
+      </>} landing={props.allowEmpty} actions={
+        <div class="composer__actions"><button type="button" class="composer__attach" aria-label="Attach files" aria-description="Attaches files chosen in this browser (up to 20 MiB per file, 40 MiB total). Host filesystem paths are not read by the browser." disabled={props.disabled || reading() > 0} onClick={() => fileInput?.click()} data-tooltip="Attach files"><Icon name="paperclip" size={16} /></button>
+          <Show when={!props.allowEmpty}><button type="button" class="composer__delivery-toggle" aria-label={delivery() === "steer" ? "Steer mode; switch to Queue" : "Queue mode; switch to Steer"} aria-pressed={delivery() === "queue"} onClick={() => setDelivery(delivery() === "steer" ? "queue" : "steer")}>{delivery()}</button></Show>
+          <button type="button" class={interruptAction() ? "mini-composer__interrupt" : "mini-composer__send"} aria-label={interruptAction() ? "Interrupt the running step" : props.allowEmpty ? "New chat" : "Send prompt"} aria-busy={interruptAction() ? props.interruptPending : undefined} aria-description={!interruptAction() && props.sendDisabled ? props.sendDescription : undefined} disabled={props.disabled || (interruptAction() ? props.interruptPending : sendUnavailable())} onClick={() => { if (interruptAction()) props.onInterrupt?.(); else void send() }}><Show when={interruptAction()} fallback={<>{props.allowEmpty && !props.text.trim() && attachments().length === 0 ? "New chat" : "Send"}<Icon name="arrow-up" size={14} /></>}><Icon name="stop" size={14} />Stop</Show></button>
+        </div>
+      } feedback={<>
+      <p class="composer__attachment-disclosure visually-hidden">Device files only · browser cannot read host paths</p>
+      <Show when={heldSwitches().length > 0}><div class="composer__held-switches">
+        <For each={heldSwitches()}>{(item) => <div class="composer__held-switch">
+          <p class="field__hint" role="status">{item.label} not sent. {item.detail}</p>
+          <span class="composer__held-preview">{typeof item.input.text === "string" && item.input.text || (typeof item.input.arguments === "string" ? item.input.arguments : item.label)}</span>
+          <button type="button" class="button button--secondary button--small" disabled={props.disabled || remote.state().transport.kind !== "open" || remote.state().connection.kind !== "connected"} onClick={() => void remote.store.retryMutation(item.id)}>Retry model switch and send</button>
+          <button type="button" class="button button--ghost button--small" onClick={() => remote.store.dismissMutation(item.id)}>Discard unsent {item.label}</button>
+        </div>}</For>
+      </div></Show>
+      <Show when={attachmentError()}><p class="composer__attachment-error" role="alert">{attachmentError()}</p></Show>
+      <Show when={catalog()?.status === "error" || catalog()?.status === "unsupported"}>
+        <div class="composer__catalog-status" role="status"><p class="field__hint">{catalog()?.status === "unsupported" ? "Update YCoding on the connected machine to load agents and models." : catalog()?.message ?? "The agent and model catalog could not be loaded."}</p><button type="button" class="button button--secondary button--small" aria-label="Retry agent and model catalog" disabled={props.disabled} onClick={() => { const target = catalogTarget(); if (target) void remote.store.loadCatalog(target, { refresh: true }) }}>Retry catalog</button></div>
+      </Show>
+      <Show when={modelChoice().warning}>{(warning) => <p class="field__hint composer__model-warning" role="status">{warning()}</p>}</Show>
+      <Show when={upload()}>{(value) => <div class="composer__upload" role="status"><span>Uploading {value().name} · {value().percent}%</span><progress aria-label={`Uploading ${value().name}`} value={value().percent} max="100" /><button type="button" onClick={() => remote.store.cancelUpload()}>Cancel upload</button></div>}</Show>
+      </>} controls={<ComposerToolbar compact={props.phoneSummary === true && phone()} secondary={<Show when={!collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>}>
+        <div class="composer__control-set">
+        <ComposerPicker label="Agent" icon="user" placeholder="Default agent" value={selectedAgent()} pending={agentPending()} options={primaryAgents().map((item) => ({ value: item.id, label: item.name, detail: item.description }))} disabled={props.disabled || targetCatalog()?.status !== "ready"} onChange={setAgent} />
+        <ModelControl models={catalog()?.models ?? []} selected={selectedModel()} selectionKey={modelKey()} recent={recentModels()} pending={modelPending()} disabled={props.disabled || catalog()?.status !== "ready" || sessionTarget() && current() === undefined} rememberedVariant={rememberedVariant} onChange={chooseModel} />
+        <Show when={contextWindow()}><div class="composer__context"><button ref={contextTrigger} type="button" class="composer__context-trigger" classList={{ "companion-context-trigger": props.onOpenContext !== undefined }} aria-label={contextAccessible()} aria-controls="session-companion-panel" aria-expanded={props.companionContextOpen === true} onMouseEnter={() => { if (window.matchMedia("(hover: hover)").matches) showContext() }} onMouseLeave={queueContextClose} onFocus={showContext} onBlur={() => { if (!contextPinned()) queueContextClose() }} onClick={() => { closeContext(); props.onOpenContext?.() }} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeContext() } }}>ctx {contextWindow()?.usedPercent}%</button><Show when={contextOpen()}><div class="composer__context-popover" classList={{ "composer__context-popover--leaving": contextLeaving() }} role="tooltip" aria-hidden={contextLeaving()} inert={contextLeaving()} onMouseEnter={contextClose.cancel} onMouseLeave={queueContextClose} onAnimationEnd={finishContext} onAnimationCancel={finishContext}><strong>Context window</strong><span>{contextLabel()}</span><span>{contextWindow()?.tokens}</span></div></Show></div></Show>
+        <Show when={speed()}>{(value) => <span class="composer__speed" aria-label={`Generation speed ${value().label}: ${value().description}`}>{value().label}<Show when={value().trend}><span class="composer__speed-trend" aria-hidden="true"> {value().trend}</span></Show></span>}</Show>
+        </div>
+        <Show when={!collapsed() && props.phoneSummary && phone()}><div class="composer__summary"><button ref={mobileTrigger} type="button" class="composer__mobile-trigger" classList={{ "composer__mobile-trigger--pending": agentPending() || modelPending() }} aria-label={`Agent and model: ${mobileLabel()}${contextWindow() ? `; ${contextAccessible()}` : ""}${speed() ? `; generation speed ${speed()!.label}; ${speed()!.description}` : ""}`} aria-description={agentPending() || modelPending() ? "applies with your next send" : undefined} aria-haspopup="dialog" aria-expanded={mobileOpen()} disabled={props.disabled || catalog()?.status !== "ready"} onClick={() => setMobileOpen(true)}><span class="composer__mobile-label" aria-hidden="true"><strong>{agentName()}</strong><span class="status-footer__bolt" data-tier={speedTier()}>ϟ</span>{modelText()}</span></button></div></Show>
+        <Show when={props.footer}><div class="composer__footer-tail">{props.footer}</div></Show>
+      </ComposerToolbar>} status={<Show when={sessionTarget()}><div class="composer__dock" aria-label="Composer dock">
+      <span class="composer__prediction-slot"><Show when={prediction() && !collapsed()}><button type="button" class="button button--ghost composer__use-prediction" onClick={usePrediction}>Use suggestion</button></Show></span>
+      <Show when={collapsed() && props.onCycleApproval}>{(cycle) => <ComposerStatus onCycleApproval={cycle()} />}</Show>
+      <button ref={dockToggle} type="button" class="button button--ghost composer__dock-toggle" aria-label={collapsed() ? "Show composer" : "Hide composer"} aria-expanded={!collapsed()} onClick={() => {
+      const next = !collapsed()
+      setDock("toggle")
+      queueMicrotask(() => (next ? dockToggle : input)?.focus({ preventScroll: true }))
+    }}><Icon name="chevron-down" size={16} /><span>{collapsed() ? "Show composer" : "Hide composer"}</span></button>
+    </div></Show>} />
+    <Show when={promptGenerate()} keyed>{(request) => <PromptGenerateDialog sessionSelected={sessionTarget()} returnFocus={request.returnFocus} onClose={() => setPromptGenerate(undefined)} onConfirm={(mode, memory) => {
+      if (sessionTarget()) {
+        void remote.store.requestPromptGenerate({ mode, intent: request.intent, memory })
+        return
+      }
+      const chosenAgent = selectedAgent()
+      const chosenModel = selectedModel()
+      const pendingAgent = current()?.agent === chosenAgent ? undefined : chosenAgent
+      const pendingModel = current() === undefined || modelPending() ? chosenModel : undefined
+      void props.onSubmit({ kind: "promptGenerate", input: { intent: request.intent, mode, memory, ...(pendingAgent ? { agent: pendingAgent } : {}), ...(pendingModel ? { model: pendingModel } : {}) } })
+    }} />}</Show>
+  </>
+}
+
+function PromptGenerateDialog(props: {
+  readonly sessionSelected: boolean
+  readonly returnFocus: HTMLElement
+  readonly onClose: () => void
+  readonly onConfirm: (mode: PromptGenerateMode, memory: readonly ("repository" | "knowledge")[]) => void
+}) {
+  const [mode, setMode] = createSignal<PromptGenerateMode>("start")
+  const [repository, setRepository] = createSignal(false)
+  const [knowledge, setKnowledge] = createSignal(false)
+  let close: (() => void) | undefined
+  return <Modal class="overlay--confirm" label="Generate prompt" returnFocus={props.returnFocus} onClose={props.onClose} requestClose={(handoff) => { close = handoff }}>
+    <div role="radiogroup" aria-label="Prompt mode">
+      <For each={promptGenerateModes(props.sessionSelected)}>{(option) => <label class="check"><input type="radio" name="prompt-generate-mode" value={option.id} checked={mode() === option.id} autofocus={option.id === "start"} onChange={() => setMode(option.id)} /><span class="check__body"><span class="check__title">{option.label}</span></span></label>}</For>
+    </div>
+    <label class="check"><input type="checkbox" checked={repository()} onChange={(event) => setRepository(event.currentTarget.checked)} /><span class="check__body"><span class="check__title">Project memory (this repository)</span></span></label>
+    <label class="check"><input type="checkbox" checked={knowledge()} onChange={(event) => setKnowledge(event.currentTarget.checked)} /><span class="check__body"><span class="check__title">Global memory (shared knowledge)</span></span></label>
+    <div class="device-cleanup-actions">
+      <button type="button" class="button button--secondary" onClick={() => close?.()}>Cancel</button>
+      <button type="button" class="button button--primary" onClick={() => { props.onConfirm(mode(), [...(repository() ? ["repository" as const] : []), ...(knowledge() ? ["knowledge" as const] : [])]); close?.() }}>Generate</button>
+    </div>
+  </Modal>
+}
+
+function SuggestDialog(props: {
+  readonly returnFocus: HTMLElement
+  readonly onClose: () => void
+  readonly onConfirm: (memory: readonly ("repository" | "knowledge")[]) => void
+}) {
+  const [repository, setRepository] = createSignal(false)
+  const [knowledge, setKnowledge] = createSignal(false)
+  let close: (() => void) | undefined
+  return <Modal class="overlay--confirm" label="Suggest next message" returnFocus={props.returnFocus} onClose={props.onClose} requestClose={(handoff) => { close = handoff }}>
+    <label class="check"><input type="checkbox" checked={repository()} autofocus onChange={(event) => setRepository(event.currentTarget.checked)} /><span class="check__body"><span class="check__title">Project memory (this repository)</span></span></label>
+    <label class="check"><input type="checkbox" checked={knowledge()} onChange={(event) => setKnowledge(event.currentTarget.checked)} /><span class="check__body"><span class="check__title">Global memory (shared knowledge)</span></span></label>
+    <div class="device-cleanup-actions">
+      <button type="button" class="button button--secondary" onClick={() => close?.()}>Cancel</button>
+      <button type="button" class="button button--primary" onClick={() => { props.onConfirm([...(repository() ? ["repository" as const] : []), ...(knowledge() ? ["knowledge" as const] : [])]); close?.() }}>Suggest</button>
+    </div>
+  </Modal>
+}
+
+export type ComposerApproval = (mode: AutonomyMode, sessionID: string) => Promise<boolean>
+
+export function Composer(props: { readonly footer?: JSX.Element; readonly glow?: boolean; readonly sessionID?: string; readonly running: boolean; readonly canSend: boolean; readonly sendDisabled?: boolean; readonly metadataMount?: HTMLElement; readonly companionContextOpen?: boolean; readonly onOpenContext?: () => void; readonly registerPaletteModel?: (binding: PaletteModelBinding) => () => void; readonly registerPaletteApproval?: (approve: ComposerApproval) => () => void }): JSX.Element {
+  const remote = useRemote()
+  const [suggestion, setSuggestion] = createSignal<{ readonly hint?: string; readonly returnFocus: HTMLElement }>()
+  const reachable = () => remote.state().transport.kind === "open" && remote.state().connection.kind === "connected"
+  const approve = async (mode: AutonomyMode, sessionID: string) => {
+    const current = remote.state().view
+    if (!reachable() || props.sessionID !== sessionID || current?.id !== sessionID || !current.autonomy) return false
+    if (autonomyCategories.every((category) => current.autonomy?.[category] === mode)) return true
+    return remote.store.setAutonomous({ permissions: mode, guardrails: mode, answers: mode })
+  }
+  let composerMount: HTMLDivElement | undefined
+  const text = () => props.sessionID ? remote.state().drafts[props.sessionID] ?? "" : ""
+  const toggleKeepAwake = async () => {
+    const scope = remote.scope()
+    if (!scope) throw new Error("Connect to a machine to keep it awake.")
+    const result = await remote.queries.toggleKeepAwake(scope)
+    if (result.message) throw new Error(result.message)
+    return result.reached
+  }
+  onMount(() => {
+    const release = props.registerPaletteApproval?.(approve)
+    if (release) onCleanup(release)
+  })
+  return <div class="mini-composer__mount" ref={composerMount}>
+    <MiniComposer phoneSummary footer={props.footer} glow={props.glow} registerPaletteModel={props.registerPaletteModel} metadataMount={props.metadataMount} companionContextOpen={props.companionContextOpen} onOpenContext={props.onOpenContext} target={props.sessionID ? { sessionID: props.sessionID } : undefined} text={text()} onText={(value) => { if (props.sessionID) remote.store.setDraft(props.sessionID, value) }} disabled={!props.canSend || !props.sessionID} sendDisabled={props.sendDisabled} running={props.running} onCycleApproval={() => { const sessionID = props.sessionID; const view = remote.state().view; if (sessionID && view?.autonomy) void approve(nextApprovalMode(view.autonomy.effective ?? view.autonomy), sessionID) }} interruptPending={remote.state().mutations.some((entry) => entry.kind === "interrupt" && entry.sessionID === props.sessionID && entry.state === "sending")} onInterrupt={() => { if (props.sessionID) void remote.store.interrupt(props.sessionID) }} onSubmit={async (value) => {
+      const sessionID = props.sessionID
+      const draft = text()
+      if (!sessionID) return false
+      if (value.kind === "suggest") {
+        const active = document.activeElement
+        const returnFocus = active instanceof HTMLElement && active !== document.body ? active : composerMount?.querySelector("textarea") ?? composerMount
+        if (!returnFocus) return false
+        setSuggestion({ ...(value.input.hint ? { hint: value.input.hint } : {}), returnFocus })
+        if (remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
+        return true
+      }
+      const result = value.kind === "command" ? await remote.store.runCommand(value.input)
+        : value.kind === "prompt" ? await remote.store.sendPrompt(value.input)
+          : value.kind === "compact" ? await remote.store.compactSession()
+          : value.kind === "goal" ? await remote.store.setGoal(value.input.goal)
+            : value.kind === "skill" ? await remote.store.activateSkill(value.input.skill)
+              : value.kind === "approvalMode" ? await approve(value.mode, sessionID)
+                : value.kind === "defer" ? remote.state().view?.autonomy === undefined ? false : await remote.store.setDefer(!(remote.state().view?.autonomy?.effective?.deferred ?? (remote.state().view?.autonomy?.defer !== undefined)))
+                  : value.kind === "sandbox" ? remote.state().view?.autonomy === undefined ? false : await remote.store.setExecution(nextExecutionMode(remote.state().view?.autonomy?.effective?.execution ?? remote.state().view?.autonomy?.execution))
+                  : value.kind === "keepAwake" ? await toggleKeepAwake()
+                    : false
+      if (result && remote.state().drafts[sessionID] === draft) remote.store.setDraft(sessionID, "")
+      return result
+    }} />
+    <Show when={suggestion()} keyed>{(request) => <SuggestDialog returnFocus={request.returnFocus} onClose={() => setSuggestion(undefined)} onConfirm={(memory) => { void remote.store.requestPrediction({ memory, ...(request.hint ? { hint: request.hint } : {}) }) }} />}</Show>
+  </div>
+}

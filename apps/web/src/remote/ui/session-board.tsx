@@ -1,0 +1,65 @@
+import { Show, createEffect, createMemo, createSignal, onCleanup, type JSX } from "solid-js"
+import { useRemote } from "../context"
+import type { DockedDecision } from "../decision-dock"
+import { CanvasView, TimelineView, type SheetHandlers } from "./board"
+import { boardLayout } from "./board-model"
+import { boardGate, boardGates } from "./board-gates"
+import { promptUnits } from "./prompt-units"
+import type { ReadingRoom } from "./reading-room"
+
+/**
+ * The Board and Timeline views of the selected Session, derived only from resident Session
+ * state: prompt units, Team tasks, captured changes and the pending decisions of the current turn.
+ */
+export function SessionBoard(props: {
+  readonly reader: ReadingRoom
+  readonly mode: "board" | "timeline"
+  readonly sessionID: string
+  readonly zoom: number
+  readonly onZoom: (zoom: number) => void
+  readonly scrollTop: (mode: "board" | "timeline") => number | undefined
+  readonly decisions: readonly DockedDecision[]
+  readonly renderDecision: (decision: () => DockedDecision) => JSX.Element
+  readonly onOpenUnit: (unitID: string, sheetID: string, messageID?: string) => void
+  readonly onOpenSession: (sessionID: string) => void
+  readonly onOpenTeam: () => void
+  readonly returned?: string
+  readonly onReturned: () => void
+}): JSX.Element {
+  const remote = useRemote()
+  const state = () => remote.state()
+  const [olderLoading, setOlderLoading] = createSignal(false)
+  const [now, setNow] = createSignal(Date.now())
+  const running = () => state().view?.status === "running"
+  createEffect(() => {
+    if (props.mode !== "board" || !running()) return
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    onCleanup(() => clearInterval(timer))
+  })
+  const units = createMemo(() => promptUnits(state().view?.messages ?? [], state().view?.status))
+  const tasks = createMemo(() => (state().team?.tasks ?? []).map((task) => ({
+    sessionID: task.sessionID, description: task.description, state: task.state,
+    ...(task.agent === undefined ? {} : { agent: task.agent }),
+    ...(task.modelLabel === undefined ? {} : { modelLabel: task.modelLabel }),
+    ...(task.tokens === undefined ? {} : { tokens: task.tokens }),
+  })))
+  const changes = createMemo(() => (state().view?.capturedChanges ?? []).map((change) => ({ placementMessageID: change.placementMessageID, files: change.files.length > 0 ? change.files : [change] })))
+  const olderHistory = () => state().history?.before !== undefined
+  const board = () => boardLayout({ units: units(), tasks: tasks(), changes: changes(), gates: boardGates(props.decisions, state().view?.id), rootSessionID: props.sessionID, olderHistory: olderHistory() })
+  const handlers: SheetHandlers = {
+    now,
+    renderGate: (key) => <Show when={props.decisions.find((decision) => decision.key === key)}>{(decision) => props.renderDecision(decision)}</Show>,
+    onOpen: props.onOpenUnit,
+    onOpenSession: props.onOpenSession,
+    onOpenTeam: props.onOpenTeam,
+  }
+  const loadOlder = () => {
+    if (olderLoading()) return
+    setOlderLoading(true)
+    void remote.store.loadOlderMessages().finally(() => setOlderLoading(false))
+  }
+  const lanes = () => props.reader.graph() ?? { nodes: [], lanes: [], running: false }
+  return <Show when={props.mode === "board"} fallback={<TimelineView title={state().selectedSessionInfo?.title} selectedID={props.reader.changes() ? props.reader.current()?.id : undefined} onInspect={props.reader.changes() ? props.reader.select : undefined} sessionID={props.sessionID} position={() => props.scrollTop("timeline")} olderHistory={olderHistory()} lanes={lanes()} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} pending={props.decisions[0] === undefined ? undefined : boardGate(props.decisions[0], state().view?.id)} pendingCount={props.decisions.length} />}>
+    <CanvasView board={board()} sessionID={props.sessionID} position={() => props.scrollTop("board")} zoom={props.zoom} onZoom={props.onZoom} handlers={handlers} onLoadOlder={loadOlder} olderLoading={olderLoading()} returned={props.returned} onReturned={props.onReturned} />
+  </Show>
+}

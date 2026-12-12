@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json.schemastore.org/package.json",
+  "name": "@ycoding-ai/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "scripts": {
+    "audit:css": "bun verify/css-audit.ts",
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "bun test ./src",
+    "test:integration": "bun test ./test",
+    "test:design": "bun test verify/design-contract.integration.test.ts src/styles/tokens.test.ts src/styles/composition.test.ts src/styles/contrast.test.ts src/styles/docs-overflow.test.ts",
+    "typecheck": "bun check"
+  },
+  "dependencies": {
+    "@tanstack/solid-pacer": "0.22.0",
+    "@tanstack/solid-query": "5.104.0",
+    "@tanstack/solid-router": "1.170.36",
+    "@tanstack/solid-store": "0.11.1",
+    "@tanstack/solid-virtual": "3.13.40",
+    "@ycoding-ai/remote": "workspace:*",
+    "marked": "catalog:",
+    "phaser": "4.2.1",
+    "solid-js": "catalog:"
+  },
+  "devDependencies": {
+    "@tsconfig/bun": "catalog:",
+    "@types/bun": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plugin-solid": "catalog:"
+  }
+}

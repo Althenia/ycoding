@@ -1,0 +1,1061 @@
+#![cfg(target_os = "macos")]
+
+use gpui::{Context, TestAppContext, Window, prelude::*};
+use std::{cell::RefCell, rc::Rc};
+use ycoding_desktop::{
+    gpui_view,
+    presentation::{Grouping, Presentation},
+    ui::{self, Intent},
+};
+
+type Saved = (u64, String, String, String);
+struct Transcript {
+    state: ui::State,
+    saved: Rc<RefCell<Vec<Saved>>>,
+    grouping: Grouping,
+    interaction: gpui_view::TranscriptUi,
+}
+impl Render for Transcript {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let saved = self.saved.clone();
+        gpui_view::transcript(
+            &self.state,
+            Presentation {
+                thinking: true,
+                grouping: self.grouping,
+                ..Default::default()
+            },
+            ycoding_desktop::presentation::shell_palette("dark", true),
+            false,
+            Rc::new(|_: Intent| {}),
+            Rc::new(move |revision, session, message, digest| {
+                saved
+                    .borrow_mut()
+                    .push((revision, session, message, digest))
+            }),
+            &self.interaction,
+        )
+    }
+}
+
+#[gpui::test]
+fn transcript_loading_and_failure_have_visible_recovery(cx: &mut TestAppContext) {
+    let mut state = interactive_state(vec![]);
+    state.chat.transcript = ui::Read::Loading;
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| Interactive {
+        state,
+        actions: output,
+        interaction: Default::default(),
+    });
+    assert!(cx.debug_bounds("transcript-loading").is_some());
+    view.update(cx, |view, cx| {
+        view.state.chat.transcript = ui::Read::Failed("Snapshot unavailable".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("transcript-loading").is_none());
+    let retry = cx.debug_bounds("transcript-retry").unwrap();
+    cx.simulate_click(retry.center(), Default::default());
+    assert_eq!(actions.borrow().as_slice(), &[Intent::Refresh]);
+}
+
+#[gpui::test]
+fn assistant_markdown_renders_table_and_code(cx: &mut TestAppContext) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reasoning-markdown-journey.json")).unwrap();
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::Message {
+            id: "msg_markdown".into(),
+            created: 1,
+            streaming: false,
+            author: "Assistant".into(),
+            text: format!(
+                "{}\n\n| Name | Value |\n| --- | --- |\n| One | Two |",
+                fixture["source"].as_str().unwrap()
+            ),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![],
+        }],
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+        state,
+        saved: Rc::default(),
+        grouping: Grouping::Auto,
+        interaction: Default::default(),
+    });
+    assert!(
+        cx.debug_bounds("transcript-4-msg_markdown-0-4-copy")
+            .is_some()
+    );
+    assert!(cx.debug_bounds("Assistant table").is_some());
+}
+
+#[gpui::test]
+fn transcript_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::Message {
+            id: "msg_example".into(),
+            created: 1,
+            streaming: false,
+            author: "Assistant".into(),
+            text: "First line\nSecond line é".into(),
+            from_user: false,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![],
+        }],
+    });
+    {
+        let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+            state,
+            saved: Rc::default(),
+            grouping: Grouping::Auto,
+            interaction: Default::default(),
+        });
+        let text = cx.debug_bounds("transcript-4-msg_example-0-0").unwrap();
+        cx.simulate_click(text.center(), Default::default());
+        cx.simulate_keystrokes("cmd-a cmd-c");
+    }
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("First line\nSecond line é")
+    );
+}
+
+#[gpui::test]
+fn saving_a_transcript_attachment_preserves_its_owner_and_digest(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_example".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::Message {
+            id: "msg_example".into(),
+            created: 1,
+            streaming: false,
+            author: "You".into(),
+            text: "text".into(),
+            from_user: true,
+            delivery: ui::DeliveryStatus::Sent,
+            parts: vec![ui::MessagePart::Attachment {
+                name: "file.txt".into(),
+                mime: "text/plain".into(),
+                digest: "digest".into(),
+                bytes: 12,
+            }],
+        }],
+    });
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+        state,
+        saved: output,
+        grouping: Grouping::Auto,
+        interaction: Default::default(),
+    });
+    cx.update(|window, cx| window.focus_next(cx));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        &*saved.borrow(),
+        &[(
+            4,
+            "ses_example".into(),
+            "msg_example".into(),
+            "digest".into()
+        )]
+    );
+}
+
+#[gpui::test]
+fn transcript_tool_disclosures_follow_grouping_and_expand_from_keyboard(cx: &mut TestAppContext) {
+    for grouping in [Grouping::Auto, Grouping::Separate] {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![ui::Message {
+                id: "msg_tools".into(),
+                created: 1,
+                streaming: false,
+                author: "Assistant".into(),
+                text: String::new(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: ["one", "two"]
+                    .into_iter()
+                    .map(|name| ui::MessagePart::Tool {
+                        id: format!("call_{name}"),
+                        name: name.into(),
+                        status: "completed".into(),
+                        input: "{}".into(),
+                        content: vec![format!("Evidence from {name}")],
+                        executed: None,
+                        time: ui::ToolTime::default(),
+                        structured: None,
+                        result: None,
+                        error: None,
+                    })
+                    .collect(),
+            }],
+        });
+        let (_, cx) = cx.add_window_view(move |_, _| Transcript {
+            state,
+            saved: Rc::default(),
+            grouping,
+            interaction: Default::default(),
+        });
+        assert!(
+            cx.debug_bounds("tools-session-msg_tools-0-summary")
+                .is_some()
+        );
+        assert_eq!(
+            cx.debug_bounds("tools-session-msg_tools-1-summary")
+                .is_some(),
+            grouping == Grouping::Separate,
+        );
+        assert!(
+            cx.debug_bounds("tools-session-msg_tools-0-evidence")
+                .is_none()
+        );
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert!(
+            cx.debug_bounds("tools-session-msg_tools-0-evidence")
+                .is_some()
+        );
+        cx.simulate_keystrokes("space");
+        assert!(
+            cx.debug_bounds("tools-session-msg_tools-0-evidence")
+                .is_none()
+        );
+    }
+}
+
+#[gpui::test]
+fn user_messages_and_outbox_render_right_aligned_bubbles_with_delivery_indicators(
+    cx: &mut TestAppContext,
+) {
+    struct AnimatedTranscript {
+        state: ui::State,
+        animate: bool,
+        interaction: gpui_view::TranscriptUi,
+    }
+    impl Render for AnimatedTranscript {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_view::transcript(
+                &self.state,
+                Presentation {
+                    animations: self.animate,
+                    ..Default::default()
+                },
+                ycoding_desktop::presentation::shell_palette("dark", true),
+                self.animate,
+                Rc::new(|_: Intent| {}),
+                Rc::new(|_, _, _, _| {}),
+                &self.interaction,
+            )
+        }
+    }
+
+    for animate in [false, true] {
+        let mut state = ui::State::default();
+        state.connection.phase = ui::ConnectionPhase::Ready {
+            revision: 4,
+            version: "test".into(),
+            pid: 1,
+        };
+        state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+            revision: 4,
+            value: vec![
+                ui::Message {
+                    id: "msg_read".into(),
+                    created: 1,
+                    streaming: false,
+                    author: "You".into(),
+                    text: "Read prompt".into(),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Read,
+                    parts: vec![ui::MessagePart::Text("Read prompt".into())],
+                },
+                ui::Message {
+                    id: "msg_sent".into(),
+                    created: 2,
+                    streaming: false,
+                    author: "You".into(),
+                    text: "Sent prompt".into(),
+                    from_user: true,
+                    delivery: ui::DeliveryStatus::Sent,
+                    parts: vec![ui::MessagePart::Text("Sent prompt".into())],
+                },
+            ],
+        });
+        state.chat.outbox = vec![ui::OutboxMessage {
+            id: "msg_sending".into(),
+            session_id: "ses_1".into(),
+            text: "Queued prompt".into(),
+            status: ui::DeliveryStatus::Sending,
+        }];
+        let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript {
+            state,
+            animate,
+            interaction: Default::default(),
+        });
+        assert!(cx.debug_bounds("user-bubble-msg_read").is_some());
+        assert!(cx.debug_bounds("delivery-read-msg_read").is_some());
+        assert!(cx.debug_bounds("user-bubble-msg_sent").is_some());
+        assert!(cx.debug_bounds("delivery-sent-msg_sent").is_some());
+        assert!(cx.debug_bounds("user-bubble-msg_sending").is_some());
+        assert!(cx.debug_bounds("delivery-sending-msg_sending").is_some());
+    }
+
+    let mut offline = ui::State::default();
+    offline.connection.phase = ui::ConnectionPhase::Reconnecting;
+    offline.chat.outbox = vec![ui::OutboxMessage {
+        id: "msg_offline".into(),
+        session_id: "ses_1".into(),
+        text: "Offline prompt".into(),
+        status: ui::DeliveryStatus::Sending,
+    }];
+    let (_, cx) = cx.add_window_view(move |_, _| AnimatedTranscript {
+        state: offline,
+        animate: false,
+        interaction: Default::default(),
+    });
+    assert!(cx.debug_bounds("user-bubble-msg_offline").is_some());
+    assert!(cx.debug_bounds("delivery-sending-msg_offline").is_some());
+}
+
+#[gpui::test]
+fn transcript_retains_content_and_expanded_disclosure_across_reconnect_and_revalidation(
+    cx: &mut TestAppContext,
+) {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.selected_session = Some("ses_reconnect".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_reconnect".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![
+            ui::Message {
+                id: "msg_user".into(),
+                created: 1,
+                streaming: false,
+                author: "You".into(),
+                text: "Prompt".into(),
+                from_user: true,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Attachment {
+                    name: "note.txt".into(),
+                    mime: "text/plain".into(),
+                    digest: "dig1".into(),
+                    bytes: 4,
+                }],
+            },
+            ui::Message {
+                id: "msg_tools".into(),
+                created: 2,
+                streaming: false,
+                author: "Assistant".into(),
+                text: String::new(),
+                from_user: false,
+                delivery: ui::DeliveryStatus::Sent,
+                parts: vec![ui::MessagePart::Tool {
+                    id: "call_1".into(),
+                    name: "read".into(),
+                    status: "completed".into(),
+                    input: "{}".into(),
+                    content: vec!["Tool output".into()],
+                    executed: None,
+                    time: ui::ToolTime::default(),
+                    structured: None,
+                    result: None,
+                    error: None,
+                }],
+            },
+        ],
+    });
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let (view, cx) = cx.add_window_view(move |_, _| Transcript {
+        state,
+        saved: output,
+        grouping: Grouping::Auto,
+        interaction: Default::default(),
+    });
+
+    let summary = cx
+        .debug_bounds("tools-ses_reconnect-msg_tools-0-summary")
+        .expect("session-keyed tool disclosure summary");
+    cx.simulate_click(summary.center(), Default::default());
+    assert!(
+        cx.debug_bounds("tools-ses_reconnect-msg_tools-0-evidence")
+            .is_some()
+    );
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.connection.phase = ui::ConnectionPhase::Reconnecting;
+            cx.notify();
+        });
+    });
+    assert!(
+        cx.debug_bounds("tools-ses_reconnect-msg_tools-0-evidence")
+            .is_some()
+    );
+    let save_btn = cx
+        .debug_bounds("save-msg_user-dig1")
+        .expect("attachment save button stays mounted while reconnecting");
+    cx.simulate_click(save_btn.center(), Default::default());
+    assert!(saved.borrow().is_empty());
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.state.connection.phase = ui::ConnectionPhase::Ready {
+                revision: 5,
+                version: "test".into(),
+                pid: 1,
+            };
+            cx.notify();
+        });
+    });
+    assert!(
+        cx.debug_bounds("tools-ses_reconnect-msg_tools-0-evidence")
+            .is_some()
+    );
+    let save_btn = cx
+        .debug_bounds("save-msg_user-dig1")
+        .expect("attachment save button stays mounted during revalidation");
+    cx.simulate_click(save_btn.center(), Default::default());
+    assert!(saved.borrow().is_empty());
+
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            if let ui::Read::Ready(transcript) = &mut view.state.chat.transcript {
+                transcript.revision = 5;
+            }
+            cx.notify();
+        });
+    });
+    assert!(
+        cx.debug_bounds("tools-ses_reconnect-msg_tools-0-evidence")
+            .is_some()
+    );
+    let save_btn = cx.debug_bounds("save-msg_user-dig1").unwrap();
+    cx.simulate_click(save_btn.center(), Default::default());
+    assert_eq!(saved.borrow().len(), 1);
+    assert_eq!(saved.borrow()[0].0, 5);
+}
+
+struct Interactive {
+    state: ui::State,
+    actions: Rc<RefCell<Vec<Intent>>>,
+    interaction: gpui_view::TranscriptUi,
+}
+
+impl Render for Interactive {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let actions = self.actions.clone();
+        gpui_view::transcript(
+            &self.state,
+            Presentation::default(),
+            ycoding_desktop::presentation::shell_palette("dark", true),
+            false,
+            Rc::new(move |intent: Intent| actions.borrow_mut().push(intent)),
+            Rc::new(|_, _, _, _| {}),
+            &self.interaction,
+        )
+    }
+}
+
+fn message(id: &str, from_user: bool, text: &str) -> ui::Message {
+    ui::Message {
+        id: id.into(),
+        created: 1,
+        streaming: false,
+        author: if from_user { "You" } else { "Assistant" }.into(),
+        text: text.into(),
+        from_user,
+        delivery: ui::DeliveryStatus::Sent,
+        parts: vec![],
+    }
+}
+
+fn interactive_state(messages: Vec<ui::Message>) -> ui::State {
+    let mut state = ui::State::default();
+    state.connection.phase = ui::ConnectionPhase::Ready {
+        revision: 4,
+        version: "test".into(),
+        pid: 1,
+    };
+    state.chat.transcript = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: messages,
+    });
+    state
+}
+
+fn mount(
+    cx: &mut TestAppContext,
+    state: ui::State,
+) -> (Rc<RefCell<Vec<Intent>>>, gpui::VisualTestContext) {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let output = actions.clone();
+    let (_, window) = cx.add_window_view(move |_, _| Interactive {
+        state,
+        actions: output,
+        interaction: Default::default(),
+    });
+    (actions, window.clone())
+}
+
+#[gpui::test]
+fn select_all_copies_canonical_markdown_across_messages_tables_and_code(cx: &mut TestAppContext) {
+    let reply =
+        "Intro **bold** text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```";
+    let state = interactive_state(vec![
+        message("msg_q", true, "Question here"),
+        message("msg_a", false, reply),
+    ]);
+    let (_, mut window) = mount(cx, state);
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_q-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    window.simulate_keystrokes("cmd-a cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(
+            "Question here\n\nIntro **bold** text\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {}\n```"
+        )
+    );
+}
+
+#[gpui::test]
+fn long_table_cells_stay_inside_their_columns(cx: &mut TestAppContext) {
+    let table = "| Task | Route | Scope |\n| --- | --- | --- |\n| Layout and composer checks | A fairly long model name and route | Check both views and the composer |";
+    let (_, mut window) = mount(cx, interactive_state(vec![message("msg_t", false, table)]));
+    window.simulate_resize(gpui::size(gpui::px(640.), gpui::px(700.)));
+    let first = window.debug_bounds("transcript-4-msg_t-0-0-1-0").unwrap();
+    let second = window.debug_bounds("transcript-4-msg_t-0-0-1-1").unwrap();
+    let third = window.debug_bounds("transcript-4-msg_t-0-0-1-2").unwrap();
+    assert!(first.right() <= second.left() && second.right() <= third.left());
+}
+
+#[gpui::test]
+fn dragging_inside_one_table_copies_only_the_selected_cells(cx: &mut TestAppContext) {
+    let table = "| A | B |\n| --- | --- |\n| one | two |";
+    let (_, mut window) = mount(cx, interactive_state(vec![message("msg_t", false, table)]));
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let first = window.debug_bounds("transcript-4-msg_t-0-0-1-0").unwrap();
+    let second = window.debug_bounds("transcript-4-msg_t-0-0-1-1").unwrap();
+    let start = gpui::point(first.origin.x + gpui::px(1.), first.center().y);
+    let end = gpui::point(second.origin.x + gpui::px(200.), second.center().y);
+    window.simulate_mouse_down(start, gpui::MouseButton::Left, Default::default());
+    window.simulate_mouse_move(end, gpui::MouseButton::Left, Default::default());
+    window.simulate_mouse_up(end, gpui::MouseButton::Left, Default::default());
+    window.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("one\ttwo")
+    );
+}
+
+#[gpui::test]
+fn clicking_a_bubble_opens_an_overlay_that_copies_markdown_and_closes(cx: &mut TestAppContext) {
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "**Hello** world")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-overlay").is_some());
+    assert!(window.debug_bounds("message-undo").is_none());
+    assert!(window.debug_bounds("message-edit").is_none());
+    let copy = window.debug_bounds("message-copy").unwrap();
+    window.simulate_click(copy.center(), Default::default());
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("**Hello** world")
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn escape_dismisses_the_overlay(cx: &mut TestAppContext) {
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "Hello")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-overlay").is_some());
+    window.simulate_keystrokes("escape");
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn undo_is_offered_only_for_queued_messages_and_uses_the_pending_remove_intent(
+    cx: &mut TestAppContext,
+) {
+    let mut state = interactive_state(vec![
+        message("msg_queued", true, "queued prompt"),
+        message("msg_sent", true, "sent prompt"),
+    ]);
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_q".into(),
+        title: "Session".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 0,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: true,
+        waiting: false,
+    });
+    state.chat.pending_inputs = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![ui::PendingInput {
+            id: "msg_queued".into(),
+            text: "queued prompt".into(),
+            delivery: ui::PendingDelivery::Queue,
+        }],
+    });
+    let (actions, mut window) = mount(cx, state);
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let sent = window.debug_bounds("transcript-4-msg_sent-0").unwrap();
+    window.simulate_click(
+        gpui::point(sent.origin.x + gpui::px(4.), sent.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-copy").is_some());
+    assert!(window.debug_bounds("message-undo").is_none());
+    window.simulate_keystrokes("escape");
+    let queued = window.debug_bounds("transcript-4-msg_queued-0").unwrap();
+    window.simulate_click(
+        gpui::point(queued.origin.x + gpui::px(4.), queued.center().y),
+        Default::default(),
+    );
+    assert!(window.debug_bounds("message-edit").is_some());
+    let undo = window.debug_bounds("message-undo").unwrap();
+    window.simulate_click(undo.center(), Default::default());
+    assert!(matches!(
+        &actions.borrow()[..],
+        [Intent::ChangePendingInput {
+            revision: 4,
+            session_id,
+            message_id,
+            action: ui::PendingInputAction::Remove,
+        }] if session_id == "ses_q" && message_id == "msg_queued"
+    ));
+}
+
+#[gpui::test]
+fn clicking_a_link_opens_it_without_opening_the_overlay(cx: &mut TestAppContext) {
+    let platform = cx.clone();
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message(
+            "msg_a",
+            false,
+            "[docs](https://example.test/docs)",
+        )]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(6.), text.center().y),
+        Default::default(),
+    );
+    assert_eq!(
+        platform.opened_url().as_deref(),
+        Some("https://example.test/docs")
+    );
+    assert!(window.debug_bounds("message-overlay").is_none());
+}
+
+#[gpui::test]
+fn relative_file_links_without_a_session_directory_report_why_they_cannot_open(
+    cx: &mut TestAppContext,
+) {
+    let platform = cx.clone();
+    let (_, mut window) = mount(
+        cx,
+        interactive_state(vec![message("msg_a", false, "[lib](./src/lib.rs:3)")]),
+    );
+    window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+    let text = window.debug_bounds("transcript-4-msg_a-0-0").unwrap();
+    window.simulate_click(
+        gpui::point(text.origin.x + gpui::px(4.), text.center().y),
+        Default::default(),
+    );
+    assert_eq!(platform.opened_url(), None);
+    assert!(window.debug_bounds("transcript-feedback").is_some());
+}
+
+fn focus_tool(id: &str, name: &str, status: &str) -> ui::MessagePart {
+    ui::MessagePart::Tool {
+        id: id.into(),
+        name: name.into(),
+        status: status.into(),
+        input: r#"{"command":"bun test"}"#.into(),
+        content: Vec::new(),
+        executed: None,
+        time: ui::ToolTime::default(),
+        structured: None,
+        result: None,
+        error: None,
+    }
+}
+
+#[derive(Default)]
+struct FocusSheet {
+    state: ui::State,
+    session: Vec<ui::Message>,
+    details: bool,
+    saved: Rc<RefCell<Vec<Saved>>>,
+    interaction: gpui_view::TranscriptUi,
+}
+
+impl Render for FocusSheet {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let units = ycoding_desktop::atelier::units(&self.session, true);
+        let saved = self.saved.clone();
+        gpui::div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(gpui_view::focus_sheet(
+                &self.state,
+                &units,
+                self.details,
+                Rc::new(|| {}),
+                None,
+                Some(gpui::div().child("Decision dock").into_any_element()),
+                Presentation::default(),
+                ycoding_desktop::presentation::shell_palette("dark", true),
+                false,
+                Rc::new(|_: Intent| {}),
+                Rc::new(move |revision, session, message, digest| {
+                    saved
+                        .borrow_mut()
+                        .push((revision, session, message, digest));
+                }),
+                &self.interaction,
+            ))
+    }
+}
+
+#[gpui::test]
+fn focus_optimistic_new_chat_precedes_session_selection(cx: &mut TestAppContext) {
+    let mut state = ui::State::default();
+    state.chat.outbox.push(ui::OutboxMessage {
+        session_id: "ses_new".into(),
+        id: "msg_new".into(),
+        text: "Review paging".into(),
+        status: ui::DeliveryStatus::Sending,
+    });
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        ..Default::default()
+    });
+    assert!(cx.debug_bounds("focus-prompt-msg_new").is_some());
+    assert!(cx.debug_bounds("delivery-sending-msg_new").is_some());
+}
+
+#[gpui::test]
+fn focus_prompts_use_body_lines_and_keep_delivery_without_details(cx: &mut TestAppContext) {
+    let session = vec![
+        message("short", true, "Review paging"),
+        message("reply", false, "Done"),
+        message("multi", true, "First line\nSecond line"),
+    ];
+    let (view, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    for (id, height) in [("transcript-4-short-0", 24.), ("transcript-4-multi-0", 48.)] {
+        assert_eq!(cx.debug_bounds(id).unwrap().size.height, gpui::px(height));
+    }
+    assert!(cx.debug_bounds("delivery-sent-short").is_some());
+    assert!(cx.debug_bounds("focus-stats-short").is_none());
+    cx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.details = true;
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("focus-stats-short").is_some());
+    assert!(cx.debug_bounds("delivery-sent-short").is_some());
+}
+
+#[gpui::test]
+fn focus_groups_sent_images_in_attachment_order(cx: &mut TestAppContext) {
+    let text = "[Image 2] [Image 7] Compare with [Image 1]";
+    let mut prompt = message("photos", true, text);
+    prompt.parts.push(ui::MessagePart::Text(text.into()));
+    let images = [
+        (
+            2,
+            include_bytes!("../../../assets/brand/ycoding-icon-192.png").as_slice(),
+        ),
+        (
+            7,
+            include_bytes!("../../../assets/brand/ycoding-mark-256.png").as_slice(),
+        ),
+    ];
+    for (n, bytes) in images {
+        prompt.parts.push(ui::MessagePart::Attachment {
+            name: format!("Image {n}.png"),
+            mime: "image/png".into(),
+            bytes: bytes.len() as u64,
+            digest: n.to_string().repeat(64),
+        });
+    }
+    let session = vec![prompt];
+    let mut state = interactive_state(session.clone());
+    state.chat.selected_session = Some("ses_photos".into());
+    state.chat.session = Some(ui::SessionRow {
+        id: "ses_photos".into(),
+        title: "Photos".into(),
+        directory: None,
+        parent_id: None,
+        origin: None,
+        activity: 1,
+        archived: false,
+        pinned: false,
+        ordinary: true,
+        status_known: true,
+        running: false,
+        waiting: false,
+    });
+    state.chat.image_previews = images
+        .map(|(n, bytes)| ui::ImagePreview {
+            revision: 4,
+            session_id: "ses_photos".into(),
+            message_id: "photos".into(),
+            digest: n.to_string().repeat(64),
+            status: ui::ImageStatus::Ready {
+                mime: "image/png".into(),
+                bytes: bytes.into(),
+            },
+        })
+        .into();
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let output = saved.clone();
+    let interaction = gpui_view::TranscriptUi::default();
+    let ui = interaction.clone();
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        interaction: ui,
+        saved: output,
+        details: false,
+    });
+    cx.run_until_parked();
+    for (_, bytes) in images {
+        let source = std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            bytes.to_vec(),
+        ));
+        assert!(cx.update(|window, cx| source.get_render_image(window, cx).is_some()));
+    }
+    interaction.select_all();
+    assert_eq!(interaction.selected_markdown().as_deref(), Some(text));
+    let first = cx
+        .debug_bounds("focus-image-photos-0")
+        .expect("first thumbnail");
+    let second = cx
+        .debug_bounds("focus-image-photos-1")
+        .expect("second thumbnail");
+    assert_eq!(first.size, gpui::size(gpui::px(160.), gpui::px(120.)));
+    assert_eq!(first.top(), second.top());
+    assert!(first.right() < second.left());
+    let save = cx
+        .debug_bounds(format!("save-photos-{}", "7".repeat(64)).leak())
+        .unwrap();
+    cx.simulate_click(save.center(), Default::default());
+    assert_eq!(
+        *saved.borrow(),
+        vec![(4, "ses_photos".into(), "photos".into(), "7".repeat(64))]
+    );
+}
+
+#[gpui::test]
+fn focus_long_prompts_are_inset_and_replies_span_the_page(cx: &mut TestAppContext) {
+    let prompt = "Review the changes in the paging controls and check how the table responds to a narrow window. ".repeat(6);
+    let session = vec![
+        message("question", true, &prompt),
+        message(
+            "answer",
+            false,
+            &"The first page keeps its offset while additional records load. ".repeat(6),
+        ),
+    ];
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    for width in [1760., 1000.] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1000.)));
+        let prompt = cx.debug_bounds("transcript-4-question-0").unwrap();
+        let reply = cx.debug_bounds("transcript-4-answer-0-0").unwrap();
+        assert!(
+            prompt.size.height <= gpui::px(if width > 1000. { 150. } else { 240. }),
+            "long prompt is not a display headline: {prompt:?}"
+        );
+        assert!(reply.left() < prompt.left() && reply.right() > prompt.right());
+        assert!(reply.size.width > gpui::px(width - 100.));
+    }
+}
+
+#[gpui::test]
+fn focus_contains_every_prompt_in_a_long_session(cx: &mut TestAppContext) {
+    let session: Vec<_> = (0..36)
+        .map(|index| message(&format!("question-{index}"), true, "Review paging"))
+        .collect();
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state: interactive_state(session.clone()),
+        session,
+        ..Default::default()
+    });
+    let first = cx.debug_bounds("focus-prompt-question-0").unwrap();
+    let last = cx.debug_bounds("focus-prompt-question-35").unwrap();
+    assert!(first.bottom() < last.top());
+    assert!(cx.debug_bounds("focus-folio-map").is_none());
+}
+
+#[gpui::test]
+fn focus_shows_all_prompts_and_gates_without_a_pager(cx: &mut TestAppContext) {
+    let mut first = message("msg_first", true, "Audit paging");
+    first.parts = vec![ui::MessagePart::Text("Audit paging".into())];
+    let mut answer = message("msg_answer", false, "Two boundaries");
+    answer.parts = vec![ui::MessagePart::Text("Two boundaries".into())];
+    let mut prompt = message("msg_prompt", true, "Fix paging");
+    prompt.parts = vec![ui::MessagePart::Text("Fix paging".into())];
+    let mut reply = message("msg_reply", false, "Fixed");
+    reply.parts = vec![
+        focus_tool("part_shell", "shell", "completed"),
+        focus_tool("part_child", "subagent", "running"),
+        focus_tool("part_read", "read", "error"),
+        ui::MessagePart::Text("Fixed".into()),
+    ];
+    let mut state = interactive_state(vec![first, answer, prompt, reply]);
+    state.chat.selected_session = Some("ses_focus".into());
+    let gate = ui::PendingRequest {
+        id: "req_build".into(),
+        owner_session_id: "ses_focus".into(),
+        title: "Run bun run build".into(),
+        details: ui::DisplayValue::Text("bun run build".into()),
+        kind: ui::RequestKind::Permission { allow_always: true },
+        created: Some(9),
+    };
+    state.chat.requests = ui::Read::Ready(ui::AtRevision {
+        revision: 4,
+        value: vec![gate],
+    });
+    let session = match &state.chat.transcript {
+        ui::Read::Ready(read) => read.value.clone(),
+        _ => unreachable!(),
+    };
+    let (_, cx) = cx.add_window_view(move |_, _| FocusSheet {
+        state,
+        session,
+        details: true,
+        ..Default::default()
+    });
+    let headline = cx.debug_bounds("focus-prompt-msg_prompt").unwrap();
+    assert!(cx.debug_bounds("focus-prompt-msg_first").unwrap().bottom() < headline.top());
+    assert!(cx.debug_bounds("focus-kicker").is_none());
+    let reply = cx.debug_bounds("focus-reply-msg_reply").unwrap();
+    assert!(
+        reply.left() < headline.left(),
+        "the open reply begins before the inset prompt"
+    );
+    for kind in ["prompt", "tool", "subagent", "error", "reply", "gate"] {
+        assert!(
+            cx.debug_bounds(format!("focus-node-0-{kind}").leak())
+                .is_none(),
+            "no spine node is drawn ({kind})"
+        );
+    }
+    assert!(cx.debug_bounds("focus-gate-card-req_build").is_some());
+    assert!(cx.debug_bounds("focus-folio-map").is_none());
+}

@@ -1,0 +1,1237 @@
+use super::{unavailable, view_consumers::ViewConsumers};
+use crate::dispatch::Failure;
+use futures_channel::oneshot;
+use futures_util::FutureExt as _;
+use maitake_sync::WaitQueue;
+use see::sync as watch;
+use std::{
+    future::Future,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+};
+
+type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
+type Erased = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct Inbox(async_channel::Receiver<CompositionJob>);
+
+impl Inbox {
+    async fn recv(&self) -> Result<CompositionJob, async_channel::RecvError> {
+        self.0.recv().await
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
+
+#[derive(Clone)]
+struct CompositionHandle {
+    jobs: async_channel::Sender<CompositionJob>,
+}
+
+/// Owns a lifetime-erased `block_on` future. It drops the future before it signals the waiting
+/// caller on every path (completion, a cancelled task, or a job dropped unrun), so the caller's
+/// borrowed frame always outlives the future.
+struct Completion {
+    future: Option<Erased>,
+    done: std::sync::mpsc::SyncSender<()>,
+}
+
+impl Completion {
+    async fn run(mut self) {
+        if let Some(future) = self.future.as_mut() {
+            future.await;
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        drop(self.future.take());
+        let _ = self.done.send(());
+    }
+}
+
+impl CompositionHandle {
+    fn block_on<F>(&self, future: F) -> Result<F::Output, Failure>
+    where
+        F: Future + Send,
+        F::Output: Send,
+    {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut outcome: Option<std::thread::Result<F::Output>> = None;
+        let outcome_ptr = (&mut outcome as *mut Option<std::thread::Result<F::Output>>) as usize;
+        let boxed: std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> = Box::pin(async move {
+            let value = std::panic::AssertUnwindSafe(future).catch_unwind().await;
+            unsafe {
+                *(outcome_ptr as *mut Option<std::thread::Result<F::Output>>) = Some(value);
+            }
+        });
+        // SAFETY: `Completion` drops the future before it signals `done_rx` on every path, and
+        // this frame returns only after that signal or after the sender is gone with the
+        // future, so the erased borrows never outlive `future` and `outcome`.
+        let erased: Erased = unsafe { std::mem::transmute(boxed) };
+        let completion = Completion {
+            future: Some(erased),
+            done: done_tx,
+        };
+        let job: CompositionJob = Box::new(move || {
+            compio::runtime::spawn(completion.run()).detach();
+        });
+        if let Err(rejected) = self.jobs.try_send(job) {
+            drop(rejected);
+            let _ = done_rx.recv();
+            return Err(unavailable("composition runtime"));
+        }
+        match done_rx.recv() {
+            Ok(()) => match outcome {
+                Some(Ok(value)) => Ok(value),
+                Some(Err(_)) => Err(unavailable("composition task")),
+                None => Err(unavailable("composition runtime")),
+            },
+            Err(_) => Err(unavailable("composition runtime")),
+        }
+    }
+}
+
+type Owner = (oneshot::Sender<()>, JoinHandle<Result<(), Failure>>);
+
+pub(super) struct Composition {
+    handle: CompositionHandle,
+    closed: AtomicBool,
+    owner: Mutex<Option<Owner>>,
+    reports: Arc<Mutex<Option<Maintainer>>>,
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: Wake,
+    consumers: Mutex<Option<ViewConsumers>>,
+    ready: Option<watch::Receiver<bool>>,
+    quota_published: watch::Sender<()>,
+}
+
+struct Reports {
+    client: ycoding_core::ycoding_store::Client,
+    directory: std::path::PathBuf,
+    ready: Option<watch::Receiver<bool>>,
+    operational_version: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct Wake {
+    sender: std::sync::mpsc::SyncSender<()>,
+    mirror: std::sync::mpsc::SyncSender<()>,
+    presentations: std::sync::mpsc::SyncSender<()>,
+    stopped: Arc<AtomicBool>,
+    shutdown: Arc<WaitQueue>,
+    analytics: Arc<std::sync::OnceLock<ycoding_core::ycoding_store::analytics::Shutdown>>,
+}
+
+impl Wake {
+    pub fn notify(&self) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        self.notify_mirror();
+        self.notify_usage()
+    }
+
+    fn notify_mirror(&self) {
+        if !self.stopped.load(Ordering::Acquire) {
+            let _ = self.mirror.try_send(());
+        }
+    }
+
+    fn notify_usage(&self) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        !matches!(
+            self.sender.try_send(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+        )
+    }
+
+    fn notify_presentations(&self) {
+        if !self.stopped.load(Ordering::Acquire) {
+            let _ = self.presentations.try_send(());
+        }
+    }
+}
+
+fn is_mirror_table(table: &str) -> bool {
+    use ycoding_core::ycoding_store::{
+        TableSpec, analytics, project, resources, session, usage_cells,
+    };
+    matches!(
+        table,
+        analytics::DeliveryTable::NAME
+            | analytics::IntentTable::NAME
+            | resources::RequestTable::NAME
+            | resources::UsageAnalyticsRequestTable::NAME
+            | resources::UsageTable::NAME
+            | resources::ConsentTable::NAME
+            | resources::LatencyTable::NAME
+            | resources::ProviderQuotaSnapshotTable::NAME
+            | resources::ProviderQuotaSampleTable::NAME
+            | usage_cells::CellTable::NAME
+            | usage_cells::LeafTable::NAME
+            | usage_cells::SampleTable::NAME
+            | usage_cells::UnpricedTable::NAME
+            | usage_cells::BackfillTable::NAME
+            | session::SessionTable::NAME
+            | session::TaskTable::NAME
+            | project::ProjectTable::NAME
+    )
+}
+
+fn is_usage_table(table: &str) -> bool {
+    use ycoding_core::ycoding_store::{TableSpec, analytics, resources};
+    ycoding_core::usage_view::USAGE_SOURCE_TABLES.contains(&table)
+        || matches!(
+            table,
+            analytics::DeliveryTable::NAME
+                | analytics::facts::BackfillTable::NAME
+                | resources::CredentialTable::NAME
+        )
+}
+
+const QUOTA_SCHEDULE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+fn until_next_hour(now_ms: i64) -> std::time::Duration {
+    let elapsed = now_ms.rem_euclid(3_600_000) as u64;
+    let remaining = 3_600_000_u64.saturating_sub(elapsed).max(1_000);
+    std::time::Duration::from_millis(remaining)
+}
+
+fn next_usage_wait(now_ms: i64, needs_retry: bool, has_locations: bool) -> std::time::Duration {
+    if needs_retry {
+        std::time::Duration::from_secs(30)
+    } else if has_locations {
+        until_next_hour(now_ms).min(QUOTA_SCHEDULE_INTERVAL)
+    } else {
+        until_next_hour(now_ms)
+    }
+}
+
+#[derive(Clone)]
+struct Inputs {
+    views: ycoding_core::usage_view::Service,
+    quota: ycoding_core::resources::model::quota::Service,
+    locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
+}
+
+impl Composition {
+    #[cfg(test)]
+    pub fn start() -> Result<Self, Failure> {
+        Self::build(None)
+    }
+    #[cfg(test)]
+    pub fn start_reports(
+        client: ycoding_core::ycoding_store::Client,
+        directory: std::path::PathBuf,
+        ready: Option<watch::Receiver<bool>>,
+    ) -> Result<Self, Failure> {
+        Self::start_reports_for_version(client, directory, ready, None)
+    }
+    pub fn start_reports_for_version(
+        client: ycoding_core::ycoding_store::Client,
+        directory: std::path::PathBuf,
+        ready: Option<watch::Receiver<bool>>,
+        operational_version: Option<String>,
+    ) -> Result<Self, Failure> {
+        Self::build(Some(Reports {
+            client,
+            directory,
+            ready,
+            operational_version,
+        }))
+    }
+    fn build(reports: Option<Reports>) -> Result<Self, Failure> {
+        let consumer_ready = reports.as_ref().and_then(|reports| reports.ready.clone());
+        let (ready, receiver) = std::sync::mpsc::sync_channel(1);
+        let (stop, stopped) = oneshot::channel();
+        let (sender, incoming) = std::sync::mpsc::sync_channel(1);
+        let (mirror, mirror_incoming) = std::sync::mpsc::sync_channel(1);
+        let (presentations, presentation_incoming) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake {
+            sender,
+            mirror,
+            presentations,
+            stopped: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(WaitQueue::new()),
+            analytics: Arc::default(),
+        };
+        let inputs = Arc::new(Mutex::new(None));
+        let maintainers = Arc::new(Mutex::new(None));
+        let source = inputs.clone();
+        let owners = maintainers.clone();
+        let signal = wake.clone();
+        let (jobs_tx, jobs_rx) = async_channel::unbounded::<CompositionJob>();
+        let handle = CompositionHandle { jobs: jobs_tx };
+        let worker_handle = handle.clone();
+        let task = std::thread::Builder::new()
+            .name("ycoding-composition".into())
+            .spawn(move || {
+                let inbox = Inbox(jobs_rx);
+                let runtime = compio::runtime::Runtime::new();
+                match runtime {
+                    Ok(runtime) => {
+                        if let Some(reports) = reports {
+                            *owners.lock().unwrap_or_else(PoisonError::into_inner) =
+                                start_analytics(
+                                    reports,
+                                    source,
+                                    signal,
+                                    (incoming, mirror_incoming, presentation_incoming),
+                                    worker_handle.clone(),
+                                );
+                        }
+                        if ready.send(Ok(())).is_err() {
+                            return Ok(());
+                        }
+                        runtime.block_on(async move {
+                            let mut stopped = std::pin::pin!(stopped.fuse());
+                            loop {
+                                let mut next = std::pin::pin!(inbox.recv().fuse());
+                                futures_util::select! {
+                                    _ = stopped => break,
+                                    job = next => match job {
+                                        Ok(job) => job(),
+                                        Err(_) => break,
+                                    },
+                                }
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        let _ = ready.send(Err(unavailable("composition runtime")));
+                    }
+                }
+                if let Some(mut maintainer) =
+                    owners.lock().unwrap_or_else(PoisonError::into_inner).take()
+                {
+                    maintainer.stop()?;
+                }
+                Ok(())
+            })
+            .map_err(|_| unavailable("composition runtime"))?;
+        receiver
+            .recv()
+            .map_err(|_| unavailable("composition runtime"))??;
+        Ok(Self {
+            handle,
+            closed: AtomicBool::new(false),
+            owner: Mutex::new(Some((stop, task))),
+            reports: maintainers,
+            inputs,
+            wake,
+            consumers: Mutex::new(None),
+            ready: consumer_ready,
+            quota_published: watch::Sender::new(()),
+        })
+    }
+
+    pub fn bind_reports(
+        &self,
+        client: &ycoding_core::ycoding_store::Client,
+        views: ycoding_core::usage_view::Service,
+        quota: ycoding_core::resources::model::quota::Service,
+        locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
+    ) {
+        *self.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(Inputs {
+            views,
+            quota: quota.clone(),
+            locations: locations.clone(),
+        });
+        *self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(ViewConsumers::start(client.clone(), self.ready.clone()));
+        let wake = self.wake.clone();
+        client.observe_commits(move |tables| {
+            if wake.stopped.load(Ordering::Acquire) {
+                return false;
+            }
+            if tables.iter().any(|table| is_mirror_table(table)) {
+                wake.notify_mirror();
+            }
+            if tables.iter().any(|table| is_usage_table(table)) {
+                wake.notify_usage();
+            }
+            true
+        });
+        let wake = self.wake.clone();
+        quota.observe_changes(move || wake.notify_usage());
+        let quota_published = self.quota_published.clone();
+        quota.observe_publications(move |location, generation| {
+            if locations
+                .get()
+                .and_then(|locations| locations.upgrade())
+                .is_some_and(|locations| {
+                    locations.current_sets().iter().any(|set| {
+                        set.info.directory == location.directory
+                            && set.info.workspace_id == location.workspace_id
+                            && set
+                                .production
+                                .as_ref()
+                                .is_some_and(|owner| owner.generation == generation)
+                    })
+                })
+            {
+                quota_published.send_modify(|_| {});
+            }
+        });
+        self.wake.notify();
+    }
+
+    pub fn quota_published(&self) -> watch::Sender<()> {
+        self.quota_published.clone()
+    }
+
+    pub fn wake(&self) -> Wake {
+        self.wake.clone()
+    }
+
+    /// Stops the report workers without blocking the calling reactor: their thread joins run on
+    /// the blocking pool, in the same order as `close`.
+    pub async fn stop_reports(&self) -> Result<(), Failure> {
+        self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
+        let consumers = self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut consumers) = consumers {
+            ycoding_core::exec::spawn_blocking(move || consumers.stop())
+                .await
+                .map_err(|_| unavailable("view consumers"))?;
+        }
+        self.retire_inputs();
+        let owner = self
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match owner {
+            Some(mut owner) => ycoding_core::exec::spawn_blocking(move || owner.stop())
+                .await
+                .map_err(|_| unavailable("analytics maintainer"))?,
+            None => Ok(()),
+        }
+    }
+
+    fn stop_reports_now(&self) -> Result<(), Failure> {
+        self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
+        if let Some(mut consumers) = self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            consumers.stop();
+        }
+        self.retire_inputs();
+        let owner = self
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut owner) = owner {
+            owner.stop()?;
+        }
+        Ok(())
+    }
+
+    fn retire_inputs(&self) {
+        if let Some(inputs) = self
+            .inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            inputs.views.invalidate();
+            inputs.quota.retire_publications();
+        }
+    }
+
+    pub fn run<T: Send>(
+        &self,
+        future: impl Future<Output = Result<T, Failure>> + Send,
+    ) -> Result<T, Failure> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(unavailable("composition runtime"));
+        }
+        self.handle.block_on(future)?
+    }
+
+    pub fn close(&self) -> Result<(), Failure> {
+        let reports = self.stop_reports_now();
+        self.closed.store(true, Ordering::Release);
+        self.handle.jobs.close();
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((stop, task)) = owner {
+            let _ = stop.send(());
+            task.join()
+                .map_err(|_| unavailable("composition runtime"))??;
+        }
+        reports
+    }
+}
+
+struct Maintainer {
+    wake: Wake,
+    task: Option<JoinHandle<()>>,
+}
+
+/// Runs one unit of report-worker work, logging a panic as a failed attempt so the worker
+/// retries on its bounded schedule instead of dying silently.
+fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::error!(stage, "report worker step panicked; retrying");
+            None
+        }
+    }
+}
+
+impl Maintainer {
+    fn stop(&mut self) -> Result<(), Failure> {
+        self.wake.stopped.store(true, Ordering::Release);
+        if let Some(signal) = self.wake.analytics.get() {
+            signal.stop();
+        }
+        self.wake.shutdown.wake_all();
+        let _ = self.wake.sender.try_send(());
+        let _ = self.wake.mirror.try_send(());
+        let _ = self.wake.presentations.try_send(());
+        if let Some(task) = self.task.take() {
+            task.join()
+                .map_err(|_| unavailable("analytics maintainer"))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Maintainer {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
+}
+
+type Receiver = std::sync::mpsc::Receiver<()>;
+
+fn start_analytics(
+    reports: Reports,
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: Wake,
+    incoming: (Receiver, Receiver, Receiver),
+    runtime: CompositionHandle,
+) -> Option<Maintainer> {
+    let signal = wake.clone();
+    match std::thread::Builder::new()
+        .name("ycoding-analytics-rebuild".into())
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                maintain(reports, inputs, signal, incoming, runtime)
+            }));
+            if outcome.is_err() {
+                tracing::error!("analytics maintainer panicked; report reads remain unavailable");
+                crate::monitoring_provider::clear();
+            }
+        }) {
+        Ok(task) => Some(Maintainer {
+            wake,
+            task: Some(task),
+        }),
+        Err(error) => {
+            tracing::error!(
+                "analytics maintainer failed to start ({error}); report reads remain unavailable"
+            );
+            None
+        }
+    }
+}
+
+fn maintain(
+    reports: Reports,
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: Wake,
+    (incoming, mirror_incoming, presentation_incoming): (Receiver, Receiver, Receiver),
+    runtime: CompositionHandle,
+) {
+    let Reports {
+        client,
+        directory,
+        ready,
+        operational_version,
+    } = reports;
+    if let Some(mut ready) = ready {
+        let admitted = runtime
+            .block_on(async {
+                let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                let _ = stopped.as_mut().subscribe();
+                if wake.stopped.load(Ordering::Acquire) {
+                    return false;
+                }
+                let waited = {
+                    let ready_wait = std::pin::pin!(ready.wait_for(|ready| *ready));
+                    match futures_util::future::select(stopped, ready_wait).await {
+                        futures_util::future::Either::Left(_) => Some(false),
+                        futures_util::future::Either::Right((Ok(_), _)) => Some(true),
+                        futures_util::future::Either::Right((Err(_), _)) => None,
+                    }
+                };
+                waited.unwrap_or_else(|| *ready.borrow_and_update())
+            })
+            .unwrap_or(false);
+        if !admitted {
+            return;
+        }
+    }
+    let build = operational_version
+        .as_ref()
+        .and_then(|_| ycoding_core::observability::executable_build_digest());
+    let engine = loop {
+        if wake.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        use ycoding_core::ycoding_store::analytics::{Engine, reports};
+        let opened = match operational_version.as_deref() {
+            Some(version) => Engine::start_with_operations(
+                client.clone(),
+                &directory,
+                reports::SOURCES,
+                version,
+                build.as_deref().unwrap_or_default(),
+            ),
+            None => reports::start(client.clone(), &directory),
+        };
+        match opened {
+            Ok(engine) => {
+                crate::launch::startup_stage("analytics_open", started);
+                break engine;
+            }
+            Err(error) => {
+                tracing::error!(
+                    "analytics owner failed to start ({error:?}); report reads remain unavailable"
+                );
+                if incoming.recv().is_err() {
+                    return;
+                }
+            }
+        }
+    };
+    let _ = wake.analytics.set(engine.shutdown_signal());
+    if wake.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    let handle = engine.handle();
+    use ycoding_core::ycoding_store::{
+        analytics::{
+            Maintenance, PresentationChange,
+            operations::{self, Metric, Outcome},
+        },
+        usage_cells,
+    };
+    let signal = wake.clone();
+    handle.observe_presentations(move |change| match change {
+        PresentationChange::Queued => signal.notify_presentations(),
+        PresentationChange::SummaryReady => {
+            signal.notify_usage();
+        }
+    });
+    let waiting_for_usage_cells = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let presentation_inputs = inputs.clone();
+        let presentations = std::thread::Builder::new()
+            .name("ycoding-usage-presentations".into())
+            .spawn_scoped(scope, || {
+                maintain_presentations(&handle, presentation_inputs, &wake, presentation_incoming)
+            });
+        if let Err(error) = presentations {
+            tracing::error!("Usage presentation preparation failed to start ({error})");
+        }
+        let usage = std::thread::Builder::new()
+            .name("ycoding-usage-preparation".into())
+            .spawn_scoped(scope, || {
+                maintain_usage(
+                    &client,
+                    inputs,
+                    &wake,
+                    incoming,
+                    runtime,
+                    &waiting_for_usage_cells,
+                )
+            });
+        if let Err(error) = usage {
+            tracing::error!("Usage preparation failed to start ({error})");
+        }
+        let mut provider_due = std::time::Instant::now();
+        while !wake.stopped.load(Ordering::Acquire) {
+            let maintenance_started = std::time::Instant::now();
+            let mut needs_retry = false;
+            let result = contained("analytics maintenance", || {
+                if !usage_cells::ready(&client.snapshot()?)? {
+                    waiting_for_usage_cells.store(true, Ordering::Release);
+                    wake.notify_usage();
+                    return Ok((None, true));
+                }
+                waiting_for_usage_cells.store(false, Ordering::Release);
+                handle
+                    .maintain()
+                    .map(|maintenance| (Some(maintenance), false))
+            });
+            if wake.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            if matches!(&result, Some(Ok((Some(Maintenance::Pending), _))))
+                || !matches!(&result, Some(Ok(_)))
+            {
+                operations::record(
+                    Metric::AnalyticsRebuild,
+                    maintenance_started.elapsed().as_micros() as u64,
+                    if matches!(&result, Some(Ok(_))) {
+                        Outcome::Ok
+                    } else {
+                        Outcome::Failed
+                    },
+                );
+            }
+            match result {
+                Some(Ok((Some(Maintenance::Complete), _)))
+                    if operational_version.is_some()
+                        && std::time::Instant::now() >= provider_due =>
+                {
+                    provider_due = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    if let Some(bytes) = client.physical_storage_bytes() {
+                        operations::record(Metric::StoreBytes, bytes, Outcome::Ok);
+                    }
+                    if crate::monitoring_provider::refresh(&client, &handle).is_err() {
+                        tracing::debug!("provider monitoring preparation unavailable");
+                    }
+                }
+                Some(Ok((Some(Maintenance::Pending), _))) => {
+                    std::thread::yield_now();
+                    continue;
+                }
+                Some(Ok((_, waiting))) => needs_retry |= waiting,
+                Some(Err(error)) => {
+                    needs_retry = true;
+                    tracing::error!("Analytics maintenance failed ({error})");
+                }
+                None => needs_retry = true,
+            }
+            let wait = if needs_retry || operational_version.is_some() {
+                mirror_incoming.recv_timeout(std::time::Duration::from_secs(30))
+            } else {
+                mirror_incoming
+                    .recv()
+                    .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
+            };
+            if matches!(wait, Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) {
+                break;
+            }
+        }
+    });
+    if operational_version.is_some() {
+        crate::monitoring_provider::clear();
+    }
+    if let Err(error) = engine.shutdown() {
+        tracing::error!("analytics shutdown failed ({error:?})");
+    }
+}
+
+fn maintain_presentations(
+    handle: &ycoding_core::ycoding_store::analytics::Handle,
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: &Wake,
+    incoming: Receiver,
+) {
+    while incoming.recv().is_ok() && !wake.stopped.load(Ordering::Acquire) {
+        let source = inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        contained("usage presentations", || {
+            if let Some(source) = source
+                && let Err(error) = source.views.register_standard(crate::ids::now_millis())
+            {
+                tracing::error!("Usage standard recipes unavailable ({error})");
+            }
+            if let Err(error) = handle.prepare_presentations() {
+                if matches!(
+                    error,
+                    ycoding_core::ycoding_store::analytics::Error::Store(
+                        ycoding_core::ycoding_store::Error::Domain {
+                            kind: "Usage.PreparedUnavailable",
+                            ..
+                        }
+                    )
+                ) {
+                    tracing::debug!(
+                        "Usage presentation refresh deferred: prepared data unavailable"
+                    );
+                } else {
+                    tracing::error!("Usage presentation worker unavailable ({error})");
+                }
+            }
+        });
+    }
+}
+
+fn maintain_usage(
+    client: &ycoding_core::ycoding_store::Client,
+    inputs: Arc<Mutex<Option<Inputs>>>,
+    wake: &Wake,
+    incoming: Receiver,
+    runtime: CompositionHandle,
+    waiting_for_usage_cells: &AtomicBool,
+) {
+    let mut capacity_blocked = false;
+    let mut retry_at = None;
+    loop {
+        if wake.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        let source = inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(source) = source else {
+            if incoming.recv().is_err() {
+                break;
+            }
+            continue;
+        };
+        if let Some(locations) = source
+            .locations
+            .get()
+            .and_then(|locations| locations.upgrade())
+        {
+            for (services, refresh) in locations.prepare_usage_locations() {
+                let Some(composed) = &services.production else {
+                    continue;
+                };
+                let reference = ycoding_core::ycoding_schema::location::Ref {
+                    directory: services.info.directory.clone(),
+                    workspace_id: services.info.workspace_id.clone(),
+                };
+                let result = if refresh {
+                    source
+                        .quota
+                        .request_refresh(&reference, composed.generation)
+                } else {
+                    source
+                        .quota
+                        .request_preparation(&reference, composed.generation)
+                };
+                if let Err(error) = result {
+                    tracing::error!("Usage Location preparation failed ({error})");
+                }
+            }
+        }
+        if let Some(deadline) = retry_at
+            && std::time::Instant::now() < deadline
+        {
+            if !wait_for_capacity_retry(&incoming, wake, deadline) {
+                break;
+            }
+            continue;
+        }
+        let mut needs_retry = false;
+        let mut has_locations = false;
+        use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
+        match contained("usage fact backfill", || facts::seed_batch(client)) {
+            Some(Ok(Maintenance::Pending)) => {
+                needs_retry = true;
+                wake.notify_usage();
+            }
+            Some(Ok(Maintenance::Complete)) => {}
+            Some(Err(error)) => {
+                needs_retry = true;
+                tracing::error!("Usage fact backfill failed ({error})");
+            }
+            None => needs_retry = true,
+        }
+        let maintained = contained("usage cell maintenance", || {
+            ycoding_core::ycoding_store::usage_cells::maintain(client)
+        })
+        .unwrap_or(Err(ycoding_core::ycoding_store::Error::Rejected(
+            "usage cell maintenance panicked",
+        )));
+        let result = match maintained {
+            Ok(false) => {
+                std::thread::yield_now();
+                continue;
+            }
+            Ok(true) => {
+                if waiting_for_usage_cells.swap(false, Ordering::AcqRel) {
+                    wake.notify_mirror();
+                }
+                source.views.canonical_capacity_blocked(false);
+                contained("usage publication", || source.views.publish()).unwrap_or(Err(
+                    ycoding_core::ycoding_store::Error::Rejected("usage publication panicked"),
+                ))
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(false) => {
+                capacity_blocked = false;
+                retry_at = None;
+                needs_retry = true;
+            }
+            Err(error) => {
+                if capacity_error(&error) {
+                    if canonical_capacity_error(&error) {
+                        source.views.canonical_capacity_blocked(true);
+                    }
+                    if !capacity_blocked {
+                        tracing::error!(
+                            "Usage publication failed ({error}); storage capacity is exhausted"
+                        );
+                    }
+                    capacity_blocked = true;
+                    retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
+                    continue;
+                }
+                capacity_blocked = false;
+                retry_at = None;
+                needs_retry = true;
+                tracing::error!("Usage publication failed ({error}); reads remain unavailable")
+            }
+            Ok(true) => {
+                capacity_blocked = false;
+                retry_at = None;
+                wake.notify_presentations();
+                if let Some(locations) = source
+                    .locations
+                    .get()
+                    .and_then(|locations| locations.upgrade())
+                {
+                    let sets = locations.current_sets();
+                    has_locations = sets.iter().any(|set| set.production.is_some());
+                    source.quota.retain_publications(
+                        &sets
+                            .iter()
+                            .filter_map(|set| {
+                                set.production.as_ref().map(|composed| {
+                                    (
+                                        ycoding_core::ycoding_schema::location::Ref {
+                                            directory: set.info.directory.clone(),
+                                            workspace_id: set.info.workspace_id.clone(),
+                                        },
+                                        composed.generation,
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    for set in sets {
+                        if wake.stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(composed) = &set.production else {
+                            continue;
+                        };
+                        let reference = ycoding_core::ycoding_schema::location::Ref {
+                            directory: set.info.directory.clone(),
+                            workspace_id: set.info.workspace_id.clone(),
+                        };
+                        if let Err(error) = source
+                            .quota
+                            .ensure_loaded_demand(&reference, composed.generation)
+                        {
+                            tracing::error!("Usage Location preparation failed ({error})");
+                            continue;
+                        }
+                        match source.quota.needs_publish(&reference, composed.generation) {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                tracing::error!("Quota publication check failed ({error})");
+                                continue;
+                            }
+                        }
+                        let catalog = composed.models.catalog();
+                        let providers = catalog
+                            .providers
+                            .iter()
+                            .map(|record| record.provider.id.clone())
+                            .collect::<Vec<_>>();
+                        let quota = source.quota.for_catalog(&catalog);
+                        drop(catalog);
+                        let now = match ycoding_core::ycoding_schema::schema::NonNegativeInt::new(
+                            crate::ids::now_millis(),
+                        ) {
+                            Ok(now) => now,
+                            Err(_) => {
+                                needs_retry = true;
+                                tracing::error!("Quota publication clock unavailable");
+                                break;
+                            }
+                        };
+                        let published = runtime
+                            .block_on(async {
+                                let mut stopped = std::pin::pin!(wake.shutdown.wait());
+                                let _ = stopped.as_mut().subscribe();
+                                if wake.stopped.load(Ordering::Acquire) {
+                                    return None;
+                                }
+                                let publish = std::pin::pin!(quota.publish(
+                                    &source.views,
+                                    &reference,
+                                    composed.generation,
+                                    &providers,
+                                    now
+                                ));
+                                match futures_util::future::select(stopped, publish).await {
+                                    futures_util::future::Either::Left(_) => None,
+                                    futures_util::future::Either::Right((result, _)) => {
+                                        Some(result)
+                                    }
+                                }
+                            })
+                            .ok()
+                            .flatten();
+                        match published {
+                            None => break,
+                            Some(Ok(true)) => {}
+                            Some(Ok(false)) => {
+                                needs_retry = true;
+                                wake.notify_usage();
+                            }
+                            Some(Err(error)) => {
+                                needs_retry = true;
+                                tracing::error!("Quota publication failed ({error})")
+                            }
+                        }
+                        source.quota.retain_publications(
+                            &locations
+                                .current_sets()
+                                .iter()
+                                .filter_map(|set| {
+                                    set.production.as_ref().map(|composed| {
+                                        (
+                                            ycoding_core::ycoding_schema::location::Ref {
+                                                directory: set.info.directory.clone(),
+                                                workspace_id: set.info.workspace_id.clone(),
+                                            },
+                                            composed.generation,
+                                        )
+                                    })
+                                })
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                }
+            }
+        }
+        let wait_timeout = next_usage_wait(crate::ids::now_millis(), needs_retry, has_locations);
+        if matches!(
+            incoming.recv_timeout(wait_timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            break;
+        }
+    }
+}
+
+fn capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
+    use ycoding_core::ycoding_store::{Error, analytics};
+    match error {
+        Error::StorageBudgetExceeded => true,
+        Error::Record(source) => matches!(
+            source.downcast_ref::<analytics::Error>(),
+            Some(
+                analytics::Error::StorageBudgetExceeded
+                    | analytics::Error::Store(Error::StorageBudgetExceeded)
+            )
+        ),
+        _ => false,
+    }
+}
+
+fn canonical_capacity_error(error: &ycoding_core::ycoding_store::Error) -> bool {
+    use ycoding_core::ycoding_store::{Error, analytics};
+    match error {
+        Error::StorageBudgetExceeded => true,
+        Error::Record(source) => matches!(
+            source.downcast_ref::<analytics::Error>(),
+            Some(analytics::Error::Store(Error::StorageBudgetExceeded))
+        ),
+        _ => false,
+    }
+}
+
+fn wait_for_capacity_retry(incoming: &Receiver, wake: &Wake, deadline: std::time::Instant) -> bool {
+    if wake.stopped.load(Ordering::Acquire) {
+        return false;
+    }
+    !matches!(
+        incoming.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ) && !wake.stopped.load(Ordering::Acquire)
+}
+
+impl Drop for Composition {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn closing_composition_releases_queued_callers_while_a_handle_survives() {
+        let (jobs, receiver) = async_channel::unbounded::<CompositionJob>();
+        let inbox = Inbox(receiver);
+        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let pending = Completion {
+            future: Some(Box::pin(async { panic!("queued job must not run") })),
+            done,
+        };
+        assert!(jobs.try_send(Box::new(move || drop(pending))).is_ok());
+        drop(inbox);
+        assert!(finished.try_recv().is_ok());
+        assert!(jobs.is_closed());
+    }
+
+    #[test]
+    fn capacity_retry_processes_wakes_and_exits_on_shutdown() {
+        let (sender, incoming) = std::sync::mpsc::sync_channel(1);
+        let (mirror, _) = std::sync::mpsc::sync_channel(1);
+        let (presentations, _) = std::sync::mpsc::sync_channel(1);
+        let wake = Wake {
+            sender: sender.clone(),
+            mirror,
+            presentations,
+            stopped: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(WaitQueue::new()),
+            analytics: Arc::default(),
+        };
+        let (result, finished) = std::sync::mpsc::channel();
+        let worker_wake = wake.clone();
+        let worker = std::thread::spawn(move || {
+            result
+                .send(wait_for_capacity_retry(
+                    &incoming,
+                    &worker_wake,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                ))
+                .unwrap();
+        });
+        sender.send(()).unwrap();
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+        );
+        worker.join().unwrap();
+        wake.stopped.store(true, Ordering::Release);
+        let (_sender, incoming) = std::sync::mpsc::sync_channel(1);
+        assert!(!wait_for_capacity_retry(
+            &incoming,
+            &wake,
+            std::time::Instant::now() + std::time::Duration::from_secs(30)
+        ));
+        assert!(capacity_error(
+            &ycoding_core::ycoding_store::Error::StorageBudgetExceeded
+        ));
+        assert!(!capacity_error(
+            &ycoding_core::ycoding_store::Error::Rejected("synthetic")
+        ));
+    }
+
+    #[compio::test]
+    async fn synchronous_acquisition_keeps_async_owners_alive_and_joins_them() {
+        let runtime = Arc::new(Composition::start().unwrap());
+        let (release, released) = oneshot::channel();
+        let (finished, done) = oneshot::channel();
+        let worker = runtime
+            .run(async {
+                Ok(ycoding_core::exec::spawn(async {
+                    released.await.unwrap();
+                    finished.send(()).unwrap();
+                }))
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        done.await.unwrap();
+        worker.await.unwrap();
+        runtime.close().unwrap();
+        runtime.close().unwrap();
+        assert!(runtime.run(async { Ok(()) }).is_err());
+    }
+
+    #[test]
+    fn commit_filters_skip_unrelated_tables_and_hour_wait_targets_boundary() {
+        use ycoding_core::ycoding_store::{TableSpec, resources, session, usage_cells};
+
+        for unrelated in [
+            session::EventTable::NAME,
+            session::MessageTable::NAME,
+            "consumer_cursor",
+        ] {
+            assert!(!is_mirror_table(unrelated), "{unrelated}");
+            assert!(!is_usage_table(unrelated), "{unrelated}");
+        }
+        assert!(is_usage_table(session::AdmissionReceiptTable::NAME));
+        assert!(!is_mirror_table(session::AdmissionReceiptTable::NAME));
+        assert!(is_mirror_table(usage_cells::CellTable::NAME));
+        assert!(is_usage_table(usage_cells::CellTable::NAME));
+        assert!(is_usage_table(resources::CredentialTable::NAME));
+        assert!(!is_mirror_table(resources::CredentialTable::NAME));
+
+        assert_eq!(
+            until_next_hour(0),
+            std::time::Duration::from_millis(3_600_000)
+        );
+        assert_eq!(
+            until_next_hour(3_599_500),
+            std::time::Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            until_next_hour(1_800_000),
+            std::time::Duration::from_millis(1_800_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, false, false),
+            std::time::Duration::from_millis(1_800_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, false, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            next_usage_wait(3_590_000, false, true),
+            std::time::Duration::from_millis(10_000)
+        );
+        assert_eq!(
+            next_usage_wait(1_800_000, true, true),
+            std::time::Duration::from_secs(30)
+        );
+    }
+}

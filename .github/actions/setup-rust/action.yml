@@ -1,0 +1,229 @@
+name: "Setup Rust"
+description: "Select the pinned Rust toolchain, optional components, checksum-verified protoc, the Cargo registry cache, and the shared sccache compiler cache on R2"
+inputs:
+  cache-profile:
+    description: "Cache key name for the Cargo dependency cache (release, pr-release, dev, clients, or a job name); empty disables it"
+    required: false
+    default: "release"
+  components:
+    description: "Space-separated rustup components to install (for example 'rustfmt clippy'); empty installs rustc and cargo only"
+    required: false
+    default: "rustfmt clippy"
+  install-protoc:
+    description: "Whether to install checksum-verified protoc"
+    required: false
+    default: "true"
+  sccache-endpoint:
+    description: "R2 S3 endpoint for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-access-key-id:
+    description: "R2 access key ID for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-secret-access-key:
+    description: "R2 secret access key for the shared compiler cache; empty disables sccache"
+    required: false
+    default: ""
+  sccache-read-only:
+    description: "Whether the compiler cache may only be read; use it for jobs that run untrusted or test code"
+    required: false
+    default: "false"
+outputs:
+  cargo-cache-hit:
+    description: "Whether the dependency cache was restored by its exact key"
+    value: ${{ steps.cargo-cache.outputs.cache-hit }}
+  cargo-cache-key:
+    description: "Primary key for the dependency cache saved by setup-rust/save"
+    value: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+runs:
+  using: "composite"
+  steps:
+    - name: Configure Cargo environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = Windows ]; then
+          cargo_home="$(cygpath -w "$RUNNER_TEMP/cargo-home")"
+          cache_home="$(cygpath -m "$RUNNER_TEMP/cargo-home")"
+        else
+          cargo_home="$HOME/.cargo"
+          cache_home="$HOME/.cargo"
+        fi
+        {
+          echo "CARGO_HOME=$cargo_home"
+          echo "YCODING_CARGO_CACHE_HOME=$cache_home"
+        } >> "$GITHUB_ENV"
+
+    - name: Exclude Windows build paths from Defender
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        try {
+          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (Join-Path $env:USERPROFILE ".rustup")) | Where-Object { $_ }
+          foreach ($path in $paths) {
+            Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+          }
+        } catch {
+          Write-Host "::notice::Skipping Windows Defender path exclusions: $_"
+        }
+
+    - name: Install Rust toolchain
+      shell: bash
+      env:
+        RUST_VERSION: "1.100.1"
+        RUST_COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        command -v rustup >/dev/null || { echo "rustup is not installed on this runner; setup-rust requires a runner image that provides rustup" >&2; exit 1; }
+        check_component() {
+          case "$1" in
+            rustfmt) rustup run "$RUST_VERSION" cargo fmt --version >/dev/null 2>&1 ;;
+            clippy) rustup run "$RUST_VERSION" cargo clippy --version >/dev/null 2>&1 ;;
+            *) rustup component list --toolchain "$RUST_VERSION" --installed | grep -q "^$1" ;;
+          esac
+        }
+        install_args=(toolchain install "$RUST_VERSION" --profile minimal)
+        missing=0
+        if ! rustup run "$RUST_VERSION" rustc --version >/dev/null 2>&1; then
+          missing=1
+        fi
+        for component in $RUST_COMPONENTS; do
+          install_args+=(--component "$component")
+          if [ "$missing" -eq 0 ] && ! check_component "$component"; then
+            missing=1
+          fi
+        done
+        if [ "$missing" -eq 1 ]; then
+          rustup "${install_args[@]}"
+        fi
+        {
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION"
+          echo "CARGO_INCREMENTAL=0"
+        } >> "$GITHUB_ENV"
+        export RUSTUP_TOOLCHAIN="$RUST_VERSION"
+        test "$(rustc --version | cut -d' ' -f2)" = "$RUST_VERSION"
+        if [ "$RUNNER_OS" = Windows ]; then
+          rustc -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+        fi
+        cargo --version
+        for component in $RUST_COMPONENTS; do
+          case "$component" in
+            rustfmt) cargo fmt --version ;;
+            clippy) cargo clippy --version ;;
+          esac
+        done
+
+    - name: Install sccache
+      id: sccache-install
+      if: inputs.sccache-endpoint != '' && inputs.sccache-access-key-id != '' && inputs.sccache-secret-access-key != ''
+      continue-on-error: true
+      uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+      with:
+        version: v0.21.0
+
+    - name: Enable sccache
+      if: steps.sccache-install.outcome == 'success'
+      shell: bash
+      env:
+        SCCACHE_R2_ENDPOINT: ${{ inputs.sccache-endpoint }}
+        SCCACHE_R2_ACCESS_KEY_ID: ${{ inputs.sccache-access-key-id }}
+        SCCACHE_R2_SECRET_ACCESS_KEY: ${{ inputs.sccache-secret-access-key }}
+        SCCACHE_READ_ONLY: ${{ inputs.sccache-read-only }}
+      run: |
+        set -euo pipefail
+        if ! sccache --version; then
+          echo "::notice::sccache is unavailable; compiling without the shared compiler cache."
+          exit 0
+        fi
+        basedirs="$CARGO_HOME/registry/src"
+        if [ "$RUNNER_OS" != Windows ]; then basedirs="$basedirs:${RUSTUP_HOME:-$HOME/.rustup}"; fi
+        {
+          echo "RUSTC_WRAPPER=sccache"
+          echo "SCCACHE_BUCKET=ycoding-rust-cache"
+          echo "SCCACHE_ENDPOINT=$SCCACHE_R2_ENDPOINT"
+          echo "SCCACHE_REGION=auto"
+          echo "SCCACHE_S3_KEY_PREFIX=sccache"
+          echo "SCCACHE_SKIP_CACHE_CHECK=1"
+          echo "SCCACHE_BASEDIRS=$basedirs"
+          echo "AWS_ACCESS_KEY_ID=$SCCACHE_R2_ACCESS_KEY_ID"
+          echo "AWS_SECRET_ACCESS_KEY=$SCCACHE_R2_SECRET_ACCESS_KEY"
+        } >> "$GITHUB_ENV"
+        if [ "$SCCACHE_READ_ONLY" = true ]; then echo "SCCACHE_S3_RW_MODE=READ_ONLY" >> "$GITHUB_ENV"; fi
+
+    - name: Cache protoc archive
+      if: inputs.install-protoc != 'false'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/protoc-cache-36.2
+        key: ${{ runner.os }}-${{ runner.arch }}-protoc-36.2
+
+    - name: Install protoc
+      if: inputs.install-protoc != 'false'
+      shell: bash
+      env:
+        PROTOC_VERSION: "36.2"
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) asset=linux-x86_64; sha256=121f6c7afe1d4d0e3ea6aab9432038599250134cbf4474cb1167d2c7decd4278 ;;
+          macOS-ARM64) asset=osx-aarch_64; sha256=9cd98a532c5c5e0c4161314de0225de27e4c8a323917b6ea7b1b714d3ae23466 ;;
+          macOS-X64) asset=osx-x86_64; sha256=228cc7add4616cc14ca5e80dee83209d44449a7aee95a914ae748fa374efb078 ;;
+          Windows-X64) asset=win64; sha256=f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3 ;;
+          *) echo "Unsupported runner for protoc $PROTOC_VERSION: $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        cache_dir="$RUNNER_TEMP/protoc-cache-$PROTOC_VERSION"
+        cached_archive="$cache_dir/protoc-$PROTOC_VERSION-$asset.zip"
+        directory="$RUNNER_TEMP/protoc-$PROTOC_VERSION"
+        archive="$directory/protoc-$PROTOC_VERSION-$asset.zip"
+        archive_digest() {
+          if command -v sha256sum >/dev/null; then sha256sum < "$archive"; else shasum -a 256 < "$archive"; fi | cut -d' ' -f1
+        }
+        rm -rf "$directory"
+        mkdir -p "$directory" "$cache_dir"
+        if [ -f "$cached_archive" ]; then
+          cp "$cached_archive" "$archive"
+          actual="$(archive_digest)"
+          if [ "$actual" != "$sha256" ]; then rm -f "$cached_archive" "$archive"; fi
+        fi
+        if [ ! -f "$archive" ]; then
+          curl --fail --silent --show-error --location --retry 3 --output "$archive" "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-$asset.zip"
+          actual="$(archive_digest)"
+          test "$actual" = "$sha256" || { echo "protoc checksum mismatch for $asset: expected $sha256, got $actual" >&2; exit 1; }
+          cp "$archive" "$cached_archive"
+        fi
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          powershell -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$archive")' -DestinationPath '$(cygpath -w "$directory")'"
+          executable="$directory/bin/protoc.exe"
+        else
+          unzip -q "$archive" -d "$directory"
+          executable="$directory/bin/protoc"
+        fi
+        test "$("$executable" --version | tr -d '\r')" = "libprotoc $PROTOC_VERSION"
+        if [ "$RUNNER_OS" = "Windows" ]; then executable="$(cygpath -w "$executable")"; fi
+        echo "PROTOC=$executable" >> "$GITHUB_ENV"
+
+    - name: Restore Cargo registry
+      if: inputs.cache-profile != ''
+      id: cargo-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/index/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/registry/cache/
+          ${{ env.YCODING_CARGO_CACHE_HOME }}/git/db/
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-cargo-${{ inputs.cache-profile }}-rust-1.100.1-
+
+    - name: Verify Windows native build tools
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        set -euo pipefail
+        perl='C:\Strawberry\perl\bin\perl.exe'
+        executable="$(cygpath -u "$perl")"
+        test -x "$executable" || { echo "Windows OpenSSL builds require the runner's Strawberry Perl at $perl" >&2; exit 1; }
+        "$executable" -MIPC::Cmd -MLocale::Maketext::Simple -e 'die "Expected native Windows Perl\n" unless $^O eq "MSWin32"; print "Windows Perl $^V\n"'
+        nasm -v
+        printf '%s\n' "OPENSSL_SRC_PERL=$perl" "AWS_LC_SYS_PREBUILT_NASM=1" >> "$GITHUB_ENV"

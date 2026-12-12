@@ -1,0 +1,61 @@
+panel 0 0 110 30
+| YCoding   Workspaces                                          ● Connecting…   usage unreported   ● SANDBOXED
+~1:-/181b23 1:62dcad/181b23b 1:ffb4a1/181b23b 1:ffb596/181b23b 1:ffb88a/181b23b 1:ffbb7f/181b23b 1:fbbe74/181b23b 1:f6c36b/181b23b 3:-/181b23 10:e0e2ed/181b23b 42:-/181b23 1:c2c6d6/181b23 1:-/181b23 11:c2c6d6/181b23 3:-/181b23 5:c2c6d6/181b23 1:-/181b23 10:c2c6d6/181b23 3:-/181b23 1:62dcad/181b23 1:-/181b23 9:62dcad/181b23 1:-/181b23
+|
+~110:-/10131b
+|   Workspaces · 6 loaded                                                                                esc
+~3:-/10131b 10:e0e2ed/10131bb 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 80:-/10131b 3:c2c6d6/10131b 3:-/10131b
+| ▌ Search workspaces                            │                                                          │
+~1:-/10131b 1:4d8eff/0b0e15 1:-/0b0e15 6:c2c6d6/0b0e15 1:-/0b0e15 10:c2c6d6/0b0e15 28:-/0b0e15 1:ffb4a1/0b0e15 58:-/0b0e15 1:ffb4a1/0b0e15 2:-/10131b
+|                                                │                                                          │
+~48:-/10131b 1:ffb4a1/0b0e15 58:-/0b0e15 1:ffb4a1/0b0e15 2:-/10131b
+|        /                                       │  ✗ Error · Failed to delete project copy                 │
+~2:-/10131b 6:-/0b0e15 1:c2c6d6/0b0e15 39:-/0b0e15 1:ffb4a1/0b0e15 2:-/0b0e15 1:ffb4a1/0b0e15b 1:-/0b0e15 5:ffb4a1/0b0e15b 1:-/0b0e15 1:ffb4a1/0b0e15b 1:-/0b0e15 6:ffb4a1/0b0e15b 1:-/0b0e15 2:ffb4a1/0b0e15b 1:-/0b0e15 6:ffb4a1/0b0e15b 1:-/0b0e15 7:ffb4a1/0b0e15b 1:-/0b0e15 4:ffb4a1/0b0e15b 17:-/0b0e15 1:ffb4a1/0b0e15 2:-/0b0e15
+|    ✓ folder   /tmp/scratch                     │                                                          │
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 12:e0e2ed/1d2027 21:-/1d2027 1:ffb4a1/0b0e15 58:-/0b0e15 1:ffb4a1/0b0e15 2:-/1d2027
+|                                                │  UnexpectedStatus                                        │
+~2:-/10131b 46:-/1d2027 1:ffb4a1/0b0e15 2:-/0b0e15 16:e0e2ed/0b0e15 40:-/0b0e15 1:ffb4a1/0b0e15 2:-/1d2027
+|      app /srv/app                              │                                                          │
+~2:-/10131b 4:-/0b0e15 3:adc6ff/0b0e15b 1:-/0b0e15 8:c2c6d6/0b0e15 30:-/0b0e15 1:ffb4a1/0b0e15 58:-/0b0e15 1:ffb4a1/0b0e15 2:-/0b0e15
+|    ✓ main     /srv/app                         │                                                          │
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 5:-/1d2027 8:e0e2ed/1d2027 25:-/1d2027 1:ffb4a1/0b0e15 58:-/0b0e15 1:ffb4a1/0b0e15 2:-/1d2027
+|   ▌✓ copy     /srv/copies/app-feature                                           1 sess 2 hr ago
+~2:-/10131b 1:-/1d2027 1:4d8eff/272a32 1:e0e2ed/272a32b 1:-/272a32 4:e0e2ed/272a32b 5:-/272a32 23:e0e2ed/272a32b 43:-/272a32 1:e0e2ed/272a32b 1:-/272a32 4:e0e2ed/272a32b 1:-/272a32 1:e0e2ed/272a32b 1:-/272a32 2:e0e2ed/272a32b 1:-/272a32 3:e0e2ed/272a32b 14:-/272a32
+|    ✓ subdir   /srv/app/packages/core                                           2 sess yesterday
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 6:e0e2ed/1d2027 3:-/1d2027 22:e0e2ed/1d2027 43:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 9:e0e2ed/1d2027 14:-/1d2027
+|    ○ checkout …/elsewhere/app-old-checkout-with-a-really-long-directory-name 12 sess 9 days ago
+~2:-/10131b 2:-/1d2027 1:c2c6d6/1d2027 1:-/1d2027 8:c2c6d6/1d2027 1:-/1d2027 62:c2c6d6/1d2027 1:-/1d2027 2:c2c6d6/1d2027 1:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 1:c2c6d6/1d2027 1:-/1d2027 4:c2c6d6/1d2027 1:-/1d2027 3:c2c6d6/1d2027 14:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|      docs /srv/docs
+~2:-/10131b 4:-/0b0e15 4:adc6ff/0b0e15b 1:-/0b0e15 9:c2c6d6/0b0e15 90:-/0b0e15
+|    ✓ main     /srv/docs                                                       0 sess 59 min ago
+~2:-/10131b 2:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 5:-/1d2027 9:e0e2ed/1d2027 55:-/1d2027 1:e0e2ed/1d2027 1:-/1d2027 4:e0e2ed/1d2027 1:-/1d2027 2:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 1:-/1d2027 3:e0e2ed/1d2027 14:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|
+~2:-/10131b 108:-/1d2027
+|           ↑↓ select · enter open · ctrl+d delete copy · ctrl+x forget · ctrl+r refresh · esc back
+~11:-/10131b 2:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 5:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 6:c2c6d6/10131b 1:-/10131b 7:c2c6d6/10131b 1:-/10131b 1:c2c6d6/10131b 1:-/10131b 3:c2c6d6/10131b 1:-/10131b 4:c2c6d6/10131b 12:-/10131b
+|
+~110:-/10131b
+| Default agent   ϟ Model   Approval: Always Ask   Sandboxed   defer off              ⌃x⇧u usage   ⌃p commands
+~1:-/181b23 7:c2c6d6/181b23 1:-/181b23 5:c2c6d6/181b23 3:-/181b23 1:c2c6d6/181b23 1:-/181b23 5:c2c6d6/181b23 3:-/181b23 9:ffb4a1/181b23 1:-/181b23 6:ffb4a1/181b23 1:-/181b23 3:ffb4a1/181b23 3:-/181b23 9:c2c6d6/181b23 3:-/181b23 5:c2c6d6/181b23 1:-/181b23 3:c2c6d6/181b23 14:-/181b23 4:e0e2ed/181b23b 1:-/181b23 5:8c909f/181b23 3:-/181b23 2:e0e2ed/181b23b 1:-/181b23 8:8c909f/181b23 1:-/181b23

@@ -1,0 +1,90 @@
+---
+type: Workflow
+title: Session Execution and Autonomy
+description: A YCoding Session admits prompts durably before execution, drains one
+  at a time in the runtime process, and applies independent autonomy modes to permissions,
+  guardrails and answers.
+tags:
+- prompt-admission
+- execution-ownership
+- autonomy-modes
+- goal
+- restart-recovery
+sources:
+- id: runtime-doc
+  resource: repo:///docs/runtime.md
+- id: arch-doc
+  resource: repo:///docs/architecture.md
+- id: product-dir
+  resource: repo:///docs/product-direction.md
+- id: spec-v2
+  resource: repo:///specs/session.md
+- id: agents
+  resource: repo:///AGENTS.md
+generated:
+  by: agent:ycoding
+  at: '2026-12-12T16:32:30Z'
+verified: []
+---
+
+## Durable Admission
+
+YCoding admits a prompt in one store transaction that appends the durable event `session.input.admitted`, inserts the `session_pending` row and inserts a `session_admission_receipt` row before any model work starts.[^arch-doc] Reusing an input ID returns the first admission, and reuse across YCoding Sessions or input kinds is a conflict.[^arch-doc] A YCoding request that sets `resume: false` admits the input without waking execution.[^arch-doc]
+
+## Execution Ownership
+
+`Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
+
+## Prompt Delivery and Promotion
+
+YCoding prompts steer by default, and a `queue` input stays pending until its Session would go idle.[^arch-doc] At a Step boundary the YCoding runner promotes every `steer` input plus at most one `queue` input, and promotion inserts the message row and deletes the pending row in the same write.[^arch-doc] YCoding records `session.input.consumed` as a separate fact after the first provider stream event.[^arch-doc]
+
+## Steps
+
+One YCoding Step is one logical model call with one provider stream call per physical attempt, and every Step that records a start records exactly one end or failure.[^agents]
+
+`session.switchModel` waits for the current logical Step, including fallbacks and tool settlement, without interrupting the request or waking an idle Session. The next Step reads the saved model after selection and context-fit checks settle.[^runtime-doc][^spec-v2]
+
+A silent, truncated or safely recoverable malformed provider response can start one text-only recovery Step for the same promoted input. Failed text remains in the transcript but does not become an answer or enter later provider requests. An unsettled draft cannot execute a local tool.[^runtime-doc][^spec-v2]
+
+## Autonomy
+
+YCoding autonomy holds one mode per category, `permissions`, `guardrails` and `answers`, each `manual` or `auto`, plus root-family `execution` (`sandboxed` default or `full_access`), `defer` and an optional Goal.[^arch-doc] Permissions Auto settles every `ask` request once while preserving Project coordinator denies, configured denies, permission-ceiling denies and native spending.[^runtime-doc][^spec-v2] Guardrails Auto approves every `ask` review regardless of defer while `deny` rules block, and Answers Auto uses a hidden tool-less typed decision route for eligible ordinary questions after valid defaults and unique recommendations, using the asking Session’s model, profile and variant unless `agents.auto.model` overrides them. Unavailable or uncertain results remain unanswered, and settlement rechecks the request and authority.[^arch-doc] Forms with external acknowledgment fields require an explicit reply and are not evaluated by answer helpers.[^runtime-doc] Advisory `decision` judgments in YCoding never count as approval, a user answer or proof of completion.[^agents]
+
+`/goal` sets a durable YCoding Goal with states `active`, `completed`, `stopped` and `exhausted` and records `accepted` when durably stored; three reports of no progress exhaust it by default, and completion requires verified acceptance criteria (no open rework and a passing `shell` run after the latest edit, write or patch in the family).[^arch-doc]
+
+The TUI resolves a lost autonomy reply by checking the requested stored settings in a fresh read from the same source and Session, or in a machine-defaults read for a default change. It never replays the uncertain mutation.[^runtime-doc]
+
+## Restart
+
+After a restart the YCoding runtime settles interrupted executions as history without replaying provider requests or tool calls; in managed service mode, active root Goals run one goal-decision inspection pass and receive one restart continuation from projected history under the owner-resume gates.[^arch-doc] YCoding startup also wakes a Project member that has eligible admitted input, while other admitted inputs wait for the next wake.[^arch-doc]
+
+## Current Behavior and Proposals
+
+Unmerged branches, working-tree changes, plans and backlog files are not current behavior.[^arch-doc]
+
+## Compaction and Transcript
+
+Focus shows the delivery mark below the user bubble. Sessions and Changes start closed; Timeline uses Inspector for the selected event. Panel state belongs to the client, not the durable transcript.[^runtime-doc]
+
+YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents] Transcript reads use durable prepared display rows and the existing compaction boundary. Model history and its token budget are separate from the presentation and its transport pages. A segmented refresh revalidates loaded pages against the current cursor chain.[^runtime-doc] A timed-out snapshot gets bounded retries on the existing connection without sending the draft.[^runtime-doc]
+
+A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
+
+The YCoding `shell` tool waits in the foreground by default. Explicit background calls return a shell ID and deliver completion to the owning Session. On macOS, Core reads process identities and group memory with `libproc`. Failure to observe a group does not confirm its exit.[^runtime-doc]
+
+YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
+
+## Related Concepts
+
+- [Component Architecture and Ownership](./architecture.md)
+- [Session Guardrails](./session-guardrails.md)
+- [Durable Background Subagents](./subagents.md)
+- [Session Operations and Durable Events](./session-protocol.md)
+- [Provider Integration and Cache](./provider-integration.md)
+- [Cue and Recall](./cue-recall.md)
+
+[^arch-doc]: repo:///docs/architecture.md
+[^agents]: repo:///AGENTS.md
+[^runtime-doc]: repo:///docs/runtime.md
+[^spec-v2]: repo:///specs/session.md

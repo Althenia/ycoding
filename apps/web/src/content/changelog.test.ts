@@ -1,0 +1,32 @@
+import { describe, expect, test } from "bun:test"
+import { RELEASES, changeTagCounts, releaseYears } from "./changelog"
+
+const tags = ["Added", "Changed", "Fixed"] as const
+
+describe("release entries", () => {
+  test("lists the current releases newest first", async () => {
+    const versions = RELEASES.map((entry) => entry.version)
+    expect(versions).toEqual(["0.1.0"])
+    expect(releaseYears(RELEASES)).toEqual(["2026"])
+    const directory = new URL("../../../../docs/releases/", import.meta.url)
+    const notes = Array.from(new Bun.Glob("v*.md").scanSync(Bun.fileURLToPath(directory)))
+    expect(notes.sort()).toEqual(versions.map((version) => `v${version}.md`).sort())
+    for (const entry of RELEASES) {
+      const text = await Bun.file(new URL(`v${entry.version}.md`, directory)).text()
+      expect(text).toStartWith(`# YCoding v${entry.version}\n`)
+      expect(entry.title.trim()).not.toBe("")
+      expect(entry.date).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+      const changes = text.split(/^## /m).flatMap((section) => {
+        const tag = tags.find((tag) => section.startsWith(`${tag}\n`))
+        return tag ? Array.from(section.matchAll(/^- (.+)$/gm), (match) => ({ tag, text: match[1]! })) : []
+      })
+      expect(changes.length).toBeGreaterThan(0)
+      expect(entry.changes).toEqual(changes)
+      expect(entry.tags).toEqual([...new Set(changes.map((change) => change.tag))])
+    }
+  })
+
+  test("counts the changes by category", () => {
+    expect(changeTagCounts(RELEASES)).toEqual({ Added: 5, Changed: 0, Fixed: 0 })
+  })
+})

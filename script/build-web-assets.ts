@@ -1,0 +1,61 @@
+#!/usr/bin/env bun
+
+import fs from "node:fs/promises"
+import path from "node:path"
+
+const schemaPath = "ycoding.schema.json"
+const brandFonts = ["Geist.woff2", "GeistMono.woff2"]
+
+/**
+ * Adds the public download assets to the web application build output. The web
+ * application is served from https://ycoding.althenia.app, so the installer and
+ * configuration schema live alongside it rather than on a separate Pages site.
+ */
+export async function buildWebAssets(options: { readonly root: string; readonly outdir: string }) {
+  const outdir = outputDirectory(options.root, options.outdir)
+  const installer = Bun.file(path.join(options.root, "script", "install.sh"))
+  if (!(await installer.exists())) throw new Error("Missing required maintained installer: script/install.sh")
+
+  const example = Bun.file(path.join(options.root, "docs", "examples", "ycoding.jsonc"))
+  if (!(await example.exists())) throw new Error("Missing required configuration example: docs/examples/ycoding.jsonc")
+
+  const fontLicense = Bun.file(path.join(options.root, "assets", "brand", "fonts", "OFL.txt"))
+  if (!(await fontLicense.exists())) throw new Error("Missing required font license: assets/brand/fonts/OFL.txt")
+
+  const fonts = await Promise.all(
+    brandFonts.map(async (name) => {
+      const font = Bun.file(path.join(options.root, "assets", "brand", "fonts", name))
+      if (!(await font.exists())) throw new Error(`Missing required font: assets/brand/fonts/${name}`)
+      return { name, font }
+    }),
+  )
+
+  const providerLicense = Bun.file(path.join(options.root, "apps", "web", "src", "assets", "providers", "LICENSE.lobehub"))
+  if (!(await providerLicense.exists())) throw new Error("Missing required provider-logo license: apps/web/src/assets/providers/LICENSE.lobehub")
+
+  const schema = Bun.file(path.join(options.root, "script", schemaPath))
+  if (!(await schema.exists())) throw new Error(`Missing required configuration schema: script/${schemaPath}`)
+  await Promise.all(["examples", "fonts", "licenses"].map((directory) => fs.mkdir(path.join(outdir, directory), { recursive: true })))
+  await Promise.all([
+    Bun.write(path.join(outdir, "install.sh"), installer),
+    Bun.write(path.join(outdir, schemaPath), schema),
+    Bun.write(path.join(outdir, "examples", "ycoding.jsonc"), example),
+    Bun.write(path.join(outdir, "fonts", "OFL.txt"), fontLicense),
+    ...fonts.map((entry) => Bun.write(path.join(outdir, "fonts", entry.name), entry.font)),
+    Bun.write(path.join(outdir, "licenses", "provider-logos.txt"), providerLicense),
+  ])
+}
+
+function outputDirectory(root: string, outdir: string) {
+  const expected = path.join(path.resolve(root), "apps", "web", "dist")
+  if (path.resolve(outdir) !== expected) throw new Error(`Web asset output must be ${expected}`)
+  return expected
+}
+
+if (import.meta.main) {
+  const root = path.resolve(import.meta.dirname, "..")
+  const outdir = path.join(root, "apps", "web", "dist")
+  const args = process.argv.slice(2)
+  if (args.length === 0) await buildWebAssets({ root, outdir })
+  else throw new Error("Use build-web-assets.ts")
+}

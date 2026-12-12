@@ -1,0 +1,148 @@
+import { expect, test } from "bun:test"
+import type { JSX } from "solid-js"
+import { renderToString } from "solid-js/web"
+import { RemoteProvider } from "../context"
+import { createRemoteHttp } from "../http"
+import { createSessionView } from "../projection"
+import { createRemoteStore } from "../store"
+import { AtelierViewTabs } from "./board"
+import { ModelControl } from "./model-control"
+import { SessionBoard } from "./session-board"
+import { createReadingRoom, ReaderPanels, ReaderSwitch } from "./reading-room"
+import { createAtelierView } from "./atelier-view"
+
+const source = (name: string) => Bun.file(new URL(name, import.meta.url)).text()
+
+function withRemote(render: () => JSX.Element): string {
+  const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window")
+  Object.defineProperty(globalThis, "window", { configurable: true, value: { location: { search: "" } } })
+  const store = createRemoteStore({ http: createRemoteHttp(), createTransport: () => { throw new Error("Rendering must not connect") } })
+  try {
+    store.container.setState(current => ({ ...current, activeSessionID: "ses_a", history: { status: "idle", before: "earlier" },
+      view: { ...createSessionView("ses_a"), status: "running", messages: [
+        { kind: "user", id: "u1", text: "Review chart", state: "consumed", created: 1, attachments: [{ name: "chart.png", mime: "image/png", bytes: 9, digest: "sha256:abc" }] },
+        { kind: "assistant", id: "a1", created: 2, completed: 3, parts: [{ kind: "text", text: "Reviewed", ordinal: 0 }] },
+        { kind: "user", id: "u2", text: "Check next", state: "consumed", created: 4 },
+      ] },
+    }))
+    return renderToString(() => <RemoteProvider createStore={() => ({ ...store, load: async () => {} })}>{render()}</RemoteProvider>)
+  } finally {
+    store.dispose()
+    if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow)
+    else Reflect.deleteProperty(globalThis, "window")
+  }
+}
+
+const board = (mode: "board" | "timeline") => withRemote(() => {
+  const atelier = createAtelierView(() => false, null)
+  atelier.set(mode)
+  const reader = createReadingRoom(atelier, () => true, () => false)
+  return <SessionBoard reader={reader} mode={mode} sessionID="ses_a" zoom={1} onZoom={() => {}} scrollTop={() => undefined}
+    decisions={[]} renderDecision={() => null} onOpenUnit={() => {}} onOpenSession={() => {}} onOpenTeam={() => {}} onReturned={() => {}} />
+})
+
+test("Reading Room exposes only closed view-specific panels and one phone disclosure without mounting either pane", () => {
+  const render = (mode: "focus" | "timeline", phone: boolean) => withRemote(() => {
+    const atelier = createAtelierView(() => phone, null)
+    atelier.set(mode)
+    const room = createReadingRoom(atelier, () => true, () => phone)
+    return <><ReaderSwitch room={room} /><ReaderPanels room={room} sessions={() => "Session list"} newChat={() => "New chat"} /></>
+  })
+  for (const mode of ["focus", "timeline"] as const) {
+    const wide = render(mode, false)
+    expect(wide).toMatch(/aria-controls="reader-sessions" aria-expanded="false".*Sessions/)
+    expect(wide).toContain(`aria-controls="reader-changes" aria-expanded="false"`)
+    expect(wide).toContain(mode === "timeline" ? "Inspector" : "Changes")
+    expect(wide).not.toContain("<aside")
+    const phone = render(mode, true)
+    expect(phone).toContain("Panels")
+    expect(phone).not.toContain("reader-switch__options")
+    expect(phone).not.toContain("<dialog")
+  }
+})
+
+test("the Canvas mounts alone: no Timeline view exists in its DOM", () => {
+  const html = board("board")
+  expect(html).toContain('class="canvas"')
+  expect(html).not.toContain("timeline-view")
+  expect(html).not.toContain("swimlanes")
+})
+
+test("the Timeline mounts alone: no Canvas lanes, zoom or minimap exist in its DOM", () => {
+  const html = board("timeline")
+  expect(html).toContain("timeline-view")
+  expect(html).not.toContain('class="canvas"')
+  expect(html).not.toContain("canvas__plane")
+  expect(html).not.toContain("board-zoom")
+})
+
+test("Board and Timeline keep the managed preview and earlier history action with all prompts in order", () => {
+  for (const mode of ["board", "timeline"] as const) {
+    const html = board(mode)
+    expect(html).toMatch(/Load older history[\s\S]*Review chart[\s\S]*transcript-attachment[\s\S]*Check next/)
+    expect(html).not.toContain('class="river"')
+  }
+  const html = board("timeline")
+  expect(html.match(/class="swimlanes__graph"/g)).toHaveLength(1)
+  expect(html).toMatch(/event:prompt:u1[\s\S]*event:reply:a1:0[\s\S]*event:prompt:u2/)
+})
+
+test("the view tabs are one tablist with the active tab selected, roving focus and a shortcut on every tab", () => {
+  const html = renderToString(() => <AtelierViewTabs value="focus" onChange={() => {}} />)
+  expect(html).toContain('role="tablist"')
+  expect(html).toContain('aria-label="Session view"')
+  expect(html.match(/role="tab"/g)).toHaveLength(3)
+  expect(html).not.toContain('role="radio"')
+  const tabs = [...html.matchAll(/<button[^>]*role="tab"[^>]*>/g)].map((match) => match[0])
+  expect(tabs.map((tab) => tab.includes('aria-selected="true"'))).toEqual([false, true, false])
+  expect(tabs.map((tab) => tab.includes('tabindex="0"'))).toEqual([false, true, false])
+  expect(tabs.map((tab) => /aria-keyshortcuts="Alt\+[123]"/.test(tab))).toEqual([true, true, true])
+  expect(tabs.map((tab) => tab.includes('aria-controls="atelier-view-panel"'))).toEqual([false, true, false])
+  expect(html).toMatch(/Board[\s\S]*Focus[\s\S]*Timeline/)
+})
+
+test("the shell renders the top bar once, keeps no inert copy of it, and mounts only the active route and view", async () => {
+  const shell = await source("./shell.tsx")
+  expect(shell.match(/<AtelierTopBar/g)).toHaveLength(1)
+  const bar = shell.slice(shell.indexOf("function AtelierTopBar("), shell.indexOf("function useNavigationAttention("))
+  expect(bar).not.toContain("inert")
+  expect(bar).not.toContain("aria-hidden={")
+  expect(shell).not.toContain(".top-bar:not([inert])")
+  expect(shell).toContain('<RoutePanel active={!conversationHidden()} class="remote-conversation-view">')
+  expect(shell).not.toMatch(/<RoutePanel[^>]*class="remote-conversation-view"[^>]*preserve|<RoutePanel[^>]*preserve[^>]*class="remote-conversation-view"/)
+  const conversation = shell.slice(shell.indexOf("function ConversationView("), shell.indexOf("const presentations"))
+  expect(conversation).not.toMatch(/\b(hidden|inert)=/)
+  expect(conversation).toContain('<Show when={sessionView() === "focus"} fallback={')
+})
+
+test("the view tabs and shortcuts are wired from the shell", async () => {
+  const shell = await source("./shell.tsx")
+  expect(shell).toContain("<AtelierViewTabs value={atelier.view()} onChange={atelier.set} />")
+  expect(shell).toContain("runAtelierShortcut(event, atelier.view(), atelier.set)")
+})
+
+test("the model control shows provider and catalog base name alongside effort and speed", () => {
+  const models = [
+    { providerID: "provider", providerName: "Studio", id: "base", name: "Atlas", variants: ["high"] },
+    { providerID: "provider", providerName: "Studio", id: "express", name: "Express", variants: ["high"], speed: { base: "base", tier: "fast" } },
+  ] as const
+  const html = renderToString(() => <ModelControl models={models} selected={{ providerID: "provider", id: "express", variant: "high" }} onChange={() => {}} />)
+  expect(html).toContain("Studio/Atlas")
+  expect(html).toContain('data-tier="fast"')
+  expect(html).toContain("High")
+})
+
+test("Signal Board exposes the actual resident thread, role headings and a labelled minimap", () => {
+  const html = board("board")
+  expect(html).toContain('class="canvas__thread"')
+  expect(html).toContain("2 prompts")
+  expect(html).toMatch(/canvas__lane-head[\s\S]*Prompt[\s\S]*Review chart/)
+  expect(html).toContain('class="minimap__caption"')
+  expect(html).not.toContain("4 lanes")
+})
+
+test("Signal Timeline identifies prompt and reply cards without changing their navigation targets", () => {
+  const html = board("timeline")
+  expect(html).toMatch(/event:prompt:u1[\s\S]*swimlanes__kind[\s\S]*Prompt[\s\S]*Review chart/)
+  expect(html).toMatch(/event:reply:a1:0[\s\S]*swimlanes__kind[\s\S]*Reply[\s\S]*Reviewed/)
+})
