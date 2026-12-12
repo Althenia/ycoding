@@ -175,7 +175,7 @@ test("a recall message renders as one collapsed disclosure from the recorded ent
   const entry = foldRecallEvents([{ type: "session.recall.recorded", id: "recall_1", created: 3, data: { sessionID: "ses_a", key: "k", trigger: "compaction", methods: ["rrf"], outcome: "restored", elapsedMs: 9, injectedTokens: 80, items: [{ kind: "skill", id: "rust-build", stage: "restored", method: "rrf", reason: "", source: { id: "skill:project/rust-build", revision: "pav_1" } }] } }]).entries[0]!
   const html = render(() => <MessageRow message={() => ({ kind: "recall", id: "recall_1", entry, created: 3 })} />)
   expect(html).toContain("transcript-message--recall")
-  expect(html).toContain('aria-label="Restored 1 skill · 9 ms · ~80 tokens"')
+  expect(html).toContain('aria-label="Restored 1 skill: rust-build · 9 ms · ~80 tokens"')
   expect(html).toContain('aria-expanded="false"')
   expect(html).toContain('data-outcome="restored"')
 })

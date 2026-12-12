@@ -119,6 +119,24 @@ impl ToolFixture {
             });
     }
     pub fn cleanup(self) {
+        fn writable(path: &std::path::Path) {
+            use std::os::unix::fs::PermissionsExt;
+            let Ok(meta) = std::fs::symlink_metadata(path) else {
+                return;
+            };
+            if meta.is_symlink() {
+                return;
+            }
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+            if meta.is_dir()
+                && let Ok(entries) = std::fs::read_dir(path)
+            {
+                for entry in entries.flatten() {
+                    writable(&entry.path());
+                }
+            }
+        }
+        writable(&self.root);
         std::fs::remove_dir_all(self.root).unwrap();
     }
 }

@@ -32,6 +32,7 @@ use ycoding_runtime::{
 };
 
 async fn request(environment: Arc<Environment>, name: &str, payload: Vec<u8>) -> v5::TypedPayload {
+    remote_derived_support::settle_views().await;
     let peer = Peer::authenticate(
         &Enrolled::new("https://relay.invalid", "device-a".into()).unwrap(),
         &Credential::new(

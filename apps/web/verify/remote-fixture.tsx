@@ -700,7 +700,7 @@ const fixtureUsageReport = (input: Readonly<Record<string, unknown>> | undefined
   const rows = group === "day"
     ? Array.from({ length: 30 }, (_, index) => {
       const key = new Date(from + index * usageDay).toISOString().slice(0, 10)
-      return { key, label: key, ...usageMetrics(1 + (index % 5), index % 7 === 0 ? undefined : 0.35 * (1 + (index % 5))) }
+      return { key, label: key, ...usageMetrics(1 + (index % 5), index < 28 && index % 7 === 0 ? undefined : 0.35 * (1 + (index % 5))) }
     })
     : [
       { key: group === "model" ? "openai/gpt-6-sol" : `${group}_a`, label: group === "model" ? "openai/gpt-6-sol" : group === "agent" ? "GSD" : group === "project" ? "ycoding" : "Stream remote output safely", ...usageMetrics(6, 18.4) },
@@ -1185,7 +1185,7 @@ function createFixtureStore(): Fixture {
     if (accountParams.get("teamControls") === "unsupported" && ["session.taskCosts", "session.team.economics", "session.team.shell.list", "session.team.shell.kill", "session.side-chat.list", "session.side-chat.create", "session.subagent.cancel", "session.subagent.answer"].includes(operation))
       return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
     if ([
-      "session.prompt", "session.autonomy.set", "session.goal.set", "session.goal.stop", "session.guardrail.reply", "session.permission.reply", "session.create", "machine.keepAwake.set", "session.review.decide",
+      "session.prompt", "session.autonomy.set", "session.guardrail.reply", "session.permission.reply", "session.create", "keepAwake.set", "session.review.decide",
       "session.command", "session.skill", "session.switchModel", "session.switchAgent",
       "session.subagent.cancel", "session.subagent.answer", "session.team.shell.kill", "session.side-chat.create",
     ].includes(operation)) {
@@ -1222,7 +1222,7 @@ function createFixtureStore(): Fixture {
       if (mode === "unsupported") return { status: "failed", error: { code: "unknown_operation", message: "Update YCoding on this machine" } }
       dashboardCalls += 1
       if (accountParams.get("usageDashboard") === "error") return { status: "ok", value: { data: { status: "error", message: "Synthetic dashboard failure" } } }
-      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls <= 2) return { status: "ok", value: { data: { status: "preparing" } } }
+      if (accountParams.get("usageDashboard") === "preparing" && dashboardCalls === 1) return { status: "ok", value: { data: { status: "preparing" } } }
       const forecast = paceFixture ? { asOf: paceFixtureNow, localScope: "backend", localRates: [], quotas: paceWindows.map((window, index) => ({
       providerID: "anthropic", windowID: window.id, unit: "percent", source: "provider_internal_api", stability: "best_effort", updatedAt: paceProviderUpdatedAt,
       state: "estimated", method: "quota-delta-ema", evidence: "medium", ratePerHour: 12,
@@ -1534,6 +1534,16 @@ function createFixtureStore(): Fixture {
       currentModes = { permissions: readMode(input?.permissions, currentModes.permissions), guardrails: readMode(input?.guardrails, currentModes.guardrails), answers: readMode(input?.answers, currentModes.answers) }
       if (input?.defer === true) defer = {}
       if (input?.defer === false) defer = undefined
+      if (typeof input?.goal === "string") {
+        const active: RemoteRequestOutcome = autonomyResponse({ mode: "normal", ...autonomyExtras(),
+          goal: { text: input.goal, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } })
+        if (!goalGate) return active
+        return new Promise((resolve) => {
+          releaseGoal = (result) => resolve(result === "ok" ? active : result === "failed"
+            ? { status: "failed", error: { code: "internal_error", message: "Goal calculation failed" } }
+            : { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } })
+        })
+      }
       return autonomyResponse({ mode: "normal", ...autonomyExtras() })
     }
     if (operation === "session.review.list") {
@@ -1546,25 +1556,13 @@ function createFixtureStore(): Fixture {
       reviewItems = reviewItems.filter((item) => item.itemID !== input?.itemID)
       return { status: "ok", value: null }
     }
-    if (operation === "machine.keepAwake.get" || operation === "machine.keepAwake.set") {
-      if (operation === "machine.keepAwake.set" && typeof input?.enabled === "boolean") keepAwakeManual = input.enabled
+    if (operation === "keepAwake.get" || operation === "keepAwake.set") {
+      if (operation === "keepAwake.set" && typeof input?.enabled === "boolean") keepAwakeManual = input.enabled
       if (keepAwakeOverride) return { status: "ok", value: { data: keepAwakeOverride } }
       if (accountParams.get("keepAwake") === "error" || accountParams.get("keepAwake") === "unsupported") return { status: "ok", value: { data: { state: accountParams.get("keepAwake"), message: "Machine keep-awake is unavailable" } } }
       const held = defer !== undefined && accountParams.get("deferHold") !== "failed"
       return { status: "ok", value: { data: { state: keepAwakeManual || held ? "on" : "off", lid: keepAwakeManual || held ? accountParams.get("lid") ?? "on" : "off", deferHold: held, manual: keepAwakeManual } } }
     }
-    if (operation === "session.goal.set") {
-      if (typeof input?.goal !== "string") return { status: "failed", error: { code: "invalid_message", message: "Goal text is required" } }
-      const active: RemoteRequestOutcome = autonomyResponse({ mode: "normal",
-        goal: { text: input.goal, status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 } })
-      if (!goalGate) return active
-      return new Promise((resolve) => {
-        releaseGoal = (result) => resolve(result === "ok" ? active : result === "failed"
-          ? { status: "failed", error: { code: "internal_error", message: "Goal calculation failed" } }
-          : { status: "unknown", error: { code: "outcome_unknown", message: "Request timed out" } })
-      })
-    }
-    if (operation === "session.goal.stop") return autonomyResponse({ mode: "normal" })
     if (operation === "session.message.delete") {
       const messageID = input?.messageID
       const message = messages.find((item) => item && typeof item === "object" && Reflect.get(item, "id") === messageID)

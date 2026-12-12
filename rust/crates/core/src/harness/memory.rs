@@ -244,25 +244,27 @@ fn from_memory(id: &str, content: &str) -> Option<Experience> {
             edits: parts.map(unescape).collect(),
         }
     });
+    let evidence: Vec<String> = doc
+        .meta
+        .sources
+        .iter()
+        .filter(|source| source.resource != NO_EVIDENCE)
+        .map(|source| {
+            source
+                .resource
+                .strip_prefix(EVIDENCE_SCHEME)
+                .map_or_else(|| source.resource.clone(), unescape)
+        })
+        .collect();
+    let assumed = evidence.is_empty() || doc.meta.tags.iter().any(|tag| tag == ASSUMED);
     Some(Experience {
         id: id.to_owned(),
         strategy,
         cue: text(stored::CUE)?,
         lesson: text(stored::LESSON)?,
-        evidence: doc
-            .meta
-            .sources
-            .iter()
-            .filter(|source| source.resource != NO_EVIDENCE)
-            .map(|source| {
-                source
-                    .resource
-                    .strip_prefix(EVIDENCE_SCHEME)
-                    .map_or_else(|| source.resource.clone(), unescape)
-            })
-            .collect(),
+        evidence,
         confidence: text(stored::CONFIDENCE)?.parse().ok()?,
-        basis: if doc.meta.tags.iter().any(|tag| tag == ASSUMED) {
+        basis: if assumed {
             Basis::Assumed
         } else {
             Basis::Observed

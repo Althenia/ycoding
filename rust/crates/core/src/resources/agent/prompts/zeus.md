@@ -14,3 +14,6 @@ Verify and infer first. The requested outcome is authoritative; every claim abou
 Then deliver. Turn the task into acceptance checks, then implement the root-cause solution completely and only inside your boundary, reusing local patterns without speculative machinery.
 
 Prove the finished output with targeted and required affected checks, and return the outcome, exact results, material assumptions and remaining risk, concisely.
+
+Make no mistakes. :)
+When assigned implementation as Zeus, follow the evidence from the reproduced problem to the verified fix.

@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite"
 import { expect, jest, mock, test } from "bun:test"
-import { ControlSchema, LedgerClass, PeerRole, QuotaPaceStatus, StatusSchema, create, operations, type Frame } from "../../../packages/protocol/src/v5"
+import { ControlSchema, EmptySchema, LedgerClass, PeerRole, QuotaPaceStatus, ScopeSchema, StatusSchema, create, encodeStrict, operations, type Frame } from "../../../packages/protocol/src/v5"
 import { Connection, frameReservation, handoffBinary, quotaToWire, receiveBinary, remoteEventTypes } from "../../../packages/remote/src/index"
 import type { WorkerEnv } from "../src/env"
 import type { RelayDeps } from "../src/relay/binary-core"
@@ -37,6 +37,7 @@ async function device(db: Database) {
   let inbound = 0
   const closed: number[] = []
   const controls: string[] = []
+  const notices: string[] = []
   const quotaResults: QuotaPaceStatus[] = []
   const claims: { name: string; method: string; path: string; op: unknown }[] = []
   const sockets = new Map<WebSocket, readonly string[]>()
@@ -52,6 +53,7 @@ async function device(db: Database) {
   let offline: Awaited<ReturnType<RelayDeps["loadOfflineCheck"]>>
   let confirmations = 0
   let disconnected = false
+  let deviceActive = false
   let autoResponse: WebSocketRequestResponsePair | undefined
   const ctx = {
     id,
@@ -85,7 +87,7 @@ async function device(db: Database) {
       }),
     },
     DB: { prepare: (query: string) => ({ bind: (name: string) => ({ first: async () => {
-      if (disconnected) { confirmations++; return null }
+      if (disconnected) { confirmations++; if (!deviceActive) return null }
       if (query.includes("FROM browser_session"))
         return { id: name, user_id: "owner", created_at: Date.now(), expires_at: Date.now() + 7_200_000, revoked_at: null }
       return { id: "device", user_id: "owner", name: "Device", alias: null, public_key_jwk: publicKey,
@@ -110,10 +112,12 @@ async function device(db: Database) {
     const clock = performance.now()
     for (const bytes of output.splice(0)) {
       const { frame } = receiveBinary(peer, bytes.slice().buffer, clock)
+      if (frame?.body.case === "result" && frame.ledger === LedgerClass.NORMAL) peer.consume(LedgerClass.NORMAL, frame.deliveryOrdinal, clock)
       if (frame?.body.case !== "control" || !frame.body.value.kind.case) continue
       if (frame.ledger === LedgerClass.NORMAL) peer.consume(LedgerClass.NORMAL, frame.deliveryOrdinal, clock)
       const control = frame.body.value.kind
       controls.push(control.case)
+      if (control.case === "notice" && control.value.kind.case) notices.push(control.value.kind.case)
       if (control.case === "quotaPaceResult") quotaResults.push(control.value.status)
     }
     const frames: Uint8Array[] = []
@@ -128,6 +132,13 @@ async function device(db: Database) {
     send(kind: Frame["body"] & { case: "control" }) {
       expect(peer.enqueue(kind, frameReservation(kind), performance.now())).toEqual([])
       return exchange()
+    },
+    async subscribeNotices() {
+      const operation = operations.find((item) => item.diagnosticName === "notice.subscribe")!
+      peer.request(operation.operationId, create(ScopeSchema, { target: { case: "machine", value: {} } }),
+        encodeStrict(EmptySchema, create(EmptySchema)), 512, performance.now())
+      await exchange()
+      await exchange()
     },
     async open(lifetime: number, handshake = true) {
       nextSocket = socket
@@ -144,9 +155,10 @@ async function device(db: Database) {
       await exchange()
       expect(peer.state).toBe("established")
     },
-    async disconnect() {
+    async disconnect(options: { readonly deviceStaysActive?: boolean } = {}) {
       sockets.delete(socket)
       disconnected = true
+      deviceActive = options.deviceStaysActive === true
       socket.readyState = WebSocket.CLOSED
       await adapter.webSocketClose(socket)
       adapter = createRelay()
@@ -158,6 +170,7 @@ async function device(db: Database) {
     client: peerFor("client"),
     closed,
     controls,
+    notices,
     quotaResults,
     claims,
     autoResponse: () => autoResponse,
@@ -240,6 +253,24 @@ test("the v5 offline alarm survives reconstruction and runs once after the disco
     await d.advance(1)
     expect(d.confirmations()).toBe(1)
     expect(d.alarms()).toBe(1)
+  })
+})
+
+test("the confirmed 40 s outage still sends its notice to subscribed browsers and raises one page alert", async () => {
+  await withDevice(async (d) => {
+    await d.agent.open(60_000)
+    await d.agent.disconnect({ deviceStaysActive: true })
+    await d.client.open(60_000)
+    await d.client.subscribeNotices()
+    for (const step of [10_000, 10_000, 10_000, 9_999]) {
+      await d.advance(step)
+      await d.client.exchange()
+    }
+    expect(d.notices).toEqual([])
+    await d.advance(1)
+    for (let turn = 0; turn < 50; turn++) await Promise.resolve()
+    await d.client.exchange()
+    expect(d.notices).toEqual(["offline", "present"])
   })
 })
 

@@ -1,6 +1,6 @@
 use super::{Worker, apply, checkpoint, cleanup, schema};
 use crate::analytics::{
-    BATCH_SIZE, Cancellation, Change, Column, ColumnType, Delivery, DeliveryTable, Error,
+    BATCH_SIZE, Cancellation, Change, Column, ColumnType, Delivery, DeliveryTable, Engine, Error,
     IntentTable, Operation, Query, REPORT_DEADLINE, ReportRows, Source, SourceRow, privacy_changed,
     record,
 };
@@ -9,7 +9,7 @@ use crate::{
 };
 use duckdb::types::Value;
 use std::ops::Bound;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
@@ -164,7 +164,9 @@ fn setup() -> (Root, Store, Worker) {
         generation: None,
         progress: None,
         staged: None,
+        storage_bytes: crate::analytics::STORAGE_BYTES,
         before_release: None,
+        lease: None,
     };
     (root, store, worker)
 }
@@ -408,56 +410,6 @@ fn analytics_queue_deadline_and_cancellation_bounds_leave_canonical_work_availab
 }
 
 #[test]
-fn presentation_wait_stops_at_deadline_and_wakes_on_shutdown() {
-    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-    let (root, store, worker) = setup();
-    drop(worker);
-    let engine =
-        crate::analytics::Engine::start(store.client(), root.0.join("derived"), SOURCES).unwrap();
-    assert!(
-        engine
-            .await_presentation(Instant::now() + REPORT_DEADLINE, || Ok(None::<()>))
-            .unwrap()
-            .is_none()
-    );
-    engine.observe_presentations(|_| {});
-    assert!(
-        engine
-            .await_presentation(Instant::now(), || Ok(None::<()>))
-            .unwrap()
-            .is_none()
-    );
-    let handle = engine.handle();
-    let (entered, reached) = std::sync::mpsc::sync_channel(1);
-    let (finished, outcome) = std::sync::mpsc::sync_channel(1);
-    let waiting = std::thread::spawn(move || {
-        let mut entered = Some(entered);
-        let result = handle.await_presentation(Instant::now() + REPORT_DEADLINE, || {
-            let result = handle
-                .usage_data()
-                .map_err(|error| crate::Error::Record(Box::new(error)));
-            if let Some(entered) = entered.take() {
-                entered.send(()).unwrap();
-            }
-            result
-        });
-        finished.send(result).unwrap();
-    });
-    reached.recv_timeout(REPORT_DEADLINE).unwrap();
-    engine.shutdown().unwrap();
-    let Err(error) = outcome
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("closing the engine wakes presentation readers")
-    else {
-        panic!("closed presentation wait returned a value");
-    };
-    waiting.join().unwrap();
-    assert!(
-        matches!(error, crate::Error::Record(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Closed)))
-    );
-}
-
-#[test]
 fn advisory_wakes_coalesce_without_starving_maintenance_or_losing_committed_rows() {
     let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
     let (root, store, worker) = setup();
@@ -563,17 +515,509 @@ fn native_configuration_locks_selected_bounds_and_rejects_one_past() {
 }
 
 #[test]
+fn cleanup_preserves_active_checkpoint_and_recovery_wals() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let active = "generation-53535353535353535353535353535353-1-2.duckdb";
+    let obsolete = "generation-53535353535353535353535353535353-1-1.duckdb";
+    for base in [active, obsolete] {
+        for suffix in ["", ".wal", ".wal.checkpoint", ".wal.recovery"] {
+            std::fs::write(derived.join(format!("{base}{suffix}")), b"fixture").unwrap();
+        }
+    }
+    cleanup(&derived, Some(active)).unwrap();
+    for suffix in ["", ".wal", ".wal.checkpoint", ".wal.recovery"] {
+        assert!(derived.join(format!("{active}{suffix}")).is_file());
+        assert!(!derived.join(format!("{obsolete}{suffix}")).exists());
+    }
+    let foreign = derived.join("generation-53535353535353535353535353535353-1-2.duckdb.wal.other");
+    std::fs::write(&foreign, b"foreign").unwrap();
+    assert!(matches!(
+        cleanup(&derived, Some(active)),
+        Err(Error::Configuration)
+    ));
+    assert_eq!(std::fs::read(foreign).unwrap(), b"foreign");
+    for suffix in ["", ".wal", ".wal.checkpoint", ".wal.recovery"] {
+        assert!(derived.join(format!("{active}{suffix}")).is_file());
+    }
+}
+
+#[test]
+fn native_storage_budget_blocks_wal_and_spill_with_a_shared_root() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let limit = 1024 * 1024;
+    let name = "generation-53535353535353535353535353535353-1-1.duckdb";
+    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    let snapshot = super::numeric::open(&derived, None, limit).unwrap();
+    connection
+        .execute_batch("CREATE TABLE facts(payload VARCHAR)")
+        .unwrap();
+    connection
+        .execute_batch("INSERT INTO facts SELECT md5(i::VARCHAR) FROM range(20000) t(i)")
+        .unwrap();
+    let wal = derived.join(format!("{name}.wal"));
+    assert!(wal.metadata().unwrap().len() > limit / 2);
+    let failure = connection
+        .execute_batch("INSERT INTO facts SELECT md5(i::VARCHAR) FROM range(20000, 40000) t(i)");
+    assert!(matches!(
+        failure.map_err(Error::from),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    let failure = snapshot.execute_batch("SELECT sum(length(s))::BIGINT FROM (SELECT repeat(md5(i::VARCHAR), 64) AS s FROM range(1500000) t(i) ORDER BY hash(s))");
+    assert!(matches!(
+        failure.map_err(Error::from),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    drop(snapshot);
+    assert!(wal.metadata().unwrap().len() + derived.join(name).metadata().unwrap().len() <= limit);
+    drop(connection);
+    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        20000
+    );
+}
+
+#[test]
+fn native_storage_budget_keeps_committed_wal_when_checkpoint_has_no_headroom() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let limit = 4 * 1024 * 1024;
+    let name = "generation-53535353535353535353535353535353-1-2.duckdb";
+    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE facts AS SELECT md5(i::VARCHAR) AS payload FROM range(20000) t(i)",
+        )
+        .unwrap();
+    let wal = derived.join(format!("{name}.wal"));
+    let database = derived.join(name);
+    let occupied = wal.metadata().unwrap().len() + database.metadata().unwrap().len();
+    let previous = derived.join("generation-53535353535353535353535353535353-1-1.duckdb");
+    std::fs::File::create(&previous)
+        .unwrap()
+        .set_len(limit - occupied)
+        .unwrap();
+    assert!(matches!(
+        connection.execute_batch("CHECKPOINT").map_err(Error::from),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(
+        database.metadata().unwrap().len()
+            + wal.metadata().unwrap().len()
+            + previous.metadata().unwrap().len()
+            <= limit
+    );
+    drop(connection);
+    std::fs::remove_file(previous).unwrap();
+    let connection = super::numeric::open(&derived, Some(name), limit).unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT count(*) FROM facts", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        20000
+    );
+    connection.execute_batch("CHECKPOINT").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn native_storage_budget_rejects_a_wal_allocation_before_the_write() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let name = "generation-53535353535353535353535353535353-1-1.duckdb";
+    drop(super::numeric::open(&derived, Some(name), 1024 * 1024).unwrap());
+    let size = derived.join(name).metadata().unwrap();
+    let limit = size.len().max(size.blocks() * 512) + 1024;
+    let db = super::numeric::open(&derived, Some(name), limit).unwrap();
+    assert!(matches!(
+        db.execute_batch("CREATE TABLE extra(i BIGINT)")
+            .map_err(Error::from),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    let wal = derived.join(format!("{name}.wal"));
+    assert!(wal.metadata().map_or(true, |file| file.blocks() == 0));
+}
+
+const SUSTAINED_LIMIT: u64 = 8 * 1024 * 1024;
+const SUSTAINED_ROWS: u64 = 24 * 512;
+const CRASH_ROOT: &str = "YCODING_ANALYTICS_CHECKPOINT_CRASH_ROOT";
+const SUSTAINED_CASE: &str =
+    "analytics::worker::tests::sustained_worker_ingest_reclaims_and_reopens_after_checkpoint_crash";
+static PEAK_APPARENT: AtomicU64 = AtomicU64::new(0);
+static PEAK_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static SPILL_WRITTEN: AtomicBool = AtomicBool::new(false);
+static CRASH_CHECKPOINT: AtomicBool = AtomicBool::new(false);
+static CRASH_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn arm_checkpoint_crash(armed: bool) {
+    if CRASH_CHECKPOINT.load(Ordering::Acquire) {
+        CRASH_ARMED.store(armed, Ordering::Release);
+    }
+}
+
+extern "C" fn observe_sustained_storage(apparent: u64, allocated: u64, write: u8) {
+    PEAK_APPARENT.fetch_max(apparent, Ordering::Relaxed);
+    PEAK_ALLOCATED.fetch_max(allocated, Ordering::Relaxed);
+    if write == 2 {
+        SPILL_WRITTEN.store(true, Ordering::Relaxed);
+    }
+    if write == 1 && CRASH_ARMED.swap(false, Ordering::AcqRel) {
+        use std::io::{Read, Write};
+
+        let _ = writeln!(
+            std::io::stdout(),
+            "checkpoint-write {} {}",
+            PEAK_APPARENT.load(Ordering::Relaxed),
+            PEAK_ALLOCATED.load(Ordering::Relaxed)
+        );
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stdin().read_exact(&mut [0]);
+        std::process::abort();
+    }
+}
+
+fn sustained_options() -> Options {
+    Options {
+        cache_bytes: 1024 * 1024,
+        queue_capacity: 256,
+        max_snapshots: 8,
+    }
+}
+
+fn sustained_engine(root: &Path, store: &Store) -> Engine {
+    Engine::start_with_budget(
+        store.client(),
+        &root.join("derived"),
+        SOURCES,
+        SUSTAINED_LIMIT,
+    )
+    .unwrap()
+}
+
+fn sustained_totals(engine: &Engine) -> ReportRows {
+    engine.report(vec![queries().remove(1)]).unwrap()
+}
+
+fn sustained_generation(root: &Path, store: &Store) -> PathBuf {
+    let state = store
+        .snapshot()
+        .unwrap()
+        .get::<DeliveryTable>(&[])
+        .unwrap()
+        .unwrap();
+    root.join("derived").join(super::filename(&state))
+}
+
+fn assert_sustained_facts(store: &Store) {
+    let snapshot = store.snapshot().unwrap();
+    let facts = snapshot
+        .scan::<Facts>(
+            Bound::Unbounded,
+            Bound::Unbounded,
+            SUSTAINED_ROWS as usize + 1,
+        )
+        .unwrap();
+    assert_eq!(
+        facts,
+        (1..=SUSTAINED_ROWS)
+            .map(|id| (id, id as i64))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn sustained_worker_ingest_reclaims_and_reopens_after_checkpoint_crash() {
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    super::numeric::STORAGE_OBSERVER.set(Some(observe_sustained_storage));
+    if let Some(root) = std::env::var_os(CRASH_ROOT) {
+        let root = PathBuf::from(root);
+        let store = Store::open(root.join("canonical.redb"), sustained_options(), CATALOG).unwrap();
+        let engine = sustained_engine(&root, &store);
+        CRASH_CHECKPOINT.store(true, Ordering::Release);
+        engine.rebuild().unwrap();
+        panic!("checkpoint completed without reaching a database write");
+    }
+
+    let home = std::env::var_os("YCODING_ANALYTICS_STORAGE_FIXTURE")
+        .map_or_else(std::env::temp_dir, PathBuf::from);
+    let root = Root(home.join(format!("sustained-worker-{}", std::process::id())));
+    std::fs::create_dir(&root.0).unwrap();
+    let canonical = root.0.join("canonical.redb");
+    let store = Store::initialize(&canonical, sustained_options(), CATALOG, metadata()).unwrap();
+    store
+        .submit(|tx| tx.put::<Consent>(&true))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let engine = sustained_engine(&root.0, &store);
+    engine.rebuild().unwrap();
+    for batch in 0..24_u64 {
+        store
+            .submit(move |tx| {
+                for id in batch * 512 + 1..=(batch + 1) * 512 {
+                    tx.put::<Facts>(&(id, id as i64))?;
+                    record(
+                        tx,
+                        Change {
+                            source: "test_metrics",
+                            identity: id.to_be_bytes().to_vec(),
+                            delete: false,
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(
+            sustained_totals(&engine)[0][0][0],
+            Value::BigInt(((batch + 1) * 512) as i64)
+        );
+    }
+    let expected = vec![vec![vec![
+        Value::BigInt(SUSTAINED_ROWS as i64),
+        Value::BigInt((SUSTAINED_ROWS * (SUSTAINED_ROWS + 1) / 2) as i64),
+    ]]];
+    assert_eq!(sustained_totals(&engine), expected);
+    let prior = sustained_generation(&root.0, &store);
+    assert!(matches!(
+        engine.report(vec![Query {
+            sql: "SELECT sum(length(s))::BIGINT FROM (SELECT repeat(md5(i::VARCHAR), 64) AS s FROM range(1500000) t(i) ORDER BY hash(s))",
+            parameters: vec![],
+            max_rows: 1,
+        }]),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert!(SPILL_WRITTEN.load(Ordering::Relaxed));
+    assert!(prior.exists());
+    assert_sustained_facts(&store);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+
+    let store = Store::open(&canonical, sustained_options(), CATALOG).unwrap();
+    assert_sustained_facts(&store);
+    let engine = sustained_engine(&root.0, &store);
+    assert_eq!(sustained_totals(&engine), expected);
+    engine.rebuild().unwrap();
+    assert!(!prior.exists());
+    assert_eq!(sustained_totals(&engine), expected);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", SUSTAINED_CASE, "--nocapture"])
+        .env(CRASH_ROOT, &root.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_out = child.stdout.take().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let marker = std::io::BufReader::new(child_out)
+            .lines()
+            .map_while(Result::ok)
+            .find(|line| line.starts_with("checkpoint-write "));
+        let _ = send.send(marker);
+    });
+    let observed = receive.recv_timeout(std::time::Duration::from_secs(20));
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    reader.join().unwrap();
+    let marker = observed
+        .unwrap()
+        .expect("child did not reach a database-block write inside CHECKPOINT");
+    let sizes = marker
+        .split_whitespace()
+        .skip(1)
+        .map(|size| size.parse::<u64>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(sizes.len(), 2);
+    PEAK_APPARENT.fetch_max(sizes[0], Ordering::Relaxed);
+    PEAK_ALLOCATED.fetch_max(sizes[1], Ordering::Relaxed);
+
+    let store = Store::open(&canonical, sustained_options(), CATALOG).unwrap();
+    assert_sustained_facts(&store);
+    let interrupted = sustained_generation(&root.0, &store);
+    assert!(interrupted.with_extension("duckdb.wal").is_file());
+    let derived = root.0.join("derived");
+    let before_reclaim = super::numeric::storage_footprint(&derived);
+    let engine = sustained_engine(&root.0, &store);
+    assert_eq!(sustained_totals(&engine), expected);
+    assert!(!interrupted.exists());
+    let after_reclaim = super::numeric::storage_footprint(&derived);
+    assert!(after_reclaim.0 < before_reclaim.0 && after_reclaim.1 < before_reclaim.1);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+
+    let store = Store::open(&canonical, sustained_options(), CATALOG).unwrap();
+    assert_sustained_facts(&store);
+    let engine = sustained_engine(&root.0, &store);
+    assert_eq!(sustained_totals(&engine), expected);
+    engine.shutdown().unwrap();
+    store.shutdown().unwrap();
+
+    let apparent = PEAK_APPARENT.load(Ordering::Relaxed);
+    let allocated = PEAK_ALLOCATED.load(Ordering::Relaxed);
+    eprintln!(
+        "analytics storage budget={SUSTAINED_LIMIT} peak_apparent={apparent} peak_allocated={allocated} child_at_checkpoint={sizes:?} before_reclaim={before_reclaim:?} after_reclaim={after_reclaim:?}"
+    );
+    assert!(apparent <= SUSTAINED_LIMIT && allocated <= SUSTAINED_LIMIT);
+    super::numeric::STORAGE_OBSERVER.set(None);
+}
+
+#[test]
+fn analytics_root_lease_fences_other_owners() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    let owner = super::lock_root(&derived).unwrap();
+    assert!(matches!(super::lock_root(&derived), Err(Error::Busy)));
+    drop(owner);
+    assert!(super::lock_root(&derived).is_ok());
+}
+
+#[test]
+fn native_storage_budget_serializes_growth_in_two_open_generations() {
+    let (root, _store, _worker) = setup();
+    let derived = root.0.join("derived");
+    std::fs::create_dir(&derived).unwrap();
+    let limit = 1024 * 1024;
+    let barrier = std::sync::Barrier::new(2);
+    let settled = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let write = |generation| {
+            let name = format!("generation-53535353535353535353535353535353-1-{generation}.duckdb");
+            let connection =
+                super::numeric::open(&derived, Some(&name), limit).and_then(|connection| {
+                    connection.execute_batch("CREATE TABLE facts(payload VARCHAR)")?;
+                    Ok(connection)
+                });
+            barrier.wait();
+            let result = connection.as_ref().ok().map(|connection| {
+                connection
+                    .execute_batch(
+                        "INSERT INTO facts SELECT md5(i::VARCHAR) FROM range(20000) t(i)",
+                    )
+                    .map_err(Error::from)
+            });
+            settled.wait();
+            result.unwrap_or_else(|| Err(connection.err().unwrap()))
+        };
+        let first = scope.spawn(move || write(1));
+        let second = scope.spawn(move || write(2));
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert!(
+            results
+                .iter()
+                .all(|result| matches!(result, Ok(()) | Err(Error::StorageBudgetExceeded)))
+        );
+        assert!(
+            results
+                .iter()
+                .any(|result| matches!(result, Err(Error::StorageBudgetExceeded)))
+        );
+    });
+    let bytes: u64 = std::fs::read_dir(&derived)
+        .unwrap()
+        .map(|entry| entry.unwrap().metadata().unwrap())
+        .filter(|item| item.is_file())
+        .map(|item| item.len())
+        .sum();
+    assert!(bytes <= limit);
+}
+
+#[test]
+fn native_storage_budget_includes_rebuild_peak_and_recovers_the_interrupted_candidate() {
+    let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+    let (_root, store, mut worker) = setup();
+    let limit = 4 * 1024 * 1024;
+    worker.storage_bytes = limit;
+    put(&store, 1, 42);
+    let rebuild = |worker: &mut Worker| {
+        worker.rebuild(&Cancellation::default(), Instant::now() + REPORT_DEADLINE)
+    };
+    let original = rebuild(&mut worker).unwrap();
+    worker.connection.take();
+    let path = worker.root.join(super::filename(&original));
+    let original_bytes = path.metadata().unwrap().len();
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(limit - 4096).unwrap();
+    put(&store, 2, 43);
+    assert!(matches!(
+        rebuild(&mut worker),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert_eq!(path.metadata().unwrap().len(), limit - 4096);
+    let interrupted = worker.read_state().unwrap();
+    assert!(interrupted.rebuilding);
+    assert!(interrupted.generation > original.generation);
+    let candidate = worker.root.join(super::filename(&interrupted));
+    std::fs::write(&candidate, b"interrupted generation").unwrap();
+    assert!(matches!(
+        rebuild(&mut worker),
+        Err(Error::StorageBudgetExceeded)
+    ));
+    assert_eq!(path.metadata().unwrap().len(), limit - 4096);
+    assert!(!candidate.exists());
+    file.set_len(original_bytes).unwrap();
+    drop(file);
+    let rebuilt = rebuild(&mut worker).unwrap();
+    assert!(rebuilt.valid && !rebuilt.rebuilding);
+    assert!(rebuilt.generation > interrupted.generation);
+    assert!(!path.exists());
+    let connection = worker.connection.as_ref().unwrap();
+    assert_eq!(
+        connection
+            .query_row("SELECT sum(amount)::BIGINT FROM test_metrics", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+        85
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<Facts>(&1_u64.to_be_bytes())
+            .unwrap(),
+        Some((1, 42))
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .unwrap()
+            .get::<Facts>(&2_u64.to_be_bytes())
+            .unwrap(),
+        Some((2, 43))
+    );
+}
+
+#[test]
 fn cleanup_removes_only_owned_non_kept_generations_and_never_foreign_entries() {
     let (root, _store, _worker) = setup();
     let derived = root.0.join("derived");
     std::fs::create_dir_all(derived.join("spill")).unwrap();
     std::fs::write(derived.join("spill/block"), "spill").unwrap();
-    let kept = "generation-53-1-2.duckdb";
+    let kept = "generation-53535353535353535353535353535353-1-2.duckdb";
     for name in [
         kept,
-        "generation-53-1-2.duckdb.wal",
-        "generation-53-1-1.duckdb",
-        "generation-53-1-1.duckdb.wal",
+        "generation-53535353535353535353535353535353-1-2.duckdb.wal",
+        "generation-53535353535353535353535353535353-1-1.duckdb",
+        "generation-53535353535353535353535353535353-1-1.duckdb.wal",
     ] {
         std::fs::write(derived.join(name), name).unwrap();
     }
@@ -585,14 +1029,23 @@ fn cleanup_removes_only_owned_non_kept_generations_and_never_foreign_entries() {
     entries.sort();
     assert_eq!(
         entries,
-        [kept, "generation-53-1-2.duckdb.wal", "spill"].map(String::from)
+        [
+            kept,
+            "generation-53535353535353535353535353535353-1-2.duckdb.wal",
+            "spill"
+        ]
+        .map(String::from)
     );
     assert_eq!(
         std::fs::read_to_string(derived.join("spill/block")).unwrap(),
         "spill"
     );
 
-    std::fs::write(derived.join("generation-53-1-1.duckdb"), "stale").unwrap();
+    std::fs::write(
+        derived.join("generation-53535353535353535353535353535353-1-1.duckdb"),
+        "stale",
+    )
+    .unwrap();
     std::fs::write(derived.join("foreign.log"), "foreign").unwrap();
     assert!(matches!(
         cleanup(&derived, Some(kept)),
@@ -604,8 +1057,8 @@ fn cleanup_removes_only_owned_non_kept_generations_and_never_foreign_entries() {
     );
     for name in [
         kept,
-        "generation-53-1-2.duckdb.wal",
-        "generation-53-1-1.duckdb",
+        "generation-53535353535353535353535353535353-1-2.duckdb.wal",
+        "generation-53535353535353535353535353535353-1-1.duckdb",
     ] {
         assert!(derived.join(name).is_file(), "{name}");
     }

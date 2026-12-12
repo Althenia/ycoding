@@ -113,6 +113,13 @@ fn rejected() -> (u16, String) {
 }
 
 async fn world(reply: (u16, String)) -> World {
+    let mut title_agent = agent::empty("title".into());
+    title_agent.hidden = true;
+    title_agent.system = Some("Generate one title".into());
+    world_with(reply, title_agent).await
+}
+
+async fn world_with(reply: (u16, String), title_agent: ycoding_schema::agent::Info) -> World {
     let store = support::store();
     let sessions = Service::new(store.client());
     let (endpoint, requests, server) = scripted(vec![reply]).await;
@@ -125,9 +132,6 @@ async fn world(reply: (u16, String)) -> World {
         ))
         .unwrap()])
         .unwrap();
-    let mut title_agent = agent::empty("title".into());
-    title_agent.hidden = true;
-    title_agent.system = Some("Generate one title".into());
     let models = Arc::new(Models {
         standalone: None,
         models: Arc::new(model::Resolver::new(catalog)),
@@ -186,13 +190,17 @@ async fn world(reply: (u16, String)) -> World {
 
 impl World {
     async fn generate(&mut self) -> String {
+        self.generate_capturing().await.0
+    }
+
+    async fn generate_capturing(&mut self) -> (String, JsonValue) {
         let id = session::Id::new("ses_one").unwrap();
         let info = self.sessions.get(&id).unwrap().unwrap();
         self.title
             .generate_for_first_prompt(&info, &Cancellation::default())
             .await
             .unwrap();
-        self.requests.recv().await.unwrap();
+        let body = self.requests.recv().await.unwrap();
         self.requests.try_recv().unwrap_err();
         let titles = self.sessions.get(&id).unwrap().unwrap().title;
         let requests = ycoding_store::resources::requests(
@@ -205,7 +213,7 @@ impl World {
         .unwrap();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].record.source.as_str(), Some("title"));
-        titles.as_str().unwrap().to_string()
+        (titles.as_str().unwrap().to_string(), body)
     }
 
     async fn finish(self) {
@@ -307,4 +315,47 @@ async fn non_refusing_output_keeps_the_first_nonempty_line_as_the_title() {
         assert_eq!(world.generate().await, expected, "{reply}");
         world.finish().await;
     }
+}
+
+fn system_text(body: &JsonValue) -> String {
+    let body: serde_json::Value = serde_json::from_str(&stringify_json(body)).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .map(|message| message["content"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn the_title_request_sends_the_shared_line_once_in_its_effective_system() {
+    let catalog = agent::builtin::catalog(
+        &ycoding_core::resources::config::Roots::runtime(
+            std::path::Path::new("/home/fixture"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap(),
+        ycoding_schema::session_scope::Scope::Bound,
+    )
+    .unwrap();
+    let builtin = catalog
+        .into_iter()
+        .find(|agent| agent.id.as_str() == Some("title"))
+        .unwrap();
+    let mut world = world_with(text("Build fix"), builtin).await;
+    let (_, body) = world.generate_capturing().await;
+    let system = system_text(&body);
+    assert!(
+        system.contains("Label the task for later discovery"),
+        "{system}"
+    );
+    assert_eq!(
+        system.matches("Make no mistakes. :)").count(),
+        1,
+        "{system}"
+    );
+    world.finish().await;
 }

@@ -16,7 +16,11 @@ pub async fn read(
     request: v5::UsageDashboardRequest,
 ) -> Result<v5::UsageDashboardResult, Failure> {
     let core = invocation.core()?;
-    let service = core.usage_dashboard.as_ref().ok_or_else(unavailable)?;
+    let service = core
+        .usage_dashboard
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .clone();
     let input = domain_json::decode(
         "ycoding.v5.UsageDashboard_Input",
         &request.payload.encode_to_vec(),
@@ -24,22 +28,20 @@ pub async fn read(
     .map_err(|_| Failure::Invalid("Invalid Usage dashboard input".into()))?;
     let input = usage_dashboard::Input::decode(&json(input)?)
         .map_err(|_| Failure::Invalid("Invalid Usage dashboard input".into()))?;
-    let mut prepared_input = input.clone();
-    prepared_input.refresh = None;
-    let mut data = service.read(usage_dashboard::Quota::Preparing, &prepared_input);
+    let refresh = input.refresh.unwrap_or(false);
+    let mut data = tokio::task::spawn_blocking(move || {
+        service.read(usage_dashboard::Quota::Preparing, &input)
+    })
+    .await
+    .map_err(|_| unavailable())?;
     if let usage_dashboard::Info::Ready(ready) = &mut data {
-        let (quota, selected) =
-            crate::provider_usage::dashboard(&invocation, input.refresh.unwrap_or(false));
-        ready.quota = quota;
-        if selected.is_some_and(|selected| {
-            !accounting_matches(&ready.revision, selected.accounting_revision.as_ref())
-                || !crate::provider_usage::current(&invocation, &selected)
+        let (quota, selected) = crate::provider_usage::dashboard(&invocation, refresh);
+        if selected.is_none_or(|selected| {
+            accounting_matches(&ready.revision, selected.accounting_revision.as_ref())
+                && crate::provider_usage::current(&invocation, &selected)
         }) {
-            data = usage_dashboard::Info::Preparing;
+            ready.quota = quota;
         }
-    }
-    if input.refresh.unwrap_or(false) {
-        data = service.read(usage_dashboard::Quota::Preparing, &input);
     }
     Ok(v5::UsageDashboardResult { data: wire(&data)? })
 }
@@ -116,7 +118,7 @@ mod tests {
 
     fn ready(reports: &str) -> String {
         let source = format!(
-            r#"{{"status":"ready","asOf":9007199254740991,"revision":"rev-ready-1",
+            r#"{{"status":"ready","asOf":9007199254740991,"revision":"rev-ready-1","backfilling":true,
 "summary":{{"logical":120,"physical":134,"helpers":9,"continued":4,"fallback":1,"cacheReadReported":false,"cost":12.375,
 "models":[{{"model":{MODEL},"requests":90,"tokens":$T,"cacheReadReported":true,"cost":9.5,"costProvenance":"recorded"}},{{"model":{{"id":"local","providerID":"ollama"}},"requests":44,"tokens":$T}}],
 "tokens":$T,"latestInvalidation":"stable-hit","latestNamespace":"ab12cd34",

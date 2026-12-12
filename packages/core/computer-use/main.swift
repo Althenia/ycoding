@@ -2053,14 +2053,26 @@ private func serve(_ launch: ServiceLaunch) async -> Bool {
     return true
 }
 
-let arguments = CommandLine.arguments
-if arguments.count == 2, let launch = try? JSONDecoder().decode(ServiceLaunch.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[1]))) {
-    exit(await serve(launch) ? 0 : 1)
+@MainActor
+func runComputerControl(_ arguments: [String]) async -> Int32 {
+    if arguments.count == 1, let launch = try? JSONDecoder().decode(ServiceLaunch.self, from: Data(contentsOf: URL(fileURLWithPath: arguments[0]))) {
+        return await serve(launch) ? 0 : 1
+    }
+    guard arguments.count == 2 else { return 64 }
+    let input = (try? Data(contentsOf: URL(fileURLWithPath: arguments[0]))) ?? Data()
+    let responseURL = URL(fileURLWithPath: arguments[1])
+    guard let request = try? JSONDecoder().decode(Request.self, from: input), request.action == "display.hold" else { return 64 }
+    do { try holdAgentDisplay(request, responseURL: responseURL) }
+    catch let error as HelperError { _ = writeResponse(error.response, to: responseURL) }
+    catch { _ = writeResponse(HelperError.agentDisplayUnavailable.response, to: responseURL) }
+    return 0
 }
-guard arguments.count == 3 else { exit(64) }
-let input = (try? Data(contentsOf: URL(fileURLWithPath: arguments[1]))) ?? Data()
-let responseURL = URL(fileURLWithPath: arguments[2])
-guard let request = try? JSONDecoder().decode(Request.self, from: input), request.action == "display.hold" else { exit(64) }
-do { try holdAgentDisplay(request, responseURL: responseURL) }
-catch let error as HelperError { _ = writeResponse(error.response, to: responseURL) }
-catch { _ = writeResponse(HelperError.agentDisplayUnavailable.response, to: responseURL) }
+
+#if !YCODING_INTERACTION
+@main
+struct ComputerControl {
+    static func main() async {
+        exit(await runComputerControl(Array(CommandLine.arguments.dropFirst())))
+    }
+}
+#endif

@@ -1439,6 +1439,8 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           offset: position === "top" ? 0 : pageOffset(page),
           position,
         })
+      } catch (error) {
+        if (!historyDisposed && client.api.transport.state !== "closed" && subagentGeneration.get(parentID) === generation) throw error
       } finally {
         metadataReads.delete(read)
         pruneMetadata()
@@ -1827,7 +1829,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
           break
         case "session.lifecycle.recorded":
         case "session.harness.evaluated":
+        case "session.harness.proposed":
         case "session.harness.probed":
+        case "session.harness.composed":
         case "session.harness.adopted":
         case "session.harness.rolled-back":
         case "session.harness.reflected":

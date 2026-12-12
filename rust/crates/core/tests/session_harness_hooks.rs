@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 use ycoding_ai::llm::TextPart;
 use ycoding_core::harness::{
-    Ceiling, Completion, Component, Controller, Detail, Event, Harness, Item, Mode, Outcome,
-    Pending, Prepared, Reflection, Stage, Task, Version, VersionId,
+    Ceiling, Completion, Component, Controller, Detail, Event, Evidence, Harness, Item, Mode,
+    Outcome, Pending, Prepared, Reflection, Stage, Task, Version, VersionId,
 };
 use ycoding_core::session::{harness_events, runner::harness_hooks};
 use ycoding_schema::session;
@@ -43,6 +43,7 @@ impl Controller for Recording {
                 adopted: Vec::new(),
                 baseline: None,
                 probes: Vec::new(),
+                lessons: Vec::new(),
             })
         })
     }
@@ -82,15 +83,22 @@ async fn prepared_version_extends_the_system_prompt_and_reflection_reports_the_r
     let mut run = harness_hooks::prepare(&hooks, task.clone()).await.unwrap();
     run.observe(Some(120.0));
     run.observe(None);
-    let system = harness_hooks::apply(&[TextPart::from("base")], &run.version);
+    let system = harness_hooks::apply(&[TextPart::from("base")], &run.version, &[]);
     assert_eq!(
         system
             .iter()
             .map(|part| part.text.as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["base", "Prefer small diffs.", "Read before editing."]
+        [
+            "base",
+            "## Harness system-prompt\n### Prefer small diffs.\nPrefer small diffs.",
+            "## Harness memory\n### ignored here\nignored here",
+            "## Harness tool-guidance\n### Read before editing.\nRead before editing.",
+        ]
     );
-    harness_hooks::reflect(&hooks, task, run, Outcome::Completed).await;
+    harness_hooks::reflect(&hooks, task, run, Evidence::default(), Ok(()))
+        .await
+        .unwrap();
     let reflected = controller.reflected.lock().unwrap();
     assert_eq!(reflected.len(), 1);
     assert_eq!(reflected[0].version, VersionId("v1".into()));
@@ -98,6 +106,8 @@ async fn prepared_version_extends_the_system_prompt_and_reflection_reports_the_r
     assert_eq!(reflected[0].execution.tokens, 120);
     assert_eq!(reflected[0].execution.outcome, Outcome::Completed);
     assert_eq!(reflected[0].reached, Stage::Adopt);
+    assert_eq!(reflected[0].observation.step, 2);
+    assert!(!reflected[0].observation.has_evidence());
 }
 
 fn event(detail: Detail) -> Event {
@@ -110,7 +120,7 @@ fn event(detail: Detail) -> Event {
 }
 
 #[test]
-fn stage_details_map_to_one_record_each_and_unrecorded_stages_are_silent() {
+fn every_stage_detail_maps_to_one_durable_record() {
     let kinds = [
         (
             Detail::Skipped("disabled".into()),
@@ -152,13 +162,16 @@ fn stage_details_map_to_one_record_each_and_unrecorded_stages_are_silent() {
             },
             Some("session.harness.reflected.1"),
         ),
-        (Detail::Proposed { candidates: 2 }, None),
+        (
+            Detail::Proposed { candidates: 2 },
+            Some("session.harness.proposed.1"),
+        ),
         (
             Detail::Composed {
                 kept: 1,
                 dropped: 1,
             },
-            None,
+            Some("session.harness.composed.1"),
         ),
     ];
     for (detail, expected) in kinds {

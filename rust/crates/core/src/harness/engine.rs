@@ -1,8 +1,8 @@
 use super::{
     Basis, Budget, Candidate, Ceiling, Completion, Composition, Controller, Detail, Edit, Error,
-    Event, Events, Execution, Experience, Experiences, Mode, Outcome, Pending, Prepared, Prober,
-    Proposer, Reflection, Replay, Settings, Stage, Strategy, Task, Version, VersionId, Versions,
-    rules, service::effective,
+    Event, Events, Execution, Experience, Experiences, Mode, Observation, Outcome, Pending,
+    Prepared, Prober, Proposer, Reflection, Replay, Settings, Stage, Strategy, Task, Version,
+    VersionId, Versions, rules, service::effective,
 };
 use crate::resources::memory::format::sha256;
 use std::{
@@ -102,20 +102,25 @@ impl Engine {
         stage: Stage,
         reason: impl Into<String>,
         version: Version,
+        lessons: &[Experience],
     ) -> Prepared {
         self.emit(&task.session, stage, Detail::Skipped(reason.into()));
         Prepared {
             version,
             adopted: Vec::new(),
             baseline: run.as_ref().and_then(|run| run.baseline.clone()),
-            probes: run.map(|run| run.probes).unwrap_or_default(),
+            probes: run
+                .as_ref()
+                .map(|run| run.probes.clone())
+                .unwrap_or_default(),
+            lessons: lessons.to_vec(),
         }
     }
 
     async fn run(&self, task: Task, ceiling: Ceiling) -> Result<Prepared, Error> {
         let origin = self.parts.versions.current().await?;
         if self.settings.mode == Mode::Disabled {
-            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", origin));
+            return Ok(self.skipped(None, &task, Stage::Baseline, "disabled", origin, &[]));
         }
         let budget = effective(&self.settings);
         if exhausted(&budget) {
@@ -172,11 +177,19 @@ impl Engine {
                 .insert(run.task.session.clone(), composition);
         }
         let task = run.task.clone();
+        let lessons = run.lessons.clone();
         if adopted.is_empty() {
-            return Ok(self.skipped(Some(run), &task, stopped.0, stopped.1, origin));
+            return Ok(self.skipped(Some(run), &task, stopped.0, stopped.1, origin, &lessons));
         }
         if working.harness == origin.harness {
-            return Ok(self.skipped(Some(run), &task, Stage::Adopt, "no-change", origin));
+            return Ok(self.skipped(
+                Some(run),
+                &task,
+                Stage::Adopt,
+                "no-change",
+                origin,
+                &lessons,
+            ));
         }
         match self
             .parts
@@ -198,6 +211,7 @@ impl Engine {
                     adopted,
                     baseline: run.baseline,
                     probes: run.probes,
+                    lessons,
                 })
             }
             Err(Error::Conflict(reason)) => {
@@ -208,6 +222,7 @@ impl Engine {
                     Stage::Adopt,
                     format!("conflict: {reason}"),
                     current,
+                    &lessons,
                 ))
             }
             Err(error) => Err(error),
@@ -392,7 +407,7 @@ impl Engine {
             .await?;
         let mut recorded = Vec::new();
         for draft in drafts {
-            let Some(experience) = normalize(draft, completed) else {
+            let Some(experience) = normalize(draft, completed, &completion.observation) else {
                 continue;
             };
             match self.parts.experiences.record(experience.clone()).await {
@@ -564,7 +579,11 @@ fn slug(text: &str) -> String {
         .to_owned()
 }
 
-fn normalize(mut experience: Experience, completed: bool) -> Option<Experience> {
+fn normalize(
+    mut experience: Experience,
+    completed: bool,
+    observation: &Observation,
+) -> Option<Experience> {
     experience.cue = experience.cue.trim().to_owned();
     experience.lesson = experience.lesson.trim().to_owned();
     if experience.cue.is_empty() || experience.lesson.is_empty() {
@@ -579,25 +598,35 @@ fn normalize(mut experience: Experience, completed: bool) -> Option<Experience> 
     } else {
         id
     };
-    let mut seen = BTreeSet::new();
-    experience.evidence = experience
-        .evidence
-        .into_iter()
-        .map(|item| item.trim().to_owned())
-        .filter(|item| !item.is_empty() && seen.insert(item.clone()))
-        .collect();
+    experience.evidence = settled_citations(&experience.evidence, observation);
     experience.confidence = if experience.confidence.is_finite() {
         experience.confidence.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    if experience.evidence.is_empty() {
-        experience.basis = Basis::Assumed;
-    }
+    experience.basis = if experience.evidence.is_empty() {
+        Basis::Assumed
+    } else {
+        Basis::Observed
+    };
     if experience.basis == Basis::Assumed {
         experience.confidence = experience.confidence.min(ASSUMED_CONFIDENCE);
     }
     Some(experience)
+}
+
+fn settled_citations(cited: &[String], observation: &Observation) -> Vec<String> {
+    if !observation.has_evidence() {
+        return Vec::new();
+    }
+    let references = observation.references();
+    let mut kept: Vec<String> = Vec::new();
+    for item in cited {
+        if references.contains(item) && !kept.contains(item) {
+            kept.push(item.clone());
+        }
+    }
+    kept
 }
 
 async fn join_all<'a, T>(mut pending: Vec<Pending<'a, T>>) -> Vec<Result<T, Error>> {

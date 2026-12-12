@@ -127,6 +127,44 @@ pub(super) fn replay(
 }
 
 impl Service {
+    pub(super) async fn next_delivery_deadline(&self) -> Result<Option<i64>, Failure> {
+        let snapshot = self.deps.store.snapshot().map_err(storage)?;
+        let mut after: Option<Vec<u8>> = None;
+        let mut subscriptions = BTreeSet::new();
+        let mut deadline: Option<i64> = None;
+        loop {
+            let rows = snapshot
+                .scan::<OutboxTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    100,
+                )
+                .map_err(storage)?;
+            let total = rows.len();
+            after = rows.last().map(OutboxTable::primary_key);
+            for row in rows {
+                let next = if row.delivered_at.is_none() && row.dead == 0 {
+                    if subscriptions.insert(row.subscription_id) {
+                        Some(row.next_attempt_at)
+                    } else {
+                        None
+                    }
+                } else {
+                    row.time_created
+                        .checked_add(RETENTION)
+                        .and_then(|at| at.checked_add(1))
+                };
+                if let Some(next) = next {
+                    deadline = Some(deadline.map_or(next, |old| old.min(next)));
+                }
+            }
+            if total < 100 {
+                return Ok(deadline);
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     async fn prune(&self, now: i64) -> Result<(), Failure> {
         let mut after: Option<Vec<u8>> = None;
         loop {
@@ -258,37 +296,52 @@ impl Service {
     }
 
     pub async fn dispatch_once(&self, cancellation: Cancellation) -> Result<(), Failure> {
+        let result = self.dispatch_pending(cancellation).await;
+        self.delivery_wake.notify_one();
+        result
+    }
+
+    pub(super) async fn dispatch_pending(&self, cancellation: Cancellation) -> Result<(), Failure> {
         let _dispatch = self.dispatch_gate.lock().await;
         self.require_active(&cancellation)?;
         let now = (self.deps.clock)();
         self.prune(now).await?;
-        let prefix = tuple_key(&[KeyPart::Null, KeyPart::I64(0)]);
-        let upper = tuple_key(&[
-            KeyPart::Null,
-            KeyPart::I64(0),
-            KeyPart::I64(now.saturating_add(1)),
-        ]);
-        let mut rows = self
-            .deps
-            .store
-            .snapshot()
-            .map_err(storage)?
-            .index_range::<OutboxTable>(
-                "mcp_event_outbox_dispatch_idx",
-                IndexQuery {
-                    lower: Bound::Unbounded,
-                    upper: Bound::Excluded(&upper),
-                    prefix: Some(&prefix),
-                    order: IndexOrder::Ascending,
-                    after: None,
-                    limit: 100,
-                },
-            )
-            .map_err(storage)?
-            .into_iter()
-            .map(|entry| entry.record)
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|row| row.seq);
+        let snapshot = self.deps.store.snapshot().map_err(storage)?;
+        let mut after: Option<Vec<u8>> = None;
+        let mut rows = Vec::new();
+        let mut delayed = BTreeSet::new();
+        loop {
+            let page = snapshot
+                .scan::<OutboxTable>(
+                    after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                    Bound::Unbounded,
+                    100,
+                )
+                .map_err(storage)?;
+            let total = page.len();
+            after = page.last().map(OutboxTable::primary_key);
+            for row in page {
+                if row.delivered_at.is_some() || row.dead != 0 {
+                    continue;
+                }
+                if delayed.contains(&row.subscription_id) {
+                    continue;
+                }
+                if row.next_attempt_at > now {
+                    delayed.insert(row.subscription_id);
+                    continue;
+                }
+                rows.push(row);
+                if rows.len() == 100 {
+                    break;
+                }
+            }
+            if rows.len() == 100 || total < 100 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(snapshot);
         let mut blocked = BTreeSet::new();
         for row in rows {
             self.require_active(&cancellation)?;
@@ -622,6 +675,7 @@ impl Service {
                     .map_err(storage)?
                     .await
                     .map_err(storage)?;
+                self.delivery_wake.notify_one();
             }
             if total < 100 {
                 return Ok(());

@@ -10,12 +10,16 @@ use std::{
 use ycoding_core::{
     harness::{
         Applicability, Basis, Budget, Candidate, Ceiling, Change, Completion, Component,
-        Composition, Contrast, Controller, Detail, Edit, Engine, Error, Event, Events, Execution,
-        Experience, Experiences, FileVersions, Harness, MemoryExperiences, Mode, Op, Origin,
-        Outcome, Parts, Pending, Prober, Proposer, Replay, Settings, Signal, Stage, Strategy, Task,
-        Version, VersionId, Versions, rules,
+        Composition, Contrast, Controller, Detail, Edit, Engine, Error, Event, Events, Evidence,
+        Execution, Experience, Experiences, FileVersions, Harness, MemoryExperiences, Mode,
+        Observation, Op, Origin, Outcome, Parts, Pending, Prober, Proposer, Replay, Settings,
+        Signal, Stage, Strategy, Task, Version, VersionId, Versions, rules,
     },
-    resources::memory::{Limits, Options, Repository, Scope, Service},
+    resources::memory::{
+        Limits, Options, Repository, Scope, Service,
+        okf::{self, Parsed},
+    },
+    session::runner::harness_hooks,
 };
 use ycoding_schema::session;
 
@@ -306,6 +310,7 @@ struct Setup {
     reflection: Vec<Experience>,
     lessons: Vec<Experience>,
     rival: Option<Version>,
+    memory: Option<Arc<Service>>,
 }
 
 impl Setup {
@@ -318,6 +323,7 @@ impl Setup {
             reflection: vec![],
             lessons: vec![],
             rival: None,
+            memory: None,
         }
     }
 
@@ -356,7 +362,10 @@ impl Setup {
                 proposer: proposing.clone(),
                 prober: probing.clone(),
                 versions: versions.clone(),
-                experiences: notes.clone(),
+                experiences: match self.memory {
+                    Some(service) => Arc::new(MemoryExperiences::new(service, Scope::Repository)),
+                    None => notes.clone(),
+                },
                 events: events.clone(),
             },
             Box::new(|| 1_795_000_000_000),
@@ -392,11 +401,30 @@ fn lesson() -> Experience {
     }
 }
 
+fn observation() -> Observation {
+    let calls = ycoding_core::harness::evidence::Call {
+        tool: "shell".into(),
+        call: "call_1".into(),
+        input: "{\"command\":\"cargo build\"}".into(),
+        status: ycoding_core::harness::evidence::Status::Failed,
+    };
+    Evidence {
+        calls: vec![calls],
+        ..Evidence::default()
+    }
+    .observation(&session::Id::new("ses_old").unwrap(), 4)
+}
+
+fn settled() -> String {
+    observation().evidence[0].clone()
+}
+
 fn completion(outcome: Outcome) -> Completion {
     Completion {
         version: rules::genesis().id,
         execution: execution("final", outcome, 10, 10, vec![]),
         reached: Stage::Adopt,
+        observation: observation(),
     }
 }
 
@@ -845,6 +873,7 @@ async fn reflection_records_only_supported_lessons_and_marks_guesses_as_assumed(
     let mut observed = lesson();
     observed.id = "Linker Order!".into();
     observed.strategy = Strategy::Failure;
+    observed.evidence = vec![settled()];
     let mut guess = lesson();
     guess.id = "guess".into();
     guess.strategy = Strategy::Failure;
@@ -1016,4 +1045,101 @@ async fn the_version_store_refuses_stale_forged_and_malformed_publications() {
         store.publish(child, &genesis.id).await,
         Err(Error::Conflict(_))
     ));
+}
+
+const FABRICATED: &str = "tool:shell:call_999:succeeded";
+
+async fn settle(cited: &[&str]) -> (Memory, Experience) {
+    let memory = memory();
+    let mut draft = lesson();
+    draft.evidence = cited.iter().map(|item| (*item).to_owned()).collect();
+    draft.strategy = Strategy::Failure;
+    draft.confidence = 0.9;
+    let mut setup = Setup::new(single(vec![]));
+    setup.reflection = vec![draft];
+    setup.memory = Some(memory.service.clone());
+    let reflection = setup
+        .rig()
+        .engine
+        .reflect(
+            task(),
+            completion(Outcome::Failed("linker exited 1".into())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reflection.experiences.len(), 1);
+    (memory, reflection.experiences[0].clone())
+}
+
+async fn recalled(memory: &Memory, id: &str) -> (Option<Experience>, Vec<String>) {
+    let notes = MemoryExperiences::new(memory.service.clone(), Scope::Repository);
+    let mut asking = task();
+    asking.text = "the linker fails with undefined symbols again".into();
+    let lessons = notes.recall(&asking, 5).await.unwrap();
+    let guidance = harness_hooks::apply(&[], &rules::genesis(), &lessons)
+        .iter()
+        .map(|part| part.text.as_str().unwrap().to_owned())
+        .collect();
+    (lessons.into_iter().find(|lesson| lesson.id == id), guidance)
+}
+
+fn guides(guidance: &[String]) -> bool {
+    guidance
+        .iter()
+        .any(|part| part.contains("### linker fails with undefined symbols"))
+}
+
+#[tokio::test]
+async fn a_fabricated_citation_is_assumed_without_evidence_and_never_recalled_as_evidence() {
+    let (memory, stored) = settle(&[FABRICATED, "session ses_old step 4"]).await;
+    assert_eq!(stored.basis, Basis::Assumed);
+    assert!(stored.evidence.is_empty(), "{:?}", stored.evidence);
+    assert_eq!(stored.confidence, 0.5);
+    let (found, guidance) = recalled(&memory, &stored.id).await;
+    let found = found.expect("the assumed experience is stored");
+    assert_eq!(found.basis, Basis::Assumed);
+    assert!(found.evidence.is_empty());
+    assert!(!guides(&guidance), "{guidance:?}");
+}
+
+#[tokio::test]
+async fn a_mixed_citation_keeps_only_the_valid_reference() {
+    let real = settled();
+    let (memory, stored) = settle(&[&real, FABRICATED, &real]).await;
+    assert_eq!(stored.basis, Basis::Observed);
+    assert_eq!(stored.evidence, std::slice::from_ref(&real));
+    assert_eq!(stored.confidence, 0.9);
+    let (found, guidance) = recalled(&memory, &stored.id).await;
+    assert_eq!(found.unwrap().evidence, [real]);
+    assert!(guides(&guidance), "{guidance:?}");
+}
+
+#[tokio::test]
+async fn a_valid_citation_is_observed_with_exactly_that_reference_and_recalled() {
+    let real = settled();
+    let (memory, stored) = settle(&[&real]).await;
+    assert_eq!(stored.basis, Basis::Observed);
+    assert_eq!(stored.evidence, std::slice::from_ref(&real));
+    let (found, guidance) = recalled(&memory, &stored.id).await;
+    let found = found.unwrap();
+    assert_eq!((found.basis, found.evidence), (Basis::Observed, vec![real]));
+    assert!(guides(&guidance), "{guidance:?}");
+}
+
+#[tokio::test]
+async fn reflection_never_writes_verification_into_the_okf_concept() {
+    let real = settled();
+    for cited in [vec![real.as_str()], vec![FABRICATED], vec![]] {
+        let (memory, stored) = settle(&cited).await;
+        let content = memory
+            .service
+            .read(Scope::Repository, &format!("experiences/{}", stored.id))
+            .unwrap()
+            .content;
+        let Parsed::Concept(doc) = okf::parse(&content) else {
+            panic!("not an OKF concept: {content}")
+        };
+        assert!(doc.meta.verified.is_empty(), "{content}");
+        assert!(content.contains("verified: []"), "{content}");
+    }
 }

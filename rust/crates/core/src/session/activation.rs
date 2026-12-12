@@ -17,9 +17,29 @@ pub fn precedence(method: Method) -> u8 {
         Method::Explicit => 0,
         Method::Cue => 1,
         Method::Exact => 2,
-        Method::Rrf => 3,
-        Method::Bm25 => 4,
+        Method::Bm25 => 3,
+        Method::Rrf => 4,
         Method::Semantic => 5,
+    }
+}
+
+#[cfg(test)]
+mod precedence_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_and_lexical_methods_precede_semantic_methods() {
+        let methods = [
+            Method::Explicit,
+            Method::Cue,
+            Method::Exact,
+            Method::Bm25,
+            Method::Rrf,
+            Method::Semantic,
+        ];
+        for pair in methods.windows(2) {
+            assert!(precedence(pair[0]) < precedence(pair[1]));
+        }
     }
 }
 
@@ -275,19 +295,27 @@ pub fn recorded(recording: Recording<'_>, now: i64) -> Result<(String, NewEvent)
         .map(|tokens| tokens.get())
         .sum::<i64>();
     let abstained = (outcome == recall::Outcome::Abstained).then(|| abstention(&items));
-    let canonical = items
+    let mut canonical = items
         .iter()
+        .filter(|item| {
+            outcome == recall::Outcome::Abstained
+                || matches!(
+                    item.stage,
+                    recall::Stage::Injected | recall::Stage::Restored
+                )
+        })
         .map(|item| {
             format!(
                 "{}:{}:{}:{}",
                 item.kind.as_str(),
-                item.id.to_utf8().unwrap_or_default(),
+                item.source.id.to_utf8().unwrap_or_default(),
                 item.source.revision.to_utf8().unwrap_or_default(),
                 item.stage.as_str()
             )
         })
-        .collect::<Vec<_>>()
-        .join("|");
+        .collect::<Vec<_>>();
+    canonical.sort_unstable();
+    let canonical = canonical.join("|");
     let key = sha256(&format!(
         "{}|{}|{}|{canonical}",
         recording.identity,
@@ -422,6 +450,7 @@ pub async fn publish(
     identity: &str,
     message: Option<&session_message::Id>,
     trace: Trace,
+    budget: usize,
     now: i64,
 ) -> Result<(), Error> {
     let trigger = trace.trigger();
@@ -462,7 +491,7 @@ pub async fn publish(
             cue: cue_id.as_deref(),
             items,
             elapsed_ms: trace.started.elapsed().as_millis() as i64,
-            budget: Some(2048),
+            budget: Some(budget),
         },
         now,
     )
@@ -502,13 +531,6 @@ pub fn memory_item(
         },
         okf: None,
         tokens: NonNegativeInt::new(super::context_pressure::estimate(content)).ok(),
-    }
-}
-
-pub fn delivered(item: recall::Item, _budget: usize) -> recall::Item {
-    recall::Item {
-        stage: recall::Stage::Injected,
-        ..item
     }
 }
 

@@ -39,6 +39,7 @@ type Options = {
   readonly socket?: Parameters<typeof connectNative>[1]["socket"]
   readonly launch?: Launch
   readonly onEvent?: (event: YCodingEvent) => void | Promise<void>
+  readonly onResync?: () => void
   readonly onState?: (state: ConnectionState) => void
   readonly log?: (line: string) => void
   readonly terminalSocket?: TerminalSocketFactory
@@ -609,6 +610,7 @@ export class BackendController {
           version: selection.mode === "own" ? binary.version : undefined,
           log: this.options.log,
           onEvent: (event) => active() ? this.options.onEvent?.(event) : undefined,
+          onResync: () => { if (active()) this.options.onResync?.() },
           onStatus: (status) => {
             if (!active() || this.snapshot.status === "connecting") return
             if (status.status !== "connected") {

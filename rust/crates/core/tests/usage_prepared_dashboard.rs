@@ -30,6 +30,126 @@ fn status(value: &impl DomainEncode) -> String {
 }
 
 #[test]
+fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_staged_history() {
+    use ycoding_store::{resources::UsageAnalyticsRequestTable, session::Document};
+
+    let store = Store::disposable(
+        Options::core(),
+        native::catalog(native::DatabaseKind::Core),
+        Metadata::new([48; 16], 1),
+    )
+    .unwrap();
+    let client = store.client();
+    let _reports = report_support::start(client.clone());
+    client
+        .submit(|tx| {
+            for id in 0..12 {
+                UsageAnalyticsRequestTable::insert(
+                    tx,
+                    &ycoding_store::resources::UsageAnalyticsRequest {
+                        id: format!("prq_staged_{id}").into(),
+                        session_id: "ses_staged".into(),
+                        project_id: "prj_staged".into(),
+                        directory: "/synthetic/staged".into(),
+                        workspace_id: None,
+                        session_updated: 1_800_000_000_000,
+                        agent: "build".into(),
+                        source: "step".into(),
+                        model: Document::new(
+                            parse_json(r#"{"providerID":"fixture","id":"staged"}"#).unwrap(),
+                        )?,
+                        usage_anchor: None,
+                        task_path: Document::new(parse_json("[]").unwrap())?,
+                        request: id + 1,
+                        attempts: 2,
+                        continuation: "full".into(),
+                        invalidation: "first-request".into(),
+                        prompt_cache_key: "stagekey".into(),
+                        cache_read_reported: Some(1),
+                        tokens: Document::new(
+                            parse_json(r#"{"input":5,"output":2,"reasoning":0,"cache":{"read":3,"write":0}}"#)
+                                .unwrap(),
+                        )?,
+                        cost: Some(0.25),
+                        timing: None,
+                        time_created: 1_799_999_999_990 + id,
+                        outcome: Some("completed".into()),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    while ycoding_store::usage_cells::consume(&client)
+        .unwrap()
+        .position
+        .behind()
+        > 0
+    {}
+    let views = usage_view::Service::new(store::Service::new(client.clone()), None);
+    prepared_support::publish(&client, &views);
+    let service = usage_dashboard::Service::new(
+        views,
+        generation_activity::Service::new(0, 0),
+        Arc::new(|| (1_800_000_000_010, 0)),
+    );
+
+    for group in [
+        "hour",
+        "day",
+        "month",
+        "model",
+        "provider-model",
+        "session",
+        "project",
+        "agent",
+        "prompt",
+        "task",
+    ] {
+        let query = input(&format!(
+            r#"{{"breakdown":{{"group":"{group}","from":1799999999993,"to":1800000000000,"limit":1}}}}"#,
+        ));
+        let started = std::time::Instant::now();
+        let first = service.read(domain::Quota::Preparing, &query);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{group}: the first read must not wait for preparation"
+        );
+        let mut response = first;
+        while !matches!(response, domain::Info::Ready(_)) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(20),
+                "{group}: staged rows never became ready ({})",
+                status(&response)
+            );
+            client.analytics().unwrap().prepare_presentations().unwrap();
+            response = service.read(domain::Quota::Preparing, &query);
+        }
+        let domain::Info::Ready(ready) = response else {
+            unreachable!()
+        };
+        let report = ready.breakdown.unwrap();
+        assert_eq!(report.rows.len(), 1, "{group}");
+        assert_eq!(report.total.logical.get(), 7, "{group}");
+        assert_eq!(report.total.physical.get(), 14, "{group}");
+        let JsonValue::Object(total) = report.total.encode() else {
+            panic!("report totals object expected");
+        };
+        let expected =
+            parse_json(r#"{"input":35,"output":14,"reasoning":0,"cache":{"read":21,"write":0}}"#)
+                .unwrap();
+        assert_eq!(total.get(&"tokens".into()), Some(&expected), "{group}");
+        assert_eq!(
+            total.get(&"cost".into()),
+            Some(&parse_json("1.75").unwrap()),
+            "{group}"
+        );
+    }
+}
+
+#[test]
 fn an_independent_presentation_producer_runs_while_another_waits() {
     let store = Store::disposable(
         Options::core(),

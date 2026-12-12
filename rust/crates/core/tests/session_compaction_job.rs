@@ -7,7 +7,7 @@ use ycoding_schema::{
     session_message, session_message::Info,
 };
 use ycoding_store::{
-    resources::{StateBlob, StateLink, StateLinkTable},
+    resources::{StateBlob, StateBlobTable, StateLink, StateLinkTable},
     session::{
         ContextState, ContextStateTable, Document, Manifest, ManifestTable, MessageTable, Revision,
         RevisionTable,
@@ -612,6 +612,17 @@ fn has_state_link(store: &ycoding_store::Store, message: &str) -> bool {
         .is_some()
 }
 
+fn has_state_blob(store: &ycoding_store::Store, digest: &str) -> bool {
+    store
+        .snapshot()
+        .unwrap()
+        .get::<StateBlobTable>(&ycoding_store::tuple_key(&[
+            ycoding_store::KeyPart::String(&digest.into()),
+        ]))
+        .unwrap()
+        .is_some()
+}
+
 #[tokio::test]
 async fn activation_rebases_provider_state_links_through_the_boundary_and_keeps_later_ones() {
     let (store, service, message, seq) = prepared().await;
@@ -638,6 +649,8 @@ async fn activation_rebases_provider_state_links_through_the_boundary_and_keeps_
         .unwrap();
     assert!(!has_state_link(&store, "msg_input"));
     assert!(has_state_link(&store, "msg_after"));
+    assert!(!has_state_blob(&store, &"a".repeat(64)));
+    assert!(has_state_blob(&store, &"b".repeat(64)));
 }
 
 #[tokio::test]

@@ -67,7 +67,7 @@ pub(super) fn project(
         .collect::<BTreeSet<_>>();
     relationships.extend(signals.replacement.iter().cloned());
     let stale_after = match &meta.stale_after {
-        Deadline::Absent => None,
+        Deadline::Absent | Deadline::NonExpiring => None,
         Deadline::At(deadline) => Some(deadline.timestamp() - 1),
         Deadline::Malformed(_) => Some(i64::MIN),
     };
@@ -100,11 +100,15 @@ pub(super) fn project(
                 DocumentTrust::Verified
             },
             stale_after,
-            superseded_by: signals.replacement.clone().or_else(|| {
-                meta.superseded_by
-                    .as_deref()
-                    .map(|target| pointer(&summary.id, target))
-            }),
+            superseded_by: (meta.status == Status::Deprecated)
+                .then(|| {
+                    signals.replacement.clone().or_else(|| {
+                        meta.superseded_by
+                            .as_deref()
+                            .map(|target| pointer(&summary.id, target))
+                    })
+                })
+                .flatten(),
             activation: None,
         },
     }

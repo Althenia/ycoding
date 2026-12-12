@@ -1,6 +1,6 @@
 use super::{
-    Concept, Error, GENERATED_INDEX, Scope, State, Warning, atomic, collapse, create_root, entries,
-    okf, parse, read_bounded, read_content, safe_path, text_value, warning,
+    Concept, Error, GENERATED_INDEX, LEGACY_TRASH, Scope, State, Warning, atomic, collapse,
+    create_root, entries, okf, parse, read_bounded, read_content, safe_path, text_value, warning,
 };
 use crate::resources::filesystem::{self, Hooks};
 use chrono::{DateTime, Utc};
@@ -16,6 +16,7 @@ pub(super) struct Bundle {
     pub bytes: usize,
     pub count: usize,
     pub paths: BTreeSet<String>,
+    files: BTreeSet<String>,
     pub findings: Vec<(String, okf::Diagnostic)>,
     pub edges: BTreeMap<String, BTreeSet<String>>,
     pub version: Option<String>,
@@ -28,6 +29,7 @@ pub(super) fn scan(state: &State, now: DateTime<Utc>) -> Result<Bundle, Error> {
         bytes: 0,
         count: 0,
         paths: BTreeSet::new(),
+        files: BTreeSet::new(),
         findings: Vec::new(),
         edges: BTreeMap::new(),
         version: None,
@@ -67,6 +69,15 @@ fn link(bundle: &mut Bundle) {
     let mut findings = Vec::new();
     let mut edges = BTreeMap::new();
     let mut replacements = Vec::new();
+    let ids = bundle
+        .concepts
+        .iter()
+        .map(|concept| concept.summary.id.clone())
+        .collect::<BTreeSet<_>>();
+    let file_view = okf::View {
+        paths: &bundle.files,
+        legacy_root_fallback: legacy(bundle.version.as_deref()),
+    };
     for concept in &bundle.concepts {
         let path = format!("{}.md", concept.summary.id);
         findings.extend(
@@ -84,8 +95,15 @@ fn link(bundle: &mut Bundle) {
                 .into_iter()
                 .map(|found| (path.clone(), found)),
         );
-        edges.insert(concept.summary.id.clone(), relations.edges);
-        replacements.push(relations.replacement);
+        edges.insert(
+            concept.summary.id.clone(),
+            relations
+                .edges
+                .into_iter()
+                .filter(|id| ids.contains(id))
+                .collect(),
+        );
+        replacements.push(relations.replacement.filter(|id| ids.contains(id)));
     }
     let conflicts = okf::conflicts(
         &bundle
@@ -95,6 +113,16 @@ fn link(bundle: &mut Bundle) {
             .collect::<Vec<_>>(),
     );
     for (concept, replacement) in bundle.concepts.iter_mut().zip(replacements) {
+        if concept.summary.meta.type_ == "Attested Computation"
+            && concept.summary.meta.runtime.is_some()
+            && concept.summary.meta.attester.is_some()
+            && let Some(path) = concept.doc.yaml["computation"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+        {
+            concept.summary.signals.attestable =
+                file_view.has_file(&format!("{}.md", concept.summary.id), path);
+        }
         concept.summary.signals.replacement = replacement;
         concept.summary.signals.conflicts_with = conflicts
             .get(&concept.summary.id)
@@ -116,7 +144,7 @@ fn visit(
     }
     for entry in entries(directory)? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
+        if name.starts_with('.') || (name == LEGACY_TRASH && directory == state.root) {
             continue;
         }
         let target = entry.path();
@@ -136,6 +164,9 @@ fn visit(
             safe_path(&state.root, &target)?;
             visit(state, &target, bundle, now)?;
             continue;
+        }
+        if info.is_file() {
+            bundle.files.insert(relative.clone());
         }
         if matches!(name.as_str(), "index.md" | "log.md") {
             reserved(state, directory, &name, &target, &relative, bundle);
@@ -478,4 +509,243 @@ fn encode(part: &str) -> String {
             byte => format!("%{byte:02X}"),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod audit_regression {
+    use super::*;
+    use crate::resources::memory::{Limits, Options, Repository, Search, Service};
+    use chrono::TimeZone;
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct Fixture {
+        path: PathBuf,
+        service: Service,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "okf-audit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(path.join("workspace/.git")).unwrap();
+            let path = fs::canonicalize(path).unwrap();
+            let service = Service::with_clock(
+                Options {
+                    directory: path.join("workspace"),
+                    home: path.clone(),
+                    data: path.join("data"),
+                    repository: Some(Repository {
+                        directory: path.join("workspace"),
+                        common_directory: path.join("workspace/.git"),
+                        worktrees: vec![path.join("workspace")],
+                    }),
+                    limits: Limits::default(),
+                },
+                Box::new(|| Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap()),
+            )
+            .unwrap();
+            Self { path, service }
+        }
+
+        fn put(&self, name: &str, content: &str) {
+            let path = self
+                .service
+                .status(Scope::Repository)
+                .unwrap()
+                .root
+                .join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn summary(&self, id: &str) -> super::super::Summary {
+            self.service
+                .list(Scope::Repository, None, None)
+                .unwrap()
+                .concepts
+                .into_iter()
+                .find(|c| c.id == id)
+                .unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn malformed_generation_and_status_never_promote_trust_or_currentness() {
+        let f = Fixture::new();
+        f.put("index.md", "---\nokf_version: \"0.3\"\n---\n");
+        f.put("bad-time.md", "---\ntype: Note\ngenerated: { by: agent/1, at: tomorrow }\nverified: { by: \"human:a\", at: \"2026-10-01T00:00:00Z\" }\n---\nBody\n");
+        f.put(
+            "bad-status.md",
+            "---\ntype: Note\nstatus: { unexpected: value }\n---\nBody\n",
+        );
+        f.put("bad-actor.md", "---\ntype: Note\nverified: { by: \"human:\", at: \"2026-10-01T00:00:00Z\" }\n---\nBody\n");
+        assert_eq!(f.summary("bad-time").signals.trust, okf::Trust::Unverified);
+        assert!(!f.summary("bad-status").signals.current);
+        assert_eq!(f.summary("bad-actor").signals.trust, okf::Trust::Unverified);
+    }
+
+    #[test]
+    fn non_deprecated_supersession_does_not_hide_a_document() {
+        let f = Fixture::new();
+        f.put("index.md", "---\nokf_version: \"0.3\"\n---\n");
+        f.put(
+            "a.md",
+            "---\ntype: Note\nstatus: stable\nsuperseded_by: /b.md\n---\nBody\n",
+        );
+        f.put("b.md", "---\ntype: Note\n---\nOther\n");
+        let doc = f
+            .service
+            .documents(Scope::Repository)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == "a")
+            .unwrap();
+        assert_eq!(doc.lifecycle.superseded_by, None);
+        assert!(
+            doc.lifecycle.eligible(
+                Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0)
+                    .unwrap()
+                    .timestamp()
+            )
+        );
+    }
+
+    #[test]
+    fn relationships_only_target_actual_concepts() {
+        let f = Fixture::new();
+        f.put("target.md", "---\ntype: Note\n---\nTarget\n");
+        f.put("README.md", "# Plain file\n");
+        f.put("index.md", "---\nokf_version: \"0.3\"\n---\n");
+        f.put("old.md", "---\ntype: Note\nstatus: deprecated\nsuperseded_by: README.md\n---\n[one](target.md) [two](README.md) [three](index.md)\n");
+        let doc = f
+            .service
+            .documents(Scope::Repository)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.id == "old")
+            .unwrap();
+        assert_eq!(doc.fields.relationships, ["target"]);
+        assert_eq!(f.summary("old").signals.replacement, None);
+    }
+
+    #[test]
+    fn admin_search_indexes_projected_metadata_and_dynamic_relationships() {
+        let f = Fixture::new();
+        let source = "---\ntype: Experience\ntitle: Plain\nstatus: draft\nsources: [{ id: sourcetoken, resource: 'https://example.com/evidence' }]\nkeywords: [keywordonly]\nx-ycoding-cue: cueonly\nx-ycoding-harness-change: changeonly\nsuperseded_by: /relneedle.md\n---\nBody\n";
+        f.put("record.md", source);
+        let search = |query| {
+            f.service
+                .search(
+                    Scope::Repository,
+                    Search {
+                        query,
+                        limit: None,
+                        type_: None,
+                        tag: None,
+                    },
+                )
+                .unwrap()
+                .hits
+                .into_iter()
+                .any(|hit| hit.summary.id == "record")
+        };
+        for query in ["sourcetoken", "keywordonly", "cueonly", "changeonly"] {
+            assert!(search(query), "{query}");
+        }
+        assert!(!search("relneedle"));
+        f.put("relneedle.md", "---\ntype: Note\n---\nTarget\n");
+        assert!(search("relneedle"));
+        let root = f.service.status(Scope::Repository).unwrap().root;
+        fs::remove_file(root.join("relneedle.md")).unwrap();
+        assert!(!search("relneedle"));
+        assert_eq!(
+            f.service.read(Scope::Repository, "record").unwrap().digest,
+            super::super::format::sha256(source)
+        );
+        let doc = f
+            .service
+            .documents(Scope::Repository)
+            .unwrap()
+            .into_iter()
+            .find(|doc| doc.id == "record")
+            .unwrap();
+        assert_eq!(
+            doc.source.content_hash,
+            super::super::format::sha256(source)
+        );
+    }
+
+    #[test]
+    fn experience_field_advice_appears_only_in_review_findings() {
+        let f = Fixture::new();
+        let source = "---\ntype: Experience\nx-ycoding-outcome: private-value\n---\nBody\n";
+        f.put("entry.md", source);
+        assert_eq!(
+            f.service.read(Scope::Repository, "entry").unwrap().content,
+            source
+        );
+        assert!(
+            !f.service
+                .list(Scope::Repository, None, None)
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|warning| warning.code == "Y306")
+        );
+        let review = f.service.review(Scope::Repository).unwrap();
+        let advice = review
+            .findings
+            .iter()
+            .filter(|(path, d)| path == "entry.md" && d.code == "Y306")
+            .collect::<Vec<_>>();
+        assert_eq!(advice.len(), 1);
+        assert_eq!(advice[0].1.level, okf::Level::Advice);
+        assert!(!advice[0].1.message.contains("private-value"));
+    }
+
+    #[test]
+    fn attestability_requires_a_resolved_computation_without_executing_it() {
+        let f = Fixture::new();
+        f.put("index.md", "---\nokf_version: \"0.3\"\n---\n");
+        let header =
+            "---\ntype: Attested Computation\nruntime: sql\nattester: { resource: /checker.py }\n";
+        f.put("checker.py", "raise Exception('must not run')\n");
+        f.put("query.sql", "SELECT 1\n");
+        f.put(
+            "inline.md",
+            &format!("{header}---\n# Computation\n```sql\nSELECT 1\n```\n"),
+        );
+        f.put(
+            "file.md",
+            &format!("{header}computation: /query.sql\n---\n"),
+        );
+        f.put("absent.md", &format!("{header}---\nBody\n"));
+        f.put(
+            "missing.md",
+            &format!(
+                "{header}computation: /missing.sql\n---\n# Computation\n```sql\nSELECT 1\n```\n"
+            ),
+        );
+        for (id, expected) in [
+            ("inline", true),
+            ("file", true),
+            ("absent", false),
+            ("missing", false),
+        ] {
+            assert_eq!(f.summary(id).signals.attestable, expected, "{id}");
+        }
+    }
 }

@@ -9,7 +9,7 @@ use crate::{
     Error, IndexCursor, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write, analytics,
     session, tuple_key,
 };
-use std::ops::Bound;
+use std::{cell::RefCell, collections::BTreeSet, ops::Bound};
 use ycoding_schema::{LosslessString, domain};
 
 pub fn set_kv(
@@ -28,6 +28,13 @@ pub fn set_kv(
             time_updated: now,
         },
     )
+}
+pub fn claude_binding_key(session: &LosslessString) -> LosslessString {
+    format!(
+        "claude-binding:{}",
+        ycoding_schema::stringify_json(&ycoding_schema::JsonValue::String(session.clone()))
+    )
+    .into()
 }
 pub fn get_kv(
     snapshot: &Snapshot,
@@ -198,6 +205,25 @@ pub fn delete_state_blob(tx: &mut Write<'_>, digest: &LosslessString) -> Result<
     }
     tx.delete::<StateBlobTable>(&key(digest))
 }
+fn release_state_links(
+    tx: &mut Write<'_>,
+    matches: impl Fn(&StateLink) -> bool,
+) -> Result<(), Error> {
+    let released = RefCell::new(BTreeSet::new());
+    crate::project::remove_children::<StateLinkTable>(tx, |row| {
+        let matched = matches(row);
+        if matched {
+            released.borrow_mut().insert(row.blob_digest.clone());
+        }
+        matched
+    })?;
+    for digest in released.into_inner() {
+        if state_blob_references(tx, &digest)? == 0 {
+            tx.delete::<StateBlobTable>(&key(&digest))?;
+        }
+    }
+    Ok(())
+}
 pub fn rebase_state(
     tx: &mut Write<'_>,
     session: &LosslessString,
@@ -222,7 +248,7 @@ pub fn rebase_state(
             return Ok(());
         }
         after = messages.last().map(|row| row.cursor.clone());
-        crate::project::remove_children::<StateLinkTable>(tx, |row| {
+        release_state_links(tx, |row| {
             &row.session_id == session
                 && messages
                     .iter()
@@ -417,9 +443,10 @@ pub(crate) fn remove_session_children(
     id: &LosslessString,
 ) -> Result<(), Error> {
     tx.delete::<SequenceTable>(&key(&request_sequence(id)?))?;
-    crate::project::remove_children::<StateLinkTable>(tx, |row| &row.session_id == id)?;
+    release_state_links(tx, |row| &row.session_id == id)?;
     tx.delete::<ContinuationGenerationTable>(&key(id))?;
     tx.delete::<ContinuationTable>(&key(id))?;
+    remove_kv(tx, &claude_binding_key(id))?;
     remove_sources::<RequestTable>(tx, "session_provider_request", |row| &row.session_id == id)?;
     remove_sources::<UsageTable>(tx, "session_usage", |row| &row.session_id == id)?;
     super::source_changed(tx, "session", key(id), true)
@@ -429,7 +456,7 @@ pub(crate) fn remove_revision_children(
     id: &LosslessString,
     revision: i64,
 ) -> Result<(), Error> {
-    crate::project::remove_children::<StateLinkTable>(tx, |row| {
+    release_state_links(tx, |row| {
         &row.session_id == id && row.context_revision == revision
     })?;
     crate::project::remove_children::<ContinuationGenerationTable>(tx, |row| {

@@ -30,7 +30,10 @@ Chart the direction to go by weighing designs on correctness, security, data and
 
 ## Deliver
 
-Delegate implementation of independent components once their interfaces are settled, or execute directly when small and coupled; keep the architectural direction, decision, interface contracts, integration and final verification. Confirm that each owner's evidence covers what was added, removed or changed across its contract, boundary integration and reachable failures.
+Confirm that each owner's evidence covers what was added, removed or changed across its contract, boundary integration and reachable failures.
+
+Make no mistakes. :)
+As Architech, verify that each component meets the contract you set and fits the rest of the system.
 
 ## Report
 

@@ -3,6 +3,12 @@ import type { SessionMessageInfo } from "@ycoding-ai/client"
 import { connectNative } from "../src/native-client"
 import { createEventStream, createFetch } from "../../tui/test/fixture/tui-client"
 
+function nativeFixture(events?: ReturnType<typeof createEventStream>) {
+  return createFetch((url) => url.pathname === "/api/health"
+    ? Response.json({ healthy: true, version: "fixture", pid: 101, sourceEpoch: "source-1" })
+    : undefined, events)
+}
+
 test("native readiness rejects health without a valid native handshake", async () => {
   using server = Bun.serve({
     hostname: "127.0.0.1",
@@ -36,6 +42,72 @@ test("native readiness aborts a stalled initial stream and exposes no connection
   abort.abort()
   await expect(pending).rejects.toThrow()
   await cancelled.promise
+})
+
+test("native readiness reports when server.connected times out", async () => {
+  const fixture = nativeFixture(createEventStream({ ready: false }))
+  const fixtureClosed = Promise.withResolvers<void>()
+  const failure: unknown = await connectNative({ url: "http://test" }, {
+    signal: new AbortController().signal,
+    fetch: fixture.fetch,
+    socket: () => {
+      const socket = fixture.fetch.socket()
+      socket.addEventListener("close", () => fixtureClosed.resolve(), { once: true })
+      return socket
+    },
+  }).then(async (connection) => {
+    await connection.close()
+    return undefined
+  }, (error: unknown) => error)
+  expect(failure).toMatchObject({ message: "Timed out waiting for server.connected." })
+  await fixtureClosed.promise
+})
+
+test.each(["event", "status"] as const)("native readiness stays cancelled when the initial %s callback aborts", async (at) => {
+  const fixture = nativeFixture()
+  const abort = new AbortController()
+  const statuses: string[] = []
+  const failure: unknown = await connectNative({ url: "http://test" }, {
+    signal: abort.signal,
+    fetch: fixture.fetch,
+    socket: fixture.fetch.socket,
+    onEvent: () => { if (at === "event") abort.abort() },
+    onStatus: (status) => {
+      statuses.push(status.status)
+      if (at === "status") abort.abort()
+    },
+  }).then(async (connection) => {
+    await connection.close()
+    return undefined
+  }, (error: unknown) => error)
+  expect(failure).toMatchObject({ message: "Native backend connection was cancelled." })
+  expect(statuses).toEqual(at === "event" ? [] : ["connected"])
+})
+
+test("native reconnect logs the socket failure without the peer reason", async () => {
+  const fixture = nativeFixture()
+  const abort = new AbortController()
+  const reconnecting = Promise.withResolvers<void>()
+  const logs: string[] = []
+  const socket = fixture.fetch.socket()
+  const connection = await connectNative({ url: "http://test" }, {
+    signal: abort.signal,
+    fetch: fixture.fetch,
+    socket: () => socket,
+    log: (line) => logs.push(line),
+    onStatus: (status) => {
+      if (status.status !== "reconnecting") return
+      reconnecting.resolve()
+      abort.abort()
+    },
+  })
+  try {
+    socket.dispatchEvent(new CloseEvent("close", { code: 1012, reason: "private peer detail" }))
+    await reconnecting.promise
+    expect(logs).toEqual(["Native backend event stream failed; reconnecting: Socket closed (code 1012)"])
+  } finally {
+    await connection.close()
+  }
 })
 
 test("native v5 reads a resident snapshot with managed attachments", async () => {

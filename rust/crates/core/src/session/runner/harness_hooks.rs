@@ -1,5 +1,6 @@
 use crate::harness::{
-    Ceiling, Completion, Component, Controller, Execution, Outcome, Stage, Task, Version,
+    Basis, Ceiling, Completion, Component, Controller, Evidence, Execution, Experience, Stage,
+    Task, Version,
 };
 use std::{sync::Arc, time::Instant};
 use ycoding_ai::llm;
@@ -13,6 +14,7 @@ pub struct Hooks {
 
 pub struct Run {
     pub version: Version,
+    pub lessons: Vec<Experience>,
     started: Instant,
     steps: u32,
     tokens: u64,
@@ -40,6 +42,7 @@ pub async fn prepare(hooks: &Hooks, task: Task) -> Option<Run> {
     match hooks.controller.prepare(task, hooks.ceiling.clone()).await {
         Ok(prepared) => Some(Run {
             version: prepared.version,
+            lessons: prepared.lessons,
             started: Instant::now(),
             steps: 0,
             tokens: 0,
@@ -51,35 +54,77 @@ pub async fn prepare(hooks: &Hooks, task: Task) -> Option<Run> {
     }
 }
 
-pub fn apply(system: &[llm::TextPart], version: &Version) -> Vec<llm::TextPart> {
+fn guidance(heading: String, title: &str, body: &str) -> llm::TextPart {
+    llm::TextPart::from(format!("## {heading}\n### {title}\n{body}").as_str())
+}
+
+fn evidenced(lesson: &Experience) -> bool {
+    lesson.basis == Basis::Observed && !lesson.evidence.is_empty()
+}
+
+pub fn apply(
+    system: &[llm::TextPart],
+    version: &Version,
+    lessons: &[Experience],
+) -> Vec<llm::TextPart> {
     system
         .iter()
         .cloned()
-        .chain(
-            [Component::SystemPrompt, Component::ToolGuidance]
+        .chain(Component::ALL.into_iter().flat_map(|component| {
+            let items = version
+                .harness
+                .items
+                .get(&component)
                 .into_iter()
-                .filter_map(|component| version.harness.items.get(&component))
                 .flatten()
-                .map(|item| llm::TextPart::from(item.content.as_str())),
-        )
+                .map(move |item| {
+                    guidance(
+                        format!("Harness {}", component.as_str()),
+                        &item.key,
+                        &item.content,
+                    )
+                });
+            let learned = lessons
+                .iter()
+                .filter(|lesson| evidenced(lesson))
+                .filter(move |lesson| {
+                    let components = &lesson.applicability.components;
+                    components.contains(&component)
+                        || (components.is_empty() && component == Component::SystemPrompt)
+                })
+                .map(move |lesson| {
+                    guidance(
+                        format!("Harness {} experience", component.as_str()),
+                        &lesson.cue,
+                        &lesson.lesson,
+                    )
+                });
+            items.chain(learned)
+        }))
         .collect()
 }
 
-pub async fn reflect(hooks: &Hooks, task: Task, run: Run, outcome: Outcome) {
+pub async fn reflect(
+    hooks: &Hooks,
+    task: Task,
+    run: Run,
+    evidence: Evidence,
+    ran: Result<(), String>,
+) -> Result<(), crate::harness::Error> {
+    let observation = evidence.observation(&task.session, run.steps);
     let completion = Completion {
         version: run.version.id.clone(),
         execution: Execution {
             candidate: run.version.id.0.clone(),
-            outcome,
+            outcome: evidence.outcome(ran),
             tokens: run.tokens,
             latency_ms: run.started.elapsed().as_millis() as u64,
             steps: run.steps,
-            signals: Vec::new(),
-            summary: String::new(),
+            signals: evidence.signals(),
+            summary: evidence.summary(),
         },
         reached: Stage::Adopt,
+        observation,
     };
-    if let Err(error) = hooks.controller.reflect(task, completion).await {
-        tracing::warn!(%error, "harness reflection failed");
-    }
+    hooks.controller.reflect(task, completion).await.map(|_| ())
 }

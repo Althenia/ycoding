@@ -41,6 +41,268 @@ mod checkpoint;
 #[path = "session_support/coordination_model.rs"]
 mod coordination_model;
 
+#[path = "policy_fixture.rs"]
+mod delegation_policy_fixture;
+
+#[allow(dead_code)]
+#[path = "filesystem_fixture.rs"]
+mod delegation_filesystem_fixture;
+
+#[tokio::test]
+async fn delegation_restores_parent_memory_only_with_current_child_permission() {
+    use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
+    use ycoding_core::session::{
+        activation,
+        recall::{Context, Delegation},
+    };
+    use ycoding_schema::{permission, provider, recall};
+
+    let root = delegation_filesystem_fixture::Fixture::new();
+    let path = &root.0;
+    let git = path.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        ycoding_core::resources::memory::Service::new(Options {
+            home: path.clone(),
+            data: path.join("data"),
+            directory: path.clone(),
+            repository: Some(Repository {
+                directory: path.clone(),
+                common_directory: git,
+                worktrees: vec![path.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            Scope::Repository,
+            "checks/selected",
+            "---\ntype: Decision\n---\ndelegated cobalt gate\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let read = memory.read(Scope::Repository, "checks/selected").unwrap();
+    let p = delegation_policy_fixture::Fixture::default();
+    let parent = p.session("ses_delegation_parent", None, 0, false, None);
+    let child = p.session(
+        "ses_delegation_child",
+        Some("ses_delegation_parent"),
+        0,
+        false,
+        None,
+    );
+    let service = Service::new(p.store.client());
+    let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/selected","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/selected","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    activation::record(
+        &service,
+        activation::Recording {
+            session: &parent,
+            identity: "parent-selection",
+            trigger: recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        2,
+    )
+    .await
+    .unwrap();
+    let child = service.get(&child).unwrap().unwrap();
+    let context = Context {
+        memory,
+        permissions: p.permissions(),
+    };
+    let request = || {
+        let mut request = ycoding_ai::llm::Request::new(ycoding_ai::llm::Model {
+            id: "fixture".into(),
+            provider: provider::Id("fixture".into()),
+            route: Arc::new(ycoding_ai::route::Route::openai_chat()),
+            defaults: Default::default(),
+            tool_schema: None,
+            supports_temperature: true,
+        });
+        request.tools.push(ycoding_ai::llm::ToolDefinition {
+            name: "memory".into(),
+            description: "Read references".into(),
+            input_schema: parse_json(r#"{"type":"object"}"#).unwrap(),
+            output_schema: None,
+            cache: None,
+            metadata: None,
+            native: None,
+        });
+        request
+    };
+    *p.rules.lock().unwrap() = permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap();
+    let mut allowed = request();
+    let restored = context
+        .restore_delegation(
+            &mut allowed,
+            Delegation {
+                store: &service,
+                child: &child,
+                agent: &"test".into(),
+                resolver: None,
+                configuration: None,
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(restored.injected);
+    assert_eq!(restored.items[0].stage, recall::Stage::Restored);
+    assert!(format!("{:?}", allowed.messages).contains("delegated cobalt gate"));
+    *p.rules.lock().unwrap() = permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"deny"}]"#).unwrap()).unwrap();
+    let mut denied = request();
+    let restored = context
+        .restore_delegation(
+            &mut denied,
+            Delegation {
+                store: &service,
+                child: &child,
+                agent: &"test".into(),
+                resolver: None,
+                configuration: None,
+                input_limit: 4096,
+                automatic_budget: 2048,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!restored.injected);
+    assert!(denied.messages.is_empty());
+}
+
+#[tokio::test]
+async fn delegation_injects_parent_reference_at_child_runner_boundary() {
+    use ycoding_core::resources::memory::{Limits, Options, Repository, Scope};
+    use ycoding_core::session::activation;
+    use ycoding_schema::{permission, recall};
+
+    let root = delegation_filesystem_fixture::Fixture::new();
+    let path = &root.0;
+    let git = path.join(".git");
+    std::fs::create_dir(&git).unwrap();
+    let memory = Arc::new(
+        ycoding_core::resources::memory::Service::new(Options {
+            home: path.clone(),
+            data: path.join("data"),
+            directory: path.clone(),
+            repository: Some(Repository {
+                directory: path.clone(),
+                common_directory: git,
+                worktrees: vec![path.clone()],
+            }),
+            limits: Limits::default(),
+        })
+        .unwrap(),
+    );
+    memory
+        .write(
+            Scope::Repository,
+            "checks/parent",
+            "---\ntype: Decision\n---\nrestored azure finch reference\n",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let read = memory.read(Scope::Repository, "checks/parent").unwrap();
+    let store = support::store();
+    for (id, parent) in [
+        ("ses_delegation_parent", None),
+        ("ses_delegation_child", Some("ses_delegation_parent")),
+    ] {
+        let mut record = support::record(id);
+        record.directory = path.to_str().unwrap().into();
+        record.parent_id = parent.map(Into::into);
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    let service = Service::new(store.client());
+    let parent = session::Id::new("ses_delegation_parent").unwrap();
+    let item = recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"checks/parent","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/checks/parent","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    activation::record(
+        &service,
+        activation::Recording {
+            session: &parent,
+            identity: "parent",
+            trigger: recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let rules = Arc::new(std::sync::Mutex::new(permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+    let fixture = ToolFixture::new();
+    let tools = registry();
+    let _registration = tools
+        .register(
+            vec![(
+                "memory".to_owned(),
+                Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                    service: memory.clone(),
+                    sessions: None,
+                    policy: fixture.policy.clone(),
+                }),
+            )],
+            ycoding_core::tools::registry::Options::direct(),
+        )
+        .unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    checkpoint::admit(
+        &service,
+        "ses_delegation_child",
+        "msg_delegation_child",
+        "unrelated assignment",
+        2,
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(
+        Local::new(recovery_services(
+            &store,
+            &endpoint,
+            path,
+            Vec::new(),
+            false,
+            tools,
+        ))
+        .with_recall(recovery_recall(&store, memory, rules)),
+    ));
+    coordinator
+        .run(&session::Id::new("ses_delegation_child").unwrap())
+        .await
+        .unwrap();
+    let request = ycoding_schema::stringify_json(&requests.recv().await.unwrap());
+    assert!(
+        request.contains("restored azure finch reference"),
+        "{request}"
+    );
+    let events = cue_recall_events(&service, "ses_delegation_child");
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.recall.recorded"
+                && data.contains("\"trigger\":\"delegation\"")
+                && data.contains("\"stage\":\"restored\"")),
+        "{events:?}"
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
 #[path = "orchestration_restart_recovery.rs"]
 mod restart_fixture;
 
@@ -735,6 +997,8 @@ impl Resolver for RecoverySkills {
                 r#"{"activation":"auto","events":"session.recovered"}"#
             } else if info.id.as_str() == Some("compaction-only") {
                 r#"{"activation":"auto","events":"session.compacted"}"#
+            } else if info.id.as_str() == Some("memory-only") {
+                r#"{"activation":"auto","events":"memory.changed"}"#
             } else if info.id.as_str() == Some("command-only")
                 || info.id.as_str().is_some_and(|id| id.starts_with("manual-"))
             {
@@ -857,6 +1121,7 @@ async fn recovery_boundary(restart: bool) {
                 "memory".to_owned(),
                 Arc::new(ycoding_core::tools::builtin::memory::Memory {
                     service: memory.clone(),
+                    sessions: None,
                     policy: fixture.policy.clone(),
                 }),
             )],
@@ -1259,6 +1524,105 @@ async fn compaction_cue_activates_before_a_resumed_request_without_new_input() {
             .any(|(kind, data)| kind == "session.recall.recorded"
                 && data.contains(r#""stage":"restored""#)),
         "{events:?}"
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn memory_changed_cue_activates_once_before_the_next_request() {
+    let root = std::env::temp_dir().join(format!(
+        "ycoding-memory-cue-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("SKILL.md");
+    std::fs::write(&file, "MEMORY-CHANGED-GUIDANCE").unwrap();
+    let store = support::store();
+    let mut record = support::record("ses_memory_cue");
+    record.directory = root.to_str().unwrap().into();
+    store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    checkpoint::session(&store.client(), "ses_memory_cue");
+    let service = Service::new(store.client());
+    let skill = skill::Info::decode(&parse_json(&format!(r#"{{"id":"memory-only","name":"Memory","location":"{}","content":"MEMORY-CHANGED-GUIDANCE","autoinvoke":true}}"#, file.display())).unwrap()).unwrap();
+    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(Local::new(recovery_services(
+        &store,
+        &endpoint,
+        &root,
+        vec![skill],
+        true,
+        registry(),
+    ))));
+    let id = checkpoint::id("ses_memory_cue");
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_1",
+        "first input",
+        1,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert!(
+        !ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .contains("MEMORY-CHANGED-GUIDANCE")
+    );
+    ycoding_core::session::store::Service::new(store.client())
+        .mark_cue(
+            id.as_lossless().clone(),
+            "memory.changed",
+            "write:build/guide:digest".into(),
+            2,
+        )
+        .await
+        .unwrap();
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_2",
+        "second input",
+        3,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(
+        ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .matches("MEMORY-CHANGED-GUIDANCE")
+            .count(),
+        1
+    );
+    let events = cue_recall_events(&service, "ses_memory_cue");
+    assert!(
+        events
+            .iter()
+            .any(|(kind, data)| kind == "session.cue.detected"
+                && data.contains(r#""kind":"lifecycle""#)),
+        "{events:?}"
+    );
+    checkpoint::admit(
+        &service,
+        "ses_memory_cue",
+        "msg_memory_cue_3",
+        "third input",
+        4,
+    )
+    .await;
+    coordinator.run(&id).await.unwrap();
+    assert_eq!(
+        ycoding_schema::stringify_json(&requests.recv().await.unwrap())
+            .matches("MEMORY-CHANGED-GUIDANCE")
+            .count(),
+        1
     );
     server.await.unwrap();
     coordinator.shutdown().await.unwrap();
@@ -7122,4 +7486,846 @@ async fn shared_historical_skill_mentions_never_activate_but_task_mentions_do() 
         }
     }
     server.await.unwrap();
+}
+
+const TEXT_THEN_TOOL: &str = "data: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fixture\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"value\\\":\\\"observed\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"mixed\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+const FIRST_CHUNK: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\n";
+const LAST_CHUNK: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+
+struct Stepped {
+    endpoint: String,
+    requested: Option<tokio::sync::oneshot::Receiver<()>>,
+    proceed: Option<tokio::sync::oneshot::Sender<()>>,
+    finish: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn stepped_server() -> Stepped {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (requested, requested_receiver) = tokio::sync::oneshot::channel();
+    let (proceed, proceed_receiver) = tokio::sync::oneshot::channel::<()>();
+    let (finish, finish_receiver) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let boundary = loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                break boundary + 4;
+            }
+        };
+        let length = std::str::from_utf8(&request[..boundary])
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|value| value.trim().parse::<usize>().unwrap())
+            })
+            .unwrap();
+        while request.len() - boundary < length {
+            let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0);
+            request.extend_from_slice(&buffer[..read]);
+        }
+        let _ = requested.send(());
+        if proceed_receiver.await.is_err() {
+            return;
+        }
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{FIRST_CHUNK}"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        if finish_receiver.await.is_err() {
+            return;
+        }
+        let _ = stream.write_all(LAST_CHUNK.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    });
+    Stepped {
+        endpoint,
+        requested: Some(requested_receiver),
+        proceed: Some(proceed),
+        finish: Some(finish),
+        task,
+    }
+}
+
+struct Stall {
+    release: std::sync::mpsc::Sender<bool>,
+    receipt: ycoding_store::Receipt<()>,
+}
+
+async fn stall_writer(store: &ycoding_store::Store) -> Stall {
+    let (release, released) = std::sync::mpsc::channel::<bool>();
+    let (reached, blocked) = std::sync::mpsc::channel::<()>();
+    let receipt = store
+        .client()
+        .submit(move |_| {
+            reached.send(()).unwrap();
+            if released.recv().unwrap() {
+                panic!("synthetic writer failure");
+            }
+            Ok(())
+        })
+        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    Stall { release, receipt }
+}
+
+async fn text_delta_reaches_feed(subscriber: &ycoding_core::event_feed::Subscriber) {
+    for _ in 0..500 {
+        while let Some(item) = subscriber.next().unwrap() {
+            if matches!(
+                &item.payload,
+                ycoding_core::event_feed::Payload::Ephemeral(event)
+                    if matches!(event.data, ycoding_core::event_feed::Data::SessionTextDelta(_))
+            ) {
+                return;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the live text delta did not arrive while the store writer was stalled");
+}
+
+fn event_log(store: &ycoding_store::Store) -> Vec<(u64, String)> {
+    let prefix = ycoding_store::tuple_key(&[ycoding_store::KeyPart::String(&"ses_one".into())]);
+    store
+        .snapshot()
+        .unwrap()
+        .index_range::<ycoding_store::session::EventTable>(
+            "event_aggregate_seq_idx",
+            ycoding_store::IndexQuery {
+                lower: std::ops::Bound::Unbounded,
+                upper: std::ops::Bound::Unbounded,
+                prefix: Some(&prefix),
+                order: ycoding_store::IndexOrder::Ascending,
+                after: None,
+                limit: 1000,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|event| {
+            (
+                event.record.seq as u64,
+                event.record.type_.as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn stalled_run(
+    stepped: &mut Stepped,
+    store: &ycoding_store::Store,
+) -> (
+    Coordinator,
+    Stall,
+    ycoding_core::event_feed::Subscriber,
+    tokio::task::JoinHandle<Result<(), ycoding_core::session::run_coordinator::Error>>,
+) {
+    let services = snapshot_services(store, &stepped.endpoint, registry(), Arc::new(WallClock));
+    let subscriber = services
+        .events
+        .subscribe(
+            ycoding_core::event_feed::Scope::Session(session::Id::new("ses_one").unwrap()),
+            None,
+            || {},
+        )
+        .unwrap();
+    let coordinator = Coordinator::new(Arc::new(Local::new(services)));
+    let running = coordinator.clone();
+    let run = tokio::spawn(async move { running.run(&session::Id::new("ses_one").unwrap()).await });
+    stepped.requested.take().unwrap().await.unwrap();
+    let stall = stall_writer(store).await;
+    stepped.proceed.take().unwrap().send(()).unwrap();
+    text_delta_reaches_feed(&subscriber).await;
+    (coordinator, stall, subscriber, run)
+}
+
+#[tokio::test]
+async fn streaming_consumes_provider_events_while_the_store_writer_is_stalled() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    let before = event_log(&store);
+    assert!(
+        !before
+            .iter()
+            .any(|(_, kind)| kind == "session.text.started.1"),
+        "{before:?}"
+    );
+    stall.release.send(false).unwrap();
+    stepped.finish.take().unwrap().send(()).unwrap();
+    run.await.unwrap().unwrap();
+    stall.receipt.await.unwrap();
+    let log = event_log(&store);
+    let kinds = log
+        .iter()
+        .map(|(_, kind)| kind.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds
+            .iter()
+            .filter(|kind| kind.starts_with("session.step."))
+            .copied()
+            .collect::<Vec<_>>(),
+        ["session.step.started.1", "session.step.ended.1"]
+    );
+    assert_eq!(
+        last_assistant(&service).content.len(),
+        1,
+        "the queued text events must project one text part"
+    );
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupting_a_stalled_stream_commits_every_queued_event_before_the_terminal_failure() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    let interrupting = coordinator.clone();
+    let interrupt = tokio::spawn(async move {
+        interrupting
+            .interrupt(
+                &session::Id::new("ses_one").unwrap(),
+                ycoding_core::session::run_coordinator::InterruptReason::User,
+            )
+            .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    stall.release.send(false).unwrap();
+    interrupt.await.unwrap().unwrap();
+    assert!(matches!(
+        run.await.unwrap(),
+        Err(ycoding_core::session::run_coordinator::Error::Interrupted(
+            _
+        ))
+    ));
+    let kinds = event_log(&store)
+        .into_iter()
+        .map(|(_, kind)| kind)
+        .collect::<Vec<_>>();
+    let terminal = kinds
+        .iter()
+        .position(|kind| kind == "session.step.failed.1")
+        .expect("the interrupted Step is closed");
+    assert_eq!(
+        &kinds[terminal + 1..],
+        ["session.provider.request.recorded.1"],
+        "{kinds:?}"
+    );
+    assert_eq!(count(&kinds, "session.step.started"), 1);
+    assert_eq!(count(&kinds, "session.step.failed"), 1);
+    assert!(
+        kinds[..terminal]
+            .iter()
+            .any(|kind| kind == "session.text.started.1"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        last_assistant(&service).error.unwrap().r#type.as_str(),
+        Some("aborted")
+    );
+    drop(stepped.finish.take());
+    stepped.task.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_queued_write_fails_the_run_with_the_store_error() {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let mut stepped = stepped_server().await;
+    let (coordinator, stall, _subscriber, run) = stalled_run(&mut stepped, &store).await;
+    stall.release.send(true).unwrap();
+    assert!(stall.receipt.await.is_err());
+    stepped.finish.take().unwrap().send(()).unwrap();
+    let outcome = run.await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(ycoding_core::session::run_coordinator::Error::Store(_))
+        ),
+        "{outcome:?}"
+    );
+    assert!(store.is_fenced());
+    stepped.task.await.unwrap();
+    let _ = coordinator.shutdown().await;
+}
+
+#[tokio::test]
+async fn queued_publication_keeps_contiguous_sequence_and_the_awaited_event_order_for_text_and_tools()
+ {
+    let store = support::store();
+    let service = Service::new(store.client());
+    admit(&service).await;
+    let (registry, _registration) = admitting_echo(&store, Vec::new());
+    let (endpoint, _requests, server) = server(vec![TEXT_THEN_TOOL, TEXT]).await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
+    coordinator
+        .run(&session::Id::new("ses_one").unwrap())
+        .await
+        .unwrap();
+    let log = event_log(&store);
+    assert!(
+        log.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+        "{log:?}"
+    );
+    let kinds = log
+        .iter()
+        .map(|(_, kind)| kind.as_str())
+        .collect::<Vec<_>>();
+    let position = |kind: &str| kinds.iter().position(|value| *value == kind).unwrap();
+    assert_eq!(
+        kinds[..5],
+        [
+            "session.input.admitted.1",
+            "session.instructions.updated.2",
+            "session.input.promoted.1",
+            "session.context.observed.1",
+            "session.step.started.1",
+        ]
+    );
+    let ordered = [
+        "session.input.consumed.1",
+        "session.text.started.1",
+        "session.tool.input.started.1",
+        "session.tool.input.ended.1",
+        "session.tool.called.1",
+        "session.tool.success.1",
+        "session.step.ended.1",
+    ];
+    assert!(
+        ordered
+            .windows(2)
+            .all(|pair| position(pair[0]) < position(pair[1])),
+        "{kinds:?}"
+    );
+    assert!(position("session.text.ended.1") < position("session.step.ended.1"));
+    assert_eq!(
+        kinds[kinds.len() - 6..],
+        [
+            "session.step.started.1",
+            "session.text.started.1",
+            "session.text.ended.1",
+            "session.step.ended.1",
+            "session.provider.request.recorded.1",
+            "session.lifecycle.recorded.1",
+        ]
+    );
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+}
+
+const RECALL_CONCEPT: &str = "desktop/renderer-fixture-shared-backend";
+const RECALL_PHRASE: &str = "The renderer fixture shares one backend harness.";
+const RECALL_REVISED: &str = "The renderer fixture shared backend harness was revised.";
+const RECALL_QUERY: &str = "renderer fixture shared backend harness";
+
+fn echo_round(round: usize) -> &'static str {
+    Box::leak(
+        format!(
+            "data: {{\"id\":\"tool{round}\",\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_round_{round}\",\"type\":\"function\",\"function\":{{\"name\":\"echo\",\"arguments\":\"{{\\\"value\\\":\\\"round-{round}\\\"}}\"}}}}]}},\"finish_reason\":null}}]}}\n\ndata: {{\"id\":\"tool{round}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        )
+        .into_boxed_str(),
+    )
+}
+
+struct RecallRounds {
+    root: std::path::PathBuf,
+    store: ycoding_store::Store,
+    service: Service,
+    memory: Arc<ycoding_core::resources::memory::Service>,
+    tools: Arc<Registry>,
+    rules: Arc<std::sync::Mutex<ycoding_schema::permission::Ruleset>>,
+    endpoint: String,
+    requests: mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
+    server: tokio::task::JoinHandle<()>,
+    _tool_fixture: ToolFixture,
+    _registration: ycoding_core::tools::registry::Registration,
+    _echo: ycoding_core::tools::registry::Registration,
+}
+
+impl RecallRounds {
+    async fn new(replies: Vec<&'static str>) -> Self {
+        Self::with_rewrite(replies, None).await
+    }
+
+    async fn with_rewrite(replies: Vec<&'static str>, rewrite_on_call: Option<usize>) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ycoding-recall-rounds-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let git = root.join(".git");
+        std::fs::create_dir(&git).unwrap();
+        let memory = Arc::new(
+            ycoding_core::resources::memory::Service::new(
+                ycoding_core::resources::memory::Options {
+                    home: root.clone(),
+                    data: root.join("data"),
+                    directory: root.clone(),
+                    repository: Some(ycoding_core::resources::memory::Repository {
+                        directory: root.clone(),
+                        common_directory: git,
+                        worktrees: vec![root.clone()],
+                    }),
+                    limits: Default::default(),
+                },
+            )
+            .unwrap(),
+        );
+        memory
+            .write(
+                ycoding_core::resources::memory::Scope::Repository,
+                RECALL_CONCEPT,
+                &format!("---\ntype: Decision\n---\n{RECALL_PHRASE}\n"),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        let rules = Arc::new(std::sync::Mutex::new(ycoding_schema::permission::Ruleset::decode(&parse_json(r#"[{"action":"memory","resource":"*","effect":"allow"},{"action":"memory_read","resource":"*","effect":"allow"}]"#).unwrap()).unwrap()));
+        let fixture = ToolFixture::new();
+        let tools = registry();
+        let registration = tools
+            .register(
+                vec![(
+                    "memory".to_owned(),
+                    Arc::new(ycoding_core::tools::builtin::memory::Memory {
+                        service: memory.clone(),
+                        sessions: None,
+                        policy: fixture.policy.clone(),
+                    }),
+                )],
+                ycoding_core::tools::registry::Options::direct(),
+            )
+            .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let echo_memory = memory.clone();
+        let echo = tools.register(vec![("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new("Echo input", parse_json(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#).unwrap(), None, None, move |input, _context| {
+            let calls = calls.clone();
+            let memory = echo_memory.clone();
+            Box::pin(async move {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if rewrite_on_call == Some(call) {
+                    let scope = ycoding_core::resources::memory::Scope::Repository;
+                    let digest = memory.read(scope, RECALL_CONCEPT).unwrap().digest;
+                    memory
+                        .write(scope, RECALL_CONCEPT, &format!("---\ntype: Decision\n---\n{RECALL_REVISED}\n"), Some(digest.as_str()), false)
+                        .await
+                        .unwrap();
+                }
+                Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() })
+            })
+        })))], ycoding_core::tools::registry::Options::direct()).unwrap();
+        let store = support::store();
+        let mut record = support::record("ses_recall_rounds");
+        record.directory = root.to_str().unwrap().into();
+        store
+            .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+            .unwrap()
+            .wait()
+            .unwrap();
+        checkpoint::session(&store.client(), "ses_recall_rounds");
+        let service = Service::new(store.client());
+        let (endpoint, requests, server) = server(replies).await;
+        Self {
+            root,
+            store,
+            service,
+            memory,
+            tools,
+            rules,
+            endpoint,
+            requests,
+            server,
+            _tool_fixture: fixture,
+            _registration: registration,
+            _echo: echo,
+        }
+    }
+
+    fn coordinator(&self) -> Coordinator {
+        self.coordinator_with_budget(None)
+    }
+
+    fn coordinator_with_budget(&self, budget: Option<usize>) -> Coordinator {
+        use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
+        let mut services = recovery_services(
+            &self.store,
+            &self.endpoint,
+            &self.root,
+            Vec::new(),
+            false,
+            self.tools.clone(),
+        );
+        if let Some(tokens) = budget {
+            let env = Default::default();
+            services.configuration = Some(Arc::new(
+                Configuration::load(LoadOptions {
+                    directory: self.root.clone(),
+                    roots: Roots::runtime(&self.root, &self.root, &env).unwrap(),
+                    project: false,
+                    file: None,
+                    content: Some(format!(
+                        r#"{{"recall":{{"automatic_budget_tokens":{tokens}}}}}"#
+                    )),
+                    env,
+                })
+                .unwrap(),
+            ));
+        }
+        Coordinator::new(Arc::new(Local::new(services).with_recall(recovery_recall(
+            &self.store,
+            self.memory.clone(),
+            self.rules.clone(),
+        ))))
+    }
+
+    async fn turn(&self, coordinator: &Coordinator, name: &str, text: &str, now: i64) {
+        checkpoint::admit(
+            &self.service,
+            "ses_recall_rounds",
+            &format!("msg_{name}"),
+            text,
+            now,
+        )
+        .await;
+        coordinator
+            .run(&checkpoint::id("ses_recall_rounds"))
+            .await
+            .unwrap();
+    }
+
+    fn recalls(&self) -> Vec<String> {
+        cue_recall_events(&self.service, "ses_recall_rounds")
+            .into_iter()
+            .filter(|(kind, _)| kind == "session.recall.recorded")
+            .map(|(_, data)| data)
+            .collect()
+    }
+
+    async fn next_request(&mut self) -> String {
+        ycoding_schema::stringify_json(&self.requests.recv().await.unwrap())
+    }
+
+    async fn finish(self, coordinator: Coordinator) {
+        self.server.await.unwrap();
+        coordinator.shutdown().await.unwrap();
+        drop(self.service);
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn delivered_rows(events: &[String], concept: &str) -> usize {
+    events
+        .iter()
+        .filter(|data| {
+            data.contains(&format!("\"id\":\"{concept}\""))
+                && (data.contains("\"stage\":\"injected\"")
+                    || data.contains("\"stage\":\"restored\""))
+        })
+        .count()
+}
+
+#[tokio::test]
+async fn recall_tool_rounds_record_once_and_carry_the_recall_once_per_request() {
+    let mut f = RecallRounds::new(vec![echo_round(1), echo_round(2), echo_round(3), TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    for index in 0..4 {
+        let request = f.next_request().await;
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 1, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 1);
+    for field in [
+        "\"elapsedMs\":",
+        "\"injectedTokens\":",
+        "\"items\":[",
+        "\"budgetTokens\":8192",
+    ] {
+        assert!(recalls[0].contains(field), "{field}: {}", recalls[0]);
+    }
+    assert!(!recalls[0].contains("\"injectedTokens\":0"));
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_second_turn_with_a_matching_query_recalls_again() {
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
+    let scope = ycoding_core::resources::memory::Scope::Repository;
+    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    let body = format!("{RECALL_PHRASE}\n{}", "診".repeat(850));
+    assert!(body.len() > 2048);
+    f.memory
+        .write(
+            scope,
+            RECALL_CONCEPT,
+            &format!("---\ntype: Decision\ntitle: {RECALL_QUERY}\n---\n{body}\n"),
+            Some(&previous.digest),
+            false,
+        )
+        .await
+        .unwrap();
+    let coordinator = f.coordinator_with_budget(Some(441));
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
+    for index in 0..3 {
+        let request = f.next_request().await;
+        assert_eq!(
+            request.matches(RECALL_PHRASE).count(),
+            1,
+            "request {index}: {:?}",
+            f.recalls()
+        );
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
+    for event in &recalls {
+        let event: serde_json::Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["budgetTokens"], 441);
+        assert!((1..=441).contains(&event["injectedTokens"].as_u64().unwrap()));
+    }
+    assert_ne!(recalls[0], recalls[1]);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_metadata_matches_the_managed_write_and_readback() {
+    use ycoding_core::resources::memory::{Error, Scope};
+
+    let mut f = RecallRounds::new(vec![TEXT]).await;
+    let scope = Scope::Repository;
+    let previous = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    let content = format!(
+        "---\ntype: Fact\ntitle: {RECALL_QUERY}\ntags: [fixture]\nsources: [{{ id: evidence, resource: 'example.md' }}]\nverified: []\nx-ycoding-non-expiring: true\n---\n{RECALL_PHRASE} [^evidence]\n"
+    );
+    for invalid in [
+        content.replace(" [^evidence]", ""),
+        content.replace("verified: []\n", ""),
+        content.replace("x-ycoding-non-expiring: true\n", ""),
+        content.replace(
+            "verified: []",
+            "verified: [{by: tool/1, at: '2026-01-01T00:00:00Z'}]",
+        ),
+    ] {
+        assert!(matches!(
+            f.memory
+                .write_managed(
+                    scope,
+                    RECALL_CONCEPT,
+                    &invalid,
+                    Some(&previous.digest),
+                    false
+                )
+                .await,
+            Err(Error::Incomplete(_) | Error::Rejected("verified-requires-evidence"))
+        ));
+        assert_eq!(
+            f.memory.read(scope, RECALL_CONCEPT).unwrap().digest,
+            previous.digest
+        );
+    }
+    f.memory
+        .write_managed(
+            scope,
+            RECALL_CONCEPT,
+            &content,
+            Some(&previous.digest),
+            false,
+        )
+        .await
+        .unwrap();
+    let saved = f.memory.read(scope, RECALL_CONCEPT).unwrap();
+    assert!(saved.content.contains("verified: []"));
+    assert!(saved.content.contains("x-ycoding-non-expiring: true"));
+    assert!(saved.content.contains("generated:"));
+    assert!(saved.content.contains("[^evidence]"));
+
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_metadata", RECALL_QUERY, 1).await;
+    assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+    let records = f.recalls();
+    assert_eq!(records.len(), 1);
+    assert!(!records[0].contains(RECALL_PHRASE));
+    let record: serde_json::Value = serde_json::from_str(&records[0]).unwrap();
+    let item = &record["items"][0];
+    assert_eq!(
+        item["source"]["revision"],
+        format!("sha256:{}", saved.digest)
+    );
+    assert_eq!(item["stage"], "injected");
+    assert_eq!(
+        item["okf"],
+        serde_json::json!({
+            "type": "Fact", "trust": "unverified", "currentVerifications": 0,
+            "freshness": "fresh", "freshnessReason": "non_expiring", "lifecycle": "active"
+        })
+    );
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_changed_concept_revision_recalls_again_within_the_turn() {
+    let mut f = RecallRounds::with_rewrite(vec![echo_round(1), echo_round(2), TEXT], Some(1)).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    let first = f.next_request().await;
+    assert_eq!(first.matches(RECALL_PHRASE).count(), 1);
+    for index in 1..3 {
+        let request = f.next_request().await;
+        assert_eq!(
+            request.matches(RECALL_REVISED).count(),
+            1,
+            "request {index}"
+        );
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 0, "request {index}");
+    }
+    let recalls = f.recalls();
+    assert_eq!(recalls.len(), 2, "{recalls:?}");
+    assert_eq!(delivered_rows(&recalls, RECALL_CONCEPT), 2);
+    f.finish(coordinator).await;
+}
+
+#[tokio::test]
+async fn recall_reopened_session_resumes_without_a_duplicate_recall_event() {
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT, TEXT]).await;
+    let coordinator = f.coordinator();
+    f.turn(&coordinator, "turn_one", RECALL_QUERY, 1).await;
+    f.turn(&coordinator, "turn_two", RECALL_QUERY, 2).await;
+    for _ in 0..3 {
+        assert_eq!(f.next_request().await.matches(RECALL_PHRASE).count(), 1);
+    }
+    let id = checkpoint::id("ses_recall_rounds");
+    let recall_log = |service: &Service, after| {
+        service
+            .log(&id, after, 400)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|entry| entry.event.0.event_type.as_str() == Some("session.recall.recorded"))
+            .collect::<Vec<_>>()
+    };
+    let before = recall_log(&f.service, None);
+    assert_eq!(before.len(), 2);
+    assert_ne!(
+        before[0].event.0.data.0.get(&"key".into()),
+        before[1].event.0.data.0.get(&"key".into())
+    );
+    coordinator.shutdown().await.unwrap();
+    f.service = Service::new(f.store.client());
+    let reopened = f.coordinator();
+    assert_eq!(recall_log(&f.service, Some(before[0].seq - 1)), before);
+    assert_eq!(recall_log(&f.service, Some(before[0].seq)), before[1..]);
+    assert_eq!(recall_log(&f.service, None), before);
+    f.finish(reopened).await;
+}
+
+#[tokio::test]
+async fn recall_delegated_reference_and_prompt_recall_inject_the_concept_once() {
+    let mut f = RecallRounds::new(vec![echo_round(1), TEXT]).await;
+    let parent = checkpoint::id("ses_recall_parent");
+    let mut record = support::record("ses_recall_parent");
+    record.directory = f.root.to_str().unwrap().into();
+    f.store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &record))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let mut child = support::record("ses_recall_child");
+    child.directory = f.root.to_str().unwrap().into();
+    child.parent_id = Some("ses_recall_parent".into());
+    f.store
+        .submit(move |tx| ycoding_store::session::SessionTable::insert(tx, &child))
+        .unwrap()
+        .wait()
+        .unwrap();
+    let read = f
+        .memory
+        .read(
+            ycoding_core::resources::memory::Scope::Repository,
+            RECALL_CONCEPT,
+        )
+        .unwrap();
+    let item = ycoding_schema::recall::Item::decode(&parse_json(&format!(r#"{{"kind":"memory","id":"{RECALL_CONCEPT}","stage":"injected","method":"bm25","reason":"lexical","source":{{"id":"memory:repository/{RECALL_CONCEPT}","revision":"sha256:{}"}}}}"#, read.digest)).unwrap()).unwrap();
+    ycoding_core::session::activation::record(
+        &f.service,
+        ycoding_core::session::activation::Recording {
+            session: &parent,
+            identity: "parent",
+            trigger: ycoding_schema::recall::Trigger::Prompt,
+            cue: None,
+            items: vec![item],
+            elapsed_ms: 0,
+            budget: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    let coordinator = f.coordinator();
+    checkpoint::admit(&f.service, "ses_recall_child", "msg_child", RECALL_QUERY, 2).await;
+    coordinator
+        .run(&checkpoint::id("ses_recall_child"))
+        .await
+        .unwrap();
+    for index in 0..2 {
+        let request = f.next_request().await;
+        assert_eq!(request.matches(RECALL_PHRASE).count(), 1, "request {index}");
+    }
+    let rows = cue_recall_events(&f.service, "ses_recall_child")
+        .into_iter()
+        .filter(|(kind, _)| kind == "session.recall.recorded")
+        .map(|(_, data)| data)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rows.iter()
+            .filter(|data| data.contains("\"stage\":\"restored\""))
+            .count(),
+        1,
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|data| data.contains("\"rejection\":\"duplicate\"")),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|data| data.contains("\"trigger\":\"delegation\"")
+                && data.contains("\"stage\":\"restored\""))
+    );
+    f.finish(coordinator).await;
 }

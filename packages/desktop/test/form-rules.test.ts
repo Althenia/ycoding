@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import type { Messages, ModelOption, SessionItem, Sessions } from "../src/contract"
-import { DESKTOP_BUILT_IN_SLASH_COMMANDS, DESKTOP_THEMES, desktopSlashCommand, formatSessionExportMarkdown, isDesktopThemeID, parsePromptStashes, pushPromptStash, resolveDesktopTheme, validateFolderSegment, type DesktopThemeID } from "../src/form-rules"
+import { DESKTOP_BUILT_IN_SLASH_COMMANDS, DESKTOP_THEMES, composerSlash, desktopSlashCommand, formatSessionExportMarkdown, isDesktopThemeID, parsePromptStashes, pushPromptStash, resolveDesktopTheme, validateFolderSegment, type DesktopThemeID } from "../src/form-rules"
 import { classifyDesktopSynthetic, desktopMessageVisible, desktopPartVisible, dotSteerDisplay, userDeliveryStates, assistantReplyText, userPendingInputs, effortStopFraction, effortStopIndex, effortStopsFor, groupAssistantParts, isDotSteerSynthetic, isInternalTranscriptEnvelope, stripSteerTransportMarkup, toolDisplaySummary, visibleDesktopMessages, type AssistantContentPart, activeFields, answerOf, appendPage, buildAnswer, choiceProblem, composerTrigger, insertCompletion, invalidIndexes, mentionPayload, restoresFocus, samePaging, slashAction, visibleModels, workspaceBase, mergeItems, pagedItems, pagingFor, railGroups, searchLimit, searchTerm, chooseModel, chooseProfile, choiceFor, initialValues, matches, modelLabel, problemOf, profileLabel, sameSelection, selectionFor, valueFor, variantsFor, withValue, type Field } from "../src/form-rules"
 
 import { formatCompactCount, formatCount, formatDurationMs, formatPercent, formatQuotaProviders, formatQuotaWindow, formatUsd } from "../src/form-rules"
@@ -685,7 +685,7 @@ test("desktopSlashCommand recognizes every built-in command and alias case-insen
     ["/new", "new"], ["/clear", "new"], ["/compact", "compact"], ["/summarize", "compact"], ["/connect", "connect"], ["/mcp", "mcp"], ["/mcps", "mcp"],
     ["/status", "status"], ["/debug", "debug"], ["/models", "models"], ["/mo", "models"], ["/variants", "variants"], ["/variant", "variants"],
     ["/agents", "agents"], ["/agent", "agents"], ["/skills", "skills"], ["/skill", "skills"], ["/themes", "themes"], ["/theme", "themes"],
-    ["/autonomous", "autonomous"], ["/fork", "fork"], ["/move", "move"], ["/undo", "undo"], ["/redo", "redo"], ["/diff", "diff"],
+    ["/fork", "fork"], ["/move", "move"], ["/undo", "undo"], ["/redo", "redo"], ["/diff", "diff"],
     ["/terminals", "terminals"], ["/terminal", "terminals"], ["/browser", "browser"], ["/chrome", "browser"],
     ["/plugins", "plugins"], ["/pair", "pair"], ["/remote", "remote"], ["/dots", "dots"], ["/keep-awake", "keep-awake"], ["/stash", "stash"],
     ["/timeline", "timeline"], ["/copy", "copy"], ["/export", "export"], ["/help", "help"], ["/shortcuts", "help"], ["/keys", "help"],
@@ -734,7 +734,7 @@ test("defer is the canonical autonomy command without sleep or wake aliases", as
 
 test("built-in slash catalog backs autocomplete and parsing", () => {
   const names = DESKTOP_BUILT_IN_SLASH_COMMANDS.map((command) => command.name)
-  for (const required of ["connect", "mcp", "status", "models", "agents", "skills", "themes", "rename", "fork", "move", "undo", "redo", "diff", "terminals", "browser", "autonomous", "goal", "export", "stash", "timeline", "help"]) expect(names).toContain(required)
+  for (const required of ["connect", "mcp", "status", "models", "agents", "skills", "themes", "rename", "fork", "move", "undo", "redo", "diff", "terminals", "browser", "always-ask", "auto", "yolo", "goal", "export", "stash", "timeline", "help"]) expect(names).toContain(required)
   expect(new Set(names).size).toBe(names.length)
   const everyName = DESKTOP_BUILT_IN_SLASH_COMMANDS.flatMap((command) => [command.name, ...(command.aliases ?? [])])
   expect(new Set(everyName).size).toBe(everyName.length)
@@ -1047,4 +1047,24 @@ test("pending inputs list only real user messages and hide internal notification
   ]
   expect(userPendingInputs(items).map((entry) => entry.id)).toEqual(["msg_1"])
   expect(userPendingInputs([items[1]!, items[2]!])).toEqual([])
+})
+
+
+test("approval shortcuts are local even if a backend command has the same name", () => {
+  for (const name of ["always-ask", "auto", "yolo"]) {
+    expect(composerSlash(`/${name}`, [name])).toEqual({ kind: "local", name, args: "" })
+  }
+})
+
+test("the approval catalog exposes only the replacement commands and the retired slash falls through", () => {
+  const names = DESKTOP_BUILT_IN_SLASH_COMMANDS.flatMap((command) => [command.name, ...(command.aliases ?? [])])
+  expect(names).not.toContain("autonomous")
+  for (const name of ["always-ask", "auto", "yolo"]) {
+    expect(names.filter((entry) => entry === name)).toHaveLength(1)
+    expect(composerSlash(`/${name}`, [])).toEqual({ kind: "local", name, args: "" })
+  }
+  for (const text of ["/autonomous", "/AUTONOMOUS auto"]) {
+    expect(desktopSlashCommand(text, [])).toBeUndefined()
+    expect(composerSlash(text, [])).toEqual({ kind: "prompt" })
+  }
 })

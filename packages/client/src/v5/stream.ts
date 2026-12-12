@@ -4,6 +4,7 @@ export class DeliveryStream<A> implements AsyncIterableIterator<A> {
   private queue: { values: IterableIterator<A>; remaining: number; release: () => void }[] = []
   private waiting?: { resolve: (value: IteratorResult<A>) => void; reject: (error: unknown) => void }
   private ended = false
+  private returned = false
   private error?: unknown
   private count = 0
   private bytes = 0
@@ -77,7 +78,12 @@ export class DeliveryStream<A> implements AsyncIterableIterator<A> {
     })
   }
 
+  get consumerReturned() {
+    return this.returned
+  }
+
   async return(): Promise<IteratorResult<A>> {
+    this.returned = true
     this.ended = true
     this.discard()
     this.deliver()

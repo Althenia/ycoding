@@ -15,7 +15,7 @@ const only = (event: unknown) => {
 
 test("folds lifecycle records in chronological order and replaces a repeated id", () => {
   const state = foldLifecycleEvents([recorded({}, "evt_b", 200), recorded({ step: 1 }, "evt_a", 100), recorded({ step: 3 }, "evt_b", 200)])
-  expect(state.entries.map((entry) => [entry.id, entry.step])).toEqual([["evt_a", 1], ["evt_b", 3]])
+  expect(state.entries.map((entry) => [entry.id, entry.kind === "step" && entry.step])).toEqual([["evt_a", 1], ["evt_b", 3]])
 })
 
 test("rejects malformed records and other event types", () => {
@@ -59,7 +59,7 @@ test("harness events fold into the same ordered state and name their own event t
     harness("probed", { candidate: "cand_1", outcome: "completed", tokens: 40, latencyMs: 12 }, "evt_a", 100),
   ])
   expect(state.entries.map((entry) => entry.id)).toEqual(["evt_a", "evt_b"])
-  expect(state.entries.every(lifecycleVisible)).toBe(true)
+  expect(state.entries.filter(lifecycleVisible)).toEqual([])
   expect(lifecycleSummary(state.entries[1]!)).toEqual({ label: "Adopted a harness version", title: "Adopted a harness version", meta: "adopted" })
   expect(lifecycleDetails(state.entries[0]!)).toEqual([
     { label: "candidate", value: "cand_1" },
@@ -69,18 +69,37 @@ test("harness events fold into the same ordered state and name their own event t
   ])
 })
 
-test("a sufficient baseline stays out of the transcript while a skip, rollback or experience shows", () => {
-  const visible = (type: string, data: Record<string, unknown>) => {
-    const state = foldLifecycleEvent(emptyLifecycle, harness(type, data))
-    if (state.entries.length !== 1) throw new Error("fixture rejected")
-    return lifecycleVisible(state.entries[0]!)
-  }
-  expect(visible("evaluated", { stage: "baseline", mode: "adaptive", signals: 0, insufficient: false })).toBe(false)
-  expect(visible("evaluated", { stage: "baseline", mode: "adaptive", signals: 3, insufficient: true })).toBe(true)
-  expect(visible("evaluated", { stage: "baseline", mode: "disabled", signals: 0, insufficient: false, skipReason: "disabled" })).toBe(true)
-  expect(visible("rolled-back", { from: "hv_2", to: "hv_1" })).toBe(true)
-  expect(visible("reflected", { experiences: ["exp_1", "exp_2"] })).toBe(true)
-  expect(visible("reflected", { experiences: [] })).toBe(false)
+test("proposal and composition counts read as rows and malformed counts are rejected", () => {
+  const state = foldLifecycleEvents([
+    harness("proposed", { candidates: 3 }, "evt_p", 100),
+    harness("composed", { kept: 2, dropped: 1 }, "evt_c", 200),
+  ])
+  expect(state.entries.map((entry) => entry.id)).toEqual(["evt_p", "evt_c"])
+  expect(state.entries.filter(lifecycleVisible)).toEqual([])
+  expect(lifecycleSummary(state.entries[0]!)).toEqual({ label: "Proposed 3 harness candidates", title: "Proposed 3 harness candidates", meta: "proposed" })
+  expect(lifecycleDetails(state.entries[0]!)).toEqual([{ label: "candidates", value: "3" }])
+  expect(lifecycleSummary(state.entries[1]!)).toEqual({ label: "Composed harness edits", title: "Composed harness edits", meta: "composed" })
+  expect(lifecycleDetails(state.entries[1]!)).toEqual([
+    { label: "kept", value: "2" },
+    { label: "dropped", value: "1" },
+  ])
+  expect(["session.harness.proposed", "session.harness.composed"].every(lifecycleEventType)).toBe(true)
+  for (const event of [harness("proposed", { candidates: -1 }), harness("proposed", {}), harness("composed", { kept: 1 }), harness("composed", { kept: 1.5, dropped: 0 })])
+    expect(foldLifecycleEvent(emptyLifecycle, event)).toBe(emptyLifecycle)
+})
+
+test("harness diagnostics retain their notability without a transcript row", () => {
+  const events = [
+    [harness("evaluated", { stage: "baseline", mode: "adaptive", signals: 0, insufficient: false }), false],
+    [harness("evaluated", { stage: "baseline", mode: "adaptive", signals: 3, insufficient: true }), true],
+    [harness("evaluated", { stage: "baseline", mode: "disabled", signals: 0, insufficient: false, skipReason: "disabled" }), true],
+    [harness("rolled-back", { from: "hv_2", to: "hv_1" }), true],
+    [harness("reflected", { experiences: ["exp_1", "exp_2"] }), true],
+    [harness("reflected", { experiences: [] }), false],
+  ] as const
+  const entries = events.map(([event]) => only(event))
+  expect(entries.map((entry) => entry.kind === "harness" && entry.notable)).toEqual(events.map(([, notable]) => notable))
+  expect(entries.filter(lifecycleVisible)).toEqual([])
 })
 
 test("malformed harness records are rejected", () => {

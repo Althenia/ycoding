@@ -524,6 +524,317 @@ impl Drop for NativeFixture {
         std::fs::remove_dir_all(&self.directory).unwrap();
     }
 }
+
+struct ConversationTransport;
+
+impl ycoding_core::dots::access::Transport for ConversationTransport {
+    fn status(&self) -> ycoding_core::dots::access::StatusFuture<'_> {
+        Box::pin(async { Ok(ycoding_core::dots::access::TransportStatus::connecting()) })
+    }
+    fn computer(&self) -> ycoding_core::dots::access::ComputerFuture<'_> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    fn attach_computer(
+        &self,
+        _: ycoding_core::dots::access::ComputerAttach,
+    ) -> ycoding_core::dots::access::ComputerFuture<'_> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    fn detach_computer(
+        &self,
+        _: ycoding_core::dots::access::ComputerDetach,
+    ) -> ycoding_core::dots::access::ComputerFuture<'_> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+    fn remove_computer(
+        &self,
+        _: ycoding_core::dots::access::ComputerRemove,
+    ) -> ycoding_core::dots::access::ComputerFuture<'_> {
+        Box::pin(async { Err(Error::Unavailable) })
+    }
+}
+
+struct ConversationSocket {
+    incoming: tokio::sync::mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Message>,
+    sender: tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
+    started: Arc<tokio::sync::Notify>,
+    received: Arc<tokio::sync::Notify>,
+    ping: Arc<tokio::sync::Notify>,
+    next_calls: Arc<AtomicUsize>,
+    initialized: bool,
+}
+
+impl ycoding_core::dots::conversation::Socket for ConversationSocket {
+    fn ready(
+        &mut self,
+    ) -> ycoding_core::dots::conversation::SocketFuture<
+        '_,
+        Result<(), ycoding_core::dots::conversation::SocketError>,
+    > {
+        Box::pin(async { Ok(()) })
+    }
+    fn start_send(
+        &mut self,
+        message: tokio_tungstenite::tungstenite::Message,
+    ) -> Result<(), ycoding_core::dots::conversation::SocketError> {
+        if matches!(message, tokio_tungstenite::tungstenite::Message::Ping(_)) {
+            self.ping.notify_one();
+            return Ok(());
+        }
+        if let Ok(text) = message.to_text()
+            && let Ok(value) = parse_json(text)
+        {
+            let JsonValue::Object(fields) = value else {
+                unreachable!()
+            };
+            if fields.get(&"method".into()) == Some(&JsonValue::String("initialize".into())) {
+                self.sender
+                    .send(tokio_tungstenite::tungstenite::Message::text(
+                        ycoding_schema::stringify_json(
+                            &ObjectEncoder::new()
+                                .field("id", fields.get(&"id".into()).unwrap())
+                                .field("result", &ObjectEncoder::new().finish())
+                                .finish(),
+                        ),
+                    ))
+                    .unwrap();
+            } else if fields.get(&"method".into()) == Some(&JsonValue::String("initialized".into()))
+            {
+                self.initialized = true;
+            }
+        }
+        Ok(())
+    }
+    fn flush(
+        &mut self,
+    ) -> ycoding_core::dots::conversation::SocketFuture<
+        '_,
+        Result<(), ycoding_core::dots::conversation::SocketError>,
+    > {
+        Box::pin(async { Ok(()) })
+    }
+    fn next(
+        &mut self,
+    ) -> ycoding_core::dots::conversation::SocketFuture<
+        '_,
+        Option<
+            Result<
+                tokio_tungstenite::tungstenite::Message,
+                ycoding_core::dots::conversation::SocketError,
+            >,
+        >,
+    > {
+        if self.initialized {
+            self.next_calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+        }
+        Box::pin(async move {
+            let message = self.incoming.recv().await?;
+            if self.initialized {
+                self.received.notify_one();
+            }
+            Some(Ok(message))
+        })
+    }
+}
+
+#[tokio::test]
+async fn conversation_idle_wait_does_not_poll_and_socket_wakes_promptly() {
+    use std::time::{Duration, Instant};
+    use ycoding_core::dots::conversation::{Connect, RestDriver, Service};
+    #[cfg(target_os = "macos")]
+    fn cpu_time() -> String {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &std::process::id().to_string(), "-o", "time="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let received = Arc::new(tokio::sync::Notify::new());
+    let ping = Arc::new(tokio::sync::Notify::new());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let connect: Connect = {
+        let socket = socket.clone();
+        let sender = sender.clone();
+        let started = started.clone();
+        let received = received.clone();
+        let ping = ping.clone();
+        let calls = calls.clone();
+        Arc::new(move |_| {
+            let socket = ConversationSocket {
+                incoming: socket.lock().unwrap().take().unwrap(),
+                sender: sender.clone(),
+                started: started.clone(),
+                received: received.clone(),
+                ping: ping.clone(),
+                next_calls: calls.clone(),
+                initialized: false,
+            };
+            Box::pin(async move {
+                Ok(Box::new(socket) as Box<dyn ycoding_core::dots::conversation::Socket>)
+            })
+        })
+    };
+    let rest: RestDriver = Arc::new(|_, _| Box::pin(async { panic!("unexpected REST request") }));
+    let service = Service::start(fixture.host.clone(), &attachment, connect, rest).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let before = calls.load(Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    let cpu_before = cpu_time();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    #[cfg(target_os = "macos")]
+    eprintln!("idle_process_cpu_before={cpu_before} after={}", cpu_time());
+    let idle_polls = calls.load(Ordering::SeqCst) - before;
+    let sent = Instant::now();
+    sender
+        .send(tokio_tungstenite::tungstenite::Message::text("{}"))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), received.notified())
+        .await
+        .unwrap();
+    let latency = sent.elapsed();
+    tokio::time::timeout(Duration::from_secs(12), ping.notified())
+        .await
+        .unwrap();
+    attachment.release();
+    let retirement = tokio::time::timeout(Duration::from_millis(100), sender.closed()).await;
+    service.close().await.unwrap();
+    eprintln!(
+        "idle_seconds=2 socket_wait_restarts={idle_polls} socket_wake_us={}",
+        latency.as_micros()
+    );
+    assert_eq!(idle_polls, 0, "idle transport restarted its socket wait");
+    assert!(latency < Duration::from_secs(1));
+    assert!(retirement.is_ok(), "retired transport stayed connected");
+}
+
+#[tokio::test]
+async fn conversation_failed_dial_times_out_backs_off_and_stops_promptly() {
+    use std::time::{Duration, Instant};
+    use ycoding_core::dots::conversation::{Connect, RestDriver, Service};
+
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let connect: Connect = {
+        let attempts = attempts.clone();
+        let started = started.clone();
+        Arc::new(move |_| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            started.notify_one();
+            Box::pin(std::future::pending())
+        })
+    };
+    let rest: RestDriver = Arc::new(|_, _| Box::pin(async { panic!("unexpected REST request") }));
+    let service = Service::start(fixture.host.clone(), &attachment, connect, rest).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let first = Instant::now();
+    tokio::time::timeout(Duration::from_secs(21), started.notified())
+        .await
+        .unwrap();
+    assert!(first.elapsed() >= Duration::from_millis(15_900));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    tokio::time::timeout(Duration::from_secs(3), service.close())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
+    use std::time::{Duration, Instant};
+    use ycoding_core::dots::conversation::{Connect, Operation, RestDriver, Service};
+
+    let fixture = NativeFixture::new().await;
+    let attachment = fixture
+        .access
+        .attach_transport(Arc::new(ConversationTransport))
+        .unwrap();
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let connect: Connect = {
+        let started = started.clone();
+        Arc::new(move |_| {
+            let socket = ConversationSocket {
+                incoming: socket.lock().unwrap().take().unwrap(),
+                sender: sender.clone(),
+                started: started.clone(),
+                received: Arc::new(tokio::sync::Notify::new()),
+                ping: Arc::new(tokio::sync::Notify::new()),
+                next_calls: Arc::new(AtomicUsize::new(0)),
+                initialized: false,
+            };
+            Box::pin(async move {
+                Ok(Box::new(socket) as Box<dyn ycoding_core::dots::conversation::Socket>)
+            })
+        })
+    };
+    let rest: RestDriver = Arc::new(|_, request| {
+        Box::pin(async move {
+            let body = match request.url().path() {
+                "/backend-api/tbo" => {
+                    r#"{"items":[{"status":"active","id":"dot_test"}],"cursor":null}"#
+                }
+                "/backend-api/tbo/dot_test/root-thread" => r#"{"root_thread_id":"thread_test"}"#,
+                "/backend-api/tbo/dot_test/threads" => r#"{"items":[],"cursor":null}"#,
+                path => panic!("unexpected REST path {path}"),
+            };
+            Ok(axum::http::Response::builder()
+                .status(200)
+                .body(body.to_owned())
+                .unwrap()
+                .into())
+        })
+    });
+    let service = Service::start(fixture.host.clone(), &attachment, connect, rest).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let before = Instant::now();
+    let reply = tokio::time::timeout(
+        Duration::from_secs(40),
+        service.call(
+            Operation::Interrupt,
+            ObjectEncoder::new()
+                .field(
+                    "params",
+                    &ObjectEncoder::new()
+                        .field("threadID", "thread_test")
+                        .finish(),
+                )
+                .field(
+                    "payload",
+                    &ObjectEncoder::new().field("turnID", "turn_test").finish(),
+                )
+                .finish(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(before.elapsed() >= Duration::from_millis(29_900));
+    assert_eq!(reply, parse_json(r#"{"outcome":"unknown"}"#).unwrap());
+    service.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn native_approval_preserves_exact_labels_and_rechecks_live_explicit_denies() {
     let fixture = NativeFixture::new().await;
@@ -1791,6 +2102,37 @@ async fn remove_deletes_the_whole_family_atomically_and_refuses_foreign_owned_de
     assert_eq!(fixture.event_count("session.deleted.2", &fixture.root), 1);
     assert_eq!(fixture.event_count("session.deleted.2", &child), 1);
     assert!(channel.remove_root(&fixture.root).await.is_err());
+}
+
+#[tokio::test]
+async fn native_host_close_notifies_configuration_subscribers() {
+    let fixture = NativeFixture::new().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let notified = calls.clone();
+    let _subscription = fixture.host.subscribe_configuration(Arc::new(move || {
+        notified.fetch_add(1, Ordering::SeqCst);
+    }));
+    fixture.host.close();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn escalations_reconcile_roots_after_a_snapshot_failure() {
+    let fixture = NativeFixture::new().await;
+    fixture.form("frm_snapshot_failure");
+    fixture
+        .backend
+        .failing_selections
+        .lock()
+        .unwrap()
+        .insert("ses_native_root".into());
+    let channel = fixture.channel("stream_snapshot_retry");
+    let (roots, listener) = notified();
+    let subscription = channel.subscribe_escalations(listener).await.unwrap();
+    assert_eq!(*roots.lock().unwrap(), vec![fixture.root.clone()]);
+    fixture.backend.failing_selections.lock().unwrap().clear();
+    assert_eq!(channel.pending(&fixture.root).await.unwrap().len(), 1);
+    subscription.stop();
 }
 
 #[tokio::test]

@@ -735,6 +735,22 @@
         "session.harness.reflected/absent",
         "session.harness.reflected/present"
       ]
+    },
+    {
+      "variant": 84,
+      "type": "session.harness.proposed",
+      "tests": [
+        "session.harness.proposed/absent",
+        "session.harness.proposed/present"
+      ]
+    },
+    {
+      "variant": 85,
+      "type": "session.harness.composed",
+      "tests": [
+        "session.harness.composed/absent",
+        "session.harness.composed/present"
+      ]
     }
   ],
   "cases": [
@@ -9632,6 +9648,118 @@
       },
       "hex": "9a05f7010a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542240a110a0f7365735f776972655f6576656e7473120f0a0d0a0b6578705f66697874757265",
       "streamHex": "9a05770a150a136576745f776972655f73747265616d5f32353511000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e747310ff01180142240a110a0f7365735f776972655f6576656e7473120f0a0d0a0b6578705f66697874757265"
+    },
+    {
+      "name": "session.harness.proposed/absent",
+      "variant": 84,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.harness.proposed",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "candidates": 0
+        }
+      },
+      "hex": "a205640a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142150a110a0f7365735f776972655f6576656e74731000",
+      "streamHex": "a205680a150a136576745f776972655f73747265616d5f32353611000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108002180142150a110a0f7365735f776972655f6576656e74731000"
+    },
+    {
+      "name": "session.harness.proposed/present",
+      "variant": 84,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.harness.proposed",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 9007199254740991,
+          "version": 1
+        },
+        "metadata": {
+          "": null,
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "empty": [],
+            "zero": 0,
+            "no": false
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "candidates": 0
+        }
+      },
+      "hex": "a205e8010a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542150a110a0f7365735f776972655f6576656e74731000",
+      "streamHex": "a205680a150a136576745f776972655f73747265616d5f32353711000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108102180142150a110a0f7365735f776972655f6576656e74731000"
+    },
+    {
+      "name": "session.harness.composed/absent",
+      "variant": 85,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.harness.composed",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 0,
+          "version": 1
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "kept": 0,
+          "dropped": 0
+        }
+      },
+      "hex": "aa05660a120a106576745f776972655f6669787475726511000000000000454022130a11736f757263652d65706f63682d74657374280132170a110a0f7365735f776972655f6576656e74731000180142170a110a0f7365735f776972655f6576656e747310001800",
+      "streamHex": "aa056a0a150a136576745f776972655f73747265616d5f32353811000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108202180142170a110a0f7365735f776972655f6576656e747310001800"
+    },
+    {
+      "name": "session.harness.composed/present",
+      "variant": 85,
+      "event": {
+        "id": "evt_wire_fixture",
+        "created": 42,
+        "sourceEpoch": "source-epoch-test",
+        "type": "session.harness.composed",
+        "durable": {
+          "aggregateID": "ses_wire_events",
+          "seq": 9007199254740991,
+          "version": 1
+        },
+        "metadata": {
+          "": null,
+          "\ud800": {
+            "text": "\ud800😀\udfff",
+            "empty": [],
+            "zero": 0,
+            "no": false
+          }
+        },
+        "location": {
+          "directory": "/project",
+          "workspaceID": "wrk_fixture"
+        },
+        "data": {
+          "sessionID": "ses_wire_events",
+          "kept": 0,
+          "dropped": 0
+        }
+      },
+      "hex": "aa05ea010a120a106576745f776972655f666978747572651100000000000045401a5e0a080a020a0012020a000a520a04120200d8124a3a480a160a060a0474657874120c220a120800d83dd800deffdf0a0d0a070a05656d707479120232000a130a060a047a65726f12091900000000000000000a0a0a040a026e6f1202100022130a11736f757263652d65706f63682d746573742801321e0a110a0f7365735f776972655f6576656e747310ffffffffffffff0f18013a1b0a0a0a082f70726f6a656374120d0a0b77726b5f6669787475726542170a110a0f7365735f776972655f6576656e747310001800",
+      "streamHex": "aa056a0a150a136576745f776972655f73747265616d5f32353911000000000000454022130a11736f757263652d65706f63682d74657374280132180a110a0f7365735f776972655f6576656e7473108302180142170a110a0f7365735f776972655f6576656e747310001800"
     }
   ],
   "synced": [

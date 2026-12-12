@@ -139,7 +139,12 @@ impl Service {
             .map_err(Error::public)?;
         let work = Work {
             rest,
-            durable: Arc::new(durable::Durable::start(host, owner, connect)),
+            durable: Arc::new(durable::Durable::start(
+                host,
+                owner,
+                attachment.retired(),
+                connect,
+            )),
         };
         Ok(Self(Arc::new(Inner {
             work,

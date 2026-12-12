@@ -28,6 +28,7 @@ pub struct Prepared {
     pub adopted: Vec<Edit>,
     pub baseline: Option<Execution>,
     pub probes: Vec<Execution>,
+    pub lessons: Vec<Experience>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

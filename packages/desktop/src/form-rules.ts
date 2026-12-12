@@ -601,6 +601,8 @@ export function resolveDesktopTheme(choice: DesktopThemeID, systemDark: boolean)
   return entry?.scheme === undefined ? { theme } : { theme, scheme: entry.scheme }
 }
 
+export const approvalModesByCommand = { "always-ask": "manual", auto: "auto", yolo: "yolo" } as const
+
 const builtInSlashCommands = [
   { name: "new", aliases: ["clear"], description: "Start a new chat" },
   { name: "docs", description: "Open documentation" },
@@ -623,7 +625,9 @@ const builtInSlashCommands = [
   { name: "agents", aliases: ["agent"], description: "Choose an agent" },
   { name: "skills", aliases: ["skill"], description: "Browse skills" },
   { name: "themes", aliases: ["theme"], description: "Choose a theme" },
-  { name: "autonomous", description: "Set the autonomy mode" },
+  { name: "always-ask", description: "Set approval mode to Always Ask" },
+  { name: "auto", description: "Set approval mode to Auto" },
+  { name: "yolo", description: "Set approval mode to YOLO" },
   { name: "goal", description: "Set or inspect the session goal" },
   { name: "daybreak", description: "Schedule or inspect a daybreak run" },
   { name: "rename", description: "Rename the session" },

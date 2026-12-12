@@ -28,17 +28,17 @@ import {
   PROVIDER_USAGE_VIEWS,
   ProviderUsageReports,
   providerUsageViewLabel,
-  usagePreparingDelay,
   type ProviderUsageReportInput,
   type ProviderUsageView,
   type UsageReportRead,
   type UsageStatsRead,
 } from "./provider-usage-reports"
-import { createUsageLivePoll, readBreakdown, readStats, type DashboardLoader, type UsageLive } from "./usage-dashboard"
+import { createUsageLiveGate, readBreakdown, readStats, type DashboardLoader, type UsageLive } from "./usage-dashboard"
 import { formatTokensPerSecond, speedTrend } from "../../util/generation-speed"
 
 export type ProviderUsageSnapshot = ProviderUsageListOutput["data"][number]
 const NAV_CELL_WIDTH = 12
+const usageEvents = new Set<string>(["session.usage.updated", "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
 
 export function visibleProviderSnapshots(snapshots: readonly ProviderUsageSnapshot[]) {
   return [...snapshots.filter((snapshot) => snapshot.status !== "unsupported" ||
@@ -80,6 +80,7 @@ export function ProviderUsageScreen() {
   const [refreshing, setRefreshing] = createSignal(true)
   const [summaryLoading, setSummaryLoading] = createSignal(true)
   const [preparing, setPreparing] = createSignal(false)
+  const [backfilling, setBackfilling] = createSignal(false)
   const [quotaPreparing, setQuotaPreparing] = createSignal(false)
   const [quotaError, setQuotaError] = createSignal<string>()
   const [failed, setFailed] = createSignal(false)
@@ -87,47 +88,48 @@ export function ProviderUsageScreen() {
   const [backendUsage, setBackendUsage] = createSignal<ProviderRequestSummary>()
   const [live, setLive] = createSignal<UsageLive>()
   const [liveFailed, setLiveFailed] = createSignal(false)
-  let timer: ReturnType<typeof setTimeout> | undefined
   const loadDashboard: DashboardLoader = (input) => client.api.usage.dashboard(input)
-  const livePoll = createUsageLivePoll({
-    load: loadDashboard,
-    onLive: (next) => {
-      setLive(next)
-      setLiveFailed(false)
-    },
-    onFailed: () => setLiveFailed(true),
-    onPreparing: () => refresh(false),
-  })
-  const refresh = (force: boolean, attempt = 0) => {
-    if (timer !== undefined) clearTimeout(timer)
-    timer = undefined
+  const acceptLive = createUsageLiveGate()
+  let loading = false
+  let queued = false
+  const refresh = (mode: "load" | "force" | "event") => {
+    if (mode === "event" && loading) {
+      queued = true
+      return
+    }
+    loading = true
+    const quiet = mode === "event"
     const token = guard.next()
-    if (attempt === 0) {
+    if (!quiet) {
       setRefreshing(true)
       setSummaryLoading(true)
       setFailed(false)
     }
-    const poll = () => {
-      timer = setTimeout(() => {
-        if (guard.current(token)) refresh(false, attempt + 1)
-      }, usagePreparingDelay(attempt))
+    const settle = () => {
+      loading = false
+      if (!queued) return
+      queued = false
+      refresh("event")
     }
-    void loadDashboard(force ? { refresh: true } : {}).then(
+    void loadDashboard(mode === "force" ? { refresh: true } : {}).then(
       (info) => {
         if (!guard.current(token)) return
         if (info.status === "preparing") {
+          if (quiet && backendUsage() !== undefined) return settle()
+          setBackfilling(false)
           setSnapshots([])
           setBackendUsage(undefined)
           setForecast(undefined)
           setQuotaPreparing(false)
           setQuotaError(undefined)
           setPreparing(true)
-          poll()
-          return
+          return settle()
         }
         setPreparing(false)
         setSummaryLoading(false)
+        setLiveFailed(false)
         if (info.status === "error") {
+          setBackfilling(false)
           setSnapshots([])
           setBackendUsage(undefined)
           setForecast(undefined)
@@ -135,49 +137,53 @@ export function ProviderUsageScreen() {
           setQuotaError(undefined)
           setRefreshing(false)
           setFailed(true)
-          return
+          return settle()
         }
+        setFailed(false)
         setBackendUsage(info.summary)
+        setBackfilling(info.backfilling === true)
         setQuotaError(undefined)
-        livePoll.accept(info.live)
+        if (acceptLive(info.live)) setLive(info.live)
+        setRefreshing(false)
         if (info.quota.status === "error") {
           setSnapshots([])
           setForecast(undefined)
           setQuotaPreparing(false)
-          setRefreshing(false)
           setQuotaError(info.quota.message)
-          return
+          return settle()
         }
         if (info.quota.status === "preparing") {
           setSnapshots([])
           setForecast(undefined)
           setQuotaPreparing(true)
-          setRefreshing(false)
-          poll()
-          return
+          return settle()
         }
         setQuotaPreparing(false)
-        setRefreshing(false)
         setSnapshots(visibleProviderSnapshots(info.quota.providers))
         setForecast(info.quota.forecast)
+        settle()
       },
       () => {
         if (!guard.current(token)) return
-        setPreparing(false)
-        setQuotaPreparing(false)
-        setQuotaError(undefined)
-        setSummaryLoading(false)
-        setRefreshing(false)
-        setFailed(true)
+        if (quiet) setLiveFailed(true)
+        else {
+          setPreparing(false)
+          setBackfilling(false)
+          setQuotaPreparing(false)
+          setQuotaError(undefined)
+          setSummaryLoading(false)
+          setRefreshing(false)
+          setFailed(true)
+        }
+        settle()
       },
     )
   }
-  onMount(() => refresh(false))
-  onCleanup(() => {
-    guard.invalidate()
-    livePoll.stop()
-    if (timer !== undefined) clearTimeout(timer)
-  })
+  onMount(() => refresh("load"))
+  onCleanup(client.event.listen(({ details }) => {
+    if (details.type === "server.connected" || usageEvents.has(details.type)) refresh("event")
+  }))
+  onCleanup(() => guard.invalidate())
 
   const back = () => router.navigate(route.sessionID ? { type: "session", sessionID: route.sessionID } : { type: "home" })
   return (
@@ -190,13 +196,14 @@ export function ProviderUsageScreen() {
       liveFailed={liveFailed}
       refreshing={refreshing}
       preparing={preparing}
+      backfilling={backfilling}
       quotaPreparing={quotaPreparing}
       quotaError={quotaError}
       failed={failed}
       forecast={() => (failed() ? undefined : forecast())}
       forecastFailed={failed}
       onBack={back}
-      onRefresh={() => refresh(true)}
+      onRefresh={() => refresh("force")}
       loadReport={(input) => readBreakdown(loadDashboard, input)}
       loadStats={(input) => readStats(loadDashboard, input)}
       incidents={{
@@ -219,6 +226,7 @@ export function ProviderUsageScreenContent(props: {
   now?: Accessor<number>
   refreshing?: Accessor<boolean>
   preparing?: Accessor<boolean>
+  backfilling?: Accessor<boolean>
   quotaPreparing?: Accessor<boolean>
   quotaError?: Accessor<string | undefined>
   failed?: Accessor<boolean>
@@ -229,7 +237,6 @@ export function ProviderUsageScreenContent(props: {
   initialTab?: ProviderUsageView
   loadReport?: (input: ProviderUsageReportInput) => Promise<UsageReportRead>
   loadStats?: (input: ProviderUsageReportInput) => Promise<UsageStatsRead>
-  pollDelay?: (attempt: number) => number
   incidents?: ModelIncidentLoaders
 }) {
   const { theme } = useTheme()
@@ -341,6 +348,9 @@ export function ProviderUsageScreenContent(props: {
           </>
         )}</For>
       </box>
+      <Show when={props.backfilling?.() && view() !== "incidents"}>
+        <text fg={theme.text.feedback.warning.default}>Loading older usage. Totals are partial.</text>
+      </Show>
       <Show when={!reportView()}>
       <scrollbox
         ref={(value: ScrollBoxRenderable) => { simpleScroll = value }}
@@ -411,7 +421,6 @@ export function ProviderUsageScreenContent(props: {
           now={props.now}
           load={props.loadReport}
           loadStats={props.loadStats}
-          pollDelay={props.pollDelay}
         />
       )}</Show>
       <Show when={view() === "incidents"}>

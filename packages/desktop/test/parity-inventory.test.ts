@@ -9,7 +9,7 @@ const slashGroups = {
   selection: ["models", "agents", "variants", "themes"],
   services: ["mcps", "connect", "settings", "status", "pair", "restart", "debug", "dots", "keep-awake"],
   history: ["share", "rename", "timeline", "fork", "undo", "redo", "thinking", "copy", "export", "unshare"],
-  execution: ["compact", "daybreak", "goal", "autonomous", "sleep", "wake"],
+  execution: ["compact", "daybreak", "goal", "defer"],
   composition: ["editor", "skills", "btw", "suggest", "prompt", "btw-send", "move", "cd"],
   resources: ["project-settings", "diff"],
 }

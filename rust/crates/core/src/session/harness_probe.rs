@@ -15,7 +15,7 @@ use ycoding_schema::{
     DomainDecode, JsonValue, ObjectEncoder, parse_json, permission, stringify_json,
 };
 
-pub(super) const REPLAYED: [Component; 2] = [Component::SystemPrompt, Component::ToolGuidance];
+pub(super) const REPLAYED: [Component; 8] = Component::ALL;
 pub(super) const REPLY_UNITS: usize = 16_000;
 
 const BASELINE: &str = "baseline";

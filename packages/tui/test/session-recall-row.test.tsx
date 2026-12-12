@@ -27,14 +27,14 @@ const recorded = (id: string, created: number, data: Record<string, unknown> = {
 const cue = { type: "session.cue.detected", id: "evt_c", created: 10, data: { sessionID: "ses_a", cueID: "c1", kind: "command", subject: "cargo build" } }
 const entry = foldRecallEvents([cue, recorded("recall_1", 20)]).entries[0]!
 
-async function render(inspected: unknown[] = []) {
+async function render(inspected: unknown[] = [], shown = entry, settle = "Recalled 1 memory") {
   const [{ ConfigProvider }, { ThemeProvider }] = await Promise.all([import("../src/config"), import("../src/context/theme")])
   const app = await testRender(
     () => (
       <TestTuiContexts>
         <ConfigProvider config={createTuiResolvedConfig({ animations: false })}>
           <ThemeProvider mode="dark" source={{ discover: () => Promise.resolve({}) }}>
-            <SessionRecallRow entry={entry} onInspect={(target) => inspected.push(target)} />
+            <SessionRecallRow entry={shown} onInspect={(target) => inspected.push(target)} />
           </ThemeProvider>
         </ConfigProvider>
       </TestTuiContexts>
@@ -42,7 +42,7 @@ async function render(inspected: unknown[] = []) {
     { width: 120, height: 40 },
   )
   app.renderer.start()
-  await app.waitForFrame((frame) => frame.includes("Recalled 1 memory"))
+  await app.waitForFrame((frame) => frame.includes(settle))
   return app
 }
 
@@ -55,6 +55,27 @@ test("recall row starts collapsed with the summary, elapsed time and injected to
     expect(frame).toContain("Recalled 1 memory")
     expect(frame).toContain("18 ms · ~340 tokens")
     expect(frame).not.toContain("matched cue")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("collapsed recall explains a stale skip without showing neutral signals; expanded recall shows the evidence", async () => {
+  const neutral = { ...injected, okf: { type: "Fact", trust: "unverified", freshness: "unknown", freshnessReason: "missing_deadline", lifecycle: "active" } }
+  const expired = { ...rejected, okf: { type: "Fact", trust: "trusted", freshness: "stale", lifecycle: "active" } }
+  const shown = foldRecallEvents([cue, recorded("recall_provenance", 20, { items: [neutral, expired] })]).entries[0]!
+  const app = await render([], shown)
+  try {
+    const collapsed = app.captureCharFrame()
+    expect(collapsed).toContain("build/linker")
+    expect(collapsed).toContain("old/note: stale")
+    expect(collapsed).not.toMatch(/unverified|unknown|missing deadline|sha256:/)
+    const line = collapsed.split("\n").findIndex((text) => text.includes("Recalled 1 memory"))
+    await app.mockMouse.click(4, line)
+    await app.waitForFrame((frame) => frame.includes("source memory:repository/build/linker"))
+    const expanded = app.captureCharFrame()
+    for (const text of ["type Fact", "trust unverified", "freshness unknown", "missing deadline", "sha256:abc"])
+      expect(expanded).toContain(text)
   } finally {
     app.renderer.destroy()
   }
@@ -95,4 +116,37 @@ test("recall rows interleave chronologically and drop entries with nothing injec
     "recall_1",
     "part",
   ])
+})
+
+const missed = foldRecallEvents([
+  cue,
+  recorded("recall_miss", 20, { outcome: "abstained", abstention: "no_match", items: [{ ...injected, kind: "skill", id: "rust-build", stage: "rejected", rejection: "duplicate" }], injectedTokens: 0 }),
+]).entries[0]!
+
+test("recall row names the recalled items and the cue, and a cue whose recall abstains reads No match", async () => {
+  const found = await render()
+  try {
+    expect(found.captureCharFrame()).toContain("Recalled 1 memory: build/linker · command cargo build")
+  } finally {
+    found.renderer.destroy()
+  }
+  const app = await render([], missed, "No match")
+  try {
+    const frame = app.captureCharFrame()
+    expect(frame).toContain("No match · command cargo build")
+    expect(frame).toContain("18 ms · ~0 tokens")
+  } finally {
+    app.renderer.destroy()
+  }
+})
+
+test("an abstained recall with a cue keeps its transcript row; one without a cue does not", () => {
+  const messages = [
+    { type: "user", id: "first", text: "Q", time: { created: 10 } },
+    { type: "assistant", id: "reply", agent: "build", model: { providerID: "p", id: "m" }, content: [{ type: "text", text: "Answer", time: { created: 30 } }], time: { created: 30 } },
+  ] as never
+  const uncued = recorded("recall_3", 22, { cueID: undefined, trigger: "prompt", outcome: "abstained", abstention: "no_match", items: [{ ...injected, stage: "candidate" }], injectedTokens: 0 })
+  const events = [cue, recorded("recall_miss", 21, { outcome: "abstained", abstention: "no_match", items: [{ ...injected, stage: "rejected", rejection: "duplicate" }], injectedTokens: 0 }), uncued]
+  const rows = reduceSessionRows(messages, new Set(), false, undefined, foldRecallEvents(events).entries)
+  expect(rows.map((row) => (row.type === "recall" ? row.entry.id : row.type === "message" ? row.messageID : row.type))).toEqual(["first", "recall_miss", "part"])
 })

@@ -143,6 +143,7 @@ impl MeetingStore {
         operation: impl FnOnce(&mut Write<'_>) -> Result<R, Error>,
         mut progress: impl FnMut(ErasurePhase) -> Result<(), Error>,
     ) -> Result<R, Error> {
+        let storage_budget = crate::budget::Budget::canonical(&self.file)?;
         validate_links(&owned_files(&self.stage)?, Some(&self.file))?;
         progress(ErasurePhase::Prepared)?;
         let store = self.store.take().ok_or(Error::Closed)?;
@@ -201,13 +202,13 @@ impl MeetingStore {
         progress(ErasurePhase::Verified)?;
         let previous = self.stage.join("previous.redb");
         if !previous.try_exists()? {
-            std::fs::hard_link(&self.file, &previous)?;
+            storage_budget.publish(|| std::fs::hard_link(&self.file, &previous))?;
         }
         drop(source);
         File::open(&self.file)?.sync_all()?;
         File::open(&self.stage)?.sync_all()?;
         progress(ErasurePhase::Linked)?;
-        std::fs::rename(&candidate, &self.file)?;
+        storage_budget.publish(|| std::fs::rename(&candidate, &self.file))?;
         sync_parent(&self.file)?;
         File::open(&self.stage)?.sync_all()?;
         let store = super::open(&self.file)?;

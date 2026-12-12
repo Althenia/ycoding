@@ -1,7 +1,9 @@
 use ycoding_core::session::store::Service;
 use ycoding_schema::{DomainDecode, JsonValue, model, parse_json, provider_request};
 use ycoding_store::{
-    Error, Store, analytics, resources,
+    Error, Store,
+    analytics::{self, facts},
+    resources,
     session::{self as tables, NewEvent},
 };
 
@@ -169,6 +171,8 @@ fn analytics_count(store: &Store) -> Result<analytics::Value, analytics::Error> 
 #[tokio::test]
 async fn a_recorded_request_writes_its_fact_with_the_ledger_row_and_request_time_dimensions() {
     let world = world();
+    let initial = facts::page(&world.snapshot().unwrap(), 0, 100).unwrap();
+    let cursor = initial.last().map_or(0, |fact| fact.sequence);
     world
         .service
         .publish(recorded(
@@ -219,6 +223,18 @@ async fn a_recorded_request_writes_its_fact_with_the_ledger_row_and_request_time
         .unwrap()
         .unwrap();
     assert_eq!(ledger.session_id.as_str(), Some("ses_task"));
+    let request_key = key("prq_one");
+    let changes = facts::page(&world.snapshot().unwrap(), cursor, 100).unwrap();
+    assert!(changes.iter().all(|fact| fact.change == facts::Change::Put));
+    for kind in ["session_provider_request", "usage_analytics_request"] {
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|fact| fact.kind.as_str() == Some(kind) && fact.identity == request_key)
+                .count(),
+            1,
+        );
+    }
     assert_eq!(
         analytics_count(&world).unwrap(),
         analytics::Value::BigInt(1)

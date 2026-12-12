@@ -71,11 +71,29 @@ fn verified_marker(dir: &Path) -> PathBuf {
 }
 
 pub fn is_provisioned(dir: &Path, pin: &Pin) -> bool {
-    verified_marker(dir).is_file()
-        && pin
-            .artifacts
-            .iter()
-            .all(|a| fs::metadata(dir.join(a.name)).is_ok_and(|m| m.len() == a.size))
+    fs::read_to_string(verified_marker(dir)).is_ok_and(|revision| revision == pin.revision)
+        && pin.artifacts.iter().all(|a| {
+            let path = dir.join(a.name);
+            fs::metadata(&path).is_ok_and(|m| m.len() == a.size)
+                && hash_file(&path).is_ok_and(|hash| hash == a.sha256)
+        })
+}
+
+pub(super) fn read_artifact(dir: &Path, pin: &Pin, name: &str) -> Result<Vec<u8>, Error> {
+    let artifact = pin
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.name == name)
+        .ok_or_else(|| Error::Model(format!("{name} is not a pinned artifact")))?;
+    let bytes = fs::read(dir.join(name)).map_err(|e| Error::Model(e.to_string()))?;
+    if bytes.len() as u64 != artifact.size
+        || hex(ring::digest::digest(&SHA256, &bytes).as_ref()) != artifact.sha256
+    {
+        return Err(Error::Model(format!(
+            "{name} failed integrity verification"
+        )));
+    }
+    Ok(bytes)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -149,5 +167,208 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
             return Ok(hex(context.finish().as_ref()));
         }
         context.update(&buffer[..n]);
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub(crate) struct Scratch(pub(crate) PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    const HELLO: [Artifact; 2] = [
+        Artifact {
+            name: "model.onnx",
+            remote: "onnx/model.onnx",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+        },
+        Artifact {
+            name: "config.json",
+            remote: "config.json",
+            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            size: 5,
+        },
+    ];
+    pub(crate) const FIXTURE: Pin = Pin {
+        repository: "fixture/model",
+        revision: "pinned-revision",
+        artifacts: &HELLO,
+    };
+
+    pub(crate) fn serve(
+        files: Vec<(&'static str, &'static [u8])>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                seen.lock().unwrap().push(path.clone());
+                let body = files
+                    .iter()
+                    .find(|(suffix, _)| path.ends_with(suffix))
+                    .map(|(_, body)| *body);
+                let response = match body {
+                    Some(body) => {
+                        let mut bytes = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        bytes.extend_from_slice(body);
+                        bytes
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        (base, requests)
+    }
+
+    pub(crate) fn scratch(name: &str) -> Scratch {
+        let path = std::env::temp_dir().join(format!(
+            "cue-recall-provision-{name}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        Scratch(path)
+    }
+
+    #[tokio::test]
+    async fn provision_downloads_only_the_pinned_revision_verifies_and_is_idempotent() {
+        let (base, requests) = serve(vec![("onnx/model.onnx", b"abc"), ("config.json", b"hello")]);
+        let root = scratch("install");
+        let dir = provision(&root.0, &FIXTURE, Some(&base)).await.unwrap();
+        assert_eq!(dir, directory(&root.0, &FIXTURE));
+        assert_eq!(fs::read(dir.join("model.onnx")).unwrap(), b"abc");
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), b"hello");
+        assert_eq!(
+            fs::read_to_string(dir.join(".verified")).unwrap(),
+            "pinned-revision"
+        );
+        assert!(is_provisioned(&dir, &FIXTURE));
+        let mut names = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, [".verified", "config.json", "model.onnx"]);
+        let first = requests.lock().unwrap().clone();
+        assert_eq!(
+            first,
+            [
+                "/fixture/model/resolve/pinned-revision/onnx/model.onnx",
+                "/fixture/model/resolve/pinned-revision/config.json"
+            ]
+        );
+        provision(&root.0, &FIXTURE, Some(&base)).await.unwrap();
+        assert_eq!(requests.lock().unwrap().clone(), first);
+    }
+
+    #[tokio::test]
+    async fn provision_refuses_a_mismatching_file_without_installing_it() {
+        let (base, _) = serve(vec![("onnx/model.onnx", b"xyz"), ("config.json", b"hello")]);
+        let root = scratch("mismatch");
+        let error = provision(&root.0, &FIXTURE, Some(&base)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "model provisioning failed: model.onnx failed integrity verification"
+        );
+        let dir = directory(&root.0, &FIXTURE);
+        assert!(!dir.join("model.onnx").exists());
+        assert!(!dir.join("model.onnx.part").exists());
+        assert!(!dir.join(".verified").exists());
+        assert!(!is_provisioned(&dir, &FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn provision_refuses_an_oversized_file_without_installing_it() {
+        let (base, _) = serve(vec![
+            ("onnx/model.onnx", b"abcd"),
+            ("config.json", b"hello"),
+        ]);
+        let root = scratch("oversize");
+        let error = provision(&root.0, &FIXTURE, Some(&base)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "model provisioning failed: model.onnx exceeds its pinned size"
+        );
+        assert!(!directory(&root.0, &FIXTURE).join("model.onnx").exists());
+    }
+
+    #[test]
+    fn audit_regression_same_size_tampering_invalidates_provisioned_artifact() {
+        const ARTIFACTS: [Artifact; 1] = [Artifact {
+            name: "model.onnx",
+            remote: "model.onnx",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+        }];
+        let pin = Pin {
+            repository: "fixture",
+            revision: "one",
+            artifacts: &ARTIFACTS,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cue-recall-audit-integrity-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        fs::write(dir.0.join("model.onnx"), b"abc").unwrap();
+        fs::write(dir.0.join(".verified"), pin.revision).unwrap();
+        assert!(is_provisioned(&dir.0, &pin));
+        fs::write(dir.0.join("model.onnx"), b"xyz").unwrap();
+        assert!(!is_provisioned(&dir.0, &pin));
+    }
+
+    #[test]
+    fn audit_regression_model_loader_rejects_changed_or_unpinned_bytes() {
+        const ARTIFACTS: [Artifact; 1] = [Artifact {
+            name: "model.onnx",
+            remote: "model.onnx",
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            size: 3,
+        }];
+        let pin = Pin {
+            repository: "fixture",
+            revision: "one",
+            artifacts: &ARTIFACTS,
+        };
+        let path =
+            std::env::temp_dir().join(format!("cue-recall-audit-load-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        let dir = Scratch(path);
+        fs::write(dir.0.join("model.onnx"), b"abc").unwrap();
+        fs::write(dir.0.join(".verified"), pin.revision).unwrap();
+        assert!(is_provisioned(&dir.0, &pin));
+        assert_eq!(read_artifact(&dir.0, &pin, "model.onnx").unwrap(), b"abc");
+        fs::write(dir.0.join("model.onnx"), b"xyz").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::write(dir.0.join("model.onnx"), b"ab").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::remove_file(dir.0.join("model.onnx")).unwrap();
+        assert!(read_artifact(&dir.0, &pin, "model.onnx").is_err());
+        fs::write(dir.0.join("unpinned"), b"abc").unwrap();
+        assert!(read_artifact(&dir.0, &pin, "unpinned").is_err());
     }
 }

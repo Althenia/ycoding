@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 use ycoding_core::{
+    harness::{Component, Edit, FileVersions, Harness, Op, Origin, Version, Versions, rules},
     job::StartInput,
     resources::{catalog::models_dev, config},
     session::pending,
@@ -248,6 +249,168 @@ fn restarting_with_a_running_root_tool_exposes_its_unknown_effect_without_resumi
     crashed.kill().unwrap();
     crashed.wait().unwrap();
     assert!(child(name, "restart", &root.0).status().unwrap().success());
+}
+
+const SWITCH_SESSIONS: [&str; 3] = ["ses_switch_first", "ses_switch_off", "ses_switch_again"];
+const SWITCH_ON: &str = r#","harness":{"mode":"parallel"}"#;
+const SWITCH_OFF: &str = r#","harness":{"mode":"disabled"}"#;
+const SWITCH_TASK: &str = "Fix the flaky shell test";
+const SWITCH_ITEM: &str = "Run the focused test first.";
+
+#[test]
+fn switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data() {
+    isolated(
+        "switching_harness_mode_off_and_on_across_sessions_keeps_the_stored_data",
+        &["on-first", "off", "on-again"],
+        |phase, root| run(|host| Box::pin(switch_flow(host, root, phase.to_owned()))),
+    );
+}
+
+#[test]
+fn an_unset_harness_runs_the_session_with_no_harness_work() {
+    isolated(
+        "an_unset_harness_runs_the_session_with_no_harness_work",
+        &["unset"],
+        |phase, root| run(|host| Box::pin(switch_flow(host, root, phase.to_owned()))),
+    );
+}
+
+fn helper_requests(bodies: &[String]) -> usize {
+    bodies
+        .iter()
+        .filter(|body| !body.contains(r#""tools""#))
+        .count()
+}
+
+fn harness_events(store: &ycoding_core::ycoding_store::Client, session: &str) -> Vec<String> {
+    events(store, session)
+        .into_iter()
+        .map(|(kind, _)| kind)
+        .filter(|kind| kind.starts_with("session.harness."))
+        .collect()
+}
+
+fn retained(root: &Path) -> String {
+    let mut files = Vec::new();
+    let mut pending = vec![root.join("data/ycoding/harness")];
+    while let Some(path) = pending.pop() {
+        if path.is_dir() {
+            pending.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path()),
+            );
+        } else {
+            files.push(format!(
+                "{}={:?}",
+                path.display(),
+                std::fs::read(&path).unwrap()
+            ));
+        }
+    }
+    files.sort();
+    files.join("\n")
+}
+
+async fn seed_version(root: &Path) {
+    let edit = Edit {
+        component: Component::SystemPrompt,
+        key: "verify".into(),
+        op: Op::Set(SWITCH_ITEM.into()),
+        origin: Origin::General,
+        rationale: "the earlier replies skipped verification".into(),
+    };
+    let genesis = rules::genesis();
+    let harness = rules::apply(&Harness::default(), std::slice::from_ref(&edit));
+    let store = FileVersions::new(root.join("data/ycoding/harness"));
+    store
+        .publish(
+            Version {
+                id: rules::identify(Some(&genesis.id), &harness),
+                parent: Some(genesis.id.clone()),
+                harness,
+                edits: vec![edit],
+                created_at: 1,
+                task: None,
+            },
+            &genesis.id,
+        )
+        .await
+        .unwrap();
+}
+
+async fn switch_flow(host: &production_owner::Host, root: PathBuf, phase: String) {
+    let provider = Provider::start(vec![]).await;
+    let (config, session) = match phase.as_str() {
+        "on-first" => (SWITCH_ON, SWITCH_SESSIONS[0]),
+        "off" => (SWITCH_OFF, SWITCH_SESSIONS[1]),
+        "on-again" => (SWITCH_ON, SWITCH_SESSIONS[2]),
+        "unset" => ("", SWITCH_SESSIONS[0]),
+        other => panic!("unknown phase {other}"),
+    };
+    let first = phase == "on-first" || phase == "unset";
+    if first {
+        seed_version(&root).await;
+    }
+    let sessions = SWITCH_SESSIONS.map(|id| (id, None));
+    let (store, core) = boot(host, &root, &provider.endpoint, config, &sessions, !first).await;
+    let digest = root.join("retained.txt");
+    if first {
+        std::fs::write(&digest, retained(&root)).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(&digest).unwrap(),
+        retained(&root),
+        "stored harness data changed before the {phase} session"
+    );
+    admit(&core, session, &format!("msg_{phase}"), SWITCH_TASK).await;
+    resume(&core, session).await.unwrap().unwrap();
+    let bodies = provider.bodies();
+    let emitted = harness_events(&store, session);
+    let injected = bodies.iter().all(|body| body.contains(SWITCH_ITEM));
+    match phase.as_str() {
+        "on-first" | "on-again" => {
+            assert!(
+                helper_requests(&bodies) >= 2,
+                "{phase}: no helper requests, {emitted:?}"
+            );
+            assert!(
+                emitted
+                    .iter()
+                    .any(|name| name == "session.harness.evaluated.1"),
+                "{phase}: {emitted:?}"
+            );
+            assert!(
+                emitted
+                    .iter()
+                    .any(|name| name == "session.harness.proposed.1"),
+                "{phase}: {emitted:?}"
+            );
+            assert!(
+                bodies
+                    .iter()
+                    .filter(|body| body.contains(r#""tools""#))
+                    .all(|body| body.contains(SWITCH_ITEM)),
+                "{phase}: the stored version did not reach the prompt"
+            );
+        }
+        _ => {
+            assert_eq!(helper_requests(&bodies), 0, "{phase}: extra provider calls");
+            assert!(emitted.is_empty(), "{phase}: {emitted:?}");
+            assert!(
+                !injected && bodies.iter().all(|body| !body.contains(SWITCH_ITEM)),
+                "{phase}: harness guidance reached the prompt"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(&digest).unwrap(),
+        retained(&root),
+        "{phase}: stored harness data changed during the session"
+    );
+    core.shutdown().await.unwrap();
+    provider.stop().await;
 }
 
 async fn question_flow(host: &production_owner::Host, root: PathBuf) {

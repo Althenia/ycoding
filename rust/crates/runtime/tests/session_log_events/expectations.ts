@@ -121,6 +121,8 @@ const variants = [
   "harness.adopted",
   "harness.rolled-back",
   "harness.reflected",
+  "harness.proposed",
+  "harness.composed",
 ]
 const itemID = "rvw_fixture"
 const fingerprint = "a".repeat(64)
@@ -955,6 +957,8 @@ for (const [variant, data] of [
   [81, { ...base, version: "hv_fixture", parent: "hv_parent" }],
   [82, { ...base, from: "hv_fixture", to: "hv_parent" }],
   [83, { ...base, experiences: [] }],
+  [84, { ...base, candidates: 0 }],
+  [85, { ...base, kept: 0, dropped: 0 }],
 ] as const) {
   add(variant, "absent", data)
   add(variant, "present", { ...data, ...extra[variant] }, true)

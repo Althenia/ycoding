@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { foldRecallEvents } from "@ycoding-ai/client/cue-recall"
-import { foldLifecycleEvents } from "@ycoding-ai/client/lifecycle"
+import { foldLifecycleEvent, foldLifecycleEvents } from "@ycoding-ai/client/lifecycle"
 import type { Messages } from "../src/contract"
 import { recordPlacements, transcriptRecords } from "../src/recall"
 
@@ -28,18 +28,30 @@ test("entries sit before the first later turn, trailing entries stay at the tail
   expect(placed.tail.map((record) => record.id)).toEqual(["r2"])
 })
 
-test("lifecycle and recall records interleave chronologically from one event list; invisible lifecycle entries produce no row", () => {
+test("mixed history and incoming events keep recall and lifecycle placement but omit harness records", () => {
   const events = [
     lifecycle("l2", 20, "recover", "silent"),
     recorded("r1", 15),
     lifecycle("l1", 12, "continue", "tool_results"),
     lifecycle("l3", 17, "complete", "answered"),
-    lifecycle("l4", 99, "complete", "truncated"),
     { type: "session.lifecycle.recorded", id: "bad", created: 18, data: { step: 1 } },
+    { type: "session.harness.proposed", id: "harness_history", created: 19, data: { sessionID: "ses_a", candidates: 2 } },
   ]
-  const placed = place(events, [turn("u1", 10), turn("a1", 30)])
-  expect(placed.before.get("a1")?.map((record) => [record.kind, record.id])).toEqual([["recall", "r1"], ["lifecycle", "l2"]])
-  expect(placed.tail.map((record) => [record.kind, record.id])).toEqual([["lifecycle", "l4"]])
+  const recall = foldRecallEvents(events)
+  const history = foldLifecycleEvents(events)
+  const incoming = [
+    { type: "session.harness.adopted", id: "harness_incoming", created: 90, data: { sessionID: "ses_a", version: "v2", parent: "v1" } },
+    lifecycle("l4", 99, "complete", "truncated"),
+  ].reduce(foldLifecycleEvent, history)
+  const turns = [turn("u1", 10), turn("a1", 30)]
+  const placements = [history, incoming].map(({ entries }) => recordPlacements(turns, transcriptRecords(recall.entries, entries)))
+  expect(history.entries.map(({ id, kind }) => [id, kind])).toContainEqual(["harness_history", "harness"])
+  expect(incoming.entries.filter(({ kind }) => kind === "harness").map(({ id }) => id)).toEqual(["harness_history", "harness_incoming"])
+  expect(placements.map((placement) => placement.before.get("a1")?.map(({ kind, id }) => [kind, id]))).toEqual([
+    [["recall", "r1"], ["lifecycle", "l2"]],
+    [["recall", "r1"], ["lifecycle", "l2"]],
+  ])
+  expect(placements.map((placement) => placement.tail.map(({ kind, id }) => [kind, id]))).toEqual([[], [["lifecycle", "l4"]]])
 })
 
 test("replaying the same lifecycle event replaces its entry", () => {

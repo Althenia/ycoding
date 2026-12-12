@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { declarationsWhere, readStylesheet } from "../../styles/css-rules"
-import { autonomyPhoneWord, goalControlExpanded } from "./status-bar"
+import { approvalModeWord } from "../autonomy"
+import { goalControlExpanded } from "./status-bar"
 
 const phone = "@media (max-width: 767px)"
 const sheet = await readStylesheet("../remote/ui/status-bar.css")
@@ -17,11 +18,11 @@ test("the composer has no bottom-left Working status or portalled activity repla
 })
 
 test("the phone autonomy word is the shared effective mode word, or Mixed when categories differ", () => {
-  expect(autonomyPhoneWord({ permissions: "manual", guardrails: "manual", answers: "manual" })).toBe("Manual")
-  expect(autonomyPhoneWord({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })).toBe("YOLO")
-  expect(autonomyPhoneWord({ permissions: "auto", guardrails: "auto", answers: "auto" })).toBe("Auto")
-  expect(autonomyPhoneWord({ permissions: "auto", guardrails: "manual", answers: "manual" })).toBe("Mixed")
-  expect(autonomyPhoneWord({ permissions: "manual", guardrails: "yolo", answers: "auto" })).toBe("Mixed")
+  expect(approvalModeWord({ permissions: "manual", guardrails: "manual", answers: "manual" })).toBe("Always Ask")
+  expect(approvalModeWord({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })).toBe("YOLO")
+  expect(approvalModeWord({ permissions: "auto", guardrails: "auto", answers: "auto" })).toBe("Auto")
+  expect(approvalModeWord({ permissions: "auto", guardrails: "manual", answers: "manual" })).toBe("Mixed")
+  expect(approvalModeWord({ permissions: "manual", guardrails: "yolo", answers: "auto" })).toBe("Mixed")
 })
 
 test("no status control renders a category code or compact autonomy glyphs", () => {
@@ -32,15 +33,12 @@ test("no status control renders a category code or compact autonomy glyphs", () 
 test("status chips and the autonomy and goal controls wrap at every width instead of clipping", () => {
   expect(baseRule(".session-status")["flex-wrap"]).toBe("wrap")
   expect(baseRule(".session-status__modes")["flex-wrap"]).toBe("wrap")
-  expect(sheet.rules.some((rule) => rule.conditions.some((condition) => condition.includes("479px")) && /session-status__mode|autonomous-full/.test(rule.header))).toBe(false)
+  expect(sheet.rules.some((rule) => rule.conditions.some((condition) => condition.includes("479px")) && /session-status__mode|autonomous-label/.test(rule.header))).toBe(false)
 })
 
-test("the autonomy icon stays visible at every width and the phone control keeps one word and a 44px target", () => {
-  expect(baseRule(".session-status__autonomous-word")).toMatchObject({ display: "none" })
+test("the autonomy icon stays visible at every width and the phone control keeps one label and a 44px target", () => {
   expect(baseRule(".session-status__autonomous-icon")).toMatchObject({ display: "inline-flex", color: "var(--yc-green-ink)" })
-  expect(phoneRule(".session-status__autonomous-word")).toMatchObject({ display: "inline" })
   expect(phoneRule(".session-status__autonomous-icon")).toMatchObject({ display: "block" })
-  expect(phoneRule(".session-status__autonomous-full")).toMatchObject({ display: "none" })
   const targets = declarationsWhere(sheet, (rule) => rule.conditions.includes(phone) && /session-status__autonomous-trigger/.test(rule.header) && /session-status__goal-trigger/.test(rule.header))
   expect(targets["min-block-size"]).toBe("var(--yc-hit-min)")
   expect(targets["min-inline-size"]).toBe("var(--yc-hit-min)")

@@ -1,6 +1,19 @@
 use ycoding_protocol::connection::{Ledger, LedgerError};
 
 #[test]
+fn next_deadline_tracks_oldest_pending_handoff() {
+    let mut ledger = Ledger::new(10);
+    assert_eq!(ledger.oldest_handoff(), None);
+    ledger.hand(1, 10).unwrap();
+    ledger.hand(1, 20).unwrap();
+    assert_eq!(ledger.oldest_handoff(), Some(10));
+    ledger.credit(1).unwrap();
+    assert_eq!(ledger.oldest_handoff(), Some(20));
+    ledger.credit(2).unwrap();
+    assert_eq!(ledger.oldest_handoff(), None);
+}
+
+#[test]
 fn ac_wire_008_send_never_consumes_credit() {
     let mut ledger = Ledger::new(100);
     assert_eq!(ledger.hand(60, 0), Ok(1));

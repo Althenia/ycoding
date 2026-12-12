@@ -1,7 +1,7 @@
+import { createSignal, Show } from "solid-js"
 import { render } from "solid-js/web"
 import { RemoteProvider } from "../src/remote/context"
 import type { RemoteHttp } from "../src/remote/http"
-import { remoteKeys } from "../src/remote/queries"
 import { createRemoteStore } from "../src/remote/store"
 import type { RemoteRequestOutcome, RemoteTransportHandlers, RemoteTransportRequest } from "../src/remote/transport"
 import { UsagePage } from "../src/remote/ui/usage"
@@ -9,6 +9,8 @@ import { type UsageProvider, type UsageReportInput, type UsageReportRow } from "
 import "../src/styles/tokens.css"
 import "../src/styles/base.css"
 
+const params = new URLSearchParams(location.search)
+const staged = location.pathname.endsWith("/usage-staged-fixture.html")
 const today = Math.floor(Date.now() / 86_400_000) * 86_400_000
 let old = new URLSearchParams(location.search).has("old")
 const invalid = new URLSearchParams(location.search).has("invalid")
@@ -71,7 +73,11 @@ const speedFor = (index: number) => index % 5 === 4 ? {} : { speed: {
   samples: 4, generationSamples: 4 + index, generationP50TokensPerSecond: 30 + index, generationP90TokensPerSecond: 50 + index, generationP95TokensPerSecond: 55 + index, meanTokensPerSecond: 35 + index,
   providerTimedSamples: 2, observedSamples: 2 + index, firstOutputP50Ms: 300 + index * 10, firstOutputP95Ms: 900 + index * 20, firstOutputP99Ms: 1500, totalP50Ms: 4000, totalP95Ms: 9000, totalP99Ms: 12000, outputTokensPerSecond: 33 + index,
 } }
-const outcomesFor = (index: number, requests: number) => ({ outcomes: { completed: Math.max(0, requests - 1), failed: index % 3 === 0 ? 1 : 0, cancelled: index % 7 === 0 ? 1 : 0 } })
+const outcomesFor = (index: number, requests: number) => {
+  const failed = index % 3 === 0 ? 1 : 0
+  const cancelled = index % 7 === 3 ? 1 : 0
+  return { outcomes: { completed: requests - failed - cancelled, failed, cancelled } }
+}
 const liveMode = new URLSearchParams(location.search).has("live")
 let liveActive = liveMode ? 2 : 0
 const liveSnapshot = () => {
@@ -84,7 +90,7 @@ const liveSnapshot = () => {
   }
 }
 const rows: UsageReportRow[] = Array.from({ length: 30 }, (_, index) => ({
-  ...speedFor(index), ...outcomesFor(index, index + 2), concurrency: 0.4 + index * 0.01,
+  ...speedFor(index), ...outcomesFor(index, index + 1), concurrency: 0.4 + index * 0.01,
   key: new Date(today - (29 - index) * 86_400_000).toISOString().slice(0, 10),
   label: new Date(today - (29 - index) * 86_400_000).toISOString().slice(0, 10),
   logical: index + 1, physical: index + 2, helpers: 0, continued: 0, fallback: 0,
@@ -135,6 +141,7 @@ let revision = 0
 let retryFailure = false
 let outage = false
 let handlers: RemoteTransportHandlers | undefined
+const deviceHandlers = new Map<string, RemoteTransportHandlers>()
 let quotaSnapshots = providers
 const beginReload = () => { revision += 1; pendingReload = new Promise<void>((resolve) => { releaseReload = resolve }) }
 const refreshedProviders = () => providers.map((provider) => ({ ...provider, updatedAt: Date.now(), windows: provider.windows.map((window) => ({ ...window,
@@ -209,13 +216,62 @@ const forecastSnapshot = () => {
   return { asOf, localScope: "backend", ...(forecastMode === "rates-absent" ? {} : { localRates: observedQuota ? [observedRate, ...localRates] : states ? localRates : [] }), ...(forecastMode === "quotas-absent" ? {} : { quotas }) }
 }
 
-const answer = async (operation: string, request?: RemoteTransportRequest): Promise<RemoteRequestOutcome> => {
+type Plan = { readonly hold?: boolean; readonly quota?: "ready" | "preparing" | "error" | "provider-error"; readonly fail?: boolean; readonly prepareQuota?: boolean; readonly dashboardPreparing?: boolean; readonly label?: string }
+const plans: Plan[] = params.has("hold-first") ? [{ hold: true }] : []
+const holds = new Map<number, () => void>()
+const log: { n: number; at: number; refresh: boolean; slots: string[]; input: DashboardRequest; settledAt?: number; plan: Plan; deviceID: string }[] = []
+const quotaPublications = new Map<string, "preparing" | "ready" | "error">()
+const quotaDemand: { request: number; kind: "forced" | "lookup" }[] = []
+const intervals = new Map<number, () => void>()
+const realNow = Date.now
+let clockAdvance = 0
+if (staged) Date.now = () => realNow() + clockAdvance
+const nativeSetInterval = window.setInterval.bind(window)
+const nativeClearInterval = window.clearInterval.bind(window)
+let clockID = 0
+if (staged) window.setInterval = ((callback: TimerHandler, delay?: number, ...rest: unknown[]) => {
+  if (delay === 60_000 && typeof callback === "function") { const id = --clockID; intervals.set(id, () => callback()); return id }
+  return nativeSetInterval(callback, delay, ...rest)
+}) as typeof window.setInterval
+if (staged) window.clearInterval = (id) => { if (typeof id === "number" && id < 0) intervals.delete(id); else nativeClearInterval(id as number | undefined) }
+
+const answer = async (deviceID: string, operation: string, request?: RemoteTransportRequest): Promise<RemoteRequestOutcome> => {
   if (operation === "incident.report") return ok({ rows: [], groups: 0 })
   if (!operation.startsWith("usage.")) return ok([])
   const input = request?.input as DashboardRequest | undefined
   if (operation !== "usage.dashboard") return failure("unknown_operation", "Unknown operation")
   const refresh = input?.refresh === true
-  if (refreshCycle && refresh && !pendingReload) beginReload()
+  if (staged) {
+    const plan = plans.shift() ?? {}
+    const entry = { n: log.length + 1, at: performance.now(), refresh, input: input ?? {}, slots: (["daily", "monthly", "breakdown"] as const).filter((slot) => input?.[slot] !== undefined), plan, deviceID } as (typeof log)[number]
+    log.push(entry)
+    if (plan.prepareQuota) quotaPublications.set(deviceID, "preparing")
+    if (plan.hold) await new Promise<void>((resolve) => { holds.set(entry.n, resolve) })
+    entry.settledAt = performance.now()
+    if (plan.fail) return failure("internal_error", "Synthetic usage failure.")
+    if (plan.dashboardPreparing) return ok({ status: "preparing" })
+    quotaDemand.push({ request: entry.n, kind: refresh ? "forced" : "lookup" })
+    const quota = plan.quota ?? (plan.prepareQuota ? "preparing" : quotaPublications.get(deviceID))
+    revision = entry.n
+    const snapshots = providerSnapshot(refresh).filter((provider) => provider.providerID !== "failed").map((provider) => {
+      if (provider.providerID !== "openai") return provider
+      if (deviceID === "dev_other" || plan.label !== undefined) return { ...provider, label: plan.label ?? "Second machine provider" }
+      return quota === "provider-error" ? { ...provider, status: "error" as const, windows: [], message: "Synthetic provider failed." } : provider
+    })
+    const namedReport = (reportInput: UsageReportInput) => {
+      const value = report(reportInput)
+      return plan.label === undefined || reportInput.group === "day" || reportInput.limit === 200 ? value : {
+        ...value, rows: value.rows.map((row) => ({ ...row, key: `${encodeURIComponent(plan.label ?? "")}-${row.key.replaceAll("/", "-")}`, label: `${plan.label}: ${row.label}` })),
+      }
+    }
+    return ok({
+      status: "ready", asOf: Date.now(), revision: `staged-${entry.n}`, summary: { logical: 980, physical: 1084, helpers: 0, continued: 0, fallback: 0, tokens, cost: 104.32 },
+      live: liveSnapshot(), quota: quota === "error" ? { status: "error", message: "Provider quotas are unavailable right now." }
+        : quota === "preparing" ? { status: "preparing" } : { status: "ready", providers: snapshots, forecast: forecastSnapshot() },
+      ...(input?.daily ? { daily: namedReport(input.daily) } : {}), ...(input?.monthly ? { monthly: namedReport(input.monthly) } : {}), ...(input?.breakdown ? { breakdown: namedReport(input.breakdown) } : {}),
+    })
+  }
+  if (refreshCycle && refresh && requests.length > 0 && !pendingReload) beginReload()
   requests.push({ operation, ...(input === undefined ? {} : { input }) })
   if (releaseInitial && pendingInitial) await pendingInitial
   if (outage) return unknown
@@ -239,7 +295,7 @@ const answer = async (operation: string, request?: RemoteTransportRequest): Prom
   })
 }
 
-const devices = [{ id: "dev_fixture", name: "Studio Mac", createdAt: 1, status: "active" as const, online: true }]
+const devices = [{ id: "dev_fixture", name: "Studio Mac", createdAt: 1, status: "active" as const, online: true }, ...(staged ? [{ id: "dev_other", name: "Other Mac", createdAt: 2, status: "active" as const, online: true }] : [])]
 const http: RemoteHttp = {
   me: async () => ({ ok: true, value: { user: { id: "user_fixture" }, session: { expiresAt: Date.now() + 60_000 }, devices } }),
   devices: async () => ({ ok: true, value: devices }),
@@ -254,23 +310,16 @@ const store = createRemoteStore({
   deviceName: () => "Studio Mac",
   createTransport: (deviceID, callbacks) => {
     handlers = callbacks
+    deviceHandlers.set(deviceID, callbacks)
     return {
-      connect: () => { if (!offline && deviceID === "dev_fixture") callbacks.onStatus?.({ kind: "open" }) },
+      connect: () => { if (!offline && (staged || deviceID === "dev_fixture")) callbacks.onStatus?.({ kind: "open" }) },
       close: () => {},
       setPriority: () => {},
       status: () => ({ kind: "open" }),
-      request: answer,
+      request: (operation, request) => answer(deviceID, operation, request),
     }
   },
 })
-const reopen = (status: "reconnecting" | "connecting") => {
-  handlers?.onStatus?.(status === "reconnecting" ? { kind: "reconnecting", attempt: 1, delayMs: 0 } : { kind: "connecting", attempt: 1 })
-  queueMicrotask(() => handlers?.onStatus?.({ kind: "open" }))
-}
-const refetchAll = () => {
-  const scope = { deviceID: store.state().activeDeviceID ?? "", generation: store.state().generation }
-  void store.queryClient.refetchQueries({ queryKey: remoteKeys.usage(scope), type: "all" })
-}
 Object.assign(window, { usageRequests: () => requests, usageSetLive: (active: number) => { liveActive = active }, usageReleaseQuota: () => { quotaReleased = true }, usageReleaseInitial: () => { releaseInitial?.(); releaseInitial = undefined }, usageReleasePage: () => releasePage?.(), usageReleaseReload: () => {
   const release = releaseReload
   pendingReload = undefined
@@ -278,17 +327,13 @@ Object.assign(window, { usageRequests: () => requests, usageSetLive: (active: nu
   release?.()
 }, usageOutage: () => {
   outage = true
-  refetchAll()
+  document.querySelector<HTMLButtonElement>(".usage-refresh")?.click()
 }, usageAgentBack: (fail: boolean) => {
   retryFailure = fail
   outage = false
   handlers?.onSessionStatus?.({ running: [], attention: [] })
-}, usageReconnect: () => {
-  beginReload()
-  reopen("reconnecting")
 }, usageDowngrade: () => {
   old = true
-  reopen("reconnecting")
 }, usageSwitchDevice: () => {
   store.connect("dev_other")
 }, usageDisconnect: () => {
@@ -299,5 +344,65 @@ Object.assign(window, { usageRequests: () => requests, usageSetLive: (active: nu
   handlers?.onStatus?.({ kind: "open" })
 } })
 
+const [shown, setShown] = createSignal(!params.has("manual-enter"))
+const sections = {
+  quotas: ".usage-quotas", spend: ".usage-spend", daily: ".usage-visuals .usage-chart", monthly: ".usage-distribution", consumption: ".usage-consumption", breakdown: "#usage-breakdown-panel",
+} as const
+const content = {
+  quotas: ".usage-provider", spend: ".usage-tile", daily: "svg rect.usage-chart__bar", monthly: ".usage-donut__arc", consumption: ".usage-consumption__list, :scope > .usage-message:not([role])", breakdown: "tbody tr",
+} as const
+const snapshot = () => {
+  const page = document.querySelector(".usage-page")
+  const refresh = page?.querySelector<HTMLButtonElement>(".usage-refresh")
+  const sectionState = Object.fromEntries((Object.keys(sections) as (keyof typeof sections)[]).map((name) => {
+    const host = page?.querySelector(sections[name])
+    return [name, { content: host?.querySelectorAll(content[name]).length ?? 0, placeholders: host?.querySelectorAll(".loading-placeholder").length ?? 0,
+      alerts: [...(host?.querySelectorAll('[role="alert"]') ?? [])].map((item) => item.textContent?.trim() ?? ""), retry: [...(host?.querySelectorAll("button") ?? [])].filter((button) => button.textContent?.trim() === "Retry").length,
+      busy: host?.getAttribute("aria-busy") === "true" }]
+  }))
+  return {
+    mounted: page !== null && page !== undefined,
+    screenLoaders: document.querySelectorAll(".loading-placeholder--screen").length,
+    pagePlaceholders: page?.querySelectorAll(".loading-placeholder").length ?? 0,
+    refresh: refresh === null || refresh === undefined ? undefined : { disabled: refresh.disabled, busy: refresh.getAttribute("aria-busy") === "true" },
+    sections: sectionState,
+    values: { tile: page?.querySelector(".usage-tile strong")?.textContent ?? "", provider: page?.querySelector(".usage-window__top b")?.textContent ?? "",
+      providerName: page?.querySelector("[data-provider-id=openai] h3")?.textContent?.trim() ?? "", live: page?.querySelector('[data-figure="live"]')?.textContent?.trim() ?? "",
+      breakdown: page?.querySelector(".usage-breakdown tbody tr")?.textContent?.trim() ?? "" },
+  }
+}
+const timeline: { t: number; state: ReturnType<typeof snapshot> }[] = []
+let watching: MutationObserver | undefined
+if (staged) Object.assign(window, {
+  stageSwitch: () => store.connect("dev_other"),
+  stageRequests: () => log,
+  stageQuotaDemand: () => quotaDemand,
+  stageQuotaPublication: (deviceID = "dev_fixture") => quotaPublications.get(deviceID),
+  stagePublishQuota: (status: "ready" | "error", deviceID = "dev_fixture") => {
+    if (quotaPublications.get(deviceID) !== "preparing") throw new Error("No quota preparation to complete")
+    quotaPublications.set(deviceID, status)
+    deviceHandlers.get(deviceID)?.onSessions?.()
+  },
+  stageInventoryInvalidated: (deviceID = "dev_fixture") => deviceHandlers.get(deviceID)?.onSessions?.(),
+  stageNext: (plan: Plan) => { plans.push(plan) },
+  stageRelease: (request = holds.keys().next().value) => {
+    if (request === undefined) throw new Error("No held dashboard reply")
+    const release = holds.get(request)
+    if (release === undefined) throw new Error(`Dashboard reply ${request} is not held`)
+    holds.delete(request)
+    release()
+  },
+  stageHeld: () => holds.size,
+  stageEnter: () => setShown(true),
+  stageLeave: () => setShown(false),
+  stageSnapshot: snapshot,
+  stageTick: () => { clockAdvance += 60_000; intervals.forEach((tick) => tick()) },
+  stageIntervals: () => intervals.size,
+  stageLink: (open: boolean) => { handlers?.onStatus?.(open ? { kind: "open" } : { kind: "closed", code: 1006, reason: "Connection lost", retryable: true }) },
+  stageWatch: () => { timeline.length = 0; watching?.disconnect(); watching = new MutationObserver(() => timeline.push({ t: performance.now(), state: snapshot() })); watching.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true }); timeline.push({ t: performance.now(), state: snapshot() }) },
+  stageTimeline: () => timeline,
+  stageNow: () => performance.now(),
+})
+
 store.connect("dev_fixture")
-render(() => <RemoteProvider createStore={() => store}><main style={{ padding: "0 var(--yc-gutter)" }}><UsagePage /></main></RemoteProvider>, document.getElementById("app")!)
+render(() => <RemoteProvider createStore={() => store}><main style={{ padding: "0 var(--yc-gutter)" }}><Show when={shown()}><UsagePage active={shown()} /></Show></main></RemoteProvider>, document.getElementById("app")!)

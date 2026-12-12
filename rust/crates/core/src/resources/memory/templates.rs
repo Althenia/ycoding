@@ -12,11 +12,11 @@ pub struct Template {
     pub sourced: bool,
 }
 
-pub const TEMPLATES: [Template; 9] = [
+pub const TEMPLATES: [Template; 10] = [
     Template {
         kind: "fact",
-        type_name: "Verified Fact",
-        purpose: "A durable fact about the system, checked against live evidence.",
+        type_name: "Fact",
+        purpose: "A factual claim about the system. Verification is recorded separately.",
         fields: &[("x-ycoding-subject", "<what the fact is about>")],
         sections: &["Fact", "Evidence"],
         sourced: true,
@@ -60,7 +60,7 @@ pub const TEMPLATES: [Template; 9] = [
         purpose: "A repeated, verified mistake or insight and the rule it establishes.",
         fields: &[("x-ycoding-trigger", "<situation where the lesson applies>")],
         sections: &["Lesson", "Context"],
-        sourced: false,
+        sourced: true,
     },
     Template {
         kind: "troubleshooting",
@@ -68,7 +68,7 @@ pub const TEMPLATES: [Template; 9] = [
         purpose: "A recognizable failure with its verified cause and fix.",
         fields: &[("x-ycoding-symptom", "<observable failure>")],
         sections: &["Symptom", "Cause", "Fix"],
-        sourced: false,
+        sourced: true,
     },
     Template {
         kind: "procedure",
@@ -76,7 +76,15 @@ pub const TEMPLATES: [Template; 9] = [
         purpose: "Ordered steps or reference material for a recurring task.",
         fields: &[("x-ycoding-applies-to", "<task or situation>")],
         sections: &["When to use", "Steps"],
-        sourced: false,
+        sourced: true,
+    },
+    Template {
+        kind: "reference",
+        type_name: "Reference",
+        purpose: "A durable reference to sourced material and its context.",
+        fields: &[],
+        sections: &["Reference", "Context"],
+        sourced: true,
     },
     Template {
         kind: "known-issue",
@@ -88,7 +96,7 @@ pub const TEMPLATES: [Template; 9] = [
             ("x-ycoding-resolution", "<fix or decision, once it exists>"),
         ],
         sections: &["Issue", "Workaround", "Resolution"],
-        sourced: false,
+        sourced: true,
     },
     Template {
         kind: "experience",
@@ -137,16 +145,18 @@ pub fn skeleton(template: &Template) -> String {
         format!("type: {}", template.type_name),
         "title: <short noun phrase>".into(),
         "description: <one sentence that states what this concept tells a reader>".into(),
-        "tags: [<tag>]".into(),
+        format!("tags: [{}, <topic>]", template.kind),
     ];
     if template.sourced {
         lines.extend([
             "sources:".into(),
-            "  - id: <source-id>".into(),
+            "  - id: source-id".into(),
             "    resource: <repo:///path, https URL, or /path of another concept>".into(),
             "    title: <source title>".into(),
         ]);
     }
+    lines.push("verified: []".into());
+    lines.push("stale_after: <review deadline; replace this field with x-ycoding-non-expiring: true only for non-expiring claims>".into());
     lines.extend(
         template
             .fields
@@ -193,7 +203,7 @@ pub fn advise(concept: &Concept) -> Vec<Diagnostic> {
     let Some(template) = by_type(&meta.type_) else {
         note(
             "Y300",
-            "use a canonical type: Verified Fact, Decision, Constraint, Preference, Lesson, Troubleshooting, Procedure, Known Issue, or Experience",
+            "use a canonical type: Fact, Decision, Constraint, Preference, Lesson, Troubleshooting, Procedure, Reference, Known Issue, or Experience",
         );
         return advice;
     };
@@ -223,4 +233,50 @@ pub fn advise(concept: &Concept) -> Vec<Diagnostic> {
         }
     }
     advice
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_template_contract_kinds_and_shared_provenance() {
+        let kinds = [
+            "fact",
+            "decision",
+            "constraint",
+            "preference",
+            "lesson",
+            "troubleshooting",
+            "procedure",
+            "reference",
+            "known-issue",
+            "experience",
+        ];
+        assert_eq!(super::kinds().collect::<Vec<_>>(), kinds);
+        for kind in kinds {
+            let template = by_kind(kind).unwrap();
+            let markdown = skeleton(template);
+            assert!(markdown.contains("sources:\n"), "{kind}");
+            assert!(markdown.contains("[^source-id]"), "{kind}");
+            let concept =
+                super::super::format::parse("sample", &markdown, chrono::Utc::now()).unwrap();
+            assert_eq!(concept.summary.meta.type_, template.type_name);
+            assert!(!advise(&concept).iter().any(|item| item.code == "Y300"));
+        }
+    }
+
+    #[test]
+    fn memory_template_contract_type_only_is_advisory() {
+        for kind in ["reference", "fact", "decision", "lesson"] {
+            let template = by_kind(kind).unwrap();
+            let content = format!("---\ntype: {}\n---\n", template.type_name);
+            let concept =
+                super::super::format::parse("sample", &content, chrono::Utc::now()).unwrap();
+            let advice = advise(&concept);
+            assert!(advice.iter().all(|item| item.level == Level::Advice));
+            assert!(advice.iter().any(|item| item.code == "Y304"));
+            assert!(!advice.iter().any(|item| item.code == "Y300"));
+        }
+    }
 }

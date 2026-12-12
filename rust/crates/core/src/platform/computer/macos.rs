@@ -14,23 +14,9 @@ use tokio::{
 #[cfg(unix)]
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 
-pub const HELPER_APPLICATION: &str = "YCoding Computer Use.app";
-pub const HELPER_BINARY: &str = "ycoding-computer-use";
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const API_VERSION: u64 = 1;
-
-pub fn application_path(executable: &Path, checkout: &Path) -> PathBuf {
-    if executable.file_stem().is_some_and(|name| name == "bun") {
-        return checkout
-            .join("packages/core/.cache/computer-use")
-            .join(HELPER_APPLICATION);
-    }
-    executable
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join(HELPER_APPLICATION)
-}
 
 pub trait Launcher: Send + Sync {
     fn launch<'a>(
@@ -49,11 +35,53 @@ impl Launcher for LaunchServices {
         response: Option<&'a Path>,
     ) -> Future<'a, Result<(), NativeError>> {
         Box::pin(async move {
+            use super::super::interaction::macos::{BUNDLE_ID, EXECUTABLE, SIGNING_SHA1};
+
+            let failure =
+                |message| NativeError::new(Code::NativeFailure, message, Outcome::NotStarted);
+            let executable = application.join("Contents/MacOS").join(EXECUTABLE);
+            match tokio::fs::metadata(executable).await {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(failure("Native computer helper executable is not a file")),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Err(NativeError::new(
+                        Code::HelperUnavailable,
+                        "The installed YCoding Interaction helper is missing",
+                        Outcome::NotStarted,
+                    ));
+                }
+                Err(_) => {
+                    return Err(failure(
+                        "Cannot read the installed YCoding Interaction helper",
+                    ));
+                }
+            }
+            let requirement =
+                format!("=identifier \"{BUNDLE_ID}\" and certificate leaf = H\"{SIGNING_SHA1}\"");
+            let verification = tokio::process::Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "-R", &requirement])
+                .arg(application)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status();
+            if !matches!(tokio::time::timeout(Duration::from_secs(5), verification).await, Ok(Ok(status)) if status.success())
+            {
+                return Err(failure(
+                    "Native computer helper signature verification failed",
+                ));
+            }
             let mut command = tokio::process::Command::new("/usr/bin/open");
             command
                 .args(["-n", "-g", "-a"])
                 .arg(application)
-                .arg("--args")
+                .args(["--args", "--computer-control"])
                 .arg(request)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -66,11 +94,7 @@ impl Launcher for LaunchServices {
             if matches!(result,Ok(Ok(status)) if status.success()) {
                 return Ok(());
             }
-            Err(NativeError::new(
-                Code::HelperUnavailable,
-                "Native helper launch did not settle successfully",
-                Outcome::NotStarted,
-            ))
+            Err(failure("Native computer helper launch failed"))
         })
     }
 }
@@ -167,6 +191,12 @@ struct Service {
     next_id: u64,
 }
 
+#[cfg(unix)]
+enum ExchangeError {
+    Transport,
+    Invalid,
+}
+
 impl Service {
     async fn stop(&mut self) {
         #[cfg(unix)]
@@ -202,17 +232,28 @@ impl Service {
     }
 
     #[cfg(unix)]
-    async fn ready(&mut self, launcher: &dyn Launcher, application: &Path) -> Result<(), ()> {
+    async fn ready(
+        &mut self,
+        launcher: &dyn Launcher,
+        application: &Path,
+    ) -> Result<(), NativeError> {
         if self.socket.is_some() {
             return Ok(());
         }
+        let launch_failed = || {
+            NativeError::new(
+                Code::NativeFailure,
+                "Native computer helper did not start its service",
+                Outcome::NotStarted,
+            )
+        };
         if self.directory.is_none() {
-            self.directory = Some(private_directory().map_err(|_| ())?);
+            self.directory = Some(private_directory().map_err(|_| launch_failed())?);
         }
         let path = self
             .directory
             .as_ref()
-            .ok_or(())?
+            .ok_or_else(launch_failed)?
             .0
             .join("computer-use.sock");
         let existing = UnixStream::connect(&path).await;
@@ -220,14 +261,11 @@ impl Service {
             Ok(socket) => socket,
             Err(_) => {
                 self.terminate().await;
-                self.directory = Some(private_directory().map_err(|_| ())?);
-                let directory = &self.directory.as_ref().ok_or(())?.0;
+                self.directory = Some(private_directory().map_err(|_| launch_failed())?);
+                let directory = &self.directory.as_ref().ok_or_else(launch_failed)?.0;
                 let handoff = directory.join("service.json");
-                private_write(&handoff, &serde_json::json!({"action":"service","controlDirectory":directory,"ownerPID":std::process::id()}).to_string()).map_err(|_| ())?;
-                launcher
-                    .launch(application, &handoff, None)
-                    .await
-                    .map_err(|_| ())?;
+                private_write(&handoff, &serde_json::json!({"action":"service","controlDirectory":directory,"ownerPID":std::process::id()}).to_string()).map_err(|_| launch_failed())?;
+                launcher.launch(application, &handoff, None).await?;
                 let path = directory.join("computer-use.sock");
                 tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
@@ -238,7 +276,7 @@ impl Service {
                     }
                 })
                 .await
-                .map_err(|_| ())?
+                .map_err(|_| launch_failed())?
             }
         };
         self.socket = Some(socket);
@@ -255,7 +293,14 @@ impl Service {
             return Ok(());
         }
         self.terminate().await;
-        Err(())
+        Err(match ping {
+            Err(ExchangeError::Transport) => launch_failed(),
+            _ => NativeError::new(
+                Code::InvalidResponse,
+                "Invalid native computer helper handshake",
+                Outcome::NotStarted,
+            ),
+        })
     }
 
     #[cfg(unix)]
@@ -264,7 +309,7 @@ impl Service {
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, ()> {
+    ) -> Result<Value, ExchangeError> {
         self.next_id += 1;
         let id = self.next_id;
         let bytes = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
@@ -272,35 +317,45 @@ impl Service {
             .into_bytes();
         if bytes.len() > MAX_FRAME_BYTES {
             self.socket = None;
-            return Err(());
+            return Err(ExchangeError::Transport);
         }
-        let socket = self.socket.as_mut().ok_or(())?;
+        let socket = self.socket.as_mut().ok_or(ExchangeError::Transport)?;
         let result = tokio::time::timeout(timeout, async {
             socket
                 .write_all(&(bytes.len() as u32).to_le_bytes())
                 .await
-                .map_err(|_| ())?;
-            socket.write_all(&bytes).await.map_err(|_| ())?;
-            let length = socket.read_u32_le().await.map_err(|_| ())? as usize;
+                .map_err(|_| ExchangeError::Transport)?;
+            socket
+                .write_all(&bytes)
+                .await
+                .map_err(|_| ExchangeError::Transport)?;
+            let length = socket
+                .read_u32_le()
+                .await
+                .map_err(|_| ExchangeError::Transport)? as usize;
             if length == 0 || length > MAX_FRAME_BYTES {
-                return Err(());
+                return Err(ExchangeError::Invalid);
             }
             let mut bytes = vec![0; length];
-            socket.read_exact(&mut bytes).await.map_err(|_| ())?;
-            let response: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            socket
+                .read_exact(&mut bytes)
+                .await
+                .map_err(|_| ExchangeError::Transport)?;
+            let response: Value =
+                serde_json::from_slice(&bytes).map_err(|_| ExchangeError::Invalid)?;
             if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
                 || response.get("id").and_then(Value::as_u64) != Some(id)
             {
-                return Err(());
+                return Err(ExchangeError::Invalid);
             }
             if let Some(error) = response.get("error") {
                 if error.get("message").and_then(Value::as_str).is_none() {
-                    return Err(());
+                    return Err(ExchangeError::Invalid);
                 }
                 return Ok(response);
             }
             if response.get("result").is_none() {
-                return Err(());
+                return Err(ExchangeError::Invalid);
             }
             Ok(response)
         })
@@ -308,17 +363,20 @@ impl Service {
         if result.is_err() {
             self.socket = None;
             self.terminate().await;
-            return Err(());
+            return Err(ExchangeError::Transport);
         }
-        let result = result.map_err(|_| ())?;
+        let result = result.map_err(|_| ExchangeError::Transport)?;
         if result.is_err() {
             self.socket = None;
         }
         let response = result?;
         if response.get("error").is_some() {
-            return Err(());
+            return Err(ExchangeError::Invalid);
         }
-        response.get("result").cloned().ok_or(())
+        response
+            .get("result")
+            .cloned()
+            .ok_or(ExchangeError::Invalid)
     }
 
     async fn invoke(
@@ -334,20 +392,31 @@ impl Service {
             if *signal.borrow() {
                 return Err(settlement_failure(request.operation));
             }
-            self.ready(launcher, application)
-                .await
-                .map_err(|_| settlement_failure(request.operation))?;
+            self.ready(launcher, application).await.map_err(|error| {
+                if request.operation.mutating() && error.code == Code::InvalidResponse {
+                    settlement_failure(request.operation)
+                } else {
+                    error
+                }
+            })?;
             let deadline = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_err(|_| settlement_failure(request.operation))?
                 .as_millis()
                 + timeout.as_millis();
-            let value = self.exchange("request", serde_json::json!({"deadlineUnixMilliseconds":deadline as u64,"request":request.encode()}), timeout).await.map_err(|_| settlement_failure(request.operation))?;
+            let value = self.exchange("request", serde_json::json!({"deadlineUnixMilliseconds":deadline as u64,"request":request.encode()}), timeout).await.map_err(|error| match error {
+                ExchangeError::Invalid if !request.operation.mutating() => invalid_read_response(),
+                _ => settlement_failure(request.operation),
+            })?;
             decode_response(&value.to_string(), request.operation).map_err(|error| {
                 if error.code == Code::InvalidResponse
                     && error.message == "Native computer helper returned invalid output"
                 {
-                    settlement_failure(request.operation)
+                    if request.operation.mutating() {
+                        settlement_failure(request.operation)
+                    } else {
+                        invalid_read_response()
+                    }
                 } else {
                     error
                 }
@@ -361,6 +430,15 @@ impl Service {
     }
 }
 
+#[cfg(unix)]
+fn invalid_read_response() -> NativeError {
+    NativeError::new(
+        Code::InvalidResponse,
+        "Native computer helper returned invalid output",
+        Outcome::NotStarted,
+    )
+}
+
 fn settlement_failure(operation: Operation) -> NativeError {
     NativeError::new(
         if operation.mutating() {
@@ -371,7 +449,7 @@ fn settlement_failure(operation: Operation) -> NativeError {
         if operation.mutating() {
             "Native helper settlement is unknown; inspect the target before any further mutation"
         } else {
-            "Native computer helper is unavailable or returned invalid output"
+            "Native computer helper did not settle the request"
         },
         if operation.mutating() {
             Outcome::Unknown

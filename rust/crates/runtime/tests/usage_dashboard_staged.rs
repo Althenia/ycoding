@@ -320,18 +320,10 @@ async fn dashboard_waits_for_matching_accounting_while_quota_only_reads_remain_a
                 .find(|(name, _)| name == &"status".encode_utf16().collect::<Vec<_>>())
                 .unwrap()
                 .1,
-            Domain::Text(
-                if matches!(phase, "matched" | "invalidated") {
-                    "ready"
-                } else {
-                    "preparing"
-                }
-                .encode_utf16()
-                .collect()
-            ),
+            Domain::Text("ready".encode_utf16().collect()),
             "{phase}"
         );
-        if phase == "invalidated" {
+        if phase != "matched" {
             let Domain::Object(quota) = &data
                 .iter()
                 .find(|(name, _)| name == &"quota".encode_utf16().collect::<Vec<_>>())

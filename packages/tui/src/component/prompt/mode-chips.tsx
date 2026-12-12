@@ -2,10 +2,10 @@ import type { SessionAutonomyView } from "@ycoding-ai/client"
 import { For } from "solid-js"
 import { useTheme } from "../../context/theme"
 import { readableForeground } from "../../theme/component"
-import { autonomyAutomated, autonomyModeParts, autonomyRows } from "../../util/session-autonomy"
+import { approvalChip } from "../../util/session-autonomy"
 
 export type ModeChip = {
-  key: "goal" | "autonomy" | "permissions" | "guardrails" | "answers" | "defer" | "review"
+  key: "goal" | "autonomy" | "defer" | "review"
   label: string;
   tone: "off" | "on" | "warning" | "danger"
 }
@@ -16,35 +16,16 @@ export function modeChips(input: {
   machineAwake?: boolean
   review?: number
 }): ModeChip[] {
-  const parts = autonomyModeParts(input.autonomy)
-  const active = parts.includes("goal")
-  const deferred = parts.includes("deferred")
-  const automated = autonomyAutomated(input.autonomy)
+  const active = input.autonomy?.goal?.status === "active"
+  const deferred = input.autonomy?.effective?.deferred
+  const approval = approvalChip(input.autonomy)
   return [
     {
       key: "goal",
       label: active ? "goal" : "goal off",
       tone: active ? "on" : "off",
     },
-    ...(automated
-      ? autonomyRows(input.autonomy).flatMap((row) =>
-          row.effective === undefined || row.effective === "manual"
-            ? []
-            : [
-                {
-                  key: row.category,
-                  label: `${row.category} ${row.effective}${row.inherited ? " (inherited)" : ""}`,
-                  tone: row.effective === "yolo" ? ("danger" as const) : ("warning" as const),
-                },
-              ],
-        )
-      : [
-          {
-            key: "autonomy" as const,
-            label: automated === false ? "autonomy manual" : "autonomy unknown",
-            tone: "off" as const,
-          },
-        ]),
+    { key: "autonomy", label: approval.label, tone: approval.tone === "yolo" ? "danger" : approval.tone === "auto" ? "warning" : "off" },
     ...(deferred
       ? [
           {
@@ -72,6 +53,7 @@ export function ModeChips(props: {
   machineAwake?: boolean
   review?: number
   keys?: readonly ModeChip["key"][]
+  onOpenApproval?: () => void
 }) {
   const { theme } = useTheme()
   const style = (tone: ModeChip["tone"]) => {
@@ -98,27 +80,14 @@ export function ModeChips(props: {
         review: props.review,
       }).filter((chip) => !props.keys || props.keys.includes(chip.key))}
     >
-      {(chip) => {
-        if (chip.tone === "warning") return <FilledWarningChip label={chip.label} />
-        return (
-          <text wrapMode="none" flexShrink={0} fg={style(chip.tone).fg}>
-            <span style={style(chip.tone)}>{chip.tone === "off" ? chip.label : ` ${chip.label} `}</span>
-          </text>
-        )
-      }}
+      {(chip) => <text
+        wrapMode="none"
+        flexShrink={0}
+        fg={style(chip.tone).fg}
+        onMouseUp={chip.key === "autonomy" ? props.onOpenApproval : undefined}
+      >
+        <span style={style(chip.tone)}>{chip.tone === "off" ? chip.label : ` ${chip.label} `}</span>
+      </text>}
     </For>
-  )
-}
-
-function FilledWarningChip(props: { label: string }) {
-  const { theme } = useTheme()
-  const style = {
-    fg: readableForeground(theme.text.action.primary.focused, theme.text.feedback.warning.default),
-    bg: theme.text.feedback.warning.default,
-  }
-  return (
-    <text wrapMode="none" flexShrink={0} fg={style.fg}>
-      <span style={style}> {props.label} </span>
-    </text>
   )
 }

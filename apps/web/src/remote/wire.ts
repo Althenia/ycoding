@@ -14,6 +14,41 @@ import { enumLabels, unionLiterals } from "../../../../packages/client/src/v5/ge
 export type WireSchema = NonNullable<ReturnType<typeof remotePayloadCodecs.get>>["request"]["schema"]
 type Field = WireSchema["fields"][number]
 
+class WireWriteError extends Error {
+  constructor(
+    message: string,
+    readonly depth: number,
+    options?: ErrorOptions,
+  ) {
+    super(message, options)
+  }
+}
+
+type BranchRejection = { readonly branch: string; readonly cause: unknown; readonly depth: number }
+
+function unionRejection(schema: WireSchema, depth: number, rejections: readonly BranchRejection[]): WireWriteError {
+  const deepest = Math.max(depth, ...rejections.map((rejection) => rejection.depth))
+  const closest = rejections.filter((rejection) => rejection.depth === deepest)
+  const detail = new AggregateError(
+    rejections.map(
+      (rejection) =>
+        new Error(
+          `${schema.typeName}.${rejection.branch}: ${rejection.cause instanceof Error ? rejection.cause.message : String(rejection.cause)}`,
+          { cause: rejection.cause },
+        ),
+    ),
+    `${schema.typeName} rejected every tried branch`,
+  )
+  const only = closest.length === 1 ? closest[0] : undefined
+  return new WireWriteError(
+    only === undefined
+      ? "Domain union has no v5 branch"
+      : `Domain union has no v5 branch: ${schema.typeName}.${only.branch}: ${only.cause instanceof Error ? only.cause.message : String(only.cause)}`,
+    deepest,
+    { cause: detail },
+  )
+}
+
 export function prepareRemoteRequest(
   operation: string,
   request: {
@@ -65,18 +100,18 @@ export function writeWireMessage<T extends WireSchema>(
   depth?: number,
 ): ReturnType<typeof create<T>>
 export function writeWireMessage(schema: WireSchema, value: unknown, depth = 0): ReturnType<typeof create<WireSchema>> {
-  if (depth > 200) throw new Error("Domain depth limit")
+  if (depth > 200) throw new WireWriteError("Domain depth limit", depth)
   if (schema.typeName === ScopeSchema.typeName && object(value).$typeName === ScopeSchema.typeName)
     return value as ReturnType<typeof create<WireSchema>>
   if (schema.typeName === LosslessStringSchema.typeName) {
-    if (typeof value !== "string") throw new Error("Expected domain string")
+    if (typeof value !== "string") throw new WireWriteError("Expected domain string", depth)
     return encodeLossless(value)
   }
   if (schema.typeName === "ycoding.v5.Value") {
     const kind =
       value === null ? "null" : value instanceof Uint8Array ? "bytes" : Array.isArray(value) ? "list" : typeof value
     const field = schema.fields.find((field) => field.name === kind)
-    if (!field) throw new Error("Unsupported open value")
+    if (!field) throw new WireWriteError("Unsupported open value", depth)
     return create(schema, {
       kind: { case: field.localName, value: writeField(field, kind === "null" ? {} : value, depth + 1) },
     })
@@ -92,6 +127,7 @@ export function writeWireMessage(schema: WireSchema, value: unknown, depth = 0):
     return create(schema, { [field.localName]: writeField(field, value, depth + 1) })
   }
   if (schema.oneofs.length === 1 && schema.fields.every((field) => field.oneof)) {
+    const rejections: BranchRejection[] = []
     for (const field of schema.fields) {
       if (field.name === "clear" && value === null)
         return create(schema, {
@@ -115,11 +151,11 @@ export function writeWireMessage(schema: WireSchema, value: unknown, depth = 0):
         })
         encodeStrict(schema, result)
         return result
-      } catch {
-        continue
+      } catch (cause) {
+        rejections.push({ branch: field.name, cause, depth: cause instanceof WireWriteError ? cause.depth : depth })
       }
     }
-    throw new Error("Domain union has no v5 branch")
+    throw unionRejection(schema, depth, rejections)
   }
   const input = object(value)
   return create(
@@ -128,7 +164,7 @@ export function writeWireMessage(schema: WireSchema, value: unknown, depth = 0):
       schema.fields.flatMap((field) => {
         if (input[field.name] === undefined) {
           if (field.proto.label === 2)
-            throw new Error(`Missing required domain field: ${schema.typeName}.${field.name}`)
+            throw new WireWriteError(`Missing required domain field: ${schema.typeName}.${field.name}`, depth + 1)
           return []
         }
         return [[field.localName, writeField(field, input[field.name], depth + 1)]]
@@ -139,7 +175,7 @@ export function writeWireMessage(schema: WireSchema, value: unknown, depth = 0):
 
 function writeField(field: Field, value: unknown, depth: number): unknown {
   if (field.fieldKind !== "list") return writeFieldItem(field, value, depth)
-  if (!Array.isArray(value)) throw new Error("Expected domain list")
+  if (!Array.isArray(value)) throw new WireWriteError("Expected domain list", depth)
   return value.map((item) => writeFieldItem(field, item, depth))
 }
 
@@ -154,21 +190,21 @@ function writeFieldItem(field: Field, value: unknown, depth: number): unknown {
         (typeof value === "string" &&
           entry.name === `${field.enum.name.toUpperCase()}_${value.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`),
     )
-    if (!entry) throw new Error("Unknown domain enum value")
+    if (!entry) throw new WireWriteError("Unknown domain enum value", depth)
     return entry.number
   }
-  if (field.fieldKind !== "scalar" && field.fieldKind !== "list") throw new Error("Unsupported v5 field")
+  if (field.fieldKind !== "scalar" && field.fieldKind !== "list") throw new WireWriteError("Unsupported v5 field", depth)
   if ([3, 4, 6, 16, 18].includes(field.scalar ?? 0)) {
     if (typeof value !== "bigint" && (typeof value !== "number" || !Number.isSafeInteger(value)))
-      throw new Error("Unsafe domain integer")
+      throw new WireWriteError("Unsafe domain integer", depth)
     return typeof value === "bigint" ? value : BigInt(value as number)
   }
   if (field.scalar === 12) {
-    if (!(value instanceof Uint8Array)) throw new Error("Expected domain bytes")
+    if (!(value instanceof Uint8Array)) throw new WireWriteError("Expected domain bytes", depth)
     return value
   }
   if (typeof value !== (field.scalar === 8 ? "boolean" : field.scalar === 9 ? "string" : "number"))
-    throw new Error("Domain scalar type mismatch")
+    throw new WireWriteError("Domain scalar type mismatch", depth)
   return value
 }
 

@@ -61,12 +61,38 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
         )))
     };
     match &event.detail {
-        Detail::Skipped(reason) => evaluated(0, false, Some(bounded(reason, 200))),
+        Detail::Skipped(reason) => {
+            let reason = match reason.as_str() {
+                known @ ("disabled"
+                | "baseline-sufficient"
+                | "no-candidates"
+                | "budget-exhausted"
+                | "no-probe-results"
+                | "no-improvement"
+                | "no-change"
+                | "conflict") => known,
+                value if value.starts_with("conflict: ") => "conflict",
+                _ => "unknown",
+            };
+            evaluated(0, false, Some(LosslessString::from(reason)))
+        }
         Detail::Baseline {
             signals,
             insufficient,
         } => evaluated(*signals, *insufficient, None),
-        Detail::Proposed { .. } | Detail::Composed { .. } => Ok(None),
+        Detail::Proposed { candidates } => Ok(Some((
+            "session.harness.proposed.1",
+            base()
+                .field("candidates", &count(*candidates as u64)?)
+                .finish(),
+        ))),
+        Detail::Composed { kept, dropped } => Ok(Some((
+            "session.harness.composed.1",
+            base()
+                .field("kept", &count(*kept as u64)?)
+                .field("dropped", &count(*dropped as u64)?)
+                .finish(),
+        ))),
         Detail::Probed {
             candidate,
             outcome,
@@ -76,11 +102,23 @@ pub fn data(event: &Event) -> Result<Option<(&'static str, JsonValue)>, Error> {
             if outcome.is_empty() {
                 return Err(Error::Rejected("Empty harness probe outcome"));
             }
+            let outcome = match outcome.as_str() {
+                known @ ("completed"
+                | "abstained"
+                | "exhausted"
+                | "failed"
+                | "error"
+                | "mismatched-execution") => known,
+                value if value.starts_with("failed: ") => "failed",
+                value if value.starts_with("error: ") => "error",
+                value if value.starts_with("mismatched-execution: ") => "mismatched-execution",
+                _ => "unknown",
+            };
             Ok(Some((
                 "session.harness.probed.1",
                 base()
                     .field("candidate", &identifier(candidate)?)
-                    .field("outcome", &bounded(outcome, 64))
+                    .field("outcome", &LosslessString::from(outcome))
                     .field("tokens", &count(*tokens)?)
                     .field("latencyMs", &count(*latency_ms)?)
                     .finish(),

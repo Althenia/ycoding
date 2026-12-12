@@ -15,14 +15,37 @@ use ycoding_schema::{
 
 pub struct Memory {
     pub service: Arc<Service>,
+    pub sessions: Option<crate::session::store::Service>,
     pub policy: Arc<LeafPolicy>,
+}
+
+impl Memory {
+    async fn install_model(&self) -> Result<ToolOutput, Failure> {
+        let semantic = self
+            .service
+            .semantic()
+            .ok_or_else(|| Failure::message("Semantic recall is not configured."))?;
+        let directory = semantic.install().await.map_err(|error| {
+            Failure::message(format!("Embedding model install failed: {error}"))
+        })?;
+        let (model, revision) = semantic.model();
+        output(object_value([
+            ("installed".into(), JsonValue::Bool(true)),
+            ("model".into(), json_string(model)),
+            ("revision".into(), json_string(revision)),
+            (
+                "directory".into(),
+                json_string(directory.to_string_lossy().into_owned()),
+            ),
+        ]))
+    }
 }
 
 impl Tool for Memory {
     fn definition(&self, name: &str) -> ToolDefinition {
         ToolDefinition {
             name: name.into(),
-            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, known-issue) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
+            description: "Durable OKF v0.3 Markdown knowledge for the active workspace. Relevant concepts are recalled automatically; use this tool to record or maintain knowledge, not to search for it.\nscope defaults to the active Git repository and may be 'knowledge' for concepts shared across repositories; outside Git only the knowledge scope is available.\nwrite stores one concept as complete Markdown: frontmatter with a nonempty type, then a body. A new or meaningfully changed concept needs sources cited by [^id] footnotes in prose, an explicit verified field (verified: [] when nothing was verified) at least one tag, and either a valid stale_after deadline or x-ycoding-non-expiring: true; a write missing any of these is refused with an error that names the gap. Call template with a kind (fact, decision, constraint, preference, lesson, troubleshooting, procedure, reference, known-issue, experience) for the canonical shape. The harness stamps generated authorship, never accepts new verified events or human actors from the agent, rejects credentials, and answers a near-duplicate with duplicateOf instead of storing it. Replace an existing concept by passing its current digest; read it first.\nmodel-install downloads the pinned embedding model for semantic recall once, verifies every file against its pinned SHA-256 and size, and needs authorized true; recall loads it offline afterwards.\nsupersede points a concept at its current replacement and retire marks it deprecated; both keep the file and need the current digest. review lists stale, deprecated, unverified, draft, conflicting, and invalid knowledge. delete moves an entry to recoverable trash, trash lists it, restore returns it without overwriting, purge permanently removes one exact trash entry, and vacuum previews derived cleanup (dryRun defaults true). graph exports an offline HTML graph.\nIDs are lowercase paths without extensions; index and log are reserved. Store only verified, durable, non-obvious knowledge that cites its sources; never store transient task state, transcripts, logs, secrets, credentials, private URLs, or speculation.".into(),
             input_schema: parse_json(include_str!("memory.input-schema.json")).unwrap(),
             output_schema: Some(parse_json(include_str!("memory.output-schema.json")).unwrap()),
             cache: None,
@@ -72,7 +95,14 @@ impl Tool for Memory {
             let applying = action == "vacuum" && optional_bool(input, "dryRun")? == Some(false);
             let mutating = matches!(
                 action.as_str(),
-                "write" | "delete" | "restore" | "purge" | "graph" | "supersede" | "retire"
+                "write"
+                    | "delete"
+                    | "restore"
+                    | "purge"
+                    | "graph"
+                    | "supersede"
+                    | "retire"
+                    | "model-install"
             ) || applying;
             let read_only_preview = action == "vacuum" && !applying;
             let mut metadata = JsonObject::new();
@@ -163,6 +193,7 @@ impl Tool for Memory {
             } else {
                 None
             };
+            let mut changed = None;
             let result = match action.as_str() {
                 "list" => self
                     .service
@@ -192,17 +223,26 @@ impl Tool for Memory {
                     .service
                     .trash(scope, number(input, "limit")?, number(input, "offset")?)
                     .map(trash_output),
-                "write" => self
-                    .service
-                    .write(
-                        scope,
-                        &text(input, "id")?,
-                        &text(input, "content")?,
-                        optional_text(input, "expectedDigest")?.as_deref(),
-                        optional_bool(input, "allowHumanActor")?.unwrap_or(false),
-                    )
-                    .await
-                    .map(write_output),
+                "write" => {
+                    let expected = optional_text(input, "expectedDigest")?;
+                    self.service
+                        .write_managed(
+                            scope,
+                            &text(input, "id")?,
+                            &text(input, "content")?,
+                            expected.as_deref(),
+                            optional_bool(input, "allowHumanActor")?.unwrap_or(false),
+                        )
+                        .await
+                        .map(|written| {
+                            if written.duplicate_of.is_none()
+                                && (written.created || Some(&written.digest) != expected.as_ref())
+                            {
+                                changed = Some(format!("write:{}:{}", written.id, written.digest));
+                            }
+                            write_output(written)
+                        })
+                }
                 "supersede" => self
                     .service
                     .supersede(
@@ -260,13 +300,46 @@ impl Tool for Memory {
                     .await
                     .map(vacuum_output),
                 "graph" => self.service.graph(scope).await.map(graph_output),
+                "model-install" => {
+                    let installed = self.install_model().await;
+                    drop(reservation);
+                    return installed;
+                }
                 _ => return Err(Failure::message("Unknown memory action.")),
             };
             drop(reservation);
-            match result {
-                Ok(value) => output(value),
-                Err(error) => Err(memory_failure(error)),
+            let value = result.map_err(memory_failure)?;
+            let changed = changed.or_else(|| {
+                matches!(
+                    action.as_str(),
+                    "supersede" | "retire" | "delete" | "restore"
+                )
+                .then(|| {
+                    format!(
+                        "{action}:{}:{}",
+                        text(input, "id")
+                            .or_else(|_| text(input, "trashID"))
+                            .unwrap_or_default(),
+                        self.service.now().timestamp_micros()
+                    )
+                })
+            });
+            if let (Some(identity), Some(sessions)) = (changed, &self.sessions) {
+                sessions
+                    .mark_cue(
+                        context.session_id.as_lossless().clone(),
+                        "memory.changed",
+                        identity.into(),
+                        self.service.now().timestamp_millis(),
+                    )
+                    .await
+                    .map_err(|error| {
+                        Failure::message(format!(
+                            "Memory changed but the recall cue could not be recorded: {error}"
+                        ))
+                    })?;
             }
+            output(value)
         })
     }
 }
@@ -297,6 +370,7 @@ fn validate_input(input: &JsonObject, action: &str) -> Result<(), Failure> {
         "review" => &["action", "scope"],
         "template" => &["action", "scope", "kind"],
         "restore" | "purge" => &["action", "scope", "trashID", "expectedDigest"],
+        "model-install" => &["action", "scope", "authorized"],
         _ => return Err(Failure::message("Unknown memory action.")),
     };
     if input
@@ -361,6 +435,11 @@ fn validate_input(input: &JsonObject, action: &str) -> Result<(), Failure> {
             required_digest(input)?;
         }
         "vacuum" => optional_digest(input)?,
+        "model-install" if optional_bool(input, "authorized")? != Some(true) => {
+            return Err(Failure::message(
+                "Explicit model download authorization is required: pass authorized true to download the pinned embedding model.",
+            ));
+        }
         _ => {}
     }
     Ok(())
@@ -479,6 +558,18 @@ fn signals_output(signals: &memory::okf::Signals) -> JsonValue {
     fields.insert("current".into(), JsonValue::Bool(signals.current));
     fields.insert("trust".into(), json_string(signals.trust.name()));
     fields.insert("stale".into(), JsonValue::Bool(signals.stale));
+    fields.insert(
+        "freshnessPolicy".into(),
+        json_string(if signals.malformed_stale_after {
+            "invalid".to_owned()
+        } else if signals.non_expiring {
+            "non_expiring".to_owned()
+        } else if signals.stale_after.is_some() {
+            "deadline".to_owned()
+        } else {
+            "missing".to_owned()
+        }),
+    );
     if let Some(deadline) = &signals.stale_after {
         fields.insert("staleAfter".into(), json_string(deadline.clone()));
     }
@@ -808,4 +899,59 @@ pub fn search_output(value: memory::SearchResult) -> JsonValue {
         ),
         ("warnings".into(), warnings(value.warnings)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_template_contract_input_advertises_and_accepts_all_kinds() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("memory.input-schema.json")).unwrap();
+        let template = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["action"]["const"] == "template")
+            .unwrap();
+        let kinds = template["properties"]["kind"]["enum"].as_array().unwrap();
+        assert_eq!(kinds.len(), 10);
+        for kind in kinds {
+            let kind = kind.as_str().unwrap();
+            let input = parse_json(&format!(r#"{{"action":"template","kind":"{kind}"}}"#)).unwrap();
+            assert!(validate_input(object(&input).unwrap(), "template").is_ok());
+        }
+        assert!(kinds.iter().any(|kind| kind == "reference"));
+    }
+
+    #[test]
+    fn model_install_is_advertised_and_requires_explicit_authorization() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("memory.input-schema.json")).unwrap();
+        let install = schema["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["properties"]["action"]["const"] == "model-install")
+            .unwrap();
+        assert_eq!(
+            install["required"],
+            serde_json::json!(["action", "authorized"])
+        );
+        let accepted = parse_json(r#"{"action":"model-install","authorized":true}"#).unwrap();
+        assert!(validate_input(object(&accepted).unwrap(), "model-install").is_ok());
+        for refused in [
+            r#"{"action":"model-install"}"#,
+            r#"{"action":"model-install","authorized":false}"#,
+            r#"{"action":"model-install","authorized":"yes"}"#,
+            r#"{"action":"model-install","authorized":true,"url":"https://example.com"}"#,
+        ] {
+            let input = parse_json(refused).unwrap();
+            assert!(
+                validate_input(object(&input).unwrap(), "model-install").is_err(),
+                "{refused}"
+            );
+        }
+    }
 }

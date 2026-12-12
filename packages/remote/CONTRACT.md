@@ -296,6 +296,7 @@ Version 4 uses one JSON object per WebSocket frame, discriminated by `type`.
 | `notice.cleared` | relay → subscribed clients | `{ type:"notice.cleared" }` |
 | `notice.unavailable` | relay → subscribed clients | `{ type:"notice.unavailable" }` |
 | `notice.offline` | relay → subscribed clients | `{ type:"notice.offline", at }` (confirmed machine outage; `at` is the agent's close time) |
+| `notice.offline` | relay → the requesting client | `{ type:"notice.offline", at }` (no agent right now; `at` is the relay clock when it found none); sent before the `1012` close, never raises an alert |
 | `notice.present` | relay → one subscribed client per browser | `{ type:"notice.present", items:[{ kind:"notice", notice:Notice } \| { kind:"offline", at },...] }` (1–100 unique items; the only frame that raises a page System alert) |
 | `cancel` | client → relay; relay → agent | client: `{ type:"cancel", id }` with the client's own request `id`; agent: `{ type:"cancel", id }` with the relay-generated request ID |
 | `priority` | client → relay; relay → agent | client: `{ type:"priority", mode:"interactive"\|"background" }`; agent: `{ type:"priority", clientID, mode }` |
@@ -518,6 +519,18 @@ subscription that enabled it. That frame adds the in-app entry only; its System
 alert follows the presentation rule in section 3.2a, so one outage raises at most
 one alert per browser while a later outage alerts again. The check
 survives hibernation, and a close delivered after a wake still counts.
+
+`notice.offline` has two meanings, told apart by when it arrives. The notice sent
+after the 40 s check means the outage is confirmed; it is the only path that
+sends a push and the only one that can raise a System alert. A client request
+that reaches the relay while no agent is attached gets one `notice.offline` on
+its own connection, with `at` set to the relay clock at that moment, and then the
+relay closes that connection with `1012`. That notice means only "no agent right
+now": it reaches no other browser, sends no push, raises no alert, and creates no
+offline check. A client that receives it stops reconnecting on its own schedule
+and retries on a capped backoff, on a visible page, on network return, or on an
+explicit refresh, and treats the machine as reachable only after the agent
+answers a request.
 
 The relay drops pushes beyond twenty events per device per minute, machine
 offline included, and never waits for delivery before forwarding status frames. Notice storage is
@@ -1157,7 +1170,7 @@ closures `4401` and `4403` are terminal and do not resume on these events.
 | `1003` | frame kind invalid for this connection's role or unparseable |
 | `1008` | rate limit, chunk policy violation, or repeated policy violation |
 | `1009` | frame exceeds the size bound |
-| `1012` | replaced by a newer agent connection |
+| `1012` | replaced by a newer agent connection, or a client request that found no agent (preceded by `notice.offline`) |
 | `4000` | browser liveness response window expired (`Relay heartbeat timed out`) |
 | `4401` | credential expired, revoked, or invalid on an active path |
 | `4403` | authenticated but not permitted (wrong owner, revoked device, role mismatch) |

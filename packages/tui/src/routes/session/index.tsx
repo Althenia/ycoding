@@ -89,6 +89,7 @@ import {
   subagentSiblingEconomics,
   SubagentFooter,
 } from "./subagent-footer"
+import { SWARM_BOARD_COMMAND, SwarmBoard, useSwarmAvailable } from "./swarm-board"
 import { SubagentSiblingSwitcher } from "./subagent-sibling-switcher"
 import { SubagentEconomicsSurface } from "./subagent-economics"
 import { SubagentAnswerComposer, SubagentBlockedSurface, SubagentQuestionNotice } from "./subagent-blocked"
@@ -216,8 +217,10 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   const config = configState.data
   const { theme } = useTheme()
   const promptRef = usePromptRef()
+  const openApprovalSettings = () => promptRef.current?.openApprovalSettings?.()
   const coordination = useCoordinationOptional()
   const projectOwner = createMemo(() => coordination?.contextOf(route.sessionID))
+  const swarmAvailable = useSwarmAvailable(() => route.sessionID)
   const projectNow = useProjectClock()
   const openProjectSession = (sessionID: string) => navigate({ type: "session", sessionID })
   const openProjectSettings = () => {
@@ -988,8 +991,12 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
   onCleanup(() => renderer.removeFrameCallback(watchHistory))
   const retryHistory = () => {
     if (history()?.failedRead === "older") return void pageHistory()
-    data.session.message.invalidate(route.sessionID)
-    void data.session.message.sync(route.sessionID).catch(toast.error)
+    const sessionID = route.sessionID
+    const revision = sessionSyncRevision
+    data.session.message.invalidate(sessionID)
+    void data.session.message.sync(sessionID).then(() => {
+      if (!disposed && revision === sessionSyncRevision && route.sessionID === sessionID && history()?.status === "ready") setStoreUnavailable(false)
+    }).catch(toast.error)
   }
   const historyLabel = createMemo(() => {
     if (history()?.status === "paging") return "Loading older history…"
@@ -1742,6 +1749,15 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       },
     },
     {
+      title: "Open swarm board",
+      id: SWARM_BOARD_COMMAND,
+      group: "Session",
+      enabled: swarmAvailable(),
+      run: () => {
+        dialog.replace(() => <SwarmBoard sessionID={route.sessionID} />)
+      },
+    },
+    {
       title: "Toggle subagent picker",
       id: "session.child.first",
       group: "Session",
@@ -2192,10 +2208,10 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
       </box>
       <Switch>
         <Match when={btw() && parentID()}>
-          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} />}
+          {(id) => <BtwFooter sessionID={route.sessionID} parentID={id()} autonomy={autonomy()} onOpenApproval={openApprovalSettings} />}
         </Match>
         <Match when={subagent()}>
-          <SubagentFooter reviewing={disabled()} autonomy={autonomy()} project={projectOwner()} onProjectIdentity={openProjectIdentity} onProjectTab={openProjectsTab} />
+          <SubagentFooter reviewing={disabled()} autonomy={autonomy()} onOpenApproval={openApprovalSettings} project={projectOwner()} onProjectIdentity={openProjectIdentity} onProjectTab={openProjectsTab} />
         </Match>
         <Match when={true}>
           <Footer
@@ -2203,6 +2219,8 @@ export function Session(props: { viewports?: SessionViewportStore } = {}) {
             sessionID={route.sessionID}
             autonomy={autonomy()}
             project={projectOwner()}
+            swarm={swarmAvailable()}
+            onOpenApproval={openApprovalSettings}
             onProjectIdentity={openProjectIdentity}
             onProjectTab={openProjectsTab}
           />

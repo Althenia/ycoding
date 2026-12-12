@@ -43,11 +43,13 @@ import { InteractionControl, InteractionPreview } from "../../../apps/web/src/re
 import { McpApp } from "../../../apps/web/src/remote/ui/mcp-app"
 import { McpAppResult, type OpenMcpApp } from "../../../apps/web/src/remote/ui/mcp-app-result"
 import { SwarmBoard, swarmBoardView } from "../../../apps/web/src/remote/ui/swarm-board"
-import { boardUpdateGroup } from "../../../apps/web/src/remote/coordination"
+import { applySwarmEvent, emptySwarmLedger, swarmExecution } from "../../../apps/web/src/remote/coordination"
+import { SwarmPane } from "../../../apps/web/src/remote/ui/swarm-pane"
+import { teamSwarmMembers } from "../../../apps/web/src/remote/ui/team-model"
 import { railGroupPartitions } from "./form-rules"
 import { chromeInteractionURL } from "./interaction-request"
 import { WORKSPACE_DESTINATIONS, SharedActivityBar, SharedTrace, SharedListColumn, SharedSessionGroups, clampListWidth, type SharedActivityItem, type SharedSessionGroup, SharedCompanionSurface, SharedCompanionTabs, SharedConversationHeader, SharedMessageTurn, SharedContextRingButton, SharedContextBreakdownPanel, SharedTurnHead, SharedRadioGroup, SharedCompactionDivider, SharedEditedFilesCard, SharedActivitySurface, SharedPageSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface, SharedLoadingSkeleton } from "../../../apps/web/src/remote/ui/shared-workspace"
-import { DESKTOP_THEMES, isDesktopThemeID, resolveDesktopTheme, DESKTOP_BUILT_IN_SLASH_COMMANDS, desktopSlashCommand, userDeliveryStates, userPendingInputs, assistantReplyText, validateFolderSegment, parsePromptStashes, pushPromptStash, formatQuotaProviders, formatCount, formatCompactCount, formatDurationMs, formatUsd, type DesktopThemeID, activeFields, appendPage, buildAnswer, chooseModel, chooseProfile, choiceFor, choiceProblem, composerTrigger, initialValues, insertCompletion, invalidIndexes, restoredPrompt, modelLabel, pagedItems, pagingFor, problemOf, profileLabel, railGroups, restoresFocus, sameSelection, samePaging, searchTerm, selectionFor, composerSlash, valueFor, variantsFor, visibleModels, withValue, workspaceBase, classifyDesktopSynthetic, dotSteerDisplay, visibleDesktopMessages, turnEditPlacements, groupAssistantParts, toolDisplaySummary, effortStopsFor, effortStopIndex, effortStopFraction, insertTextAtSelection, isEditableKeyboardTarget, isStandardEditShortcut, sessionState, type PastedText, type StashedPrompt, type Activity, type Field, type FocusAt, type MentionPick, type ModelChoice, type SlashAction, type Paging, type Value, railGroupLabels, railGroupOrder } from "./form-rules"
+import { DESKTOP_THEMES, isDesktopThemeID, resolveDesktopTheme, approvalModesByCommand, DESKTOP_BUILT_IN_SLASH_COMMANDS, desktopSlashCommand, userDeliveryStates, userPendingInputs, assistantReplyText, validateFolderSegment, parsePromptStashes, pushPromptStash, formatQuotaProviders, formatCount, formatCompactCount, formatDurationMs, formatUsd, type DesktopThemeID, activeFields, appendPage, buildAnswer, chooseModel, chooseProfile, choiceFor, choiceProblem, composerTrigger, initialValues, insertCompletion, invalidIndexes, restoredPrompt, modelLabel, pagedItems, pagingFor, problemOf, profileLabel, railGroups, restoresFocus, sameSelection, samePaging, searchTerm, selectionFor, composerSlash, valueFor, variantsFor, visibleModels, withValue, workspaceBase, classifyDesktopSynthetic, dotSteerDisplay, visibleDesktopMessages, turnEditPlacements, groupAssistantParts, toolDisplaySummary, effortStopsFor, effortStopIndex, effortStopFraction, insertTextAtSelection, isEditableKeyboardTarget, isStandardEditShortcut, sessionState, type PastedText, type StashedPrompt, type Activity, type Field, type FocusAt, type MentionPick, type ModelChoice, type SlashAction, type Paging, type Value, railGroupLabels, railGroupOrder } from "./form-rules"
 import { JumpControls, PromptRail, followState, jumpBehavior, navigationTargets, pillClearance, promptTicks, type PromptTick } from "../../../apps/web/src/remote/ui/transcript-rail"
 import { orderedModelOptions } from "../../../apps/web/src/remote/ui/composer-logic"
 import { readRecentModels, rememberRecentModel } from "../../../apps/web/src/remote/preferences"
@@ -92,6 +94,7 @@ let handledUpdateTick = 0
 const [lastSessionID, setLastSessionID] = createSignal<string>()
 const [activity, setActivity] = createSignal(noActivity)
 const [executionStates, setExecutionStates] = createSignal<ReadonlyMap<string, "idle" | "failed">>(new Map())
+const [swarmLedger, setSwarmLedger] = createSignal(emptySwarmLedger)
 const [paletteOpen, setPaletteOpen] = createSignal(false)
 type ThemePreference = DesktopThemeID
 const [themePreference, setThemePreference] = createSignal<ThemePreference>("system")
@@ -215,7 +218,7 @@ async function copyTextToClipboard(text: string) {
 }
 const autonomyChoices = ["", "manual", "auto", "yolo"] as const
 const decisionModes = [{ value: "manual", label: "Manual" }, { value: "auto", label: "Auto" }, { value: "yolo", label: "YOLO" }] as const
-const stagedAutonomyLabels = { "": "Server default", manual: "Manual", auto: "Auto", yolo: "YOLO" } as const
+const stagedAutonomyLabels = { "": "Server default", manual: "Always Ask", auto: "Auto", yolo: "YOLO" } as const
 function Icon(props: { name: DesktopIconName }) { if (props.name === "arc" || props.name === "more" || props.name === "clip") return <svg class="rl-ico" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><For each={[...extraIconPaths[props.name]]}>{(d) => <path d={d} />}</For></svg>; return <WebIcon name={props.name as WebIconName} class="rl-ico" /> }
 function Brand(props: { wordmark?: boolean }) { return <span class="rl-brand" data-wordmark={props.wordmark ? "true" : undefined}><svg class="rl-brand-mark" viewBox="0 0 256 256" fill="none" role="img" aria-label="YCoding"><rect width="256" height="256" rx="48" fill="var(--yc-brand-tile)" /><rect x="1" y="1" width="254" height="254" rx="47" stroke="var(--yc-brand-rule)" stroke-width="2" /><g transform="translate(128 128) scale(0.9) translate(-128 -128)"><path d="M40 40h40l48 64-24 32z" fill="var(--yc-brand-trace)" /><path d="M176 40h40l-64 96-24-32z" fill="var(--yc-brand-frost)" /><path d="M104 112h48v104h-48z" fill="var(--yc-brand-frost)" /><rect x="116" y="104" width="24" height="24" transform="rotate(45 128 116)" fill="var(--yc-brand-attention)" /></g></svg><Show when={props.wordmark}><span class="rl-wordmark" aria-hidden="true">YCoding</span></Show></span> }
 const asked = new Set(["permission.asked", "question.asked", "guardrail.asked", "form.created"])
@@ -299,6 +302,7 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
   const [selectedID, setSelectedID] = createSignal<string>()
   const [answer, setAnswer] = createSignal("")
   const [view, setView] = createSignal<"Table" | "Grid">("Table")
+  const [swarmEventID, setSwarmEventID] = createSignal<string>()
   const tasks = () => props.data?.subagents.filter(task => task.parentID === props.sessionID) ?? []
   const selected = () => tasks().find(task => task.sessionID === selectedID()) ?? tasks()[0]
   const ids = () => tasks().map(task => task.sessionID).toSorted()
@@ -321,12 +325,31 @@ function TeamView(props: { readonly viewRef: (view: HTMLDivElement) => void; rea
   const elapsed = (task: DirectTask) => formatDurationMs(Math.max(0, (["completed", "failed", "cancelled", "lost"].includes(task.state) ? task.time.updated : now()) - task.time.created))
   const modelDetails = (task: DirectTask) => [task.model.variant, task.model.profile].filter(Boolean).join(" · ") || "Default effort / profile"
   const blockers = () => tasks().filter(task => task.state === "waiting" || task.state === "failed" || task.state === "lost")
+  const projects = observe(() => ({ queryKey: ["projects", ...scope()] as const, queryFn: () => api.projects(), enabled: reading() }))
+  const projectData = () => projects.result().isError ? undefined : currentSnapshot(projects.result().data, connection().revision)
+  const project = () => projectData()?.groups.find(group => group.master.sessionID === props.sessionID || group.members.some(member => member.sessionID === props.sessionID))
+  const board = observe(() => {
+    const selected = project(), revision = connection().revision
+    return {
+      queryKey: ["swarm-board", ...scope(), selected?.id, selected?.master.sessionID] as const,
+      queryFn: () => selected && revision !== undefined ? api.swarmBoard({ groupID: selected.id, masterSessionID: selected.master.sessionID, revision }) : Promise.reject(new Error("Choose the current Project.")),
+      enabled: reading() && !!selected && revision !== undefined,
+    }
+  })
+  const swarmStatus = () => !reading() || projects.result().isError || (project() && board.result().isError) ? "unavailable" : !projectData() || (project() && !board.result().data) ? "loading" : undefined
+  const swarm = createMemo(() => {
+    if (swarmStatus()) return undefined
+    const selected = project()
+    return swarmExecution(swarmLedger(), selected?.master.sessionID ?? props.sessionID, selected ? board.result().data : undefined) ?? (tasks().length ? { members: teamSwarmMembers({ rootID: props.sessionID, tasks: tasks().map(task => ({ sessionID: task.sessionID, parentID: task.parentID, description: task.description, agent: task.agent, state: task.state, revision: task.revision, updatedAt: task.time.updated, startedAt: task.time.created })) }), blocked: [], feed: [] } : undefined)
+  })
   return <div class="desktop-team" data-team-view ref={props.viewRef}>
     <div class="desktop-team-main">
       <header class="desktop-surface-heading"><div><h2>Master-Session Team View</h2><p>{formatCount(tasks().length)} loaded{props.data ? ` of ${formatCount(props.data.total)} reported direct subagents · ${formatCount(props.data.activeTotal)} active` : " · Direct subagent total unreported · Active count unreported"}</p></div><div class="desktop-team-tools">
         <div class="desktop-team-mode" role="group" aria-label="Team view mode"><For each={["Table", "Grid"] as const}>{mode => <button type="button" class="rl-btn" aria-pressed={view() === mode} onClick={() => setView(mode)}>{mode}</button>}</For></div>
         <button type="button" class="rl-btn" onClick={props.onRefresh}>Refresh Team</button>
       </div></header>
+      <Show when={swarmStatus()}>{status => <p role="status">{status() === "loading" ? "Loading Swarm Board…" : "Swarm Board unavailable."}</p>}</Show>
+      <Show when={swarm()}>{value => <div class="desktop-team-swarm"><SwarmPane execution={value} selectedSessionID={() => selected()?.sessionID} selectedEventID={swarmEventID} onOpenSession={props.onOpen} onOpenEvent={setSwarmEventID} /></div>}</Show>
       <Show when={props.loading}><SharedLoadingSkeleton kind="list" label="Reading direct subagents…" /></Show><Show when={props.error}><p role="alert">{props.error}</p></Show>
       <Show when={props.data}>
         <details aria-label="Blockers & escalations" class="desktop-blockers"><summary>Blockers &amp; Escalations <span>{formatCount(blockers().length)}</span></summary><For each={blockers()} fallback={<p>No waiting or failed direct subagents in the loaded results.</p>}>{task => <article data-state={task.state}><div><strong>{task.agent}</strong> <StateBadge state={task.state} /><p>{task.question?.text ?? task.progress?.text ?? task.description}</p></div><div class="desktop__actions"><Show when={task.state === "waiting" && task.question}><button type="button" class="rl-btn" onClick={() => inspect(task.sessionID, true)}>Answer</button></Show><button type="button" class="rl-btn" onClick={() => props.onOpen(task.sessionID)}>Open session</button></div></article>}</For></details>
@@ -376,9 +399,6 @@ function DesktopSwarmBoard(props: { readonly groupID: string; readonly masterSes
       enabled: reading() && revision !== undefined && open(),
     }
   })
-  onCleanup(api.onEvent((event) => {
-    if (open() && reading() && boardUpdateGroup(event, props.masterSessionID) === props.groupID) board.refetch()
-  }))
   return <details class="st-section" aria-label="Swarm Board" onToggle={(event) => setOpen(event.currentTarget.open)}><summary>Swarm Board</summary>
     <Show when={open()}>
       <Show when={board.result().isPending}><p role="status">Reading Swarm Board…</p></Show>
@@ -591,7 +611,7 @@ function App() {
     const apply = (state: ConnectionState) => {
       if (state.generation < connection().generation) return
       if (state.generation !== connection().generation) resetDrafts()
-      if (state.generation !== connection().generation || state.revision !== connection().revision) { queries.clear(); setActivity(noActivity); setExecutionStates(new Map()); setLastSessionID(undefined) }
+      if (state.generation !== connection().generation || state.revision !== connection().revision) { queries.clear(); setActivity(noActivity); setExecutionStates(new Map()); setSwarmLedger(emptySwarmLedger); setLastSessionID(undefined) }
       setConnection(state)
     }
     let observed = false
@@ -629,6 +649,8 @@ function App() {
         return next
       })
     }, resync: () => { setActivity(noActivity); setExecutionStates(new Map()) } })
+    const swarmEvents = api.onEvent((event) => setSwarmLedger((current) => applySwarmEvent(current, event)))
+    const swarmResync = api.onResync(() => setSwarmLedger(emptySwarmLedger))
     const menu = typeof api.onMenuAction === "function" ? api.onMenuAction((action) => {
       if (action === "new-chat") void navigate({ to: "/chat" })
       else if (action === "open-settings") void navigate({ to: "/settings" })
@@ -650,7 +672,7 @@ function App() {
     window.addEventListener("keydown", shortcut)
     window.addEventListener("dragover", preventFileNavigation)
     window.addEventListener("drop", preventFileNavigation)
-    onCleanup(() => { theme.removeEventListener("change", paintTheme); window.removeEventListener("keydown", shortcut); window.removeEventListener("dragover", preventFileNavigation); window.removeEventListener("drop", preventFileNavigation); states(); events.dispose(); menu(); queries.clear() })
+    onCleanup(() => { theme.removeEventListener("change", paintTheme); window.removeEventListener("keydown", shortcut); window.removeEventListener("dragover", preventFileNavigation); window.removeEventListener("drop", preventFileNavigation); states(); events.dispose(); swarmEvents(); swarmResync(); menu(); queries.clear() })
   })
   return <TelemetryContext.Provider value={telemetry}><div class="desktop rl rl-ledger desktop--workspace">
     <style id="desktop-schemes">{schemeStylesheet()}</style>
@@ -749,7 +771,7 @@ type UtilityOptions = { readonly kind: UtilityKind; readonly source?: DesktopSou
 const [utilityDialog, setUtilityDialog] = createSignal<UtilityOptions>()
 const utilityKinds: readonly string[] = ["connect", "mcp", "diff", "status", "debug", "agents", "skills", "browser", "pair", "remote", "plugins", "dots", "help"]
 const [commandOwner, setCommandOwner] = createSignal<{ sessionID?: string; canSendToParent?: () => boolean; interactionActions?: () => readonly PaletteAction[]; run: (name: string, args: string) => Promise<boolean> }>()
-const sessionCommands = new Set(["compact", "autonomous", "goal", "daybreak", "rename", "fork", "move", "undo", "redo", "terminals", "session-actions", "processes", "background", "variants", "find", "timeline", "copy", "export", "archive", "unarchive", "delete", "share", "unshare", "parent", "next-child", "previous-child", "btw", "btw-send", "suggest", "cd", "sleep", "wake"])
+const sessionCommands = new Set(["compact", "goal", "daybreak", "rename", "fork", "move", "undo", "redo", "terminals", "session-actions", "processes", "background", "variants", "find", "timeline", "copy", "export", "archive", "unarchive", "delete", "share", "unshare", "parent", "next-child", "previous-child", "btw", "btw-send", "suggest", "cd", "sleep", "wake"])
 type StashOptions = { readonly draft: () => StashedPrompt; readonly update: (draft: StashedPrompt) => void; readonly directory?: string }
 const [stashDialog, setStashDialog] = createSignal<StashOptions>()
 const [promptEditor, setPromptEditor] = createSignal<StashOptions>()
@@ -1415,9 +1437,9 @@ function Palette() {
       id: `theme-${theme.id}`, group: "Customize", label: `Theme: ${theme.label}`, icon: theme.mode === "light" ? "sun" : theme.mode === "dark" ? "moon" : "monitor",
       detail: theme.description, keywords: "appearance color scheme dark light toggle theme customize",
       run: () => applyThemePreference(theme.id) })),
-    ...DESKTOP_BUILT_IN_SLASH_COMMANDS.filter((command) => command.name !== "new" && (!sessionCommands.has(command.name) || !!commandOwner()?.sessionID) && (!["models", "editor", "prompt", "stash"].includes(command.name) || !!commandOwner()) && (command.name !== "btw-send" || commandOwner()?.canSendToParent?.())).map((command): PaletteAction => ({
-      id: `command-${command.name}`, group: ["models", "variants", "agents", "skills"].includes(command.name) ? "Model & Agent" : ["diff", "workspaces", "move"].includes(command.name) ? "Workspace & Git" : ["connect", "mcp"].includes(command.name) ? "Providers & MCP" : ["settings", "keep-awake"].includes(command.name) ? "Settings" : sessionCommands.has(command.name) ? "Session" : "System",
-      label: command.name === "connect" ? "Connect providers" : command.name === "diff" ? "Git working-tree diff" : command.description, detail: `/${command.name}`, icon: command.name === "mcp" ? "server" : command.name === "diff" ? "file" : command.name === "connect" ? "plug" : command.name === "models" || command.name === "variants" ? "cpu" : command.name === "agents" ? "user" : command.name === "skills" || command.name === "compact" || command.name === "toggle-thinking" ? "sparkles" : command.name === "autonomous" ? "shield" : command.name === "goal" ? "target" : command.name === "daybreak" ? "sun" : command.name === "timeline" ? "list" : command.name === "rename" ? "chat" : command.name === "fork" ? "git-fork" : command.name === "undo" ? "undo" : command.name === "redo" ? "redo" : command.name === "stash" ? "bookmark" : command.name === "find" ? "search" : command.name === "copy" ? "copy" : command.name === "export" ? "download" : command.name === "workspaces" || command.name === "move" ? "folder" : command.name === "projects" ? "team" : command.name === "sessions" ? "sessions" : command.name === "usage" || command.name === "status" ? "usage" : command.name === "settings" ? "settings" : command.name === "keep-awake" ? "zap" : command.name === "themes" ? "sun" : command.name === "browser" || command.name === "remote" ? "globe" : command.name === "plugins" ? "package" : command.name === "pair" ? "devices" : command.name === "help" ? "help" : "terminal", keywords: `${command.name} ${command.aliases?.join(" ") ?? ""}`,
+    ...DESKTOP_BUILT_IN_SLASH_COMMANDS.filter((command) => command.name !== "new" && (!sessionCommands.has(command.name) || !!commandOwner()?.sessionID) && (!(Object.hasOwn(approvalModesByCommand, command.name) || ["models", "editor", "prompt", "stash"].includes(command.name)) || !!commandOwner()) && (command.name !== "btw-send" || commandOwner()?.canSendToParent?.())).map((command): PaletteAction => ({
+      id: `command-${command.name}`, group: ["models", "variants", "agents", "skills"].includes(command.name) ? "Model & Agent" : ["diff", "workspaces", "move"].includes(command.name) ? "Workspace & Git" : ["connect", "mcp"].includes(command.name) ? "Providers & MCP" : ["settings", "keep-awake"].includes(command.name) ? "Settings" : sessionCommands.has(command.name) || Object.hasOwn(approvalModesByCommand, command.name) ? "Session" : "System",
+      label: command.name === "connect" ? "Connect providers" : command.name === "diff" ? "Git working-tree diff" : command.description, detail: `/${command.name}`, icon: command.name === "mcp" ? "server" : command.name === "diff" ? "file" : command.name === "connect" ? "plug" : command.name === "models" || command.name === "variants" ? "cpu" : command.name === "agents" ? "user" : command.name === "skills" || command.name === "compact" || command.name === "toggle-thinking" ? "sparkles" : Object.hasOwn(approvalModesByCommand, command.name) ? "shield" : command.name === "goal" ? "target" : command.name === "daybreak" ? "sun" : command.name === "timeline" ? "list" : command.name === "rename" ? "chat" : command.name === "fork" ? "git-fork" : command.name === "undo" ? "undo" : command.name === "redo" ? "redo" : command.name === "stash" ? "bookmark" : command.name === "find" ? "search" : command.name === "copy" ? "copy" : command.name === "export" ? "download" : command.name === "workspaces" || command.name === "move" ? "folder" : command.name === "projects" ? "team" : command.name === "sessions" ? "sessions" : command.name === "usage" || command.name === "status" ? "usage" : command.name === "settings" ? "settings" : command.name === "keep-awake" ? "zap" : command.name === "themes" ? "sun" : command.name === "browser" || command.name === "remote" ? "globe" : command.name === "plugins" ? "package" : command.name === "pair" ? "devices" : command.name === "help" ? "help" : "terminal", keywords: `${command.name} ${command.aliases?.join(" ") ?? ""}`,
       run: () => { const owner = commandOwner(); void (owner ? owner.run(command.name === "themes" ? "theme" : command.name, "") : commonCommand(command.name, "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "The command was not confirmed."))) } })),
     { id: "branch-diff", group: "Workspace & Git", label: "Branch diff", icon: "git-branch", keywords: "git branch changes compare", run: () => { const owner = commandOwner(); void (owner ? owner.run("branch-diff", "") : commonCommand("branch-diff", "", {}, (to) => void navigate({ to }))).catch((cause) => setDesktopNotice(failure(cause, "Diff could not be opened."))) } },
     ...(commandOwner()?.sessionID ? (["archive", "unarchive", "delete"] as const).map((kind): PaletteAction => ({ id: `session-${kind}`, group: "Session", label: kind === "archive" ? "Archive Session" : kind === "unarchive" ? "Unarchive Session" : "Delete Session", icon: "sessions", keywords: kind, run: () => { void commandOwner()?.run(kind, "").catch((cause) => setDesktopNotice(failure(cause, "The Session change was not confirmed."))) } })) : []),
@@ -2049,6 +2071,12 @@ function NewChat() {
       await navigate({ to: "/sessions/$sessionID", params: { sessionID: id } })
       return true
     }
+    if (name === "always-ask" || name === "auto" || name === "yolo") {
+      if (args) { setError(`Use /${name} without arguments.`); return false }
+      if (typeof api.setAutonomy !== "function") return false
+      setNewAutonomy(approvalModesByCommand[name]); setAutonomyMenuOpen(false); setError(undefined)
+      return true
+    }
     if (name === "models") { setNewModelTick((tick) => tick + 1); return true }
     if (name === "stash") { setStashDialog({ draft: () => ({ text: newText(), files: files(), agents: newRestoredAgents(), picks: newPicks(), pasted: livePasted(newText(), newPasted()) }), update: (draft) => { setNewText(draft.text); setNewPasted([...(draft.pasted ?? [])]); setFiles([...(draft.files ?? [])]); setNewRestoredAgents([...(draft.agents ?? [])]); setNewPicks([...(draft.picks ?? [])]) }, directory: newDirectory() || undefined }); return true }
     return commonCommand(name, args, { source: newDirectory() ? { directory: newDirectory() } : undefined, directory: newDirectory() || undefined, insert: (value) => setNewText((text) => text + value), chooseAgent: (agent) => { if (!newPending() && !busy()) setNewAgent(agent) } }, (to) => void navigate({ to }))
@@ -2074,7 +2102,7 @@ function NewChat() {
       const action = composerSlash(expanded.text, (cached?.commands ?? []).map((command) => command.name))
       if (action.kind === "backend") pendingCommand = { name: action.name, ...(action.args ? { arguments: action.args } : {}) }
       else if (action.kind === "local") {
-        try { if (!(await runCommand(action.name, action.args))) { setError("Open a Session to use this command."); return } }
+        try { if (!(await runCommand(action.name, action.args))) { if (!error()) setError("Open a Session to use this command."); return } }
         catch (cause) { setError(failure(cause, "The command was not confirmed.")); return }
         if (action.name !== "editor") { setNewText(""); setNewPicks([]); setNewPasted([]) }
         return
@@ -2085,6 +2113,19 @@ function NewChat() {
     const editor = !newPending() && !pendingCommand ? editorContext.capture() : undefined
     const draft = newPending() ?? { directory: newDirectory(), sessionID: `ses_${crypto.randomUUID()}`, promptID: `msg_${crypto.randomUUID()}`, text: expanded.text, ...(newAgent() ? { agent: newAgent()!.id } : {}), ...(pendingCommand ? { command: pendingCommand } : {}), ...(payload?.files.length ? { files: payload.files } : {}), ...(payload?.agents.length ? { agents: payload.agents } : {}), created: false, ...(chosen() && picked() && !sameSelection(picked(), data()?.default) ? { model: picked(), modelRevision: data()?.revision } : {}), ...(newAutonomy() ? { autonomy: newAutonomy() as "manual" | "auto" | "yolo", autonomyRevision: connection().revision } : {}) }
     const generation = connection().generation
+    if (draft.autonomy && !draft.autonomyAttempted && !draft.autonomyApplied) {
+      const revision = connection().revision
+      if (revision === undefined || revision !== draft.autonomyRevision || typeof api.setAutonomy !== "function" || typeof api.autonomy !== "function") {
+        setError("Autonomy settings are unavailable. Open the Session and review its state before sending.")
+        return
+      }
+      const change = { permissions: draft.autonomy, guardrails: draft.autonomy, answers: draft.autonomy }
+      const owner = scope().join(":")
+      setBusy(true)
+      const accepted = await confirmInPage(autonomyPrompt(change, `Set permissions, guardrails and answers to ${stagedAutonomyLabels[draft.autonomy]} before sending?`), draft.autonomy === "yolo" ? yoloAcceptLabel : undefined)
+      setBusy(false)
+      if (!accepted || scope().join(":") !== owner || !reading()) return
+    }
     const captured = { ...draft, ...(editor ? { editor } : {}) }
     setNewPending(captured)
     setNewUnconfirmed(false)
@@ -2120,7 +2161,6 @@ function NewChat() {
           if (connection().generation !== generation) return
           if (current.revision !== revision || current.sessionID !== draft.sessionID || current.autonomy.permissions !== draft.autonomy || current.autonomy.guardrails !== draft.autonomy || current.autonomy.answers !== draft.autonomy) throw new Error("Autonomy was not confirmed. Open the Session and review its state before sending.")
         } else {
-          if (!(await confirmInPage(autonomyPrompt({ permissions: draft.autonomy, guardrails: draft.autonomy, answers: draft.autonomy }, `Set permissions, guardrails and answers to ${draft.autonomy} before sending?`)))) return
           setNewPending({ ...newPending()!, created: true, autonomyAttempted: true })
           const changed = await api.setAutonomy({ sessionID: draft.sessionID, revision, payload: { permissions: draft.autonomy, guardrails: draft.autonomy, answers: draft.autonomy } })
           if (connection().generation !== generation || connection().revision !== revision) return
@@ -2177,6 +2217,7 @@ function NewChat() {
   </section>
 }
 
+const yoloAcceptLabel = "Accept risk & enable YOLO"
 const yoloRisk = "YOLO approves every request in each selected YOLO category, bypassing permission limits, hard policies and custom rules. Answers settle automatically. Actions can modify or delete data, send messages, spend money or affect real systems. You accept all resulting risks and assume full responsibility. Accept these risks and enable YOLO?"
 const autonomyDecisionLabels = { manual: "Manual", auto: "Auto", yolo: "YOLO" } as const
 const autonomyCategoryLabels = { permissions: "Permissions", guardrails: "Guardrails", answers: "Answers" } as const
@@ -2199,10 +2240,14 @@ export async function changeAutonomyDefault(category: AutonomyCategory, mode: "m
 }
 
 export function autonomyLabels(view: { readonly goal?: { readonly text: string; readonly status: string } | null; readonly effective: { readonly permissions: string; readonly guardrails: string; readonly answers: string; readonly deferred: boolean } } | undefined) {
-  if (!view) return { goal: "Goal · Unknown", autonomy: "Autonomy · Unknown" }
+  if (!view) return { goal: "Goal · Unknown", autonomy: "Unknown", detail: "Approval mode unknown" }
   const mode = view.effective
-  const label = mode.permissions !== mode.guardrails || mode.guardrails !== mode.answers ? "Mixed" : mode.permissions === "manual" ? "Manual" : mode.permissions === "auto" ? "Auto" : "YOLO"
-  return { goal: view.goal ? `Goal · ${view.goal.status === "active" ? "Active" : view.goal.status}` : "Goal · Off", autonomy: `Autonomy · ${label} · Defer ${mode.deferred ? "on" : "off"}` }
+  const label = mode.permissions !== mode.guardrails || mode.guardrails !== mode.answers ? "Mixed" : mode.permissions === "manual" ? "Always Ask" : mode.permissions === "auto" ? "Auto" : "YOLO"
+  return {
+    goal: view.goal ? `Goal · ${view.goal.status === "active" ? "Active" : view.goal.status}` : "Goal · Off",
+    autonomy: label,
+    detail: `Approval: ${label} · Permissions ${mode.permissions}, guardrails ${mode.guardrails}, answers ${mode.answers} · Defer ${mode.deferred ? "on" : "off"}`,
+  }
 }
 
 export function autonomyMatches(view: { readonly permissions: string; readonly guardrails: string; readonly answers: string; readonly goal?: { readonly text: string; readonly status?: string; readonly maxNoProgress?: number } | null; readonly defer?: object | null }, payload: SetAutonomyInput["payload"]) {
@@ -2258,12 +2303,12 @@ function ConfirmDialog() {
   </dialog>
 }
 
-export function createActionGuard<T, R>(confirm: (prompt: string) => boolean | Promise<boolean>, scope: () => string, dispatch: (request: T) => Promise<R>) {
+export function createActionGuard<T, R>(confirm: (prompt: string, accept?: string) => boolean | Promise<boolean>, scope: () => string, dispatch: (request: T) => Promise<R>) {
   let uncertain = false, busy = false
   return {
-    async run(request: T, prompt: string): Promise<{ status: "cancelled" | "blocked" | "unconfirmed"; error?: unknown } | { status: "completed"; value: R }> {
+    async run(request: T, prompt: string, accept?: string): Promise<{ status: "cancelled" | "blocked" | "unconfirmed"; error?: unknown } | { status: "completed"; value: R }> {
       if (uncertain || busy) return { status: "blocked" }
-      if (!(await confirm(prompt))) return { status: "cancelled" }
+      if (!(await confirm(prompt, accept))) return { status: "cancelled" }
       const starting = scope(); busy = true
       try { const value = await dispatch(request); if (scope() !== starting) { uncertain = true; return { status: "unconfirmed" } } return { status: "completed", value } }
       catch (error) { uncertain = true; return { status: "unconfirmed", error } }
@@ -2841,7 +2886,7 @@ function Requests(props: { data: PendingRequests; updatedAt: number; refetch: ()
   </section>
 }
 
-function ModelPicker(props: { sessionID: string; model?: ModelId; running: boolean; agent?: string; autonomyLabel: string; onAutonomy: () => void; onStageModel: (model: ModelSelection | undefined) => void; openTick?: number; cycleTick?: number }) {
+function ModelPicker(props: { sessionID: string; model?: ModelId; running: boolean; agent?: string; autonomyLabel: string; autonomyDetail: string; deferred?: boolean; onAutonomy: () => void; onStageModel: (model: ModelSelection | undefined) => void; openTick?: number; cycleTick?: number }) {
   const catalog = observe(() => ({ queryKey: ["models", ...scope(), props.sessionID] as const, queryFn: () => api.models(props.sessionID), enabled: reading(), refetchOnMount: "always" as const }))
   const data = () => { const found = catalog.result().isError ? undefined : catalog.result().data; return found && "current" in found && found.source.sessionID === props.sessionID && found.revision === connection().revision ? found : undefined }
   const [switching, setSwitching] = createSignal(false)
@@ -2908,7 +2953,8 @@ function ModelPicker(props: { sessionID: string; model?: ModelId; running: boole
         <Show when={outcome()?.failed ? outcome() : undefined}>{(result) => <p role="alert" class="desktop__error model-popover__status">{result().text}</p>}</Show>
       </ModelPopover>
     </Show>
-    <button type="button" class="composer-chip composer-policy-chip" aria-label={props.autonomyLabel.replace("Autonomy · ", "Autonomous ")} data-tooltip={props.autonomyLabel} aria-haspopup="dialog" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); props.onAutonomy() }}><Icon name="shield" /><span>{props.autonomyLabel.replace("Autonomy · ", "")}</span></button>
+    <button type="button" class="composer-chip composer-policy-chip" aria-label={props.autonomyDetail} data-tooltip={props.autonomyDetail} aria-haspopup="dialog" onClick={(event) => { event.currentTarget.focus({ preventScroll: true }); props.onAutonomy() }}><Icon name="shield" /><span>{props.autonomyLabel}</span></button>
+    <Show when={props.deferred !== undefined}><span class="desktop__muted">Defer {props.deferred ? "on" : "off"}</span></Show>
     <Show when={catalog.result().isPending && reading()}><span role="status" class="desktop__sr">Loading models…</span></Show>
     <Show when={catalog.result().isError}><span role="alert" class="desktop__error composer-bar__note">{failure(catalog.result().error, "Models could not be read. Refresh to retry.")}<button type="button" class="rl-btn" onClick={catalog.refetch} disabled={!reading()}>Refresh models</button></span></Show>
     <Show when={outcome()}>{(result) => <span role={result().failed ? "alert" : "status"} class={result().failed ? "desktop__error composer-bar__note" : "desktop__muted composer-bar__note"}>{result().text}</span>}</Show>
@@ -3021,16 +3067,20 @@ function Conversation(props: { sessionID: string }) {
   const [answers, setAnswers] = createSignal<"manual" | "auto" | "yolo">("manual")
   const openPolicy = () => { policyOpener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined; const value = autonomy(); setPolicyGoal(value?.goal?.text ?? ""); if (value) { setPermissions(value.effective.permissions); setGuardrails(value.effective.guardrails); setAnswers(value.effective.answers) } setPolicyOpen(true); queueMicrotask(() => document.querySelector<HTMLElement>('.rl-policy-panel button, .rl-policy-panel input, .rl-policy-panel textarea')?.focus({ preventScroll: true })) }
   const closePolicy = (restoreFocus = false) => { setPolicyOpen(false); if (restoreFocus) queueMicrotask(() => { const target = policyOpener?.isConnected ? policyOpener : document.querySelector<HTMLElement>('.composer-policy-chip'); target?.focus({ preventScroll: true }) }) }
-  const policyGuard = createActionGuard<SetAutonomyInput, Awaited<ReturnType<typeof api.setAutonomy>>>((prompt) => confirmInPage(prompt), () => scope().join(":"), (input) => api.setAutonomy(input))
+  const policyGuard = createActionGuard<SetAutonomyInput, Awaited<ReturnType<typeof api.setAutonomy>>>(async (prompt, accept) => {
+    const owner = scope().join(":")
+    return await confirmInPage(prompt, accept) && ownsConversation && reading() && scope().join(":") === owner
+  }, () => scope().join(":"), (input) => api.setAutonomy(input))
   const setPolicy = async (payload: SetAutonomyInput["payload"], prompt: string) => {
     const revision = connection().revision
-    if (revision === undefined || !autonomy() || !reading() || policyBusy() || policyUncertain() || typeof api.setAutonomy !== "function") return
+    if (revision === undefined || !autonomy() || !reading() || policyBusy() || policyUncertain() || typeof api.setAutonomy !== "function") return false
     setPolicyBusy(true); setPolicyError(undefined)
-    const result = await policyGuard.run({ sessionID: props.sessionID, revision, payload }, autonomyPrompt(payload, prompt))
+    const result = await policyGuard.run({ sessionID: props.sessionID, revision, payload }, autonomyPrompt(payload, prompt), [payload.permissions, payload.guardrails, payload.answers].includes("yolo") ? yoloAcceptLabel : undefined)
     if (result.status === "completed" && result.value?.revision === revision && result.value?.sessionID === props.sessionID && autonomyMatches(result.value.autonomy, payload)) { setPolicyGoal(result.value.autonomy.goal?.text ?? ""); autonomyRead.refetch() }
     else if (result.status === "completed") { setPolicyUncertain(true); setPolicyError("The autonomy response did not match the requested change. Reopen the Session and review its state."); autonomyRead.refetch() }
     else if (result.status === "unconfirmed") { setPolicyUncertain(true); setPolicyError(failure(result.error, "The autonomy change was not confirmed. Reopen the Session and review its state.")); autonomyRead.refetch() }
     setPolicyBusy(false)
+    return result.status === "completed" && !policyUncertain()
   }
   const defaultsRead = observe(() => ({ queryKey: ["autonomyDefaults", ...scope()] as const, queryFn: () => api.autonomyDefaults(), enabled: reading() && typeof api.autonomyDefaults === "function" }))
   const autonomyDefaults = () => defaultsRead.result().isError || defaultsRead.result().data?.revision !== connection().revision ? undefined : defaultsRead.result().data?.defaults
@@ -3052,7 +3102,7 @@ function Conversation(props: { sessionID: string }) {
       <button type="button" class="rl-btn" disabled={defaultsBusy() || !reading() || typeof api.setAutonomyDefaults !== "function"} onClick={() => void saveDefault(category, "manual")} aria-label={`Reset ${title} default`}>Reset default</button>
     </div>
   </>
-  const policyButtons = () => <><button type="button" onClick={openPolicy}>{policyLabels().goal}</button><button type="button" onClick={openPolicy}>{policyLabels().autonomy}</button></>
+  const policyButtons = () => <><button type="button" onClick={openPolicy}>{policyLabels().goal}</button><button type="button" aria-label={policyLabels().detail} onClick={openPolicy}>{policyLabels().autonomy}</button></>
   const [selectedTurn, setSelectedTurn] = createSignal<string>()
   const [linkNote, setLinkNote] = createSignal<string>()
   const copyTranscriptLink = (event: MouseEvent) => { const anchor = event.target instanceof Element ? event.target.closest(".transcript-md a[href]") : undefined; if (!(anchor instanceof HTMLAnchorElement)) return; event.preventDefault(); const href = anchor.href; void copyTextToClipboard(href).then(() => setLinkNote("Copied link"), () => setLinkNote("Link could not be copied")) }
@@ -3449,11 +3499,14 @@ function Conversation(props: { sessionID: string }) {
         setSlashNote("Copied the full transcript."); return true
       }
       case "export": setExportOpen(true); return true
-      case "autonomous": {
-        const mode = action.args
-        if (mode === "manual" || mode === "auto" || mode === "yolo") await setPolicy({ permissions: mode, guardrails: mode, answers: mode }, `Change autonomy decisions to ${mode}/${mode}/${mode}?`)
-        else openPolicy()
-        return true
+      case "always-ask": case "auto": case "yolo": {
+        if (action.args) { setSlashNote(`Use /${action.name} without arguments.`); return false }
+        const mode = approvalModesByCommand[action.name]
+        const change = { permissions: mode, guardrails: mode, answers: mode }
+        const current = autonomy()
+        if (!current) { setSlashNote("Approval mode is unavailable."); return false }
+        if (autonomyMatches(current, change)) return true
+        return setPolicy(change, `Set permissions, guardrails and answers to ${stagedAutonomyLabels[mode]}?`)
       }
       case "defer": {
         if (action.args && action.args !== "on" && action.args !== "off") { setSlashNote("Use /defer, /defer on or /defer off."); return false }
@@ -3677,7 +3730,7 @@ function Conversation(props: { sessionID: string }) {
           <DesktopSelect label="Send mode" value={pending() ? pending()!.delivery ?? "auto" : sendMode()} disabled={sending() || !!pending() || !reading()} options={[{ value: "auto", label: "Auto", description: "Use the backend delivery policy" }, { value: "queue", label: "Queue", description: "Wait behind pending messages" }, { value: "steer", label: "Steer", description: "Continue at the next step boundary" }]} onChange={(value) => { if (value === "auto" || value === "queue" || value === "steer") setSendMode(value) }} />
           <button type={running() ? "button" : "submit"} class="rl-send desktop__primary" data-stopping={running() ? "true" : undefined} aria-label={running() ? stopping() ? "Stopping generation" : "Stop generation" : sending() ? "Sending" : pending() ? "Retry sending" : "Send prompt"} disabled={running() ? stopping() || !reading() : sending() || !reading() || unsure() || revertBusy() || revertUncertain() || (!pending() && !text().trim())} onClick={(event) => { if (running()) { event.preventDefault(); void stop() } }}><Icon name={running() ? "stop" : "arrow-up"} /></button>
         </>}>
-        <Show when={session()}>{(item) => <ModelPicker sessionID={props.sessionID} model={item().model} running={running()} agent={item().agent} autonomyLabel={policyLabels().autonomy} onAutonomy={() => policyOpen() ? closePolicy(true) : openPolicy()} onStageModel={setStagedModel} openTick={modelTick()} cycleTick={variantTick()} />}</Show>
+        <Show when={session()}>{(item) => <ModelPicker sessionID={props.sessionID} model={item().model} running={running()} agent={item().agent} autonomyLabel={policyLabels().autonomy} autonomyDetail={policyLabels().detail} deferred={autonomy()?.effective.deferred} onAutonomy={() => policyOpen() ? closePolicy(true) : openPolicy()} onStageModel={setStagedModel} openTick={modelTick()} cycleTick={variantTick()} />}</Show>
         <span class="composer-live-action" data-visible={running() ? "true" : undefined}><Show when={running()}><button type="button" class="rl-btn" aria-label="Send and steer now" disabled={sending() || !!pending() || !reading() || unsure() || revertBusy() || revertUncertain() || !!stagedModel() || !text().trim()} onClick={() => void send(true)}>Steer now</button></Show></span>
         <Show when={session()}>{item => <span class="composer-metrics"><span class="desktop__sr">Session tokens, cumulative across the whole Session and not the context window: </span>{usage(item())}</span>}</Show>
       </ComposerToolbar></div>} feedback={<>

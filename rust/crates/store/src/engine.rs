@@ -1,10 +1,11 @@
+use crate::budget::{Backend, Budget};
 use crate::catalog::{definition, index_definition};
 use crate::metadata::{bootstrap, commit_error};
 use crate::session::Event;
 use crate::{Catalog, Error, IndexDefinition, KeyPart, Metadata, TableSpec, tuple_key};
 use redb::{
-    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, ReadableTableMetadata,
-    WriteTransaction,
+    CompactionError, Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable,
+    ReadableTableMetadata, WriteTransaction,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -56,7 +57,7 @@ impl Options {
     }
 }
 
-type Request = Box<dyn FnOnce(&Database, &AtomicBool, &Metadata) + Send>;
+type Request = Box<dyn FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) + Send>;
 const TRANSACTION_WORK: usize = 65_536;
 
 pub struct Store {
@@ -165,28 +166,37 @@ impl Observers {
         if changed.is_empty() {
             return;
         }
-        self.1
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|observer| {
-                catch_unwind(AssertUnwindSafe(|| observer(changed))).unwrap_or(false)
-            });
+        let mut observers = {
+            let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(changed))).unwrap_or(false)
+        });
+        let mut registered = self.1.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
     }
 
     fn notify(&self, events: &[Event]) {
         if events.is_empty() {
             return;
         }
-        self.0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .retain(|observer| {
-                catch_unwind(AssertUnwindSafe(|| observer(events))).unwrap_or(false)
-            });
+        let mut observers = {
+            let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *registered)
+        };
+        observers.retain(|observer| {
+            catch_unwind(AssertUnwindSafe(|| observer(events))).unwrap_or(false)
+        });
+        let mut registered = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        observers.append(&mut registered);
+        *registered = observers;
     }
 }
 
 struct Shared {
+    storage_budget: Option<Budget>,
     backup: Mutex<crate::backup::State>,
     analytics: Mutex<crate::analytics::Link>,
     observers: Arc<Observers>,
@@ -212,15 +222,18 @@ impl Store {
         options.validate()?;
         catalog.validate()?;
         metadata.validate()?;
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
+        storage_budget.admit()?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(path.as_ref())?;
+            .open(path)?;
         Self::start(
             Database::builder()
                 .set_cache_size(options.cache_bytes)
-                .create_file(file)?,
+                .create_with_backend(Backend::new(storage_budget, path, file)?)?,
             options,
             catalog,
             Some(metadata),
@@ -231,10 +244,13 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, options: Options, catalog: Catalog) -> Result<Self, Error> {
         options.validate()?;
         catalog.validate()?;
+        let path = path.as_ref();
+        let storage_budget = Budget::for_store(path)?;
         Self::start(
-            Database::builder()
-                .set_cache_size(options.cache_bytes)
-                .open(path.as_ref())?,
+            storage_budget.open(
+                path,
+                Database::builder().set_cache_size(options.cache_bytes),
+            )?,
             options,
             catalog,
             None,
@@ -268,6 +284,7 @@ impl Store {
         initial: Option<Metadata>,
         path: Option<std::path::PathBuf>,
     ) -> Result<Self, Error> {
+        let storage_budget = path.as_deref().map(Budget::for_store).transpose()?;
         let database = Arc::new(database);
         let fenced = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::sync_channel::<Request>(options.queue_capacity);
@@ -289,9 +306,10 @@ impl Store {
                         return;
                     }
                 };
+                let mut owned_database = owned_database;
                 while let Ok(request) = receiver.recv() {
                     if catch_unwind(AssertUnwindSafe(|| {
-                        request(&owned_database, &owned_fence, &metadata)
+                        request(&mut owned_database, &owned_fence, &metadata)
                     }))
                     .is_err()
                     {
@@ -316,6 +334,7 @@ impl Store {
         Ok(Self {
             client: Client(
                 Arc::new(Shared {
+                    storage_budget,
                     backup: Mutex::new(crate::backup::State::new(path)),
                     analytics: Mutex::default(),
                     observers: Arc::default(),
@@ -376,6 +395,9 @@ impl Store {
         })?;
         if self.client.is_fenced() {
             return Err(Error::WriterFenced);
+        }
+        if let Some(budget) = &self.client.0.storage_budget {
+            budget.admit()?;
         }
         let result = transact(
             &database,
@@ -450,7 +472,46 @@ impl Client {
     }
 
     pub fn reclaim(&self) -> Result<Receipt<()>, Error> {
-        self.submit(|_| Ok(()))
+        let shared = Arc::downgrade(&self.0);
+        self.submit_operation(
+            false,
+            move |database, fenced, _| {
+                let shared = shared.upgrade().ok_or(Error::Closed)?;
+                let mut slot = shared
+                    .database
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                slot.take();
+                let compacted = match Arc::get_mut(database) {
+                    Some(exclusive) => exclusive.compact().map(drop),
+                    None => Ok(()),
+                };
+                *slot = Some(Arc::clone(database));
+                match compacted {
+                    Ok(())
+                    | Err(
+                        CompactionError::TransactionInProgress
+                        | CompactionError::EphemeralSavepointExists
+                        | CompactionError::PersistentSavepointExists,
+                    ) => Ok(()),
+                    Err(CompactionError::Storage(error)) => {
+                        fenced.store(true, Ordering::Release);
+                        Err(
+                            if matches!(&error, redb::StorageError::Io(source)
+                                if source.get_ref().is_some_and(|inner| inner.is::<crate::budget::Exhausted>()))
+                            {
+                                Error::StorageBudgetExceeded
+                            } else {
+                                Error::CommitUncertain(redb::CommitError::Storage(error))
+                            },
+                        )
+                    }
+                    Err(_) => Err(Error::Rejected("compaction refused")),
+                }
+            },
+            true,
+            |_| {},
+        )
     }
     pub(crate) fn attach_analytics(&self, link: crate::analytics::Link) {
         *self
@@ -495,6 +556,7 @@ impl Client {
         let stamp = Arc::clone(&self.0.stamp);
         let budget = self.1.clone();
         self.submit_operation(
+            true,
             move |db, fenced, metadata| {
                 let value = transact(db, catalog, fenced, &stamp, metadata, &observers, operation)?;
                 let (read, view) = stamped(&database, &stamp)?;
@@ -553,6 +615,7 @@ impl Client {
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
         self.submit_operation(
+            true,
             move |database, fenced, metadata| {
                 transact(
                     database, catalog, fenced, &stamp, metadata, &observers, operation,
@@ -573,6 +636,7 @@ impl Client {
         let observers = Arc::clone(&self.0.observers);
         let stamp = Arc::clone(&self.0.stamp);
         self.submit_operation(
+            true,
             move |database, fenced, metadata| {
                 transact(
                     database, catalog, fenced, &stamp, metadata, &observers, operation,
@@ -606,7 +670,10 @@ impl Client {
 
     fn submit_operation<R: Send + 'static>(
         &self,
-        operation: impl FnOnce(&Database, &AtomicBool, &Metadata) -> Result<R, Error> + Send + 'static,
+        admission: bool,
+        operation: impl FnOnce(&mut Arc<Database>, &AtomicBool, &Metadata) -> Result<R, Error>
+        + Send
+        + 'static,
         cancel_on_drop: bool,
         observe: impl FnOnce(&Result<R, Error>) + Send + 'static,
     ) -> Result<Receipt<R>, Error> {
@@ -630,8 +697,9 @@ impl Client {
             ready: Condvar::new(),
         });
         let owned_completion = Arc::clone(&completion);
+        let storage_budget = self.0.storage_budget.clone();
         let request = Box::new(
-            move |database: &Database, fenced: &AtomicBool, metadata: &Metadata| {
+            move |database: &mut Arc<Database>, fenced: &AtomicBool, metadata: &Metadata| {
                 {
                     let mut state = owned_completion
                         .state
@@ -645,6 +713,9 @@ impl Client {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     if fenced.load(Ordering::Acquire) {
                         return Err(Error::WriterFenced);
+                    }
+                    if admission && let Some(budget) = &storage_budget {
+                        budget.admit()?;
                     }
                     operation(database, fenced, metadata)
                 }))
@@ -860,7 +931,6 @@ fn stamped(
     let after = stamp.epoch.load(Ordering::SeqCst);
     let view = (before == after && before.is_multiple_of(2)).then(|| SnapshotView {
         epoch: before,
-        database: Arc::downgrade(database),
         stamp: Arc::clone(stamp),
         versions,
     });
@@ -932,11 +1002,17 @@ fn transact<R>(
                     Error::WriterPanicked
                 }
             };
-            transaction.abort().map_err(|error| {
-                fenced.store(true, Ordering::Release);
-                Error::RollbackFailed(error)
-            })?;
-            Err(error)
+            match transaction.abort() {
+                Ok(()) => Err(error),
+                Err(_) if matches!(error, Error::StorageBudgetExceeded) => {
+                    fenced.store(true, Ordering::Release);
+                    Err(error)
+                }
+                Err(abort) => {
+                    fenced.store(true, Ordering::Release);
+                    Err(Error::RollbackFailed(abort))
+                }
+            }
         }
     }
 }
@@ -1129,7 +1205,8 @@ impl Write<'_> {
     pub fn put<T: TableSpec>(&mut self, record: &T::Record) -> Result<(), Error> {
         self.work(1)?;
         let result = self.put_inner::<T>(record).and_then(|()| {
-            crate::usage_cells::changed(self, T::NAME, &T::primary_key(record), false)
+            let key = T::primary_key(record);
+            crate::analytics::facts::source_changed(self, T::NAME, &key, false)
         });
         self.dirty |= result.is_ok();
         if result.is_ok() && !self.changed.contains(&T::NAME) {
@@ -1192,7 +1269,7 @@ impl Write<'_> {
             self.transaction
                 .open_table(definition(T::NAME))?
                 .remove(key)?;
-            crate::usage_cells::changed(self, T::NAME, key, true)?;
+            crate::analytics::facts::source_changed(self, T::NAME, key, true)?;
             Ok(true)
         })();
         self.dirty |= matches!(result, Ok(true));
@@ -1250,20 +1327,18 @@ impl Drop for SnapshotPermit {
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotView {
     epoch: u64,
-    database: Weak<Database>,
     stamp: Arc<Stamp>,
     versions: Vec<u64>,
 }
 
 impl SnapshotView {
     pub(crate) fn same(&self, other: &Self) -> bool {
-        self.epoch == other.epoch && Weak::ptr_eq(&self.database, &other.database)
+        self.epoch == other.epoch && Arc::ptr_eq(&self.stamp, &other.stamp)
     }
 
     pub(crate) fn same_reads(&self, other: &Self, reads: &BTreeSet<&'static str>) -> bool {
         self.same(other)
-            || (Weak::ptr_eq(&self.database, &other.database)
-                && Arc::ptr_eq(&self.stamp, &other.stamp)
+            || (Arc::ptr_eq(&self.stamp, &other.stamp)
                 && reads.iter().all(|name| {
                     self.stamp
                         .tables

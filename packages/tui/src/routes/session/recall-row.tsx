@@ -12,13 +12,13 @@ function ItemDetail(props: { item: RecallItemDetail; onInspect?: (target: Recall
     <box flexDirection="column" flexShrink={0}>
       <box flexDirection="row" flexShrink={0}>
         <text fg={theme.text.default} wrapMode="word">{props.item.title}</text>
-        <Show when={props.onInspect}>
-          {(inspect) => (
+        <Show when={props.onInspect && props.item.target}>
+          {(target) => (
             <text
               fg={theme.text.action.primary.default}
               onMouseUp={(event: { stopPropagation: () => void }) => {
                 event.stopPropagation()
-                inspect()(props.item.target)
+                props.onInspect?.(target())
               }}
             >
               {"  inspect"}
@@ -81,6 +81,9 @@ export function SessionRecallRow(props: {
         <box flexGrow={1} />
         <text flexShrink={0} fg={theme.text.subdued}>{summary().meta}</text>
       </box>
+      <Show when={!expanded()}>
+        <For each={summary().skips}>{(skip) => <text paddingLeft={7} wrapMode="word" fg={theme.text.subdued}>{skip}</text>}</For>
+      </Show>
       <Show when={expanded()}>
         <box flexDirection="column" flexShrink={0} paddingLeft={7} paddingTop={1}>
           <For each={details().header}>

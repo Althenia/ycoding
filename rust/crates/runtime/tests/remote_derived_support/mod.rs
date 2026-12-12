@@ -118,6 +118,19 @@ pub struct World {
     pub store: ycoding_store::Client,
     pub started: Arc<Running>,
 }
+pub async fn settle_views() {
+    let store = world().store.clone();
+    tokio::task::spawn_blocking(move || {
+        while ycoding_store::workspace_view::consume(&store)
+            .unwrap()
+            .position
+            .behind()
+            > 0
+        {}
+    })
+    .await
+    .unwrap();
+}
 pub fn world() -> &'static World {
     static WORLD: OnceLock<World> = OnceLock::new();
     WORLD.get_or_init(|| {
@@ -132,6 +145,11 @@ pub fn world() -> &'static World {
             .chain([
                 TableDeclaration::of::<ycoding_store::analytics::DeliveryTable>(),
                 TableDeclaration::of::<ycoding_store::analytics::IntentTable>(),
+                TableDeclaration::of::<ycoding_store::analytics::facts::FactTable>(),
+                TableDeclaration::of::<ycoding_store::analytics::facts::BackfillTable>(),
+                TableDeclaration::of::<ycoding_store::analytics::facts::CursorTable>(),
+                TableDeclaration::of::<ycoding_store::workspace_view::ViewTable>(),
+                TableDeclaration::of::<ycoding_store::workspace_view::SourceTable>(),
             ])
             .collect::<Vec<_>>();
         let store = Store::disposable(

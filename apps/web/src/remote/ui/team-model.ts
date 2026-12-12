@@ -204,3 +204,244 @@ export function usageSlots(task: TeamSubagent, economics: { readonly loading?: b
     slot("cache", "Cache", task.cacheHitRatio === undefined || cache === "—" ? undefined : cache),
   ]
 }
+
+export type SwarmRole = "master" | "supervisor" | "member" | "subagent"
+export type SwarmState = "idle" | "starting" | "running" | "waiting" | "supervising" | "cancelling" | "cancelled" | "completed" | "failed" | "lost" | "blocked"
+
+export type SwarmMember = {
+  readonly id: string
+  readonly parentID?: string
+  readonly role: SwarmRole
+  readonly title: string
+  readonly state?: SwarmState
+  readonly agent?: string
+  readonly model?: string
+  readonly reason?: string
+  readonly message?: string
+}
+
+export type BlockedSubagent = {
+  readonly id: string
+  readonly parentID: string
+  readonly title: string
+  readonly agent?: string
+  readonly reason: string
+  readonly message?: string
+}
+
+const blockedReasonLabels: Readonly<Record<string, string>> = {
+  "concurrency-ceiling": "Concurrency ceiling reached",
+  "agent-missing": "Agent not found",
+  "permission-denied": "Permission denied",
+  "project-paused": "Project paused",
+  "route-unavailable": "Model route unavailable",
+}
+
+export const blockedReasonText = (member: Pick<SwarmMember, "reason" | "message">): string | undefined =>
+  member.reason === undefined ? undefined : [blockedReasonLabels[member.reason] ?? member.reason, member.message].filter((part) => part !== undefined).join(" · ")
+
+export type SwarmLiveStatus = {
+  readonly running: ReadonlySet<string>
+  readonly attention: ReadonlySet<string>
+  readonly failed: ReadonlySet<string>
+  readonly lost: ReadonlySet<string>
+}
+
+export type SwarmIndex = {
+  readonly byID: ReadonlyMap<string, SwarmMember>
+  readonly roots: readonly string[]
+  readonly children: ReadonlyMap<string, readonly string[]>
+}
+
+export type SwarmCounts = { readonly running: number; readonly waiting: number; readonly idle: number; readonly failed: number; readonly blocked: number; readonly finished: number }
+
+export function blockedSubagentMembers(blocked: readonly BlockedSubagent[]): readonly SwarmMember[] {
+  return blocked.map((entry) => ({ id: entry.id, parentID: entry.parentID, role: "subagent", title: entry.title, state: "blocked", reason: entry.reason, ...(entry.message === undefined ? {} : { message: entry.message }), ...(entry.agent === undefined ? {} : { agent: entry.agent }) }))
+}
+
+export function teamSwarmMembers(data: Pick<TeamPanelData, "rootID" | "tasks">, masterTitle = "Main session"): readonly SwarmMember[] {
+  return [
+    { id: data.rootID, role: "master", title: masterTitle },
+    ...data.tasks.map((task): SwarmMember => ({
+      id: task.sessionID, parentID: task.parentID, role: task.state === "supervising" ? "supervisor" : "subagent", title: task.description, state: task.state,
+      ...(task.agent === undefined ? {} : { agent: task.agent }), ...(task.modelLabel === undefined ? {} : { model: task.modelLabel }),
+    })),
+  ]
+}
+
+const sessionReported: ReadonlySet<SwarmRole> = new Set(["master", "member"])
+
+export function liveSwarmState(member: SwarmMember, status: SwarmLiveStatus | undefined): SwarmMember {
+  if (status === undefined || !sessionReported.has(member.role)) return member
+  const state: SwarmState = status.running.has(member.id) ? "running" : status.failed.has(member.id) ? "failed" : status.lost.has(member.id) ? "lost"
+    : status.attention.has(member.id) ? "waiting" : "idle"
+  return { ...member, state }
+}
+
+export function swarmIndex(members: readonly SwarmMember[], blocked: readonly BlockedSubagent[] = []): SwarmIndex {
+  const merged = new Map([...members, ...blockedSubagentMembers(blocked)].map((member) => [member.id, member]))
+  const master = [...merged.values()].find((member) => member.role === "master")
+  const parentOf = (member: SwarmMember): string | undefined => {
+    const parent = member.parentID ?? (member.role === "member" ? master?.id : undefined)
+    return parent !== undefined && parent !== member.id && merged.has(parent) ? parent : undefined
+  }
+  const children = new Map<string, string[]>()
+  const roots: string[] = []
+  for (const member of merged.values()) {
+    const parent = parentOf(member)
+    if (parent === undefined) roots.push(member.id)
+    else children.set(parent, [...children.get(parent) ?? [], member.id])
+  }
+  const reached = new Set<string>()
+  const visit = (id: string) => {
+    if (reached.has(id)) return
+    reached.add(id)
+    children.get(id)?.forEach(visit)
+  }
+  roots.forEach(visit)
+  for (const id of merged.keys()) {
+    if (reached.has(id)) continue
+    roots.push(id)
+    visit(id)
+  }
+  return { byID: merged, roots, children }
+}
+
+export type SwarmColumn = "active" | "waiting" | "blocked" | "failed" | "idle" | "finished" | "unreported"
+
+export function swarmColumn(state: SwarmState | undefined): SwarmColumn {
+  if (state === "running" || state === "starting" || state === "supervising" || state === "cancelling") return "active"
+  if (state === "waiting") return "waiting"
+  if (state === "blocked") return "blocked"
+  if (state === "failed" || state === "lost") return "failed"
+  if (state === "idle") return "idle"
+  if (state === "completed" || state === "cancelled") return "finished"
+  return "unreported"
+}
+
+export function swarmCounts(members: Iterable<SwarmMember>): SwarmCounts {
+  const counts = { running: 0, waiting: 0, idle: 0, failed: 0, blocked: 0, finished: 0 }
+  for (const { state } of members) {
+    const column = swarmColumn(state)
+    if (column === "active") counts.running++
+    else if (column !== "unreported") counts[column]++
+  }
+  return counts
+}
+
+export function swarmSummary(counts: SwarmCounts): string {
+  return [`${counts.running} running`, ...(counts.waiting > 0 ? [`${counts.waiting} waiting`] : []), ...(counts.idle > 0 ? [`${counts.idle} idle`] : []),
+    ...(counts.failed > 0 ? [`${counts.failed} failed`] : []), ...(counts.blocked > 0 ? [`${counts.blocked} blocked`] : []), ...(counts.finished > 0 ? [`${counts.finished} finished`] : [])].join(" · ")
+}
+
+export const swarmStateLabel = (member: Pick<SwarmMember, "state">) => member.state ?? "unreported"
+
+export type SwarmFeedEntry = {
+  readonly eventID: string
+  readonly type: string
+  readonly label: string
+  readonly sessionID: string
+  readonly focusID: string
+  readonly summary: string
+  readonly created: number
+  readonly detail: Readonly<Record<string, unknown>>
+}
+
+export type SwarmExecutionView = {
+  readonly members: readonly SwarmMember[]
+  readonly blocked: readonly BlockedSubagent[]
+  readonly feed: readonly SwarmFeedEntry[]
+}
+
+export const emptySwarmExecution: SwarmExecutionView = { members: [], blocked: [], feed: [] }
+
+export function swarmStatusRow(counts: SwarmCounts) {
+  return { active: counts.running, waiting: counts.waiting, blocked: counts.blocked, text: `${counts.running} active · ${counts.waiting} waiting · ${counts.blocked} blocked` }
+}
+
+export const swarmColumnLabels: Readonly<Record<SwarmColumn, string>> = {
+  active: "Active", waiting: "Waiting", blocked: "Blocked", failed: "Failed", idle: "Idle", finished: "Finished", unreported: "Unreported",
+}
+
+export function swarmBoardColumns(index: SwarmIndex): readonly { readonly key: SwarmColumn; readonly label: string; readonly members: readonly SwarmMember[] }[] {
+  const keys: readonly SwarmColumn[] = ["active", "waiting", "blocked", "failed", "idle", "finished", "unreported"]
+  const all = swarmRoster(index).map((row) => row.member)
+  return keys.flatMap((key) => {
+    const members = all.filter((member) => swarmColumn(member.state) === key)
+    return members.length === 0 && key === "unreported" ? [] : [{ key, label: swarmColumnLabels[key], members }]
+  })
+}
+
+export function swarmRoster(index: SwarmIndex): readonly { readonly member: SwarmMember; readonly depth: number }[] {
+  const rows: { member: SwarmMember; depth: number }[] = []
+  const visit = (id: string, depth: number) => {
+    rows.push({ member: index.byID.get(id)!, depth })
+    index.children.get(id)?.forEach((child) => visit(child, depth + 1))
+  }
+  index.roots.forEach((id) => visit(id, 0))
+  return rows
+}
+
+export function swarmLatest(feed: readonly SwarmFeedEntry[]): ReadonlyMap<string, SwarmFeedEntry> {
+  const latest = new Map<string, SwarmFeedEntry>()
+  for (const entry of feed) {
+    latest.set(entry.sessionID, entry)
+    latest.set(entry.focusID, entry)
+  }
+  return latest
+}
+
+export const swarmGraphNode = { width: 176, height: 48, gapX: 56, gapY: 14 } as const
+
+export type SwarmGraph = {
+  readonly width: number
+  readonly height: number
+  readonly nodes: readonly { readonly member: SwarmMember; readonly x: number; readonly y: number }[]
+  readonly edges: readonly { readonly from: string; readonly to: string; readonly path: string }[]
+}
+
+export function swarmGraph(index: SwarmIndex): SwarmGraph {
+  const { width, height, gapX, gapY } = swarmGraphNode
+  const positions = new Map<string, { x: number; y: number }>()
+  let row = 0
+  const place = (id: string, depth: number): number => {
+    const children = index.children.get(id) ?? []
+    const rows = children.map((child) => place(child, depth + 1))
+    const y = rows.length === 0 ? row++ * (height + gapY) : (Math.min(...rows) + Math.max(...rows)) / 2
+    positions.set(id, { x: depth * (width + gapX), y })
+    return y
+  }
+  index.roots.forEach((id) => place(id, 0))
+  const roster = swarmRoster(index)
+  const nodes = roster.map(({ member }) => ({ member, ...positions.get(member.id)! }))
+  const parents = new Map([...index.children].flatMap(([parent, children]) => children.map((child) => [child, parent] as const)))
+  const edges = roster.flatMap(({ member }) => {
+    const parent = parents.get(member.id)
+    if (parent === undefined) return []
+    const from = positions.get(parent)!
+    const to = positions.get(member.id)!
+    const startX = from.x + width
+    const middle = startX + gapX / 2
+    return [{ from: parent, to: member.id, path: `M${startX} ${from.y + height / 2} C${middle} ${from.y + height / 2} ${middle} ${to.y + height / 2} ${to.x} ${to.y + height / 2}` }]
+  })
+  return { width: Math.max(0, ...nodes.map((node) => node.x + width)), height: Math.max(0, ...nodes.map((node) => node.y + height)), nodes, edges }
+}
+
+export type SwarmFollow = { readonly following: boolean; readonly focusID?: string; readonly seenEventID?: string }
+export const swarmFollowStart: SwarmFollow = { following: true }
+
+export function followAdvance(state: SwarmFollow, feed: readonly SwarmFeedEntry[]): SwarmFollow {
+  const last = feed.at(-1)
+  if (last === undefined || last.eventID === state.seenEventID) return state
+  return { following: state.following, seenEventID: last.eventID, ...(state.following ? { focusID: last.focusID } : state.focusID === undefined ? {} : { focusID: state.focusID }) }
+}
+
+export const followPause = (state: SwarmFollow): SwarmFollow => state.following ? { ...state, following: false } : state
+
+export function followResume(state: SwarmFollow, feed: readonly SwarmFeedEntry[]): SwarmFollow {
+  const last = feed.at(-1)
+  return { following: true, ...(last === undefined ? {} : { seenEventID: last.eventID }), ...(last === undefined ? state.focusID === undefined ? {} : { focusID: state.focusID } : { focusID: last.focusID }) }
+}
+
+export const swarmDrillTarget = (member: Pick<SwarmMember, "id" | "state">): { readonly kind: "session" | "event"; readonly id: string } =>
+  member.state === "blocked" ? { kind: "event", id: member.id } : { kind: "session", id: member.id }

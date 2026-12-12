@@ -13,7 +13,10 @@ async function cli(args: string[], command = ["decision", "list"], respond?: (re
   const server = v5Server((name, data) => {
     if (name === "health.get") return { data: { healthy: true, version: InstallationVersion, pid: process.pid } }
     requests.push(name)
-    if (name === "decision.list") return { data: items }
+    if (name === "decision.list") {
+      expect(data).toEqual({})
+      return { data: items }
+    }
     if (name === "session.permission.reply") {
       expect(data).toEqual({ params: { sessionID: "ses_synthetic", requestID: "per_synthetic" }, payload: { reply: "once" } })
       return { data: {} }
@@ -28,7 +31,7 @@ async function cli(args: string[], command = ["decision", "list"], respond?: (re
     if (path === "/ws/v5/local") return undefined
     requests.push(path)
     expect(request.headers.has("x-ycoding-directory")).toBe(false)
-    return respond?.(request) ?? (path === "/api/decision" ? Response.json({ data: items }) : undefined)
+    return respond?.(request)
   } })
   try {
     const child = Bun.spawn([process.execPath, new URL("../src/tui.ts", import.meta.url).pathname, ...command, ...args, "--server", server.url], { stdin: "ignore", stdout: "pipe", stderr: "pipe" })
@@ -39,9 +42,9 @@ async function cli(args: string[], command = ["decision", "list"], respond?: (re
 
 test("decision list prints a readable table and shell-safe exact decide commands", async () => {
   const result = await cli([])
+  expect(result.requests).toEqual(["decision.list"])
   expect(result.exit).toBe(0)
   expect(result.stderr).toBe("")
-  expect(result.requests).toEqual(["/api/decision"])
   expect(result.stdout).toContain("KIND")
   expect(result.stdout).toContain("SESSION")
   expect(result.stdout).toContain("DIRECTORY")
@@ -70,9 +73,9 @@ test("the released TUI entrypoint replays exact decide argv with both path param
 
 test("decision list --json prints raw items with exact argv and template markers", async () => {
   const result = await cli(["--json"])
+  expect(result.requests).toEqual(["decision.list"])
   expect(result.exit).toBe(0)
   expect(result.stderr).toBe("")
-  expect(result.requests).toEqual(["/api/decision"])
   expect(JSON.parse(result.stdout)).toEqual(items)
 }, 30_000)
 

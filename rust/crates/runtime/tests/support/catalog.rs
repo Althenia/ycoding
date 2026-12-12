@@ -1,5 +1,6 @@
 use ycoding_core::ycoding_store::{
     Catalog, TableDeclaration, analytics, coordination, project, resources, session, usage_cells,
+    workspace_view,
 };
 
 pub const CATALOG: Catalog = Catalog::new(
@@ -51,6 +52,11 @@ pub const CATALOG: Catalog = Catalog::new(
         TableDeclaration::of::<usage_cells::SampleTable>(),
         TableDeclaration::of::<usage_cells::UnpricedTable>(),
         TableDeclaration::of::<usage_cells::BackfillTable>(),
+        TableDeclaration::of::<analytics::facts::FactTable>(),
+        TableDeclaration::of::<analytics::facts::BackfillTable>(),
+        TableDeclaration::of::<analytics::facts::CursorTable>(),
+        TableDeclaration::of::<workspace_view::ViewTable>(),
+        TableDeclaration::of::<workspace_view::SourceTable>(),
     ],
 );
 

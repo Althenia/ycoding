@@ -146,7 +146,7 @@ beforeAll(async () => {
         if (typeof call.body.defer === "boolean") deferred = call.body.defer
         for (const key of ["permissions", "guardrails", "answers"] as const) if (typeof call.body[key] === "string") autonomyModes[key] = String(call.body[key])
       }
-      return { data: { mode: "normal", ...autonomyModes, goal: null, defer: deferred ? {} : null, effective: { ...autonomyModes, inherited: {}, deferred, guardrailsEnabled: true } } }
+      return { data: { mode: "normal", ...autonomyModes, ...(deferred ? { defer: {} } : {}), effective: { ...autonomyModes, inherited: {}, deferred, guardrailsEnabled: true } } }
     }
     if (call.route === "/api/keep-awake") return { data: { state: "off" } }
     if (call.route === "/api/permission/saved") return { data: [] }
@@ -278,10 +278,14 @@ async function wait(page: Page, expression: string) {
     throw new Error(`${String(cause)}\n${JSON.stringify(state)}\n${JSON.stringify(owned?.calls.slice(-12).map(call => [call.method, call.route]))}`, { cause })
   }
 }
-async function open(ready = `document.querySelector('#turn-msg_response')`) {
+async function open(ready = `document.querySelector('#turn-msg_response')`, reference = false) {
   if (!browser) throw new Error("Desktop browser fixture is not ready")
   const page = await browser.openPage()
   await page.injectOnNewDocument(inject)
+  if (reference) {
+    await page.setViewport(1440, 900)
+    await page.injectOnNewDocument(`if (location.origin === ${JSON.stringify(origin)} && !sessionStorage.getItem('ycoding.fixture.reference')) { localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', 'false'); sessionStorage.setItem('ycoding.fixture.reference', 'true'); }`)
+  }
   try {
     await page.navigate(`${origin}/#/sessions/ses_test`)
     await wait(page, `document.querySelector('.rl-session-row-title') && (${ready}) && document.fonts.status === 'loaded'`)
@@ -313,7 +317,7 @@ async function confirm(page: Page, label = "Confirm") {
   await page.pressKey("Enter", "Enter", 13, "\r")
 }
 
-test("defer toggles independently and YOLO requires explicit risk consent", async () => {
+test("approval shortcuts keep defer independent and require explicit YOLO consent", async () => {
   pending = false
   const page = await open()
   const changes = () => owned!.calls.filter((call) => call.method === "PUT" && call.route.endsWith("/autonomy"))
@@ -327,42 +331,54 @@ test("defer toggles independently and YOLO requires explicit risk consent", asyn
     await confirm(page)
     await wait(page, `document.body.textContent.includes('Defer on')`)
     expect(changes().map((call) => call.body)).toEqual([{ defer: true }])
-    await submit("Synthetic ordinary message")
+    await submit("/autonomous manual")
     await wait(page, `(window.__desktopFixture.completed.prompt ?? 0) >= 1`)
+    expect(owned!.calls.find((call) => call.method === "POST" && call.route.endsWith("/prompt"))?.body).toMatchObject({ text: "/autonomous manual" })
+    expect(changes().map((call) => call.body)).toEqual([{ defer: true }])
     expect(deferred).toBe(true)
-    await submit("/autonomous yolo")
+    await submit("/yolo")
     await wait(page, `document.querySelector('.confirm[open]')?.textContent.includes('Accept these risks')`)
     expect(await page.evaluate(`document.querySelector('.confirm').textContent`)).toContain("hard policies and custom rules")
     expect(await page.evaluate(`document.querySelector('.confirm').textContent`)).toContain("full responsibility")
     await confirm(page, "Cancel")
     expect(changes()).toHaveLength(1)
     expect(autonomyModes).toEqual({ permissions: "manual", guardrails: "manual", answers: "manual" })
-    await submit("/autonomous yolo")
+    await submit("/yolo")
     await wait(page, `document.querySelector('.confirm[open]')?.textContent.includes('Accept these risks')`)
     await page.pressKey("Escape", "Escape", 27)
     await wait(page, `!document.querySelector('.confirm[open]')`)
     expect(changes()).toHaveLength(1)
     expect(autonomyModes).toEqual({ permissions: "manual", guardrails: "manual", answers: "manual" })
-    await submit("/autonomous yolo")
-    await confirm(page)
-    await wait(page, `document.querySelector('.composer-policy-chip')?.getAttribute('aria-label') === 'Autonomous YOLO · Defer on'`)
+    await submit("/yolo")
+    await confirm(page, "Accept risk & enable YOLO")
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'YOLO'`)
     expect(changes()).toHaveLength(2)
     expect(autonomyModes).toEqual({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })
+    await command(page, "Set approval mode to Auto")
+    await confirm(page)
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'Auto'`)
+    await submit("/always-ask")
+    await confirm(page)
+    await wait(page, `document.querySelector('.composer-policy-chip')?.textContent.trim() === 'Always Ask'`)
+    expect(deferred).toBe(true)
     await submit("/defer")
     await confirm(page)
     await wait(page, `document.body.textContent.includes('Defer off')`)
-    expect(changes().map((call) => call.body)).toEqual([{ defer: true }, { permissions: "yolo", guardrails: "yolo", answers: "yolo" }, { defer: false }])
-    expect(autonomyModes.answers).toBe("yolo")
+    expect(changes().map((call) => call.body)).toEqual([
+      { defer: true },
+      { permissions: "yolo", guardrails: "yolo", answers: "yolo" },
+      { permissions: "auto", guardrails: "auto", answers: "auto" },
+      { permissions: "manual", guardrails: "manual", answers: "manual" },
+      { defer: false },
+    ])
+    expect(owned!.calls.filter((call) => call.method === "POST" && call.route.endsWith("/prompt"))).toHaveLength(1)
     expect(await page.evaluate(`window.__desktopFixture.errors`)).toEqual([])
   } finally { await page.close() }
 }, 30_000)
 
 async function openReference(ready = `document.querySelector('#turn-msg_response')`) {
-  const page = await open(ready)
+  const page = await open(ready, true)
   try {
-    await page.setViewport(1440, 900)
-    await page.evaluate(`(() => { localStorage.setItem('ycoding.desktop.theme', 'dark'); localStorage.setItem('ycoding.desktop.animations', 'false'); location.reload(); })()`)
-    await wait(page, `(${ready}) && document.fonts.status === 'loaded'`)
     if (captureScene) {
       await page.evaluate(`(() => { if (document.querySelector('.rl-companion')) document.querySelector('.rl-companion-toggle').click(); })()`)
       await wait(page, `!document.querySelector('.rl-companion')`)
@@ -370,6 +386,15 @@ async function openReference(ready = `document.querySelector('#turn-msg_response
     return page
   } catch (cause) { await page.close(); throw cause }
 }
+
+test("reference setup initializes the Session once with the requested appearance", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    expect(await page.evaluate(`[localStorage.getItem('ycoding.desktop.theme'), localStorage.getItem('ycoding.desktop.animations')]`, decodeArray(decodeString))).toEqual(["dark", "false"])
+    expect(owned!.calls.filter(call => call.route === "/api/session/ses_test/snapshot")).toHaveLength(1)
+  } finally { await page.close() }
+}, 30_000)
 
 test("Stitch reference geometry preserves the rail, transcript, dock and inspector hierarchy", async () => {
   referenceScene = true
@@ -2599,6 +2624,233 @@ test("Desktop reads the Swarm Board through the selected Project's generated end
     await page.evaluate(`document.querySelector('[aria-label="Swarm Board"] summary').click()`)
     await wait(page, `document.querySelector('.swarm-board')?.textContent.includes('Verify native Board')`)
     expect(owned?.calls.filter((call) => call.route.endsWith("/board")).map((call) => [call.method, call.route])).toEqual([["GET", `/api/coordination/${sceneGroup.id}/board`]])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop opens the transcript with one bounded Session snapshot", async () => {
+  prepareImplementedSurface()
+  const page = await openReference()
+  try {
+    const reads = owned!.calls.filter(call => /^\/api\/session\/ses_test\/(snapshot|message)$/.test(call.route))
+    expect(reads.map(call => [call.method, call.route, call.query.get("limit"), call.query.get("before")])).toEqual([
+      ["GET", "/api/session/ses_test/snapshot", "100", null],
+    ])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop Team uses the Project snapshot and refreshes it after reconnect", async () => {
+  prepareImplementedSurface()
+  const release = Promise.withResolvers<void>()
+  let refreshed = false
+  const board = () => ({ data: { groupID: sceneGroup.id, nodes: [
+    { sessionID: "ses_test", role: "master", title: "Master", state: "running" },
+    { sessionID: "ses_supervisor", parentSessionID: "ses_test", role: "supervisor", title: "Supervisor", state: "supervising" },
+    { sessionID: "ses_other", parentSessionID: "ses_supervisor", role: "member", title: refreshed ? "Refreshed member" : "Member", state: "idle" },
+    { sessionID: "ses_descendant", parentSessionID: "ses_other", role: "subagent", title: "Descendant", state: "idle" },
+  ], tasks: [], handoffs: [], reviews: [] } })
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? release.promise.then(board) : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Loading Swarm Board')`)
+    expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+    release.resolve()
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')`)
+    await swarmView(page, "members")
+    const roster = await swarmJSON<{ title: string; depth: number }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Members"] > li')].map(item => ({ title: item.querySelector('.swarm-pane__title').textContent, depth: Number(item.style.getPropertyValue('--swarm-depth') || 0) }))`)
+    expect(roster).toEqual([{ title: "Master", depth: 0 }, { title: "Supervisor", depth: 1 }, { title: "Member", depth: 2 }, { title: "Descendant", depth: 3 }])
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'session.execution.started', data: { sessionID: 'ses_descendant' } })`)
+    await wait(page, `document.querySelector('.swarm-pane [data-focus-id="ses_descendant"]')?.dataset.state === 'running'`)
+    refreshed = true
+    await page.evaluate(`window.__desktopFixture.resync()`)
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Refreshed member')`)
+    expect(await page.evaluate(`document.querySelector('.swarm-pane [data-focus-id="ses_descendant"]')?.dataset.state`, decodeString)).toBe("idle")
+  } finally { release.resolve(); await page.close() }
+}, 30_000)
+
+test("Desktop Team reports an unavailable Project Board", async () => {
+  prepareImplementedSurface()
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? new Response(null, { status: 503 }) : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view]')?.textContent.includes('Swarm Board unavailable')`)
+    expect(await page.evaluate(`!!document.querySelector('[data-team-view] .swarm-pane')`, decodeBoolean)).toBe(false)
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop Team refreshes the Project and Board when the Master changes", async () => {
+  prepareImplementedSurface()
+  let replaced = false
+  const projectRoute = `/api/coordination/${sceneGroup.id}`
+  const boardRoute = `${projectRoute}/board`
+  sceneRead = call => {
+    const master = replaced ? sceneParticipant("ses_other") : sceneGroup.master
+    const members = replaced ? [sceneParticipant("ses_test")] : sceneGroup.members
+    const revision = replaced ? 2 : 1
+    if (call.route === "/api/coordination") return { data: [{ id: sceneGroup.id, name: sceneGroup.name, revision, active: true, masterSessionID: master.sessionID, memberCount: members.length, settings: sceneGroup.settings, time: sceneGroup.time }] }
+    if (call.route === projectRoute) return { data: { ...sceneGroup, revision, master, members } }
+    if (call.route === boardRoute) return { data: { groupID: sceneGroup.id, nodes: [
+      { sessionID: master.sessionID, role: "master", title: replaced ? "Replacement Master" : "Original Master", state: "idle" },
+      ...members.map(member => ({ sessionID: member.sessionID, parentSessionID: master.sessionID, role: "member", title: member.title, state: "idle" })),
+    ], tasks: [], handoffs: [], reviews: [] } }
+    return undefined
+  }
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Original Master')`)
+    replaced = true
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'coordination.updated', data: { groupID: '${sceneGroup.id}', sessionID: 'ses_other', revision: 2 } })`)
+    await wait(page, `document.querySelector('.swarm-pane')?.textContent.includes('Replacement Master')`)
+    expect(owned!.calls.filter(call => call.route === projectRoute || call.route === boardRoute).map(call => [call.method, call.route])).toEqual([
+      ["GET", projectRoute], ["GET", boardRoute], ["GET", projectRoute], ["GET", boardRoute],
+    ])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop Team reuses its ready Board and refreshes changes received while closed", async () => {
+  prepareImplementedSurface()
+  let title = "Initial member"
+  sceneRead = call => call.route === `/api/coordination/${sceneGroup.id}/board` ? { data: {
+    groupID: sceneGroup.id,
+    nodes: [
+      { sessionID: "ses_test", role: "master", title: "Master", state: "running" },
+      { sessionID: "ses_other", parentSessionID: "ses_test", role: "member", title, state: "idle" },
+    ],
+    tasks: [], handoffs: [], reviews: [],
+  } } : undefined
+  const page = await openReference()
+  try {
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Initial member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(1)
+    await clickText(page, ".rl-top button", "Conversation")
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Initial member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(1)
+    await clickText(page, ".rl-top button", "Conversation")
+    title = "Updated member"
+    await page.evaluate(`window.__desktopFixture.emit({ type: 'coordination.updated', data: { groupID: '${sceneGroup.id}', sessionID: 'ses_test', revision: 2 } })`)
+    await clickText(page, ".rl-top button", "Team")
+    await wait(page, `document.querySelector('[data-team-view] .swarm-pane')?.textContent.includes('Updated member')`)
+    expect(owned!.calls.filter(call => call.route.endsWith("/board"))).toHaveLength(2)
+  } finally { await page.close() }
+}, 30_000)
+
+type SwarmNode = { id: string; title: string; role: string; state: string; children?: SwarmNode[] }
+type SwarmFeed = { eventID: string; type: string; label: string; sessionID: string; summary: string }
+type SwarmGraph = { nodes: { id: string; title: string; role: string; state: string }[]; edges: { from: string; to: string }[] }
+const swarmRecording = await Bun.file(path.join(import.meta.dir, "../../protocol/test/fixtures/swarm-execution.json")).json() as { events: Record<string, unknown>[]; expected: { masterID: string; hierarchy: SwarmNode; states: Record<string, string>; counts: { running: number; waiting: number; idle: number; failed: number; blocked: number; finished: number }; blocked: { id: string; parentID: string; agent: string; reason: string; message: string; running: boolean }[]; statusRow: { active: number; waiting: number; blocked: number; text: string }; feed: SwarmFeed[]; graph: SwarmGraph } }
+const swarmColumnOf: Record<string, string> = { running: "active", waiting: "waiting", blocked: "blocked", failed: "failed", idle: "idle", completed: "finished" }
+
+async function openSwarmPane(page: Page) {
+  const { events, expected } = swarmRecording
+  await page.evaluate(`location.hash = '#/sessions/${expected.masterID}'`)
+  await clickText(page, '.rl-top button', "Team")
+  await wait(page, `document.querySelector('[data-team-view]')`)
+  expect(await page.evaluate(`!!document.querySelector('.swarm-pane')`, decodeBoolean)).toBe(false)
+  for (const event of events) await page.evaluate(`window.__desktopFixture.emit(${JSON.stringify(event)})`)
+  await wait(page, `document.querySelector('[data-team-view] .swarm-pane [data-focus-id="${expected.blocked[0]!.id}"]')`)
+}
+
+const swarmView = async (page: Page, view: "board" | "members" | "graph") => {
+  await page.evaluate(`document.querySelector('.swarm-pane [data-view="${view}"]').click()`)
+  await wait(page, `document.querySelector('.swarm-pane [role="tabpanel"]')?.getAttribute('aria-label') === ${JSON.stringify({ board: "Board", members: "Members", graph: "Graph" }[view])}`)
+}
+
+const swarmJSON = async <T,>(page: Page, expression: string) => JSON.parse(await page.evaluate(`JSON.stringify(${expression})`, decodeString)) as T
+
+test("Desktop swarm pane shows the recorded hierarchy, states, counts and blocked request in Board, Members and Graph", async () => {
+  const { expected } = swarmRecording
+  const blocked = expected.blocked[0]!
+  const page = await open()
+  try {
+    await openSwarmPane(page)
+    const status = await swarmJSON<{ text: string; active: string; waiting: string; blocked: string }>(page, `(() => { const element = document.querySelector('.swarm-pane [aria-label="Swarm status"]'); return { text: element.textContent, active: element.dataset.active, waiting: element.dataset.waiting, blocked: element.dataset.blocked } })()`)
+    expect(status).toEqual({ text: expected.statusRow.text, active: String(expected.statusRow.active), waiting: String(expected.statusRow.waiting), blocked: String(expected.statusRow.blocked) })
+
+    const columns = await swarmJSON<Record<string, { id: string; state: string; reason?: string; opensSession: boolean }[]>>(page, `Object.fromEntries([...document.querySelectorAll('.swarm-pane [data-column]')].map(column => [column.dataset.column, [...column.querySelectorAll('li[data-focus-id]')].map(item => ({ id: item.dataset.focusId, state: item.dataset.state, reason: item.querySelector('.swarm-pane__reason')?.textContent, opensSession: !!item.querySelector('[data-action="open-session"]') }))]))`)
+    const boardStates = Object.fromEntries(Object.values(columns).flat().map(item => [item.id, item.state]))
+    expect(boardStates).toEqual(expected.states)
+    for (const [column, items] of Object.entries(columns)) for (const item of items) expect(swarmColumnOf[item.state]).toBe(column)
+    const counts = { running: columns.active?.length ?? 0, waiting: columns.waiting?.length ?? 0, idle: columns.idle?.length ?? 0, failed: columns.failed?.length ?? 0, blocked: columns.blocked?.length ?? 0, finished: columns.finished?.length ?? 0 }
+    expect(counts).toEqual(expected.counts)
+    const blockedItem = columns.blocked!.find(item => item.id === blocked.id)!
+    expect(blockedItem.reason).toContain(blocked.message)
+    expect(blockedItem.opensSession).toBe(false)
+    expect(blocked.running).toBe(false)
+    expect(columns.active!.map(item => item.id)).not.toContain(blocked.id)
+
+    await swarmView(page, "members")
+    const roster = await swarmJSON<{ id: string; depth: number; state: string; role: string; title: string }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Members"] > li')].map(item => ({ id: item.dataset.focusId, depth: Number(item.style.getPropertyValue('--swarm-depth') || 0), state: item.dataset.state, role: item.dataset.role, title: item.querySelector('.swarm-pane__title').textContent }))`)
+    const flatten = (node: SwarmNode, depth: number): { id: string; depth: number; state: string; role: string; title: string }[] => [{ id: node.id, depth, state: node.state, role: node.role, title: node.title }, ...(node.children ?? []).flatMap(child => flatten(child, depth + 1))]
+    expect(roster).toEqual(flatten(expected.hierarchy, 0))
+    expect(roster.find(row => row.id === blocked.id)).toMatchObject({ state: "blocked", depth: 2 })
+    expect(roster.some(row => row.depth > 2 && row.id === blocked.id)).toBe(false)
+    expect(await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Members"] [data-focus-id="${blocked.id}"] [data-action="open-session"]') === null`, decodeBoolean)).toBe(true)
+
+    await swarmView(page, "graph")
+    const graph = await swarmJSON<SwarmGraph>(page, `({ nodes: [...document.querySelectorAll('.swarm-pane .swarm-pane__node')].map(node => ({ id: node.dataset.focusId, title: node.querySelector('.swarm-pane__title').textContent, role: node.dataset.role, state: node.dataset.state })), edges: [...document.querySelectorAll('.swarm-pane svg path')].map(path => ({ from: path.dataset.from, to: path.dataset.to })) })`)
+    const byID = <T extends { id: string }>(items: T[]) => items.toSorted((left, right) => left.id.localeCompare(right.id))
+    expect(byID(graph.nodes)).toEqual(byID(expected.graph.nodes))
+    const edgeKey = (edge: { from: string; to: string }) => `${edge.from}>${edge.to}`
+    expect(graph.edges.map(edgeKey).toSorted()).toEqual(expected.graph.edges.map(edgeKey).toSorted())
+    expect(graph.nodes.filter(node => node.state === "running").map(node => node.id)).not.toContain(blocked.id)
+
+    const feed = await swarmJSON<{ eventID: string; summary: string; label: string }[]>(page, `[...document.querySelectorAll('.swarm-pane [aria-label="Live feed"] li[data-event-id]')].map(item => ({ eventID: item.dataset.eventId, label: item.querySelector('.swarm-pane__label').textContent, summary: item.textContent.slice(item.querySelector('.swarm-pane__label').textContent.length).trim() }))`)
+    expect(feed).toEqual(expected.feed.toReversed().map(entry => ({ eventID: entry.eventID, label: entry.label, summary: entry.summary })))
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
+  } finally { await page.close() }
+}, 30_000)
+
+test("Desktop swarm pane follows live events, pauses on user input and drills into sessions and event details", async () => {
+  const { expected } = swarmRecording
+  const blocked = expected.blocked[0]!
+  const lastEvent = expected.feed.at(-1)!
+  const page = await open()
+  try {
+    await openSwarmPane(page)
+    const followState = () => swarmJSON<{ pressed: string; label: string; following: string; focused: string[] }>(page, `({ pressed: document.querySelector('.swarm-pane [data-action="follow"]').getAttribute('aria-pressed'), label: document.querySelector('.swarm-pane [data-action="follow"]').textContent, following: document.querySelector('.swarm-pane__body').dataset.following, focused: [...document.querySelectorAll('.swarm-pane [data-focused="true"]')].map(item => item.dataset.focusId) })`)
+    expect(await followState()).toEqual({ pressed: "true", label: "Following live", following: "true", focused: [blocked.id] })
+
+    await page.evaluate(`document.querySelector('.swarm-pane__body').dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 40 }))`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'false'`)
+    expect(await followState()).toEqual({ pressed: "false", label: "Resume live", following: "false", focused: [blocked.id] })
+    const later = { id: "evt_swarm_022", created: 3200, sourceEpoch: "epoch_swarm", type: "session.execution.started", durable: { aggregateID: "ses_swarm_tests", seq: 3, version: 1 }, data: { sessionID: "ses_swarm_tests" } }
+    await page.evaluate(`window.__desktopFixture.emit(${JSON.stringify(later)})`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Live feed"] li[data-event-id="evt_swarm_022"]')`)
+    expect(await followState()).toEqual({ pressed: "false", label: "Resume live", following: "false", focused: [blocked.id] })
+    await page.evaluate(`document.querySelector('.swarm-pane [data-action="follow"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'true'`)
+    const resumed = await followState()
+    expect(resumed).toMatchObject({ pressed: "true", label: "Following live" })
+    expect(resumed.focused).toEqual(["ses_swarm_tests"])
+    await page.evaluate(`document.querySelector('.swarm-pane [data-action="follow"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane__body').dataset.following === 'false'`)
+
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Live feed"] li[data-event-id="${lastEvent.eventID}"] button').click()`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+    const details = await swarmJSON<{ text: string; json: Record<string, unknown> }>(page, `({ text: document.querySelector('.swarm-pane [aria-label="Event details"] dl').textContent, json: JSON.parse(document.querySelector('.swarm-pane [aria-label="Event details"] pre').textContent) })`)
+    for (const text of [lastEvent.eventID, lastEvent.type, lastEvent.summary, "Web lane"]) expect(details.text).toContain(text)
+    expect(JSON.stringify(details.json)).toContain(blocked.reason)
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Event details"] [data-action="close-event"]').click()`)
+    await wait(page, `!document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+
+    await swarmView(page, "graph")
+    await page.evaluate(`document.querySelector('.swarm-pane .swarm-pane__node[data-focus-id="${blocked.id}"]').click()`)
+    await wait(page, `document.querySelector('.swarm-pane [aria-label="Event details"]')`)
+    expect(await page.evaluate(`location.hash`, decodeString)).toBe(`#/sessions/${expected.masterID}`)
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Event details"] [data-action="open-session"]').click()`)
+    await wait(page, `location.hash === '#/sessions/${blocked.parentID}'`)
+
+    await page.evaluate(`location.hash = '#/sessions/${expected.masterID}'`)
+    await clickText(page, '.rl-top button', "Team")
+    await wait(page, `document.querySelector('.swarm-pane')`)
+    await swarmView(page, "members")
+    await page.evaluate(`document.querySelector('.swarm-pane [aria-label="Members"] [data-focus-id="ses_swarm_api"] [data-action="open-session"]').click()`)
+    await wait(page, `location.hash === '#/sessions/ses_swarm_api'`)
+    expect(await page.evaluate(`window.__desktopFixture.errors`, decodeArray((value: unknown) => value))).toEqual([])
   } finally { await page.close() }
 }, 30_000)
 

@@ -7,9 +7,9 @@ use crate::{
         ToolCall, ToolChoice, ToolInputEvent, ToolResult, ToolResultValue, Usage,
     },
     provider_error::{Failure, classify},
-    route::{Protocol, StreamParser},
+    route::{Executor, Prepared, Protocol, StreamParser},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future, pin::Pin};
 use ycoding_schema::{JsonValue, LosslessString, llm::ToolContent, parse_json};
 
 pub struct AnthropicMessages;
@@ -41,6 +41,7 @@ impl AnthropicMessages {
             text: Vec::new(),
             reasoning: Vec::new(),
             stop: None,
+            input_transformations: None,
             terminal: false,
         }
     }
@@ -48,6 +49,25 @@ impl AnthropicMessages {
 impl Protocol for AnthropicMessages {
     fn response_formats(&self) -> &'static [&'static str] {
         &["json"]
+    }
+    fn dispatch<'a>(
+        &'a self,
+        executor: &'a Executor,
+        prepared: &'a mut Prepared,
+    ) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, Error>> + Send + 'a>> {
+        Box::pin(async move {
+            let result = executor.execute(prepared).await;
+            match &result {
+                Err(error)
+                    if crate::claude_code::binding_eligible(prepared)
+                        && crate::claude_code::binding_rejected(error) =>
+                {
+                    crate::claude_code::enable_binding(prepared)?;
+                    executor.execute(prepared).await
+                }
+                _ => result,
+            }
+        })
     }
     fn request_headers(
         &self,
@@ -164,6 +184,7 @@ fn thinking(request: &Request, capabilities: &Capabilities) -> Result<Option<Jso
             }
             Ok(Some(value))
         }
+        Some("between_tools") => Ok(Some(json::object([("type", s("between_tools"))]))),
         Some("disabled") => {
             if capabilities.adaptive_thinking == ThinkingMode::Required {
                 return Err(Error::invalid(format!(
@@ -622,6 +643,7 @@ pub struct Parser {
     text: Vec<String>,
     reasoning: Vec<String>,
     stop: Option<(FinishReason, Option<JsonValue>)>,
+    input_transformations: Option<JsonValue>,
     terminal: bool,
 }
 fn metadata(key: &str, value: JsonValue) -> Option<JsonValue> {
@@ -736,6 +758,9 @@ impl Parser {
         let mut events = Vec::new();
         match kind {
             "message_start" => {
+                self.input_transformations = get(event, "message")
+                    .and_then(|message| get(message, "input_transformations"))
+                    .cloned();
                 if let Some(usage) = get(event, "message").and_then(|message| get(message, "usage"))
                 {
                     self.merge_usage(usage);
@@ -923,6 +948,9 @@ impl Parser {
                 }
             }
             "message_delta" => {
+                if let Some(transformations) = get(event, "input_transformations") {
+                    self.input_transformations = Some(transformations.clone());
+                }
                 if let Some(usage) = get(event, "usage") {
                     self.merge_usage(usage);
                 }
@@ -947,8 +975,17 @@ impl Parser {
                 }
             }
             "message_stop" => {
-                let (reason, provider_metadata) =
+                let (reason, mut provider_metadata) =
                     self.stop.take().ok_or_else(Error::missing_terminal)?;
+                if let Some(transformations) = self.input_transformations.take() {
+                    let mut anthropic = provider_metadata
+                        .as_ref()
+                        .and_then(|value| get(value, "anthropic"))
+                        .cloned()
+                        .unwrap_or_else(json::empty);
+                    json::set(&mut anthropic, "inputTransformations", transformations);
+                    provider_metadata = Some(json::object([("anthropic", anthropic)]));
+                }
                 self.start(&mut events);
                 for id in self.reasoning.clone() {
                     self.end(&mut events, id, true, None);

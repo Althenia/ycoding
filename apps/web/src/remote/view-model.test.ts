@@ -55,9 +55,9 @@ test("family task activity separates running, waiting and supervising ownership"
 
 test("project chips follow the pin and precede autonomy", () => {
   const base = { id: "ses_a", title: "A", status: "idle" as const, pinned: true, autonomy: "normal" as const, permissions: "manual" as const, guardrails: "manual" as const, answers: "manual" as const }
-  expect(sessionStateChips({ ...base, projectRole: "master", projectName: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Autonomous Manual"])
+  expect(sessionStateChips({ ...base, projectRole: "master", projectName: "Atlas" }).map((chip) => chip.label)).toEqual(["Pinned", "Master · Atlas", "Approval: Always Ask"])
   expect(sessionStateChips({ ...base, projectRole: "member", projectName: "Atlas" })).toContainEqual({ label: "Member · Atlas", tone: "neutral" })
-  expect(sessionStateChips(base).map((chip) => chip.label)).toEqual(["Pinned", "Autonomous Manual"])
+  expect(sessionStateChips(base).map((chip) => chip.label)).toEqual(["Pinned", "Approval: Always Ask"])
 })
 
 test("only known available models without offered effort explain their settings", () => {
@@ -396,18 +396,18 @@ describe("sessionStateChips", () => {
 
   test("always reports the Autonomous state when autonomy is known and never invents a guardrail chip", () => {
     const labels = sessionStateChips(session(manualAll)).map((chip) => chip.label)
-    expect(labels).toContain("Autonomous Manual")
+    expect(labels).toContain("Approval: Always Ask")
     expect(labels).not.toContain("goal")
     expect(labels.some((label) => label.startsWith("Guardrails"))).toBe(false)
   })
 
-  test("reports effective category modes in heading order before goal and sleep", () => {
+  test("reports one effective approval chip before goal and defer", () => {
     expect(sessionStateChips(session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", goalActive: true, deferred: true })))
-      .toEqual([{ label: "Autonomous YOLO", tone: "attention" }, { label: "goal", tone: "neutral" }, { label: "deferred", tone: "success" }])
-    expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "auto" }))).toEqual([{ label: "Autonomous Auto", tone: "neutral" }])
+      .toEqual([{ label: "Approval: YOLO", tone: "attention" }, { label: "goal", tone: "neutral" }, { label: "deferred", tone: "success" }])
+    expect(sessionStateChips(session({ permissions: "auto", guardrails: "auto", answers: "auto" }))).toEqual([{ label: "Approval: Auto", tone: "neutral" }])
     expect(sessionStateChips(session({ permissions: "auto", guardrails: "yolo", answers: "manual", deferred: true })))
-      .toEqual([{ label: "Permissions Auto", tone: "neutral" }, { label: "Guardrails YOLO", tone: "attention" }, { label: "Answers Manual", tone: "neutral" }, { label: "deferred", tone: "success" }])
-    expect(sessionStateChips(session({ ...manualAll, deferred: true })).map((chip) => chip.label)).toEqual(["Autonomous Manual", "deferred"])
+      .toEqual([{ label: "Approval: Mixed", tone: "attention" }, { label: "deferred", tone: "success" }])
+    expect(sessionStateChips(session({ ...manualAll, deferred: true })).map((chip) => chip.label)).toEqual(["Approval: Always Ask", "deferred"])
     expect(sessionStateChips(session({ autonomy: undefined }))).toEqual([])
     expect(sessionStateChips(session({}))).toEqual([])
   })
@@ -416,7 +416,7 @@ describe("sessionStateChips", () => {
     const labels = sessionStateChips(
       session({ permissions: "yolo", guardrails: "yolo", answers: "yolo", agent: "god", model: "openai/gpt-5", status: "running" }),
     ).map((chip) => chip.label)
-    expect(labels).toContain("Autonomous YOLO")
+    expect(labels).toContain("Approval: YOLO")
     expect(labels).not.toContain("god")
     expect(labels).not.toContain("openai/gpt-5")
     expect(labels).toContain("Running")
@@ -432,7 +432,7 @@ describe("sessionStateChips", () => {
   test("leads a failed Session with a neutral Failed chip", () => {
     const chips = sessionStateChips(session({ ...manualAll, status: "failed", goalActive: true }))
     expect(chips[0]).toEqual({ label: "Failed", tone: "neutral" })
-    expect(chips.map((chip) => chip.label)).toEqual(["Failed", "Autonomous Manual", "goal"])
+    expect(chips.map((chip) => chip.label)).toEqual(["Failed", "Approval: Always Ask", "goal"])
   })
 
   test("only attention roots outside the failed set make the Sessions navigation wait", () => {

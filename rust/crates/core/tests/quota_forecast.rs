@@ -1461,6 +1461,71 @@ fn forecast_location() -> location::Ref {
     location::Ref::decode(&parse_json(r#"{"directory":"/synthetic"}"#).unwrap()).unwrap()
 }
 
+#[tokio::test]
+async fn expired_quota_publication_wakes_preparation_once() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    let store = core_store();
+    let credentials = credential::Service::new(store.client());
+    let usage = Service::new(credentials, Endpoints::default()).unwrap();
+    let views = ycoding_core::usage_view::Service::new(
+        ycoding_core::session::store::Service::new(store.client()),
+        None,
+    );
+    let provider = provider::Id("anthropic".into());
+    usage
+        .observe(
+            provider_usage::Observation {
+                provider_id: provider.clone(),
+                label: "Anthropic".into(),
+                source: "response_headers".into(),
+                stability: "observed".into(),
+                observed_at: NonNegativeInt::new(ORIGIN).unwrap(),
+                windows: vec![window(
+                    Some(100.0),
+                    &Extra {
+                        unit: Some("percent"),
+                        reset_at: Some(ORIGIN + 50),
+                        ..Extra::default()
+                    },
+                )],
+            },
+            None,
+        )
+        .unwrap();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let notified = wakes.clone();
+    usage.observe_changes(move || {
+        notified.fetch_add(1, Ordering::SeqCst);
+        true
+    });
+    let location = forecast_location();
+    assert!(usage.prepared(&location, 0).unwrap().is_none());
+    assert!(
+        usage
+            .publish(
+                &views,
+                &location,
+                0,
+                &[provider],
+                NonNegativeInt::new(ORIGIN).unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    wakes.store(0, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(55)).await;
+    assert!(usage.prepared(&location, 0).unwrap().is_none());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(usage.prepared(&location, 0).unwrap().is_none());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    usage.shutdown().await.unwrap();
+}
+
 fn key_quota(forecast: &usage_forecast::Info) -> usage_forecast::Quota {
     forecast
         .quotas

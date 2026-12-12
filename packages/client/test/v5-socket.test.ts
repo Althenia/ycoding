@@ -1138,6 +1138,135 @@ test("cancelling an interrupted read while it waits for reconnect does not resen
   }
 }, 5000)
 
+const internalAbort = () => new DOMException("The operation was aborted", "AbortError")
+
+const interruptedReads = [
+  { name: "session.outstanding", read: (api: ReturnType<typeof make>, signal?: AbortSignal) => api.session.outstanding(undefined, signal ? { signal } : undefined) },
+  { name: "location.get", read: (api: ReturnType<typeof make>, signal?: AbortSignal) => api.location.get({ location: { directory: "/fixture" } }, signal ? { signal } : undefined) },
+]
+
+test.each(interruptedReads.flatMap((entry) => [{ ...entry, signalled: false }, { ...entry, signalled: true }]))(
+  "an internal reconnect abort does not cancel $name (caller signal: $signalled) and the read resends after the connection returns",
+  async ({ name, read, signalled }) => {
+    const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+    const sockets = sequence(peers, new Set([1]))
+    const client = make({ discover: async () => endpoint, socket: sockets.socket })
+    const aborted = Promise.withResolvers<void>()
+    let waits = 0
+    const resilient = resendUnsent(() => client, {
+      reconnected: () => {
+        if (waits++ > 0) return client.transport.ready()
+        aborted.resolve()
+        return Promise.reject(internalAbort())
+      },
+      revision: () => 1,
+      admit: () => true,
+    })
+    peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+    const controller = new AbortController()
+    try {
+      await sockets.constructed[0]
+      peers[0]!.socket.close()
+      const result = read(resilient as ReturnType<typeof make>, signalled ? controller.signal : undefined).catch((error: unknown) => error)
+      await aborted.promise
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(peers[1]!.requests).toHaveLength(0)
+      void client.transport.reconnect()
+      expect(await result).toMatchObject({ _tag: "InvalidRequestError" })
+      expect(peers[0]!.requests).toHaveLength(0)
+      expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual([name])
+    } finally {
+      client.transport.close()
+    }
+  },
+  5000,
+)
+
+test("a replaced client resends the interrupted read on its successor when the internal wait aborts", async () => {
+  const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+  const sockets = sequence(peers, new Set([1]))
+  const first = make({ discover: async () => endpoint, socket: sockets.socket })
+  const second = make({ discover: async () => endpoint, socket: sockets.socket })
+  let target = first
+  const resilient = resendUnsent(() => target, {
+    reconnected: async () => {
+      if (target === second) return second.transport.ready()
+      target = second
+      throw internalAbort()
+    },
+    revision: () => 1,
+    admit: () => true,
+  })
+  peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+  try {
+    await sockets.constructed[0]
+    peers[0]!.socket.close()
+    expect(await resilient.location.get({ location: { directory: "/fixture" } }).catch((error: unknown) => error)).toMatchObject({ _tag: "InvalidRequestError" })
+    expect(peers[0]!.requests).toHaveLength(0)
+    expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual(["location.get"])
+  } finally {
+    first.transport.close()
+    second.transport.close()
+  }
+}, 5000)
+
+test("an internal abort while waiting for an admissible connection keeps the read waiting", async () => {
+  const peers = [new ScriptedPeer("connection-1"), new ScriptedPeer("connection-2")]
+  const sockets = sequence(peers, new Set([1]))
+  const client = make({ discover: async () => endpoint, socket: sockets.socket })
+  const rejected = Promise.withResolvers<void>()
+  let admissible = false
+  const resilient = resendUnsent(() => client, {
+    reconnected: async () => undefined,
+    waitForChange: () => { rejected.resolve(); return Promise.reject(internalAbort()) },
+    revision: () => 1,
+    admit: () => admissible,
+  })
+  peers[1]!.onRequest = (dispatch) => peers[1]!.reject(dispatch)
+  try {
+    await sockets.constructed[0]
+    peers[0]!.socket.close()
+    const result = resilient.session.outstanding().catch((error: unknown) => error)
+    await rejected.promise
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(peers[1]!.requests).toHaveLength(0)
+    admissible = true
+    void client.transport.reconnect()
+    expect(await result).toMatchObject({ _tag: "InvalidRequestError" })
+    expect(peers[1]!.requests.map((request) => request.operation.diagnosticName)).toEqual(["session.outstanding"])
+  } finally {
+    client.transport.close()
+  }
+}, 5000)
+
+test("aborting the caller while the policy wait rejects with its abort reason cancels the read and sends nothing", async () => {
+  const peer = new ScriptedPeer()
+  const client = make({ endpoint, socket: () => { queueMicrotask(() => peer.socket.open()); return peer.socket } })
+  const waiting = Promise.withResolvers<void>()
+  const resilient = resendUnsent(() => client, {
+    reconnected: (signal) => new Promise<void>((_, reject) => {
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+      waiting.resolve()
+    }),
+    revision: () => 1,
+    admit: () => true,
+  })
+  try {
+    await client.transport.ready()
+    const arrived = peer.nextRequest()
+    const controller = new AbortController()
+    const result = resilient.location.get({ location: { directory: "/fixture" } }, { signal: controller.signal }).catch((error: unknown) => error)
+    await arrived
+    peer.socket.close()
+    await waiting.promise
+    controller.abort()
+    expect(await result).toMatchObject({ status: "unsent", reason: "Request cancelled before transmission", resendable: false })
+    expect(peer.requests).toHaveLength(1)
+  } finally {
+    client.transport.close()
+  }
+}, 5000)
+
 test("an invalid request is not mistaken for temporary capacity pressure", async () => {
   const peer = new ScriptedPeer()
   const client = make({ endpoint, socket: () => { queueMicrotask(() => peer.socket.open()); return peer.socket } })
@@ -1444,6 +1573,93 @@ test("REQ-WIRE-011 a replacement connection discards events still buffered behin
     await client.transport.reconnect()
     expect(await log.next().catch((error: unknown) => error)).toMatchObject({ status: "resync" })
     expect(client.transport.connectionEpoch).toBe("connection-2")
+  } finally {
+    client.transport.close()
+  }
+})
+
+function overflowHarness() {
+  const peer = new ScriptedPeer()
+  let subscriptions = 0
+  let sockets = 0
+  peer.onRequest = (dispatch) => {
+    if (dispatch.operation.diagnosticName === "event.subscribe") {
+      peer.subscribe(dispatch, `subscription-${++subscriptions}`)
+      return
+    }
+    if (dispatch.operation.diagnosticName === "event.unsubscribe") {
+      peer.result(dispatch, {
+        typeName: event_unsubscribe_ResultSchema.typeName,
+        payload: encodeStrict(event_unsubscribe_ResultSchema, create(event_unsubscribe_ResultSchema, { data: {} })),
+      })
+      return
+    }
+    peer.result(dispatch, { typeName: health_get_ResultSchema.typeName, payload: health() })
+  }
+  const client = make({
+    endpoint,
+    socket: () => {
+      sockets++
+      queueMicrotask(() => peer.socket.open())
+      return peer.socket
+    },
+  })
+  return { peer, client, sockets: () => sockets }
+}
+
+test("a server StreamEnd for one event.subscribe stream invalidates only that stream and leaves its sibling live", async () => {
+  const { peer, client, sockets } = overflowHarness()
+  try {
+    const first = client.event.subscribe()[Symbol.asyncIterator]()
+    const second = client.event.subscribe()[Symbol.asyncIterator]()
+    expect((await first.next()).value).toMatchObject({ type: "server.connected" })
+    expect((await second.next()).value).toMatchObject({ type: "server.connected" })
+    expect(sockets()).toBe(1)
+    expect([...peer.subscriptions.keys()]).toEqual(["subscription-1", "subscription-2"])
+
+    peer.events("subscription-1", [catalog("a_1"), catalog("a_2")])
+    peer.events("subscription-2", [catalog("b_1")])
+    peer.end("subscription-1")
+
+    expect((await first.next()).value).toMatchObject({ id: "a_1" })
+    expect((await first.next()).value).toMatchObject({ id: "a_2" })
+    const failure = await first.next().catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(V5ClientError)
+    expect(failure).toMatchObject({
+      status: "resync",
+      operation: "event.subscribe",
+      reason: "Subscription ended by the server; resume from the last durable cursor",
+    })
+    expect(client.transport.state).toBe("established")
+
+    expect((await second.next()).value).toMatchObject({ id: "b_1" })
+    peer.events("subscription-2", [catalog("b_2"), catalog("b_3")])
+    expect((await second.next()).value).toMatchObject({ id: "b_2" })
+    expect((await second.next()).value).toMatchObject({ id: "b_3" })
+    expect(client.transport.state).toBe("established")
+
+    await second.return?.()
+    peer.end("subscription-2")
+    expect(await second.next()).toEqual({ done: true, value: undefined })
+    expect((await client.health.get()).healthy).toBe(true)
+    expect(client.transport.state).toBe("established")
+    expect(sockets()).toBe(1)
+  } finally {
+    client.transport.close()
+  }
+})
+
+test("a server StreamEnd after the consumer returned an event.subscribe stream ends gracefully", async () => {
+  const { peer, client } = overflowHarness()
+  try {
+    const events = client.event.subscribe()[Symbol.asyncIterator]()
+    await events.next()
+    peer.events("subscription-1", [catalog("late_1")])
+    await events.return?.()
+    peer.end("subscription-1")
+    expect(await events.next()).toEqual({ done: true, value: undefined })
+    expect((await client.health.get()).healthy).toBe(true)
+    expect(client.transport.state).toBe("established")
   } finally {
     client.transport.close()
   }

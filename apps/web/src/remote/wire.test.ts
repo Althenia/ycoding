@@ -18,6 +18,7 @@ test("global Dots and the Usage dashboard use machine-scoped v5 requests", () =>
     ["dots.get", undefined],
     ["dots.set", { enabled: true, expectedRevision: 6 }],
     ["usage.dashboard", { refresh: true }],
+    ["usage.dashboard", { breakdown: { group: "model" }, refresh: false }],
   ] as const) {
     const prepared = prepareRemoteRequest(operation, { input })
     expect(prepared.scope.target).toEqual({ case: "machine", value: { $typeName: "ycoding.v5.Empty" } })

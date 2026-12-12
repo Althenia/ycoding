@@ -167,3 +167,5 @@
   .team-overview__close { display:none; }
   .team-overview__inspector { max-block-size:none; overflow:visible; border:0; padding:0; }
 }
+.team-swarm { display:grid; flex:1 1 100%; gap:var(--yc-space-2); min-inline-size:0; }
+.team-swarm > h3 { margin:0; font-size:var(--yc-size-sm); }

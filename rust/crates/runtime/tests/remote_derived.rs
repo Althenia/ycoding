@@ -299,6 +299,7 @@ impl Harness {
         scope: v5::Scope,
         payload: Vec<u8>,
     ) -> v5::TypedPayload {
+        remote_derived_support::settle_views().await;
         let id = self
             .opening
             .request(operation(name).operation_id, scope, payload)

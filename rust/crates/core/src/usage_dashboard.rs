@@ -35,10 +35,10 @@ impl Service {
             .into_iter()
             .filter_map(Clone::clone)
             .collect::<Vec<_>>();
-        if input.refresh.unwrap_or(false) && self.views.refresh_prepared(&inputs).is_err() {
-            return failure();
-        }
-        let prepared = match self.views.read_prepared(&inputs) {
+        let prepared = match self
+            .views
+            .dashboard(&inputs, input.refresh.unwrap_or(false))
+        {
             Ok(Some(prepared)) => prepared,
             Ok(None) => return domain::Info::Preparing,
             Err(_) => return failure(),
@@ -53,6 +53,7 @@ impl Service {
         }
         domain::Info::Ready(Box::new(domain::Ready {
             as_of: prepared.as_of,
+            backfilling: prepared.backfilling.then_some(true),
             revision: prepared.revision,
             summary: prepared.summary,
             quota,

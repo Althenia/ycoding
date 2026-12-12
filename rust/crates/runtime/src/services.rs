@@ -32,6 +32,7 @@ pub struct Identity {
 pub struct Core {
     pub generation: ycoding_core::generation_activity::Service,
     pub usage_dashboard: Option<ycoding_core::usage_dashboard::Service>,
+    pub(crate) quota_published: Option<tokio::sync::watch::Sender<()>>,
     pub coordination: ycoding_core::coordination::Service,
     pub coordination_runtime: Option<ycoding_core::coordination::runtime::Runtime>,
     pub(crate) captured: Arc<crate::remote_derived::captured::Cache>,
@@ -175,6 +176,7 @@ impl Core {
         Self {
             generation,
             usage_dashboard: None,
+            quota_published: None,
             coordination,
             coordination_runtime: Some(coordination_runtime),
             captured: crate::remote_derived::captured::Cache::attach(&client),

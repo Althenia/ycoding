@@ -47,6 +47,7 @@ fn segment_is_reserved(part: &str) -> bool {
 }
 pub fn require_id(id: &str) -> Result<(), Error> {
     if id.is_empty()
+        || id.split('/').next() == Some("trash")
         || id.split('/').any(|part| {
             segment_is_reserved(part)
                 || part.is_empty()
@@ -62,6 +63,7 @@ pub fn require_id(id: &str) -> Result<(), Error> {
 }
 pub fn require_readable_id(id: &str) -> Result<(), Error> {
     if id.is_empty()
+        || id.split('/').next() == Some("trash")
         || id.split('/').any(|part| {
             segment_is_reserved(part)
                 || part.is_empty()
@@ -91,7 +93,7 @@ pub fn parse(
             .get(&Yaml::String(key.into()))
             .and_then(okf::scalar)
             .filter(|text| !text.is_empty())
-            .map(ycoding_schema::LosslessString::from),
+            .map(|text| ycoding_schema::LosslessString::from_utf16(okf::utf16_units(&text))),
         _ => None,
     };
     let tags = match &doc.yaml {
@@ -118,13 +120,18 @@ pub fn parse(
         meta: doc.meta.clone(),
         signals: okf::signals(&doc, None, now),
     };
-    Ok(Concept {
+    let mut concept = Concept {
         summary,
         content: content.into(),
         body: doc.body.clone(),
         links,
         doc,
-    })
+    };
+    if super::experience::is(&concept.summary.meta.type_) {
+        let diagnostics = super::experience::diagnostics(&concept);
+        concept.doc.diagnostics.extend(diagnostics);
+    }
+    Ok(concept)
 }
 impl Concept {
     pub fn without_legacy_timestamp(&mut self, now: chrono::DateTime<chrono::Utc>) {

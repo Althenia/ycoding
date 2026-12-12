@@ -45,7 +45,7 @@ import { officeInputFromRemote } from "../office/adapter"
 import { projectOffice } from "../office/model"
 import { OfficeWorkspace } from "../office/OfficeWorkspace"
 import { createOfficeSettings, type OfficeSettingsStore, type WorkspacePresentation } from "../office/storage"
-import { Composer } from "./composer"
+import { Composer, type ComposerApproval } from "./composer"
 import { CommandPalette, focusComposerField, type PaletteHandlers } from "./command-palette"
 import type { PaletteModelBinding } from "./command-palette-model"
 import { modelSelectionKey } from "./composer-logic"
@@ -83,6 +83,7 @@ import { LoadingPlaceholder } from "./loading"
 import { SubagentBar, TeamAnswerForm } from "./subagent-bar"
 import { createRowVirtualizer, sameKeys, scrollParent } from "./virtual-rows"
 import { RunningExecution, TeamView } from "./team-view"
+import { createSwarmExecution } from "./team-children"
 import { interactionControlVisible } from "../interaction-control"
 import { InteractionControl, InteractionPreview } from "./interaction-control"
 import { SharedActivityBar, SharedCompanionSurface, SharedContextBreakdownPanel, SharedContextRingButton, SharedConversationHeader, SharedTrace, SharedWorkspaceFrame, WORKSPACE_DESTINATIONS, type SharedActivityItem } from "./shared-workspace"
@@ -168,6 +169,11 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const sessionListToggle = () => <button type="button" class="button button--ghost button--icon session-list-toggle" aria-label={railCollapsed() ? "Show session list" : "Hide session list"} aria-expanded={!railCollapsed()} aria-controls="session-rail" onClick={toggleSessionList}><Icon name="panel-left" size={16} /></button>
   const [teamOpen, setTeamOpen] = createSignal(false)
   const [companionTab, setCompanionTab] = createSignal<"activity" | "running" | "changes" | "context">("activity")
+  const [paletteApproval, setPaletteApproval] = createSignal<ComposerApproval>()
+  const registerPaletteApproval = (approve: ComposerApproval) => {
+    setPaletteApproval(() => approve)
+    return () => setPaletteApproval((current) => current === approve ? undefined : current)
+  }
   const [paletteModels, setPaletteModels] = createSignal<ReadonlyMap<string, PaletteModelBinding>>(new Map())
   const registerPaletteModel = (binding: PaletteModelBinding) => {
     setPaletteModels((current) => new Map(current).set(binding.key, binding))
@@ -338,6 +344,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const openFromTeam = (sessionID: string) => { closeTeam(); openSession(sessionID) }
   const openCreatedSession = (sessionID: string) => { setNewSessionVisited(false); openSession(sessionID) }
   const projects = createProjectsData(() => true, openSession)
+  const swarm = createSwarmExecution(() => state().team?.rootID, () => projectOf(projects.groups(), state().team?.rootID ?? state().activeSessionID ?? "")?.detail)
   const sessionProject = (id: string) => {
     const project = projects.ready() ? projectOf(projects.groups(), id) : undefined
     return project === undefined ? undefined : { id: project.detail.id, role: project.role, name: project.detail.name }
@@ -362,6 +369,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
   const [usageLanded, setUsageLanded] = createSignal<string>()
   const [activation, setActivation] = createSignal(0)
   const ownsUsageRoute = () => usageDevice() === undefined || usageDevice() === usageLanded()
+  const usageActive = () => view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()
   const landOnMachine = (deviceID: string, landing: string, copy: { readonly unavailable: string; readonly offline: string }) => {
     const device = state().devices.find((item) => item.id === deviceID)
     if ((device?.status !== "active" || !device.online) && deviceID !== state().activeDeviceID && reread !== landing) {
@@ -520,6 +528,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     },
     openSession,
     draft: prefillComposer,
+    approvalMode: (mode, sessionID, returnFocus) => { void paletteApproval()?.(mode, sessionID, returnFocus) },
     connectProvider: (target, returnFocus) => setProviderConnect({ target, returnFocus, deviceID: state().activeDeviceID, generation: state().generation }),
     dotsConnection: setDotsConnection,
   }
@@ -549,7 +558,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
     data={() => state().team!} currentSessionID={state().activeSessionID ?? ""} now={Date.now} sheet={true}
     onClose={closeTeam} onOpen={openFromTeam} onCancel={remote.store.cancelSubagent} onAnswer={remote.store.answerSubagent} onPin={remote.store.pinSubagent} onContinueRecovery={remote.store.continueRecovery}
     onLoadOlder={remote.store.loadMoreTeam} onViewShell={remote.store.teamShellOutput} onKillShell={remote.store.killTeamShell}
-    onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} />
+    onOpenSideChat={openFromTeam} onCreateSideChat={remote.store.createSideChat} onLoadOlderSideChats={remote.store.loadMoreSideChats} swarm={swarm.execution} swarmReadStatus={swarm.status} />
   </>
   const contextWindow = () => state().view?.contextWindow
   const companionSummary = () => sessionCompanionSummary(state().view, activeSession()?.model)
@@ -676,7 +685,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
                   <RoutePanel active={view() === "/remote/projects"}><ProjectsPage data={projects} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/workspaces"}><WorkspacesPage /></RoutePanel>
                   <RoutePanel active={view() === "/remote/usage" && routeError() !== undefined}><p class="notice-strip" role="alert">{routeError()}</p></RoutePanel>
-                  <RoutePanel active={view() === "/remote/usage" && routeError() === undefined && ownsUsageRoute()}><UsagePage /></RoutePanel>
+                  <RoutePanel active={usageActive()}><UsagePage active={usageActive()} /></RoutePanel>
                   <RoutePanel active={view() === "/remote/settings"}><SettingsPage office={office} phoneLayout={phoneLayout()} /></RoutePanel>
                 </>}>
                 <LoadingPlaceholder kind="screen" label="Checking account and connecting to machine…" />
@@ -694,6 +703,7 @@ export function RemoteShell(props: { readonly path: () => string }): JSX.Element
             <Show when={selected()}>
                 <RoutePanel active={!managedChild() && (view() !== "/remote/session" || ownsSessionRoute())} preserve class="composer-resident"><Composer
                   registerPaletteModel={registerPaletteModel}
+                  registerPaletteApproval={registerPaletteApproval}
                   sessionID={composerSessionID()}
                   companionContextOpen={teamOpen() && companionTab() === "context"}
                   onOpenContext={() => { setCompanionTab("context"); openTeam() }}

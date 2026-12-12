@@ -98,6 +98,25 @@ export function autonomyAutomated(view: SessionAutonomyView | undefined) {
   return modes.some((mode) => mode !== "manual")
 }
 
+export const approvalShortcuts = [
+  { name: "always-ask", mode: "manual", title: "Always Ask" },
+  { name: "auto", mode: "auto", title: "Auto" },
+  { name: "yolo", mode: "yolo", title: "YOLO" },
+] as const
+
+export const yoloRisk = "Each YOLO category disables its blockers. With all categories in YOLO, all blockers are disabled: hard, catastrophic and destructive guardrails, permission blocks, and all questions, including free-text and open questions. Progression is aggressive. You accept full responsibility for its actions."
+export const yoloAcceptLabel = "Accept risk & enable YOLO"
+
+export function approvalChip(view: SessionAutonomyView | undefined) {
+  const modes = autonomyRows(view).map((row) => row.effective)
+  if (modes.includes(undefined)) return { label: "Unknown", tone: undefined }
+  const uniform = approvalShortcuts.find(({ mode }) => modes.every((value) => value === mode))
+  return uniform ? { label: uniform.title, tone: uniform.mode } : {
+    label: "Mixed",
+    tone: modes.includes("yolo") ? "yolo" as const : "auto" as const,
+  }
+}
+
 export function autonomyModeParts(view: SessionAutonomyView | undefined): readonly string[] {
   const automated = autonomyAutomated(view)
   if (automated === undefined || !view) return ["unknown", ...(view?.effective?.deferred ? ["deferred"] : [])] as const

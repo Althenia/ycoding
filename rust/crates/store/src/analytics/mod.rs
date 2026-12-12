@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+pub mod facts;
 mod numeric;
 pub mod reports;
 mod state;
@@ -30,6 +31,7 @@ pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
 pub const REPORT_BYTES: usize = 8 * 1024 * 1024;
+pub const STORAGE_BYTES: u64 = 1024 * 1024 * 1024;
 const PRESENTATION_LIMIT: usize = 32;
 const PRESENTATION_CONCURRENCY: usize = 4;
 static INSTANCE: AtomicBool = AtomicBool::new(false);
@@ -76,7 +78,6 @@ struct Presentations {
     pending: std::collections::BTreeMap<String, Option<PresentationJob>>,
     observers: Vec<PresentationObserver>,
     sequence: u64,
-    revision: u64,
     closed: bool,
     failed: bool,
 }
@@ -142,6 +143,7 @@ pub enum Error {
     Closed,
     Configuration,
     Limit,
+    StorageBudgetExceeded,
     Preparation,
 }
 impl std::fmt::Display for Error {
@@ -157,6 +159,10 @@ impl From<crate::Error> for Error {
 }
 impl From<duckdb::Error> for Error {
     fn from(value: duckdb::Error) -> Self {
+        if matches!(&value, duckdb::Error::DuckDBFailure(_, Some(message)) if numeric::storage_exhausted(message))
+        {
+            return Self::StorageBudgetExceeded;
+        }
         Self::Duck(value)
     }
 }
@@ -238,6 +244,7 @@ enum Phase {
     RebuildCommit,
     ActivationRead,
     ActivationApply,
+    ActivationCheckpoint,
     ActivationAcknowledge,
     PurgeCleanup,
     PurgeAcknowledge,
@@ -385,6 +392,15 @@ impl Engine {
         root: impl AsRef<Path>,
         sources: &'static [Source],
     ) -> Result<Self, Error> {
+        Self::start_with_budget(store, root.as_ref(), sources, STORAGE_BYTES)
+    }
+
+    fn start_with_budget(
+        store: crate::Client,
+        root: &Path,
+        sources: &'static [Source],
+        storage_bytes: u64,
+    ) -> Result<Self, Error> {
         worker::validate_sources(sources)?;
         if !store
             .catalog()
@@ -404,13 +420,28 @@ impl Engine {
         let owned_store = store.clone();
         let wake_pending = Arc::new(AtomicBool::new(false));
         let worker_wake_pending = wake_pending.clone();
-        let root = root.as_ref().to_path_buf();
+        let storage_exhausted = Arc::new(AtomicBool::new(false));
+        let worker_storage_exhausted = storage_exhausted.clone();
+        let root = root.to_path_buf();
         let publication_root = root.clone();
+        #[cfg(test)]
+        let observer = numeric::STORAGE_OBSERVER.get();
         let writer = match thread::Builder::new()
             .name("ycoding-analytics-writer".to_owned())
             .stack_size(REPORT_STACK_BYTES)
-            .spawn(move || worker::run(owned_store, root, sources, receiver, worker_wake_pending))
-        {
+            .spawn(move || {
+                #[cfg(test)]
+                numeric::STORAGE_OBSERVER.set(observer);
+                worker::run(
+                    owned_store,
+                    root,
+                    sources,
+                    receiver,
+                    worker_wake_pending,
+                    worker_storage_exhausted,
+                    storage_bytes,
+                )
+            }) {
             Ok(writer) => writer,
             Err(error) => {
                 INSTANCE.store(false, Ordering::Release);
@@ -422,10 +453,10 @@ impl Engine {
             writer: writer.thread().id(),
             sender: Mutex::new(Some(sender)),
             presentations: Mutex::default(),
-            presentation_changed: Condvar::new(),
             usage: Mutex::default(),
             root: publication_root,
             wake_pending,
+            storage_exhausted,
         }));
         handle
             .0
@@ -450,7 +481,6 @@ impl Engine {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .close();
-        self.handle.0.presentation_changed.notify_all();
         *self
             .handle
             .0
@@ -495,10 +525,10 @@ struct Shared {
     writer: std::thread::ThreadId,
     sender: Mutex<Option<mpsc::SyncSender<Command>>>,
     presentations: Mutex<Presentations>,
-    presentation_changed: Condvar,
     usage: Mutex<usage::Stage>,
     root: std::path::PathBuf,
     wake_pending: Arc<AtomicBool>,
+    storage_exhausted: Arc<AtomicBool>,
 }
 enum Operation {
     Wake,
@@ -531,6 +561,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -562,6 +593,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -578,6 +610,15 @@ impl Handle {
         refresh: bool,
         producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
     ) -> Result<Option<Arc<UsagePresentation>>, Error> {
+        self.request_presentation(key, refresh, producer)
+    }
+
+    pub fn request_presentation(
+        &self,
+        key: String,
+        refresh: bool,
+        producer: impl FnOnce() -> Result<UsagePresentation, crate::Error> + Send + 'static,
+    ) -> Result<Option<Arc<UsagePresentation>>, Error> {
         worker::private_root(&self.0.root)?;
         let mut state = self
             .0
@@ -587,6 +628,7 @@ impl Handle {
         if state.closed {
             return Err(Error::Closed);
         }
+        self.check_storage()?;
         if state.failed {
             return Err(Error::Preparation);
         }
@@ -631,13 +673,16 @@ impl Handle {
         if !publication.current(&self.0.store) {
             return Ok(None);
         }
-        if state.pending.contains_key(&key) || state.pending.len() >= PRESENTATION_LIMIT {
+        if state.pending.contains_key(&key) {
+            return Ok(None);
+        }
+        if state.pending.len() >= PRESENTATION_LIMIT {
             return Ok(None);
         }
         state.pending.insert(
             key.clone(),
             Some(PresentationJob {
-                key,
+                key: key.clone(),
                 queued: sequence,
                 publication,
                 producer: Box::new(producer),
@@ -683,46 +728,6 @@ impl Handle {
             }
             result
         })
-    }
-
-    pub fn await_presentation<T>(
-        &self,
-        deadline: Instant,
-        mut read: impl FnMut() -> Result<Option<T>, crate::Error>,
-    ) -> Result<Option<T>, crate::Error> {
-        let presentations = &self.0.presentations;
-        let unavailable = || crate::Error::Record(Box::new(Error::Unavailable));
-        loop {
-            let revision = presentations.lock().map_err(|_| unavailable())?.revision;
-            if let Some(value) = read()? {
-                return Ok(Some(value));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            let state = presentations.lock().map_err(|_| unavailable())?;
-            if !state.closed && state.observers.is_empty() {
-                return Ok(None);
-            }
-            let (state, elapsed) = self
-                .0
-                .presentation_changed
-                .wait_timeout_while(state, remaining, |state| {
-                    !state.closed && state.revision == revision
-                })
-                .map_err(|_| unavailable())?;
-            let done = state.closed || elapsed.timed_out();
-            drop(state);
-            if done {
-                return read();
-            }
-        }
-    }
-
-    fn presentation_changed(&self, state: &mut Presentations) {
-        state.revision = state.revision.wrapping_add(1);
-        self.0.presentation_changed.notify_all();
     }
 
     fn drain_presentations(&self, work: &AtomicUsize) -> Result<(), Error> {
@@ -828,7 +833,6 @@ impl Handle {
                     retry_at,
                 },
             );
-            self.presentation_changed(&mut state);
             if summary_ready {
                 let observers = state.observers.clone();
                 drop(state);
@@ -844,6 +848,13 @@ impl Handle {
         let mut usage = self.usage_stage()?;
         usage.failed();
         self.update_usage(&usage)
+    }
+
+    fn check_storage(&self) -> Result<(), Error> {
+        if self.0.storage_exhausted.load(Ordering::Acquire) {
+            return Err(Error::StorageBudgetExceeded);
+        }
+        Ok(())
     }
 
     pub fn begin_usage(&self, fence: UsageStageFence) -> Result<UsageBuild, Error> {
@@ -901,7 +912,6 @@ impl Handle {
         }
         state.failed = matches!(&publication, Err(Error::Preparation));
         state.replace(publication.ok().cloned());
-        self.presentation_changed(&mut state);
         Ok(())
     }
 

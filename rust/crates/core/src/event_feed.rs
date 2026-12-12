@@ -1,9 +1,17 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+    ops::Bound,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use ycoding_schema::{JsonObject, LosslessString, location, session};
-use ycoding_store::{Client, session::Event};
+use ycoding_store::{
+    Client, IndexOrder, IndexQuery, KeyPart, Snapshot,
+    session::{self as tables, Event, EventTable},
+    tuple_key,
+};
 
 pub const RETAINED_ITEMS: usize = 4_096;
 pub const SUBSCRIBER_CAPACITY: usize = 4_096;
@@ -47,6 +55,28 @@ pub struct Overflow {
     pub capacity: usize,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum DurableResumeError {
+    #[error("invalid durable cursor or page limit")]
+    InvalidCursor,
+    #[error("durable cursor is ahead of sequence {latest}")]
+    Ahead { latest: i64 },
+    #[error("durable sequence {expected} is unavailable")]
+    Gap { expected: i64 },
+    #[error("feed subscription failed: {0:?}")]
+    Feed(ResumeError),
+    #[error(transparent)]
+    Store(#[from] ycoding_store::Error),
+}
+
+pub struct DurableRecovery {
+    pub position: u64,
+    pub sequence: i64,
+    session: session::Id,
+    snapshot: Snapshot,
+    reserved_through: i64,
+}
+
 #[derive(Clone)]
 pub struct Feed(Arc<Shared>);
 
@@ -88,25 +118,21 @@ struct Shared {
     client: Client,
     retained: usize,
     capacity: usize,
+    publication: Mutex<()>,
     state: Mutex<State>,
 }
 
 struct State {
     latest: u64,
     ring: VecDeque<Arc<Item>>,
-    entries: Vec<Entry>,
+    entries: routing::Registry,
     next_entry: u64,
-}
-
-struct Entry {
-    id: u64,
-    scope: Scope,
-    types: Option<Vec<String>>,
-    queue: Arc<Queue>,
 }
 
 struct Queue {
     capacity: usize,
+    strict: bool,
+    active: AtomicBool,
     state: Mutex<Backlog>,
     wake: Box<dyn Fn() + Send + Sync>,
 }
@@ -114,12 +140,13 @@ struct Queue {
 struct Backlog {
     items: VecDeque<Arc<Item>>,
     overflowed: bool,
+    wake_position: Option<u64>,
 }
 
 pub struct Subscriber {
-    id: u64,
     queue: Arc<Queue>,
-    feed: Weak<Shared>,
+    shared: Weak<Shared>,
+    id: u64,
 }
 
 impl Feed {
@@ -132,10 +159,11 @@ impl Feed {
             client: client.clone(),
             retained,
             capacity,
+            publication: Mutex::new(()),
             state: Mutex::new(State {
                 latest: 0,
                 ring: VecDeque::new(),
-                entries: Vec::new(),
+                entries: routing::Registry::default(),
                 next_entry: 0,
             }),
         }));
@@ -199,7 +227,9 @@ impl Feed {
     }
 
     pub fn subscribers(&self) -> usize {
-        lock(&self.0.state).entries.len()
+        let mut state = lock(&self.0.state);
+        state.entries.prune();
+        state.entries.len()
     }
 
     pub fn publish(&self, event: Ephemeral) {
@@ -228,7 +258,44 @@ impl Feed {
         after: Option<u64>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Subscriber, ResumeError> {
-        self.subscribe_inner(scope, after, None, self.0.capacity, wake)
+        self.subscribe_inner(scope, after, None, self.0.capacity, false, wake)
+            .map(|(subscriber, _)| subscriber)
+    }
+
+    pub fn subscribe_with_watermark(
+        &self,
+        scope: Scope,
+        after: Option<u64>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(Subscriber, u64), ResumeError> {
+        self.subscribe_inner(scope, after, None, self.0.capacity, true, wake)
+    }
+
+    pub fn subscribe_durable_session(
+        &self,
+        session: session::Id,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(Subscriber, DurableRecovery), DurableResumeError> {
+        let (subscriber, position) = self
+            .subscribe_with_watermark(Scope::Session(session.clone()), None, wake)
+            .map_err(DurableResumeError::Feed)?;
+        let snapshot = self.0.client.snapshot()?;
+        let sequence = tables::latest_sequence(&snapshot, session.as_lossless())?;
+        let reserved_through = snapshot
+            .get::<tables::SessionTable>(&tuple_key(&[KeyPart::String(session.as_lossless())]))?
+            .and_then(|row| row.fork_session_id.and(row.fork_seq))
+            .unwrap_or(0)
+            .max(0);
+        Ok((
+            subscriber,
+            DurableRecovery {
+                position,
+                sequence,
+                session,
+                snapshot,
+                reserved_through,
+            },
+        ))
     }
 
     pub fn subscribe_types(
@@ -242,8 +309,10 @@ impl Feed {
             None,
             Some(types.iter().map(|name| (*name).into()).collect()),
             self.0.capacity,
+            false,
             wake,
         )
+        .map(|(subscriber, _)| subscriber)
     }
 
     pub(crate) fn subscribe_types_unbounded(
@@ -257,8 +326,10 @@ impl Feed {
             None,
             Some(types.iter().map(|name| (*name).into()).collect()),
             usize::MAX,
+            false,
             wake,
         )
+        .map(|(subscriber, _)| subscriber)
     }
 
     fn subscribe_inner(
@@ -267,9 +338,12 @@ impl Feed {
         after: Option<u64>,
         types: Option<Vec<String>>,
         capacity: usize,
+        strict: bool,
         wake: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Subscriber, ResumeError> {
+    ) -> Result<(Subscriber, u64), ResumeError> {
+        let _publication = lock(&self.0.publication);
         let mut state = lock(&self.0.state);
+        state.entries.prune();
         let mut items = VecDeque::new();
         if let Some(after) = after {
             if after > state.latest {
@@ -294,38 +368,40 @@ impl Feed {
                 })
                 .cloned()
                 .collect();
-            if items.len() > self.0.capacity {
+            if items.len() > capacity {
                 return Err(ResumeError::Gap { oldest });
             }
         }
         let queue = Arc::new(Queue {
             capacity,
+            strict,
+            active: AtomicBool::new(true),
             state: Mutex::new(Backlog {
                 items,
                 overflowed: false,
+                wake_position: None,
             }),
             wake: Box::new(wake),
         });
         let id = state.next_entry;
         state.next_entry += 1;
-        state.entries.push(Entry {
-            id,
-            scope,
-            types,
-            queue: queue.clone(),
-        });
-        Ok(Subscriber {
-            id,
-            queue,
-            feed: Arc::downgrade(&self.0),
-        })
+        state.entries.insert(id, scope, types, queue.clone());
+        Ok((
+            Subscriber {
+                queue,
+                shared: Arc::downgrade(&self.0),
+                id,
+            },
+            state.latest,
+        ))
     }
 
     fn publish_all(&self, payloads: impl IntoIterator<Item = Payload>) {
+        let _publication = lock(&self.0.publication);
         let mut woken = Vec::new();
-        {
-            let mut state = lock(&self.0.state);
-            for payload in payloads {
+        for payload in payloads {
+            let (item, queues) = {
+                let mut state = lock(&self.0.state);
                 state.latest += 1;
                 let item = Arc::new(Item {
                     position: state.latest,
@@ -337,26 +413,113 @@ impl Feed {
                 if self.0.retained > 0 {
                     state.ring.push_back(item.clone());
                 }
-                state.entries.retain(|entry| {
-                    if !matches(&entry.scope, &item)
-                        || !matches_types(entry.types.as_deref(), &item)
-                    {
-                        return true;
+                let mut queues = Vec::new();
+                for id in state.entries.matching(&item) {
+                    if let Some(queue) = state.entries.queue(id) {
+                        if queue.active.load(Ordering::Acquire) {
+                            queues.push((id, queue.clone()));
+                        } else {
+                            state.entries.remove(id);
+                        }
                     }
-                    let mut backlog = lock(&entry.queue.state);
-                    if backlog.items.len() < entry.queue.capacity {
+                }
+                (item, queues)
+            };
+            for (id, queue) in queues {
+                if !queue.active.load(Ordering::Acquire) {
+                    continue;
+                }
+                let overflowed = {
+                    let mut backlog = lock(&queue.state);
+                    if backlog.items.len() >= queue.capacity && !queue.strict {
+                        if streaming(&item) {
+                            continue;
+                        }
+                        if let Some(index) = backlog.items.iter().position(|item| streaming(item)) {
+                            backlog.items.remove(index);
+                        }
+                    }
+                    if backlog.items.len() < queue.capacity {
+                        if backlog.wake_position.is_none() {
+                            backlog.wake_position = Some(item.position);
+                            woken.push((id, queue.clone(), item.position));
+                        }
                         backlog.items.push_back(item.clone());
-                        woken.push(entry.queue.clone());
-                        return true;
+                        false
+                    } else {
+                        backlog.items.clear();
+                        backlog.overflowed = true;
+                        backlog.wake_position = Some(item.position);
+                        woken.push((id, queue.clone(), item.position));
+                        true
                     }
-                    backlog.items.clear();
-                    backlog.overflowed = true;
-                    woken.push(entry.queue.clone());
-                    false
-                });
+                };
+                if overflowed {
+                    queue.active.store(false, Ordering::Release);
+                }
             }
         }
-        woken.iter().for_each(|queue| (queue.wake)());
+        drop(_publication);
+        for (id, queue, position) in woken {
+            wake::notify(id, &queue, position);
+        }
+    }
+}
+
+impl DurableRecovery {
+    pub fn page(&self, after: i64, limit: usize) -> Result<Vec<Event>, DurableResumeError> {
+        if after < -1 || !(1..=512).contains(&limit) {
+            return Err(DurableResumeError::InvalidCursor);
+        }
+        if after > self.sequence {
+            return Err(DurableResumeError::Ahead {
+                latest: self.sequence,
+            });
+        }
+        if after == self.sequence {
+            return Ok(Vec::new());
+        }
+        let aggregate = self.session.as_lossless();
+        let prefix = tuple_key(&[KeyPart::String(aggregate)]);
+        let lower = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(after)]);
+        let upper = tuple_key(&[KeyPart::String(aggregate), KeyPart::I64(self.sequence)]);
+        let rows = self.snapshot.index_range::<EventTable>(
+            "event_aggregate_seq_idx",
+            IndexQuery {
+                lower: Bound::Excluded(&lower),
+                upper: Bound::Included(&upper),
+                prefix: Some(&prefix),
+                order: IndexOrder::Ascending,
+                after: None,
+                limit,
+            },
+        )?;
+        let mut events = Vec::with_capacity(rows.len());
+        let next_sequence = |after: i64| {
+            let next = after.checked_add(1)?;
+            if (1..=self.reserved_through).contains(&next) {
+                self.reserved_through.checked_add(1)
+            } else {
+                Some(next)
+            }
+        };
+        let mut expected = next_sequence(after);
+        for row in rows {
+            if Some(row.record.seq) != expected {
+                return Err(DurableResumeError::Gap {
+                    expected: expected.unwrap_or(self.sequence),
+                });
+            }
+            expected = next_sequence(row.record.seq);
+            events.push(row.record);
+        }
+        if events.len() < limit
+            && let Some(expected) = expected
+            && expected <= self.sequence
+        {
+            return Err(DurableResumeError::Gap { expected });
+        }
+        Ok(events)
     }
 }
 
@@ -368,18 +531,27 @@ impl Subscriber {
                 capacity: self.queue.capacity,
             });
         }
-        Ok(backlog.items.pop_front())
+        let item = backlog.items.pop_front();
+        if backlog.items.is_empty() {
+            backlog.wake_position = None;
+        }
+        Ok(item)
     }
 }
 
 impl Drop for Subscriber {
     fn drop(&mut self) {
-        if let Some(feed) = self.feed.upgrade() {
-            lock(&feed.state)
-                .entries
-                .retain(|entry| entry.id != self.id);
+        self.queue.active.store(false, Ordering::Release);
+        if let Some(shared) = self.shared.upgrade() {
+            lock(&shared.state).entries.remove(self.id);
         }
     }
+}
+
+fn streaming(item: &Item) -> bool {
+    matches!(&item.payload, Payload::Ephemeral(event) if matches!(event.data,
+        Data::SessionTextDelta(_) | Data::SessionReasoningDelta(_) |
+        Data::SessionToolInputDelta(_) | Data::SessionCompactionDelta(_)))
 }
 
 fn matches(scope: &Scope, item: &Item) -> bool {
@@ -405,6 +577,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 pub mod ephemeral;
 pub use ephemeral::Data;
+mod routing;
+mod wake;
 
 #[cfg(test)]
 #[path = "event_feed/unbounded_tests.rs"]

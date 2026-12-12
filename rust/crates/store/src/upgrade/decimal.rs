@@ -577,7 +577,7 @@ pub(super) fn prepare(
     if !catalog.names().contains(&CellTable::NAME) {
         return Ok(None);
     }
-    if catalog.version == 5 {
+    if catalog.version >= 5 {
         return prepare_decimal(read, budget);
     }
     let mut plan = Plan {
@@ -789,18 +789,7 @@ mod tests {
     }
 
     fn previous() -> Catalog {
-        Catalog::new(
-            4,
-            Box::leak(
-                native::catalog(DatabaseKind::Core)
-                    .tables()
-                    .iter()
-                    .chain(crate::upgrade::artifact_removal::TABLES)
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ),
-        )
+        Catalog::new(4, super::super::with_artifacts())
     }
 
     fn encoded(row: &impl Field) -> Vec<u8> {
@@ -1056,8 +1045,14 @@ mod tests {
                     table.insert(key.as_slice(), bytes.as_slice()).unwrap();
                 }
             }
-            let mut metadata = write.open_table(definition("storage_metadata")).unwrap();
             let catalog = native::catalog(DatabaseKind::Core);
+            let existing = previous().names();
+            for name in catalog.names() {
+                if !existing.contains(&name) {
+                    drop(write.open_table(definition(name)).unwrap());
+                }
+            }
+            let mut metadata = write.open_table(definition("storage_metadata")).unwrap();
             metadata
                 .insert(
                     b"catalog_manifest".as_slice(),
@@ -1067,7 +1062,7 @@ mod tests {
             metadata
                 .insert(
                     b"catalog_version".as_slice(),
-                    5_u64.to_be_bytes().as_slice(),
+                    catalog.version.to_be_bytes().as_slice(),
                 )
                 .unwrap();
             drop(metadata);

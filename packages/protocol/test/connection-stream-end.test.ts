@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { create, toBinary } from "@bufbuild/protobuf"
-import { subscribed, batch, session, send, receive } from "./connection-fixtures.js"
+import { subscribed, subscribeTo, batch, session, send, receive, wire } from "./connection-fixtures.js"
+import type { Decision } from "../src/v5/connection/index.js"
 import {
   FrameSchema,
   StreamEndSchema,
@@ -183,4 +184,116 @@ test("StreamEnd cannot overtake a scoped resync waiting for earlier event consum
   endpoints.server.enqueue(end().body, 512, 0)
   expect(send(endpoints.server, endpoints.client).frame.body.case).toBe("eventBatch")
   expect(endpoints.server.prepareHandoff(40)).toBeUndefined()
+})
+
+const clock = { now: 0 }
+
+function metadata(subscriptionID: string) {
+  return { subscriptionID, scope: session(), sourceEpoch: "source-1" }
+}
+
+function drain(endpoints: ReturnType<typeof subscribed>) {
+  const decisions: Decision[] = []
+  for (
+    let prepared = endpoints.server.prepareHandoff(clock.now + 100);
+    prepared;
+    prepared = endpoints.server.prepareHandoff(clock.now + 100)
+  ) {
+    const encoded = wire(prepared.frame)
+    decisions.push(...endpoints.server.handoff(prepared, encoded.bytes, clock.now + 100))
+    decisions.push(...receive(endpoints.client, encoded.frame, clock.now + 100))
+  }
+  clock.now += 100
+  return decisions
+}
+
+function consumeEvents(endpoints: ReturnType<typeof subscribed>, decisions: Decision[]) {
+  return decisions.flatMap((decision) =>
+    decision.type === "events" && decision.ordinal !== undefined
+      ? endpoints.client.consume(LedgerClass.EVENT, decision.ordinal, clock.now + 100)
+      : [],
+  )
+}
+
+test("StreamEnd for one same-scope subscription releases only that subscription and leaves its sibling live", () => {
+  clock.now = 0
+  const endpoints = subscribed()
+  subscribeTo(endpoints, session(), "subscription-2")
+
+  endpoints.server.enqueueEvent(
+    batch("subscription-1", "source-1", "session-1", "a-1").events[0],
+    metadata("subscription-1"),
+    clock.now,
+  )
+  endpoints.server.enqueueEvent(
+    batch("subscription-2", "source-1", "session-1", "b-1").events[0],
+    metadata("subscription-2"),
+    clock.now,
+  )
+  const hydrated = drain(endpoints)
+  expect(hydrated.filter((decision) => decision.type === "events").map((decision) => decision.subscriptionID)).toEqual([
+    "subscription-1",
+    "subscription-2",
+  ])
+  expect(consumeEvents(endpoints, hydrated).some((decision) => decision.type === "closed")).toBe(false)
+
+  endpoints.server.enqueue(end("subscription-1").body, 512, clock.now)
+  const ended = drain(endpoints)
+  expect(ended.filter((decision) => decision.type === "streamEnded")).toEqual([
+    { type: "streamEnded", subscriptionID: "subscription-1" },
+  ])
+  expect(ended.some((decision) => decision.type === "closed")).toBe(false)
+  expect(endpoints.client.state).toBe("established")
+
+  endpoints.server.enqueueEvent(
+    batch("subscription-2", "source-1", "session-1", "b-2").events[0],
+    metadata("subscription-2"),
+    clock.now,
+  )
+  endpoints.server.enqueueEvent(
+    batch("subscription-2", "source-1", "session-1", "b-3").events[0],
+    metadata("subscription-2"),
+    clock.now,
+  )
+  const later = drain(endpoints)
+  const delivered = later.filter((decision) => decision.type === "events")
+  expect(delivered.map((decision) => decision.subscriptionID)).toEqual(delivered.map(() => "subscription-2"))
+  expect(delivered.flatMap((decision) => decision.batch.events.map((event) => event.eventId))).toEqual(["b-2", "b-3"])
+  expect(consumeEvents(endpoints, later).some((decision) => decision.type === "closed")).toBe(false)
+  expect(endpoints.client.ledger(LedgerClass.EVENT).outstandingBytes).toBe(0)
+
+  endpoints.server.enqueue(end("subscription-2").body, 512, clock.now)
+  const last = drain(endpoints)
+  expect(last.filter((decision) => decision.type === "streamEnded")).toEqual([
+    { type: "streamEnded", subscriptionID: "subscription-2" },
+  ])
+  expect(last.some((decision) => decision.type === "closed")).toBe(false)
+  expect(endpoints.client.state).toBe("established")
+})
+
+test("a scope-wide ResyncRequired makes a sibling StreamEnd a protocol failure", () => {
+  clock.now = 0
+  const endpoints = subscribed()
+  subscribeTo(endpoints, session(), "subscription-2")
+  endpoints.server.enqueue(
+    {
+      case: "control",
+      value: create(ControlSchema, {
+        kind: {
+          case: "resyncRequired",
+          value: create(ResyncRequiredSchema, { scope: session(), sourceEpoch: "source-1" }),
+        },
+      }),
+    },
+    512,
+    clock.now,
+  )
+  expect(drain(endpoints)).toContainEqual(expect.objectContaining({ type: "resync" }))
+  const decisions = receive(
+    endpoints.client,
+    end("subscription-2", endpoints.client.ledger(LedgerClass.EVENT).receivedOrdinal + 1n),
+    clock.now + 100,
+  )
+  expect(decisions).toContainEqual(expect.objectContaining({ type: "closed", category: FailureCategory.MALFORMED }))
+  expect(decisions.some((decision) => decision.type === "streamEnded")).toBe(false)
 })

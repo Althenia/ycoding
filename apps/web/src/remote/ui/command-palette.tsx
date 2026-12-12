@@ -18,7 +18,7 @@ import {
   type PaletteModelBinding,
 } from "./command-palette-model"
 import { modelSelectionKey, modelSpeeds, orderedModelOptions, profileForModel, switchModelSpeed, variantsForModel } from "./composer-logic"
-import { requestAutonomousDialog } from "./autonomous-dialog"
+import type { AutonomyMode } from "../autonomy"
 import { noticeCenterView } from "./notifications"
 import { connectionStripView, type RemoteView } from "./shell-model"
 import "./command-palette.css"
@@ -31,6 +31,7 @@ export type PaletteHandlers = {
   readonly openSession: (sessionID: string) => void
   readonly openTeam: () => void
   readonly draft: (text: string) => void
+  readonly approvalMode: (mode: AutonomyMode, sessionID: string, returnFocus: HTMLElement) => void
   readonly connectProvider: (target: CatalogTarget, returnFocus: HTMLElement) => void
   readonly dotsConnection: (returnFocus: HTMLElement) => void
 }
@@ -103,7 +104,7 @@ export function CommandPalette(props: {
         id: sessionID,
         running: state.view?.id === sessionID && state.view.status === "running",
         managedChild: props.managedChild,
-        ...(state.view?.id === sessionID && state.view.autonomy !== undefined ? { autonomous: state.view.autonomy.effective ?? state.view.autonomy } : {}),
+        canSetApproval: state.view?.id === sessionID && state.view.autonomy !== undefined,
         goalActive: state.view?.id === sessionID && state.view.autonomy?.goal?.status === "active",
         ...(state.view?.id === sessionID && state.view.autonomy !== undefined
           ? { deferred: state.view.autonomy.effective?.deferred ?? state.view.autonomy.defer !== undefined } : {}),
@@ -171,7 +172,12 @@ export function CommandPalette(props: {
       case "compact": void remote.store.compactSession(); return
       case "interrupt": void remote.store.interrupt(); return
       case "stopGoal": void remote.store.stopGoal(); return
-      case "autonomous": requestAutonomousDialog(); return
+      case "approvalMode": {
+        const session = context().session
+        const returnFocus = opener ?? trigger
+        if (session?.canSetApproval && returnFocus) props.handlers.approvalMode(intent.mode, session.id, returnFocus)
+        return
+      }
       case "defer": void remote.store.setDefer(intent.defer); return
       case "dotsConnection": {
         const returnFocus = opener ?? trigger

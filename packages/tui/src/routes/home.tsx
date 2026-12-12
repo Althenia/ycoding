@@ -63,7 +63,7 @@ export function LandingMark(props: { overlay: boolean; children: JSX.Element }) 
   return <Show when={!props.overlay}>{props.children}</Show>
 }
 
-function LandingFooter(props: { autonomy?: SessionAutonomyView }) {
+function LandingFooter(props: { autonomy?: SessionAutonomyView; onOpenApproval: () => void }) {
   const { theme } = useTheme()
   const dimensions = useTerminalDimensions()
   const shortcut = Keymap.useShortcut("command.palette.show")
@@ -90,7 +90,7 @@ function LandingFooter(props: { autonomy?: SessionAutonomyView }) {
     >
       <box flexDirection="row" gap={3} flexShrink={0}>
         <text fg={theme.text.subdued}>main</text>
-        <ModeChips autonomy={props.autonomy} keys={["goal", "autonomy", "permissions", "guardrails", "answers"]} />
+        <ModeChips autonomy={props.autonomy} keys={["goal", "autonomy"]} onOpenApproval={props.onOpenApproval} />
         <text fg={theme.text.subdued}>subagents 0</text>
       </box>
       <box flexDirection="row" gap={3} flexShrink={0} alignSelf={dimensions().width < 120 ? "flex-end" : undefined}>
@@ -254,7 +254,7 @@ export function Home(props: { submitDisabled?: boolean } = {}) {
         </LandingComposer>
         <PluginSlot name="home.bottom" />
       </box>
-      <LandingFooter autonomy={landingAutonomy()} />
+      <LandingFooter autonomy={landingAutonomy()} onOpenApproval={() => ref()?.openApprovalSettings?.()} />
       <Show when={forms()[0]?.id} keyed>
         {(_) => {
           const form = forms()[0]

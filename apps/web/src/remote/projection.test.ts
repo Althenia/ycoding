@@ -1866,6 +1866,15 @@ describe("recall events", () => {
     expect(applySessionEvent(replaced, recorded("recall_3", 99), 1).messages.at(-1)?.id).toBe("recall_3")
   })
 
+  test("overlapping saved recall events preserve distinct turns and newer live records", () => {
+    const first = recorded("recall_first", 18, "injected", "turn-one")
+    const followup = recorded("recall_second", 25, "injected", "turn-two")
+    const live = [first, followup].reduce(applyRecallEvent, base())
+    const replayed = [first, followup, recorded("recall_old", 22, "injected", "turn-two")].reduce(applyRecallEvent, live)
+    expect(replayed).toBe(live)
+    expect(visibleTranscriptMessages(replayed.messages).map(({ id }) => id)).toEqual(["u1", "recall_first", "recall_second", "a1"])
+  })
+
   test("a cue event attaches to the record that references it, malformed events change nothing, and abstentions stay out of the transcript", () => {
     const cue = { type: "session.cue.detected", id: "evt_c", created: 15, data: { sessionID: "ses_a", cueID: "c1", kind: "command", subject: "cargo check" } }
     const withCue = applyRecallEvent(applyRecallEvent(base(), cue), { ...recorded("recall_1", 20), data: { ...recorded("recall_1", 20).data, cueID: "c1" } })
@@ -1873,6 +1882,14 @@ describe("recall events", () => {
     expect(applyRecallEvent(base(), { type: "session.recall.recorded", id: "x", data: {} })).toEqual(base())
     const abstained = applyRecallEvent(base(), recorded("recall_x", 20, "candidate"))
     expect(visibleTranscriptMessages(abstained.messages).map((message) => message.id)).toEqual(["u1", "a1"])
+  })
+
+  test("a cue whose recall abstains stays in the transcript once across a replayed log", () => {
+    const cue = { type: "session.cue.detected", id: "evt_c", created: 15, data: { sessionID: "ses_a", cueID: "c1", kind: "path", subject: "src/other.rs" } }
+    const missed = { ...recorded("recall_m", 20, "rejected"), data: { ...recorded("recall_m", 20, "rejected").data, cueID: "c1", abstention: "no_match" } }
+    const live = [cue, missed].reduce(applyRecallEvent, base())
+    const replayed = [cue, missed].reduce(applyRecallEvent, live)
+    expect(visibleTranscriptMessages(replayed.messages).map((message) => message.id)).toEqual(["u1", "recall_m", "a1"])
   })
 })
 
@@ -1896,6 +1913,27 @@ describe("lifecycle events", () => {
     expect(live.messages.map((message) => message.id)).toEqual(["u1", "lc_1", "a1"])
     const loaded = [recorded("lc_3", 99, "complete", "truncated"), recorded("lc_2", 25)].reduce(applyLifecycleEvent, base())
     expect(visibleTranscriptMessages(loaded.messages).map((message) => message.id)).toEqual(["u1", "lc_2", "a1", "lc_3"])
+  })
+
+  test("mixed history and incoming events retain harness records outside the visible transcript", () => {
+    const history = [
+      { type: "session.harness.proposed", id: "harness_history", created: 15, data: { sessionID: "ses_a", candidates: 2 } },
+      recorded("lc_history", 20),
+      recorded("lc_quiet", 21, "complete", "answered"),
+    ].reduce(applyLifecycleEvent, base())
+    const incoming = applySessionEvent(history, {
+      type: "session.harness.adopted",
+      id: "harness_incoming",
+      created: 39,
+      data: { sessionID: "ses_a", version: "v2", parent: "v1" },
+    }, 39)
+    const updated = applySessionEvent(incoming, recorded("lc_incoming", 40, "complete", "truncated"), 40)
+    expect(history.lifecycle?.entries.map(({ id, kind }) => [id, kind])).toContainEqual(["harness_history", "harness"])
+    expect(updated.lifecycle?.entries.filter(({ kind }) => kind === "harness").map(({ id }) => id)).toEqual(["harness_history", "harness_incoming"])
+    expect([history, updated].map(({ messages }) => visibleTranscriptMessages(messages).map(({ id }) => id))).toEqual([
+      ["u1", "lc_history", "a1"],
+      ["u1", "lc_history", "a1", "lc_incoming"],
+    ])
   })
 
   test("malformed and invisible entries produce no row", () => {

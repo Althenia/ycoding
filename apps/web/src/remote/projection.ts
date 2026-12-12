@@ -1322,7 +1322,9 @@ export function applySessionEvent(view: SessionView, payload: unknown, now: numb
       return applyRecallEvent(view, payload)
     case "session.lifecycle.recorded":
     case "session.harness.evaluated":
+    case "session.harness.proposed":
     case "session.harness.probed":
+    case "session.harness.composed":
     case "session.harness.adopted":
     case "session.harness.rolled-back":
     case "session.harness.reflected":

@@ -1,4 +1,4 @@
-use super::unavailable;
+use super::{unavailable, view_consumers::ViewConsumers};
 use crate::dispatch::Failure;
 use std::{
     future::Future,
@@ -22,6 +22,8 @@ pub(super) struct Composition {
     reports: Arc<Mutex<Option<Maintainer>>>,
     inputs: Arc<Mutex<Option<Inputs>>>,
     wake: Wake,
+    consumers: Mutex<Option<ViewConsumers>>,
+    quota_published: watch::Sender<()>,
 }
 
 struct Reports {
@@ -153,6 +155,8 @@ impl Composition {
             reports: maintainers,
             inputs,
             wake,
+            consumers: Mutex::new(None),
+            quota_published: watch::Sender::new(()),
         })
     }
 
@@ -166,13 +170,40 @@ impl Composition {
         *self.inputs.lock().unwrap_or_else(PoisonError::into_inner) = Some(Inputs {
             views,
             quota: quota.clone(),
-            locations,
+            locations: locations.clone(),
         });
+        *self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = ViewConsumers::start(client.clone());
         let wake = self.wake.clone();
         client.observe_commits(move |_| wake.notify());
         let wake = self.wake.clone();
         quota.observe_changes(move || wake.notify());
+        let quota_published = self.quota_published.clone();
+        quota.observe_publications(move |location, generation| {
+            if locations
+                .get()
+                .and_then(|locations| locations.upgrade())
+                .is_some_and(|locations| {
+                    locations.current_sets().iter().any(|set| {
+                        set.info.directory == location.directory
+                            && set.info.workspace_id == location.workspace_id
+                            && set
+                                .production
+                                .as_ref()
+                                .is_some_and(|owner| owner.generation == generation)
+                    })
+                })
+            {
+                quota_published.send_replace(());
+            }
+        });
         self.wake.notify();
+    }
+
+    pub fn quota_published(&self) -> watch::Sender<()> {
+        self.quota_published.clone()
     }
 
     pub fn wake(&self) -> Wake {
@@ -181,6 +212,14 @@ impl Composition {
 
     pub fn stop_reports(&self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
+        if let Some(mut consumers) = self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            consumers.stop();
+        }
         if let Some(inputs) = self
             .inputs
             .lock()
@@ -332,7 +371,9 @@ fn maintain(
                 tracing::error!(
                     "analytics owner failed to start ({error:?}); report reads remain unavailable"
                 );
-                let _ = incoming.recv_timeout(std::time::Duration::from_secs(1));
+                if incoming.recv().is_err() {
+                    return;
+                }
             }
         }
     };
@@ -434,6 +475,14 @@ fn maintain_usage(
             }
             continue;
         };
+        use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
+        match facts::seed_batch(client) {
+            Ok(Maintenance::Pending) => {
+                wake.notify();
+            }
+            Ok(Maintenance::Complete) => {}
+            Err(error) => tracing::error!("Usage fact backfill failed ({error})"),
+        }
         if let Some(locations) = source
             .locations
             .get()

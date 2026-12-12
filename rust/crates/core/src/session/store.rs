@@ -1,5 +1,5 @@
 use super::{info, key};
-use ycoding_schema::{ObjectEncoder, session, session_message};
+use ycoding_schema::{LosslessString, ObjectEncoder, session, session_message};
 use ycoding_store::{
     Client, Error,
     session::{MessageTable, NewEvent, SessionTable},
@@ -13,6 +13,18 @@ pub struct Service {
 impl Service {
     pub fn new(client: Client) -> Self {
         Self { client }
+    }
+
+    pub async fn mark_cue(
+        &self,
+        session: LosslessString,
+        event: &'static str,
+        identity: LosslessString,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.client
+            .submit(move |tx| super::skill::mark_cue(tx, &session, event, &identity, now))?
+            .await
     }
 
     pub fn get(&self, id: &session::Id) -> Result<Option<session::Info>, Error> {

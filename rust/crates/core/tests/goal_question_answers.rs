@@ -677,9 +677,8 @@ async fn the_goal_loop_settles_a_permission_ask_under_manual_permissions() {
     assert_eq!(harness.outcomes(&owner), vec!["settled:allowed"]);
     assert!(harness.permissions.list().is_empty());
     assert_eq!(harness.synth.calls(), 1);
-    let prompts = harness.synth.prompts.lock().unwrap();
+    let prompts = harness.synth.prompts.lock().unwrap().clone();
     assert!(prompts[0].contains("read") && prompts[0].contains("notes/plan.md"));
-    drop(prompts);
     tokio::time::timeout(BOUND, waiting)
         .await
         .expect("the ask is answered")

@@ -1649,6 +1649,13 @@ enum Recall_Freshness {
   RECALL_FRESHNESS_UNKNOWN = 3 [(ycoding.v5.domain_label) = "unknown"];
 }
 
+enum Recall_FreshnessReason {
+  RECALL_FRESHNESS_REASON_MISSING_DEADLINE = 1 [(ycoding.v5.domain_label) = "missing_deadline"];
+  RECALL_FRESHNESS_REASON_INVALID_DEADLINE = 2 [(ycoding.v5.domain_label) = "invalid_deadline"];
+  RECALL_FRESHNESS_REASON_NON_EXPIRING = 3 [(ycoding.v5.domain_label) = "non_expiring"];
+  RECALL_FRESHNESS_REASON_REVIEW_DUE = 4 [(ycoding.v5.domain_label) = "review_due"];
+}
+
 enum Recall_Lifecycle {
   RECALL_LIFECYCLE_ACTIVE = 1 [(ycoding.v5.domain_label) = "active"];
   RECALL_LIFECYCLE_DRAFT = 2 [(ycoding.v5.domain_label) = "draft"];
@@ -1695,8 +1702,16 @@ enum Harness_Mode {
   HARNESS_MODE_DISABLED = 4 [(ycoding.v5.domain_label) = "disabled"];
 }
 
+enum SessionLogItemValue84_type {
+  SESSIONLOGITEMVALUE84_TYPE_SESSION_HARNESS_PROPOSED = 1 [(ycoding.v5.domain_label) = "session.harness.proposed"];
+}
+
 enum SessionLogItemValue80_type {
   SESSIONLOGITEMVALUE80_TYPE_SESSION_HARNESS_PROBED = 1 [(ycoding.v5.domain_label) = "session.harness.probed"];
+}
+
+enum SessionLogItemValue85_type {
+  SESSIONLOGITEMVALUE85_TYPE_SESSION_HARNESS_COMPOSED = 1 [(ycoding.v5.domain_label) = "session.harness.composed"];
 }
 
 enum SessionLogItemValue81_type {
@@ -6104,7 +6119,9 @@ message SessionLogItem {
     SessionLogItemValue77 value_77 = 77;
     SessionLogItemValue78 value_78 = 78;
     SessionLogItemValue79 value_79 = 79;
+    SessionLogItemValue84 value_84 = 84;
     SessionLogItemValue80 value_80 = 80;
+    SessionLogItemValue85 value_85 = 85;
     SessionLogItemValue81 value_81 = 81;
     SessionLogItemValue82 value_82 = 82;
     SessionLogItemValue83 value_83 = 83;
@@ -8479,6 +8496,8 @@ message Recall_Okf {
   required Recall_Trust trust = 2;
   required Recall_Freshness freshness = 3;
   required Recall_Lifecycle lifecycle = 4;
+  optional Recall_FreshnessReason freshnessReason = 5;
+  optional uint64 currentVerifications = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/recall.ts#Recall.Okf" integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionLogItemValue78 {
@@ -8551,6 +8570,37 @@ message SessionLogItemValue79_data {
   optional LosslessString skipReason = 6 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_max: 200 }];
 }
 
+message SessionLogItemValue84 {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
+  optional SessionLogItemValue84_metadata metadata = 3;
+  required LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+  required SessionLogItemValue84_type type = 5;
+  required SessionLogItemValue84_durable durable = 6;
+  optional Location_Ref location = 7;
+  required SessionLogItemValue84_data data = 8;
+}
+
+message SessionLogItemValue84_metadata {
+  repeated SessionLogItemValue84_metadataEntry entries = 1;
+}
+
+message SessionLogItemValue84_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message SessionLogItemValue84_durable {
+  required LosslessString aggregateID = 1;
+  required uint64 seq = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required int64 version = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue84_data {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required uint64 candidates = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+}
+
 message SessionLogItemValue80 {
   required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
   required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
@@ -8583,6 +8633,38 @@ message SessionLogItemValue80_data {
   required LosslessString outcome = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 utf16_max: 64 }];
   required uint64 tokens = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
   required uint64 latencyMs = 5 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue85 {
+  required LosslessString id = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required double created = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/schema/src/schema.ts#DateTimeUtcFromMillis" }];
+  optional SessionLogItemValue85_metadata metadata = 3;
+  required LosslessString sourceEpoch = 4 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" utf16_min: 1 }];
+  required SessionLogItemValue85_type type = 5;
+  required SessionLogItemValue85_durable durable = 6;
+  optional Location_Ref location = 7;
+  required SessionLogItemValue85_data data = 8;
+}
+
+message SessionLogItemValue85_metadata {
+  repeated SessionLogItemValue85_metadataEntry entries = 1;
+}
+
+message SessionLogItemValue85_metadataEntry {
+  required LosslessString key = 1;
+  required Value value = 2;
+}
+
+message SessionLogItemValue85_durable {
+  required LosslessString aggregateID = 1;
+  required uint64 seq = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required int64 version = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "1" integer_max: "9007199254740991" }];
+}
+
+message SessionLogItemValue85_data {
+  required LosslessString sessionID = 1 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" }];
+  required uint64 kept = 2 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
+  required uint64 dropped = 3 [(ycoding.v5.constraints) = { domain_obligations: "packages/protocol/src/groups/session.ts#makeSessionGroup" integer_min: "0" integer_max: "9007199254740991" }];
 }
 
 message SessionLogItemValue81 {

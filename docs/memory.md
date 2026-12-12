@@ -1,6 +1,6 @@
 # Repository memories and shared knowledge
 
-Memory stores durable knowledge as an [Open Knowledge Format](https://github.com/google/okf) (OKF) v0.3 bundle: UTF-8 Markdown concepts with YAML frontmatter, linked by relative paths, indexed by `index.md`, and journaled in `log.md`. Repository memories are shared by all worktrees of one local Git repository. Shared knowledge is a second bundle that spans repositories. Memory is not Session history, a prompt cache, and the runtime never extracts concepts from transcripts.
+Memory stores durable knowledge as an [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) (OKF) v0.3 bundle: UTF-8 Markdown concepts with YAML frontmatter, linked by relative paths, indexed by `index.md`, and journaled in `log.md`. Repository memories are shared by all worktrees of one local Git repository. Shared knowledge is a second bundle that spans repositories. Memory is not Session history, a prompt cache, and the runtime never extracts concepts from transcripts.
 
 The harness owns the lifecycle. Agents record knowledge from a canonical template through the `memory` tool; the harness stamps authorship, derives trust, rejects duplicates, tracks freshness, and keeps the indexes and log current.
 
@@ -16,7 +16,7 @@ When a `/prompt` request selects memory scopes, the same bounded search is sent 
 
 ## Agent guidance
 
-Every Session receives built-in `ycoding/workspace-memory` guidance. It tells the agent to record each newly verified, durable, non-obvious fact, decision, constraint, preference, lesson, troubleshooting finding, procedure, or known issue once, after the primary task is complete and validated. The agent calls `template` for the canonical shape, cites evidence in `sources` with matching footnotes, and writes the concept. A near-duplicate answers `duplicateOf`; the agent then updates that concept with its current digest. Outdated knowledge is retired with `supersede` or `retire`.
+Every Session receives built-in `ycoding/workspace-memory` guidance. It tells the agent to record each newly verified, durable, non-obvious fact, decision, constraint, preference, lesson, troubleshooting finding, procedure, reference, known issue, or experience once, after the primary task is complete and validated. The agent calls `template` for the canonical shape, cites evidence in `sources` with matching footnotes, and writes the concept. A near-duplicate answers `duplicateOf`; the agent then updates that concept with its current digest. Outdated knowledge is retired with `supersede` or `retire`.
 
 The guidance states what memory holds: durable verified knowledge only. Procedures belong in skills, events in Session history, and behavior in harness configuration.
 
@@ -29,7 +29,7 @@ Every action accepts an optional `scope` of `repository` (default) or `knowledge
 | Action      | Input                                                                                       | Result                                                                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `status`    | No additional fields                                                                        | Enabled state, selected scope and root, base, knowledge root, repository and worktree association, and limits.                 |
-| `template`  | `kind`: `fact`, `decision`, `constraint`, `preference`, `lesson`, `troubleshooting`, `procedure`, or `known-issue` | The canonical `type`, its `purpose`, and a Markdown skeleton to fill in.                                      |
+| `template`  | `kind`: `fact`, `decision`, `constraint`, `preference`, `lesson`, `troubleshooting`, `procedure`, `reference`, `known-issue`, or `experience` | The canonical `type`, its `purpose`, and a Markdown skeleton to fill in. |
 | `write`     | `id`, `content`; optional `expectedDigest`, `allowHumanActor`                               | `id`, committed `digest`, `created`, `warnings`, advisory `diagnostics`, and `duplicateOf` when a near-duplicate exists.       |
 | `read`      | `id`                                                                                        | `id`, complete Markdown `content`, and its SHA-256 `digest`.                                                                   |
 | `list`      | Optional `offset` (≥ 0) and `limit` (1–100, default 20)                                     | Concept metadata with lifecycle `signals`, `total`, and warnings.                                                              |
@@ -43,6 +43,7 @@ Every action accepts an optional `scope` of `repository` (default) or `knowledge
 | `restore`   | `trashID`, required `expectedDigest`                                                        | Restored `id`, `digest`, and warnings.                                                                                         |
 | `purge`     | `trashID`, required `expectedDigest`                                                        | `trashID`, `purged`, and warnings.                                                                                             |
 | `vacuum`    | Optional `dryRun` (default `true`) and `expectedDigest` (required when `dryRun` is `false`) | `dryRun`, inventory `digest`, `removed` collection-relative paths, and warnings.                                               |
+| `model-install` | `authorized`, which must be `true`                                                       | `installed`, the embedding `model` id, its pinned `revision`, and the `directory` that holds the verified files.               |
 
 Every `digest` is a SHA-256 hash. For concepts and trash entries it hashes the exact content bytes; for `graph` it hashes the exported HTML; for `vacuum` it is a plan digest over the planned removals, live concepts, and trash inventory. `delete`, `restore`, `purge`, `supersede`, `retire`, and applied `vacuum` require the current digest and change nothing when it is missing, malformed, or stale. In `write`, `expectedDigest` stays optional: omit it to create, supply the current digest to replace, and an exact retry of identical bytes succeeds. A `trashID` is `trash_` followed by 64 lowercase hexadecimal characters.
 
@@ -58,27 +59,46 @@ Search runs locally and returns ranked results from the selected collection. [`c
 - **Snippet:** at most 320 UTF-16 code units from the body, positioned at the first matching token's original text and never splitting a surrogate pair. It is not guaranteed to end on a whole-character (grapheme) boundary.
 
 
+## Embedding model installation
+
+Semantic recall needs one embedding model on disk, and recall never downloads it. The `model-install` action fetches it once, on explicit request:
+
+```json
+{ "action": "model-install", "authorized": true }
+```
+
+`authorized` must be the boolean `true`. A missing, `false`, or non-boolean value is refused before any network request, and so is any other field except `scope`, which has no effect on this action. The refusal says that explicit model download authorization is required.
+
+The action downloads the pinned revision of `BAAI/bge-small-en-v1.5` (ONNX weights, tokenizer, and configuration, about 133 MB in five files) from Hugging Face into `models/bge-small-en-v1.5/<revision>` under the YCoding data directory. Each file streams to a temporary `.part` file and is renamed into place only when its size and SHA-256 hash equal the values pinned in the runtime. Once every file is verified, a `.verified` marker records the revision. A file that exceeds its pinned size, ends at a different size, or hashes differently is deleted and the action fails, so no unverified file is ever installed under its final name.
+
+The action is idempotent. When the directory already holds the marker and every file still verifies, it returns the directory without any network request. After an interrupted or failed run, a repeat call skips the files that already verify and fetches the rest. A successful install also clears a previous model-load failure, so recall can load the model without restarting the Session.
+
+The result has `installed: true`, the model id `BAAI/bge-small-en-v1.5`, the pinned `revision`, and the absolute `directory`. Failures return a tool error: `Semantic recall is not configured.` when the runtime has no embedding model, or `Embedding model install failed:` followed by the cause for a network or HTTP error, a file-system error, an oversized file, or an integrity mismatch. The action does not touch any concept, so it records no `memory.changed` cue.
+
+Recall loads the installed model offline. Without it, search and skill selection use lexical ranking alone.
+
 ## Concept templates
 
-Each canonical type has a template with a shared foundation and type-specific optional fields. The shared foundation is `type`, `title`, `description`, `tags`, and, where a claim needs evidence, `sources` with matching footnotes. Type-specific fields use the `x-ycoding-` prefix so they stay clear of OKF's reserved keys.
+Each canonical type has a template with a shared foundation and type-specific optional fields. The shared foundation is `type`, `title`, `description`, `tags`, an explicit `verified: []`, and `sources` with matching footnotes. Cite the evidence for each claim. Type-specific fields use the `x-ycoding-` prefix so they stay clear of OKF's reserved keys.
 
 | Kind              | `type`         | Sourced | Sections                           | Type-specific fields                                                  |
 | ----------------- | -------------- | ------- | ---------------------------------- | --------------------------------------------------------------------- |
-| `fact`            | Verified Fact  | yes     | Fact, Evidence                     | `x-ycoding-subject`                                                   |
+| `fact`            | Fact  | yes     | Fact, Evidence                     | `x-ycoding-subject`                                                   |
 | `decision`        | Decision       | yes     | Decision, Rationale, Consequences  | `x-ycoding-revisit-when`                                              |
 | `constraint`      | Constraint     | yes     | Constraint, Reason                 | `x-ycoding-applies-to`, `x-ycoding-enforced-by`                       |
 | `preference`      | Preference     | yes     | Preference, Evidence               | `x-ycoding-applies-to`                                                |
-| `lesson`          | Lesson         | no      | Lesson, Context                    | `x-ycoding-trigger`                                                   |
-| `troubleshooting` | Troubleshooting| no      | Symptom, Cause, Fix                | `x-ycoding-symptom`                                                   |
-| `procedure`       | Procedure      | no      | When to use, Steps                 | `x-ycoding-applies-to`                                                |
-| `known-issue`     | Known Issue    | no      | Issue, Workaround, Resolution      | `x-ycoding-affects`, `x-ycoding-workaround`, `x-ycoding-resolution`   |
+| `lesson`          | Lesson         | yes     | Lesson, Context                    | `x-ycoding-trigger`                                                   |
+| `troubleshooting` | Troubleshooting| yes     | Symptom, Cause, Fix                | `x-ycoding-symptom`                                                   |
+| `procedure`       | Procedure      | yes     | When to use, Steps                 | `x-ycoding-applies-to`                                                |
+| `reference`       | Reference      | yes     | Reference, Context                 | None                                                                  |
+| `known-issue`     | Known Issue    | yes     | Issue, Workaround, Resolution      | `x-ycoding-affects`, `x-ycoding-workaround`, `x-ycoding-resolution`   |
 | `experience`      | Experience     | yes     | Cue, Lesson, Evidence              | `x-ycoding-cue`, `x-ycoding-lesson`, `x-ycoding-applicability`, `x-ycoding-outcome`, `x-ycoding-confidence`, `x-ycoding-harness-change` |
 
-Templates guide authors; they are not a schema. A concept with any other `type` is valid OKF and is accepted. A write returns advisory `diagnostics` with `Y` codes for deviations: a missing title (`Y301`), description (`Y302`) or body (`Y303`), a non-canonical type (`Y300`), missing source citations on a sourced type (`Y304`), a missing template section (`Y305`), a machine-local path (`Y310`), and a private URL (`Y311`). Advice never blocks a write.
+Templates guide authors; they are not a schema. A managed write, which is the `memory` tool's `write` action and `Service::write_managed`, applies the strict rule to every new or meaningfully changed concept: a body, at least one source with an id and a resource, an explicit `verified` field (`verified: []` when nothing was verified), at least one tag, and a freshness policy. Supply a `stale_after` timestamp or set `x-ycoding-non-expiring: true` for a claim that does not expire. The writer sets `generated`; neither a citation nor a type establishes verification. The writer rejects newly supplied verification or attestation evidence and keeps prior recorded verification as history. Every declared source id must be cited by a `[^id]` footnote attached to a prose claim in the body, and every footnote reference must resolve to a declared source. A footnote definition line, an escaped token, a token inside inline code, a token inside a fenced block, and a bare token on a line with no prose do not count as citations. A write that misses any of these is refused with an error that names the gap and, for citations, the source id. An unchanged rewrite skips the completeness check. An edit to source provenance or the claim invalidates older verification. `Service::write`, external bundles and existing concepts stay tolerant: OKF requires only a nonempty `type`, so a type-only concept still loads, is flagged by `review`, and is recalled. OKF accepts unknown types and extension keys. Citation, section and metadata advice describes authoring quality, not conformance or verification. A write returns advisory `diagnostics` with `Y` codes for deviations: a missing title (`Y301`) or description (`Y302`), a non-canonical type (`Y300`), and a missing body (`Y303`) or missing sources (`Y304`) on an existing concept, a missing template section (`Y305`), a machine-local path (`Y310`), and a private URL (`Y311`). Advice never blocks a write; the managed-write refusals are separate errors.
 
 ## Experiences
 
-An `Experience` concept records one cue-triggered lesson from one observed outcome. The native harness produces experiences through `Service::record_experience(scope, id, &Experience, expected_digest)`. `experience::render` builds the canonical Markdown, `experience::id` derives a stable ID from the cue and outcome, and every write of a concept whose `type` is `Experience` (any letter case) passes the same validation, whichever path wrote it.
+An `Experience` concept records one cue-triggered lesson from one observed outcome. The native harness produces experiences through `Service::record_experience(scope, id, &Experience, expected_digest)`. `experience::render` builds the Markdown with an explicit `verified: []`, so a recorded experience starts unverified, and `experience::id` derives a stable ID from the cue and outcome. The producer checks the fields below against the parsed concept and checks every entry under `sources` as written, so a source without a nonempty `resource` is rejected even when another source is valid. Ordinary `write` accepts missing or malformed optional fields, but rejects an Experience body that exceeds 4096 bytes or contains two or more speaker-labelled transcript lines.
 
 | Field                      | Where                         | Rule                                                                                       |
 | -------------------------- | ----------------------------- | ------------------------------------------------------------------------------------------ |
@@ -86,27 +106,30 @@ An `Experience` concept records one cue-triggered lesson from one observed outco
 | lesson                     | `x-ycoding-lesson`            | Required. One line, at most 600 characters. The rule the outcome established.              |
 | applicability              | `x-ycoding-applicability`     | Required. One line, at most 240 characters. Where the lesson holds.                        |
 | outcome                    | `x-ycoding-outcome`           | Required. Exactly `success` or `failure`.                                                  |
-| confidence                 | `x-ycoding-confidence`        | Required. A number from 0 to 1, written as a quoted string. The writer's own estimate.     |
-| evidence                   | `sources` with footnotes      | Required. One to eight sources. Each `resource` is a URI with a scheme other than `file`, or the absolute path of another concept ending in `.md`, with no whitespace. |
+| confidence                 | `x-ycoding-confidence`        | Required. A number from 0 to 1, as a number or numeric string. The writer's own estimate.   |
+| evidence                   | `sources`                     | Required. The concept lists one to eight sources, and every listed source needs a `resource` that uses `scheme://` with a nonempty target and a scheme other than `file`, or a bundle-root path ending in `.md`. Each is at most 300 characters with no whitespace. |
 | linked harness change      | `x-ycoding-harness-change`    | Optional. One whitespace-free string of at most 300 characters, such as a `repo:///` path, a commit, or an ID. |
 
-Rejections carry a reason: `experience-cue-invalid`, `experience-lesson-invalid`, `experience-applicability-invalid`, `experience-outcome-invalid`, `experience-confidence-invalid`, `experience-harness-change-invalid`, `experience-evidence-missing`, `experience-evidence-invalid`, `experience-transcript` (two or more lines that start with a speaker label such as `user:` or `assistant:`), and `experience-body-too-long` (more than 4096 bytes).
+Producer rejections carry a reason: `experience-cue-invalid`, `experience-lesson-invalid`, `experience-applicability-invalid`, `experience-outcome-invalid`, `experience-confidence-invalid`, `experience-harness-change-invalid`, `experience-evidence-missing`, or `experience-evidence-invalid`. Both paths reject `experience-transcript` (two or more lines that start with a speaker label such as `user:` or `assistant:`) and `experience-body-too-long` (more than 4096 bytes).
 
-Trust comes only from verification events. Confidence, outcome, and evidence never raise it, and the producer never writes `generated` or `verified`. An experience stays unverified until a human confirms it through `write` with `allowHumanActor`, and any edit to its content drops that verification. The title is the outcome plus the cue, so one cue can hold one success and one failure. A second experience with the same title or a near-identical body answers `duplicateOf` instead of creating a duplicate.
+On an Experience, nonempty invalid type-specific fields produce `Y306` advice in `write` diagnostics and `review` findings. Missing fields do not produce `Y306`. `read` returns content and digest without diagnostics, and `list` does not convert this advice into warnings.
+
+Trust comes only from current verification events. Confidence, outcome, and evidence never raise it. The producer supplies an empty verification list and a non-expiring policy; the writer stamps authorship. An experience is unverified until a current verification event exists. A meaningful content change retains earlier events as history, but they do not count when they predate the new `generated.at`. The title is the outcome plus the first 80 characters of the cue. A second experience with the same title or a near-identical body answers `duplicateOf` instead of creating a duplicate.
 
 Memory holds durable verified knowledge, skills hold procedures, Session history holds events, and harness configuration holds behavior. An experience carries the distilled lesson and a reference to its evidence. It never carries a transcript, a command log, step-by-step instructions, or the state of a running task.
 
-Retrieval receives an experience as a `Document` whose `keywords` include the cue and whose `identifiers` include the linked harness change, next to the usual tags, sources, and body.
+The `documents` API projects an experience as a `Document` whose `keywords` include the cue and whose `identifiers` include the linked harness change, next to the usual tags, sources, and body.
 
 ## Authoring contract
 
 IDs are slash-separated lowercase letters, digits, underscores, and hyphens, starting each segment with a letter or digit. Supply no extension. Absolute paths, dot segments, symlink escapes, and the reserved `index` and `log` segments are rejected. Hand-placed concepts with any other safe file name are still read, listed and recalled.
 
-A concept needs YAML frontmatter with a nonempty string `type`, delimited by `---` lines, holding one mapping with unique keys. OKF treats every other field as optional, so a malformed optional field never rejects a concept or hides it from readers. It surfaces as a warning on `list` and `review` instead. A write is rejected only for:
+A concept needs YAML frontmatter with a nonempty string `type`, delimited by `---` lines, holding one mapping with unique keys. OKF treats every other field as optional. A malformed optional field does not hide the concept from readers; `review` reports field findings. `read` returns the content and digest, while `list` returns metadata, lifecycle signals, and collection warnings. A write is rejected for:
 
 - frontmatter that is not a YAML mapping, has duplicate keys, is unterminated, or lacks `type`;
 - a credential pattern anywhere in the content (private key blocks, GitHub and AWS tokens, Bearer headers);
-- a `verified` event the harness cannot attribute, or a `human:` actor without `allowHumanActor`.
+- a `verified` event the harness cannot attribute, or a `human:` actor without `allowHumanActor`;
+- an Experience body that exceeds 4096 bytes or contains two or more speaker-labelled transcript lines.
 
 ```markdown
 ---
@@ -133,9 +156,9 @@ Each source needs a `resource`; `id` is optional unless the body cites that sour
 
 The harness, not the agent, owns provenance:
 
-- **Authorship.** On every meaningful content change the harness stamps `generated: { by: ycoding/<version>, at: <time> }`. An unchanged rewrite keeps the existing stamp and its digest.
+- **Authorship.** On a parsed metadata change or body change the harness stamps `generated: { by: ycoding/<version>, at: <time> }`. A formatting-only repair (the same metadata and the same body after line endings, trailing whitespace and blank-line runs are normalized) and a link-only repair (the same metadata and body apart from Markdown link destinations, reference definitions and source resources) keep `generated` exactly as it was and leave `verified` untouched. Any other change stamps fresh authorship and time and keeps the earlier `verified` events, which then predate the content. An unchanged rewrite keeps the existing stamp and its digest.
 - **Verification.** `verified` is a list of `{ by, at }` events. An agent cannot add one. A human event is accepted only when the write sets `allowHumanActor` after the person explicitly confirmed, and its time is not in the future. An existing event passes through unchanged.
-- **Trust tier.** Derived from current `verified` events only: `unverified` when none is current, `machine-confirmed` for non-human actors, `human-reviewed` when a human event is current. An event is current only when its `at` is not earlier than `generated.at`, or when the concept has no `generated`. Editing a verified concept drops it back to `unverified`; the earlier events stay in the file as history and never count. A `verified` entry may be a single mapping or a list. Trust is advisory and never makes a concept ineligible.
+- **Trust tier.** Derived from current `verified` events only: `unverified` when none is current, `machine-confirmed` for non-human actors, `human-reviewed` when a human event is current. An event is current only when its `at` is not earlier than `generated.at`, or when the concept has no `generated`. Earlier events stay in the file as history but do not count toward the current tier. A `verified` entry may be a single mapping or a list. Trust is advisory and never makes a concept ineligible.
 - **Lifecycle status.** `status` is `stable`, `draft`, or `deprecated`; other values read as non-current. `supersede` and `retire` set `deprecated` and maintain `superseded_by`. The harness never invents `stale_after`.
 - **Freshness.** A concept is stale once `stale_after` has passed, and a malformed `stale_after` is flagged.
 - **Conflicts.** Two or more current concepts with the same normalized `type` and `title` under different IDs conflict. Creating one is answered with `duplicateOf` instead of storing it; hand-placed files can still conflict.
@@ -152,7 +175,7 @@ Before the check, the content is reduced to the spec's normal form: a null, empt
 - `S100` is an error: a missing required field such as `sources[0].resource`, `verified[0].at`, `usage_window.to`, `parameters[0].type`, `executor.resource`, or `runtime` on an Attested Computation, or a value of the wrong type or form, such as a non-string `title` or a `stale_after` that is not an RFC 3339 date-time or date.
 - `S101` is a warning: a vocabulary or convention such as an unknown `status` or an actor that is not `<producer>/<version>` or `<scheme>:<id>`.
 
-The schema cannot express links, path fields, bundle confinement, trust tiers or the reserved-file rules. The checks listed in the authoring contract and the `W` codes cover those and run beside the schema, not instead of it. Optional metadata defects are reported and never reject a read or a write. Only `type` is required on an ordinary concept.
+`S100` identifies a field-shape error in the derived schema; it does not by itself establish an OKF bundle conformance failure. The schema cannot express links, path fields, bundle confinement, trust tiers or the reserved-file rules. The checks listed in the authoring contract and the `W` codes cover those and run beside the schema, not instead of it. Optional metadata defects are reported rather than rejected, subject to the trust safeguards above. Only `type` is required on an ordinary concept.
 
 Older bundles are compatibility inputs. A bundle that declares no `okf_version`, or declares 0.2 or earlier, may use the v0.1 `timestamp` key when `generated` is absent, and may resolve a path field that does not resolve from its file against the bundle root (`W119`). A bundle that declares 0.3 or later ignores `timestamp` for trust, freshness and retrieval revision, and resolves path fields from the file or from the bundle root with a leading `/` only. Footnote definitions such as `[^id]: text` are never read as link reference definitions.
 
@@ -206,18 +229,29 @@ A mutation refreshes the managed indexes, log, and graph of its own collection. 
 
 When a mutation commits and a later ordinary filesystem or derived-file step fails, the result reports the actual committed change with warnings: `index-out-of-date` for derived indexes and graphs, `vacuum-incomplete` when an applied vacuum removed only part of its plan, and `trash-metadata-out-of-date` when a restore or purge leaves its receipt file behind. Maintenance provides no rollback across files. An interruption can leave partial state, so inspect with `read`, `trash`, and a vacuum preview before retrying.
 
-## One-time reset
+## Migration on first use
 
-The harness can reset legacy memory state once, through `Service::reset_plan` and `Service::reset`. The reset is never started automatically and never recurs.
+The first memory call of a process that finds legacy roots runs one cutover before it serves any read or write. Legacy roots are `<memory base>/knowledge` and `<memory base>/repository/repo_<id>`. A store that does not exist yet is not migrated and nothing is created for it. The cutover covers every root under the base, so it runs once per memory base for the lifetime of a `Service`.
 
-The plan inventories and digests everything it would remove:
+1. **Intent.** The cutover records the old root paths, their retained sibling paths and the device and inode of each root and its stand-in in `<base>/.cutover/intent`, then syncs the record and its directory.
+2. **Drain.** It holds the Native collection lock, a Bun lease directory and the Meeting write lock of every root. A live holder, an unverifiable lease owner or a stray entry under `repository/` refuses the cutover.
+3. **Fence.** Each old root is exchanged atomically with a regular-file stand-in (`renamex_np` with `RENAME_SWAP` on macOS, `renameat2` with `RENAME_EXCHANGE` on Linux). The old path is never empty, so a previous Native, Bun or Meeting writer cannot recreate the directory; each of them rejects a non-directory root. A filesystem without the exchange, or a stand-in on another filesystem, refuses the cutover.
+4. **Verify.** The retained root stays authoritative. The cutover compares it with the manifest taken under the locks, copies it into a sealed rollback copy under `<data>/memory-rollback/<generation>`, stages the generation and compares again. Any difference restores the old roots and refuses.
+5. **Publish.** One pointer under `.cutover/pointer` selects the generation. Reads and writes then use the generation only. The retained roots remain in `.cutover/retained-*`.
 
-- legacy repository collections and shared knowledge under the memory base;
-- generated indexes, graph exports, and legacy `trash` folders inside them;
-- the retrieval caches under `<data directory>/recall`;
-- obsolete `.ycoding-memory-migration-*` control directories next to the base.
+The native reader behind Bun list, read and search checks the approved root before it migrates anything. The approved root is the logical root `<base>/knowledge` or `<base>/repository/repo_<id>` exactly as requested. Any other path is rejected with the unsafe-path error before first use starts: another repository's root, a physical generation path, a symlink to the logical root, or the root of the other scope. Only after that check does the service resolve the published generation from the approved scope and serve the read from it.
 
-Applying the plan requires its exact digest and an empty archive directory outside the base. The reset copies each removed tree into the archive, verifies the copy, removes the original, and initializes clean OKF v0.3 bundles for shared knowledge. It never follows symbolic links, never migrates legacy content into the new bundles, and leaves everything else in place: skills, unrelated files, Session history, credentials, configuration, and user data. A stale digest, a non-empty archive, or an archive inside the base refuses the reset with nothing changed.
+Bun trash listing and vacuum preview resolve their read root through the same approved-scope check, using the native `root` request. That request never starts a cutover. Without a pointer it returns the old root; with a committed pointer it returns the verified generation root, and a damaged pointer or generation fails closed. Bun then runs its own trash and vacuum readers on that root, so receipts and digests are read and computed exactly as before. The Meeting plugin is an optional package with its own copy of the pointer check: it verifies the pointer, the generation and its roots, and reads only from the generation once one is published.
+
+Receipts that a released Bun writer left in a root's `trash/` directory are carried into the generation byte for byte. The native trash action lists them next to native `.trash/` receipts, with the same identity (`trash_<sha256 of id, NUL and digest>`), id and digest, once the receipt is complete and its archived bytes match its identity. A receipt with damaged bytes, an unpaired file or a mismatched identity is reported as unreadable and cannot be restored or purged. A listed receipt is not an active concept: list, read, search and recall never return it, and the ids `trash` and `trash/...` are reserved. The restore action recovers it into the current generation under the digest and writer fences and removes only the generation's copy of the receipt; the retained roots and the rollback copy stay untouched.
+
+An interrupted cutover resumes or rolls back on the next open. Roots that were not all fenced are swapped back byte for byte, then the cutover starts again. When every root is fenced, the retained roots are compared with the recorded digest and the cutover continues. An entry whose identity does not match the intent record is never overwritten or merged; the cutover refuses. Later opens verify the published generation and do not import again.
+
+When the cutover is refused, nothing is published and the old roots stay authoritative. Reads, listings, searches and status keep serving the old roots. Writes, deletes, restores, purges, graph exports and non-preview vacuums fail with an error that names the root and the reason. The decision lasts until the store is opened again; there is no automatic retry and no empty-store substitute.
+
+## Reset support
+
+The internal `Service::reset_plan` and `Service::reset` methods are not exposed as a tool action or automatically invoked. Reset refuses to start while a writer holds a repository collection lock, but it lacks an exclusive cutover fence and an approval path, so a writer that starts afterwards is not blocked; it is not a supported way to reset live memory. Existing collections remain authoritative.
 
 ## Configuration
 
@@ -242,6 +276,8 @@ See [configuration precedence](./configuration.md#runtime-configuration-discover
 
 Without `expectedDigest`, a write is create-only. To replace a concept, read it first and pass that digest. A stale digest fails without overwriting the current content. If current bytes already equal the requested bytes, the exact retry succeeds without rewriting the concept.
 
+To repair an existing entry with unterminated frontmatter, read its original bytes and digest, then supply a complete conforming replacement with that digest. The replacement does not automatically preserve metadata that could not be parsed; include any information that must be retained.
+
 A bundle lock serializes cooperating tool writers, and a same-directory temporary file is atomically renamed for each update. Direct edits in an editor are not transactionally locked: read again before overwriting an externally edited file. If the concept commits but refreshing the generated files fails, the result includes the committed digest and an `index-out-of-date` warning. Do not replay it as a failed write; a later write or graph export refreshes those files. Malformed unrelated concepts are reported in warnings; capacity excess fails explicitly.
 
 ## Permission boundary
@@ -252,7 +288,7 @@ The whole tool uses the `memory` visibility policy. These actions require `memor
 - `trash`; and
 - `vacuum` with `dryRun` omitted or `true`.
 
-These require `memory_write`: `write`, `supersede`, `retire`, `graph`, `delete`, `restore`, `purge`, and `vacuum` with `dryRun: false`. Repository graph export also requires read authority for the shared-knowledge root.
+These require `memory_write`: `write`, `supersede`, `retire`, `graph`, `delete`, `restore`, `purge`, `model-install`, and `vacuum` with `dryRun: false`. Repository graph export also requires read authority for the shared-knowledge root.
 
 Every `memory_write` action also acquires a `file_mutation` Session guardrail reservation on the collection root, released when the action settles. Its metadata carries the `memoryAction`, an `operation` of `remove` for `delete`, `purge`, and applied `vacuum`, or `write` for the other mutations, and a digest of the exact input, so a granted review does not cover a changed operation. `purge` and applied `vacuum` have no separate built-in confirmation flag; the applicable permission and guardrail approvals still apply, and an approval covers only the exact reviewed destructive scope. Reads, `trash`, and the vacuum preview take no guardrail reservation. A collection root outside the YCoding data directories, such as one under a configured `path`, can fall under ordinary outside-repository guardrail review.
 

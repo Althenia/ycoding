@@ -118,6 +118,12 @@ function uniformMode(modes: AutonomyModes) {
   return modes.permissions === modes.guardrails && modes.guardrails === modes.answers ? modes.permissions : undefined
 }
 
+export function approvalModeWord(modes: AutonomyModes | undefined) {
+  if (!modes) return "Unknown"
+  const mode = uniformMode(modes)
+  return mode === undefined ? "Mixed" : mode === "manual" ? "Always Ask" : autonomyModeLabel(mode)
+}
+
 export function autonomySummary(modes: AutonomyModes) {
   const uniform = uniformMode(modes)
   return {

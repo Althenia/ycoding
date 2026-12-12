@@ -1,9 +1,11 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Barrier, Mutex,
         atomic::{AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
+    time::Duration,
 };
 use ycoding_core::{
     event_feed::{Ephemeral, Feed, Item, Overflow, Payload, ResumeError, Scope, Subscriber},
@@ -342,6 +344,426 @@ fn resume_while_events_are_being_published_has_no_gap_and_no_duplicate() {
 
     let received = positions(&drain(&resumed));
     assert_eq!(received, (watermark + 1..=501).collect::<Vec<_>>());
+}
+
+#[test]
+fn live_subscription_watermark_partitions_concurrent_publication() {
+    let store = support::store();
+    let feed = Feed::attach_with(&store.client(), 512, 512);
+    let barrier = Arc::new(Barrier::new(2));
+    let publisher = {
+        let feed = feed.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            for index in 0..256 {
+                feed.publish(ephemeral(&format!("race_{index}"), None));
+            }
+        })
+    };
+    barrier.wait();
+    let (subscriber, watermark) = feed
+        .subscribe_with_watermark(Scope::Global, None, || {})
+        .unwrap();
+    publisher.join().unwrap();
+    assert_eq!(
+        positions(&drain(&subscriber)),
+        (watermark + 1..=256).collect::<Vec<_>>()
+    );
+    let (replay, replay_watermark) = feed
+        .subscribe_with_watermark(Scope::Global, Some(watermark), || {})
+        .unwrap();
+    assert_eq!(replay_watermark, 256);
+    assert_eq!(
+        positions(&drain(&replay)),
+        (watermark + 1..=256).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn replay_subscription_watermark_is_captured_before_live_delivery() {
+    let store = support::store();
+    let feed = Feed::attach_with(&store.client(), 4, 4);
+    feed.publish(ephemeral("before_1", None));
+    feed.publish(ephemeral("before_2", None));
+    let (subscriber, watermark) = feed
+        .subscribe_with_watermark(Scope::Global, Some(0), || {})
+        .unwrap();
+    feed.publish(ephemeral("after", None));
+    assert_eq!(watermark, 2);
+    assert_eq!(positions(&drain(&subscriber)), [1, 2, 3]);
+}
+
+#[test]
+fn watermark_subscription_reports_replay_gaps_and_live_overflow() {
+    let store = support::store();
+    let feed = Feed::attach_with(&store.client(), 2, 2);
+    for index in 0..3 {
+        feed.publish(ephemeral(&format!("retained_{index}"), None));
+    }
+    assert!(matches!(
+        feed.subscribe_with_watermark(Scope::Global, Some(0), || {}),
+        Err(ResumeError::Gap { oldest: 2 })
+    ));
+    let (subscriber, watermark) = feed
+        .subscribe_with_watermark(Scope::Global, None, || {})
+        .unwrap();
+    assert_eq!(watermark, 3);
+    let session_id = id("ses_stream");
+    for _ in 0..3 {
+        let mut event = ephemeral("live_delta", Some("ses_stream"));
+        event.data = ycoding_core::event_feed::Data::SessionTextDelta(Box::new(
+            ycoding_core::event_feed::ephemeral::Fragment {
+                session_id: session_id.clone(),
+                assistant_message_id: ycoding_schema::session_message::Id::new("msg_stream")
+                    .unwrap(),
+                ordinal: ycoding_schema::schema::NonNegativeInt::new(0).unwrap(),
+                delta: "x".into(),
+            },
+        ));
+        feed.publish(event);
+    }
+    assert_eq!(subscriber.next().unwrap_err(), Overflow { capacity: 2 });
+}
+
+#[test]
+fn durable_resume_pages_past_ring_and_merges_live_events_without_duplicates() {
+    let store = support::store();
+    let client = store.client();
+    let feed = Feed::attach_with(&client, 2, 16);
+    let session = id("ses_recovery");
+    append_in_one_transaction(
+        &client,
+        (0..6)
+            .map(|index| {
+                pinned(
+                    "ses_recovery",
+                    &format!("evt_recovery_{index}"),
+                    "session.pinned.1",
+                )
+            })
+            .collect(),
+    );
+    assert!(matches!(
+        feed.subscribe_with_watermark(Scope::Session(session.clone()), Some(0), || {}),
+        Err(ResumeError::Gap { .. })
+    ));
+    let (subscriber, watermark) = feed
+        .subscribe_durable_session(session.clone(), || {})
+        .unwrap();
+    assert_eq!(watermark.position, 6);
+    assert_eq!(watermark.sequence, 5);
+    append_in_one_transaction(
+        &client,
+        (6..8)
+            .map(|index| {
+                pinned(
+                    "ses_recovery",
+                    &format!("evt_recovery_{index}"),
+                    "session.pinned.1",
+                )
+            })
+            .collect(),
+    );
+    let mut after = -1;
+    let mut sequences = Vec::new();
+    while after < watermark.sequence {
+        let page = watermark.page(after, 2).unwrap();
+        after = page.last().unwrap().seq;
+        sequences.extend(page.into_iter().map(|event| event.seq));
+    }
+    sequences.extend(
+        drain(&subscriber)
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Payload::Durable(event) if event.seq > watermark.sequence => Some(event.seq),
+                _ => None,
+            }),
+    );
+    assert_eq!(sequences, (0..8).collect::<Vec<_>>());
+}
+
+#[test]
+fn durable_resume_races_commits_and_keeps_the_session_boundary() {
+    let store = support::store();
+    let client = store.client();
+    let feed = Feed::attach_with(&client, 4, 64);
+    let session = id("ses_race");
+    append_in_one_transaction(
+        &client,
+        (0..8)
+            .map(|index| {
+                pinned(
+                    "ses_race",
+                    &format!("evt_before_{index}"),
+                    "session.pinned.1",
+                )
+            })
+            .collect(),
+    );
+    let barrier = Arc::new(Barrier::new(2));
+    let publisher = {
+        let client = client.clone();
+        let barrier = barrier.clone();
+        thread::spawn(move || {
+            barrier.wait();
+            for index in 8..32 {
+                append_in_one_transaction(
+                    &client,
+                    vec![pinned(
+                        "ses_race",
+                        &format!("evt_during_{index}"),
+                        "session.pinned.1",
+                    )],
+                );
+            }
+        })
+    };
+    barrier.wait();
+    let (subscriber, recovery) = feed.subscribe_durable_session(session, || {}).unwrap();
+    let mut after = -1;
+    let mut sequences = Vec::new();
+    while after < recovery.sequence {
+        let page = recovery.page(after, 3).unwrap();
+        after = page.last().unwrap().seq;
+        sequences.extend(page.into_iter().map(|event| event.seq));
+    }
+    publisher.join().unwrap();
+    append_in_one_transaction(
+        &client,
+        vec![pinned("ses_other", "evt_other", "session.pinned.1")],
+    );
+    sequences.extend(
+        drain(&subscriber)
+            .iter()
+            .filter_map(|item| match &item.payload {
+                Payload::Durable(event) if event.seq > recovery.sequence => Some(event.seq),
+                _ => None,
+            }),
+    );
+    assert_eq!(sequences, (0..32).collect::<Vec<_>>());
+}
+
+#[test]
+fn durable_resume_deduplicates_a_commit_before_its_delayed_feed_publication() {
+    let store = support::store();
+    let client = store.client();
+    let (entered, observed) = mpsc::channel();
+    let (release, proceed) = mpsc::channel();
+    let proceed = Mutex::new(proceed);
+    client.observe_events(move |_| {
+        entered.send(()).unwrap();
+        let _ = proceed.lock().unwrap().recv();
+        false
+    });
+    let feed = Feed::attach_with(&client, 8, 8);
+    let write = client
+        .submit(|tx| {
+            tables::append(
+                tx,
+                &pinned("ses_delayed", "evt_delayed", "session.pinned.1"),
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    observed.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (subscriber, recovery) = feed
+        .subscribe_durable_session(id("ses_delayed"), || {})
+        .unwrap();
+    assert_eq!(recovery.position, 0);
+    assert_eq!(recovery.sequence, 0);
+    assert_eq!(recovery.page(-1, 2).unwrap()[0].seq, 0);
+    release.send(()).unwrap();
+    write.wait().unwrap();
+    let live = drain(&subscriber);
+    assert_eq!(live.len(), 1);
+    assert!(matches!(&live[0].payload, Payload::Durable(event) if event.seq <= recovery.sequence));
+}
+
+#[test]
+fn durable_recovery_releases_its_snapshot_when_dropped() {
+    let mut options = ycoding_store::Options::core();
+    options.max_snapshots = 1;
+    let store = ycoding_store::Store::disposable(
+        options,
+        ycoding_store::native::catalog(ycoding_store::native::DatabaseKind::Core),
+        ycoding_store::Metadata::new([11; 16], 1),
+    )
+    .unwrap();
+    let feed = Feed::attach(&store.client());
+    let (subscriber, recovery) = feed
+        .subscribe_durable_session(id("ses_snapshot"), || {})
+        .unwrap();
+    assert!(matches!(
+        feed.subscribe_durable_session(id("ses_snapshot"), || {}),
+        Err(ycoding_core::event_feed::DurableResumeError::Store(
+            Error::SnapshotLimit
+        ))
+    ));
+    drop(recovery);
+    assert!(
+        feed.subscribe_durable_session(id("ses_snapshot"), || {})
+            .is_ok()
+    );
+    drop(subscriber);
+}
+
+#[test]
+fn durable_resume_reports_pruned_sequence_and_invalid_page() {
+    let store = support::store();
+    let client = store.client();
+    let feed = Feed::attach_with(&client, 2, 4);
+    let session = id("ses_pruned");
+    append_in_one_transaction(
+        &client,
+        (0..3)
+            .map(|index| {
+                pinned(
+                    "ses_pruned",
+                    &format!("evt_pruned_{index}"),
+                    "session.pinned.1",
+                )
+            })
+            .collect(),
+    );
+    let (_, stable) = feed
+        .subscribe_durable_session(session.clone(), || {})
+        .unwrap();
+    client
+        .submit(|tx| {
+            tables::prune_events(tx, &"ses_pruned".into(), 1, None, 10, |_| false)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        stable
+            .page(-1, 2)
+            .unwrap()
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    let (_, pruned) = feed.subscribe_durable_session(session, || {}).unwrap();
+    assert!(matches!(
+        pruned.page(-1, 2),
+        Err(ycoding_core::event_feed::DurableResumeError::Gap { expected: 0 })
+    ));
+    assert!(matches!(
+        pruned.page(-1, 0),
+        Err(ycoding_core::event_feed::DurableResumeError::InvalidCursor)
+    ));
+    assert!(matches!(
+        pruned.page(3, 2),
+        Err(ycoding_core::event_feed::DurableResumeError::Ahead { latest: 2 })
+    ));
+}
+
+#[tokio::test]
+async fn durable_resume_skips_fork_reserved_sequences_without_hiding_pruned_events() {
+    let store = support::store();
+    let client = store.client();
+    let feed = Feed::attach_with(&client, 16, 16);
+    client
+        .submit(|tx| tables::SessionTable::put(tx, &support::record("ses_parent")))
+        .unwrap()
+        .wait()
+        .unwrap();
+    append_in_one_transaction(
+        &client,
+        (0..6)
+            .map(|index| {
+                pinned(
+                    "ses_parent",
+                    &format!("evt_parent_{index}"),
+                    "session.pinned.1",
+                )
+            })
+            .collect(),
+    );
+    let fork = Service::new(client.clone())
+        .fork(&id("ses_parent"), None)
+        .await
+        .unwrap();
+    let (_, reserved) = feed
+        .subscribe_durable_session(fork.id.clone(), || {})
+        .unwrap();
+    assert_eq!(reserved.sequence, 5);
+    assert_eq!(reserved.page(-1, 2).unwrap()[0].seq, 0);
+    assert!(reserved.page(0, 2).unwrap().is_empty());
+
+    let fork_name = fork.id.as_lossless().as_str().unwrap();
+    append_in_one_transaction(
+        &client,
+        vec![pinned(
+            fork_name,
+            "evt_fork_after_reservation",
+            "session.pinned.1",
+        )],
+    );
+    let (_, advanced) = feed
+        .subscribe_durable_session(fork.id.clone(), || {})
+        .unwrap();
+    assert_eq!(
+        advanced
+            .page(-1, 2)
+            .unwrap()
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        [0, 6]
+    );
+    let aggregate = fork.id.as_lossless().clone();
+    client
+        .submit(move |tx| {
+            tables::prune_events(tx, &aggregate, 7, None, 10, |event| event.seq != 6)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (_, pruned) = feed
+        .subscribe_durable_session(fork.id.clone(), || {})
+        .unwrap();
+    assert!(matches!(
+        pruned.page(0, 2),
+        Err(ycoding_core::event_feed::DurableResumeError::Gap { expected: 6 })
+    ));
+    let aggregate = fork.id.as_lossless().clone();
+    client
+        .submit(move |tx| {
+            tables::prune_events(tx, &aggregate, 7, None, 10, |_| false)?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let (_, missing_first) = feed.subscribe_durable_session(fork.id, || {}).unwrap();
+    assert!(matches!(
+        missing_first.page(-1, 2),
+        Err(ycoding_core::event_feed::DurableResumeError::Gap { expected: 0 })
+    ));
+}
+
+#[test]
+fn durable_subscriber_drop_releases_a_feed_captured_by_its_wake() {
+    let store = support::store();
+    let feed = Feed::attach(&store.client());
+    let captured_feed = feed.clone();
+    let marker = Arc::new(());
+    let weak = Arc::downgrade(&marker);
+    let subscriber = feed
+        .subscribe_durable_session(id("ses_drop"), move || {
+            let _ = (&captured_feed, &marker);
+        })
+        .unwrap()
+        .0;
+    drop(feed);
+    drop(subscriber);
+    assert!(weak.upgrade().is_none());
 }
 
 #[test]

@@ -255,7 +255,12 @@ pub(super) fn request_id() -> Result<String, Error> {
 }
 
 impl Durable {
-    pub fn start(host: Host, owner: Arc<dyn Fn() -> bool + Send + Sync>, connect: Connect) -> Self {
+    pub fn start(
+        host: Host,
+        owner: Arc<dyn Fn() -> bool + Send + Sync>,
+        retired: watch::Receiver<bool>,
+        connect: Connect,
+    ) -> Self {
         let (commands, receiver) = mpsc::channel(256);
         let (stop, stopped) = watch::channel(false);
         let (changed, changes) = watch::channel(());
@@ -269,8 +274,11 @@ impl Durable {
             connect,
             receiver,
             shared.clone(),
-            stopped,
-            changes,
+            Signals {
+                stopped,
+                retired,
+                changes,
+            },
         ));
         Self {
             commands,
@@ -632,14 +640,13 @@ async fn run(
     connect: Connect,
     mut commands: mpsc::Receiver<Command>,
     shared: Arc<Mutex<Shared>>,
-    mut stopped: watch::Receiver<bool>,
-    mut changes: watch::Receiver<()>,
+    mut signals: Signals,
 ) {
     let mut watched = VecDeque::<String>::new();
     let mut owner = None;
     let mut delay = 1000u64;
-    loop {
-        if *stopped.borrow() || !owner_fence() {
+    'running: loop {
+        if *signals.stopped.borrow() || !owner_fence() {
             break;
         }
         let configuration = host.configuration().ok();
@@ -666,8 +673,9 @@ async fn run(
             };
             let dialed = tokio::select! {
                 biased;
-                _ = stopped.changed() => break,
-                _ = changes.changed() => continue,
+                _ = signals.stopped.changed() => break,
+                _ = signals.retired.changed() => break,
+                _ = signals.changes.changed() => continue,
                 value = attempt => value,
             };
             match dialed {
@@ -687,16 +695,26 @@ async fn run(
                         &mut commands,
                         &shared,
                         &mut watched,
-                        &mut stopped,
-                        &mut changes,
+                        &mut signals,
                     )
                     .await;
                 }
-                Err(Some(_)) => {
-                    tokio::select! { _ = stopped.changed() => break, _ = changes.changed() => continue }
-                }
+                Err(Some(_)) => loop {
+                    tokio::select! {
+                        _ = signals.stopped.changed() => break 'running,
+                        _ = signals.retired.changed() => break 'running,
+                        _ = signals.changes.changed() => continue 'running,
+                        command = commands.recv() => match command {
+                            Some(command) => offline(command, owner.as_ref(), &mut watched),
+                            None => break 'running,
+                        },
+                    }
+                },
                 Err(None) => {}
             }
+        }
+        if *signals.stopped.borrow() || *signals.retired.borrow() || !owner_fence() {
+            break;
         }
         {
             let mut shared = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -704,28 +722,7 @@ async fn run(
             shared.requests.clear();
         }
         while let Ok(command) = commands.try_recv() {
-            match command {
-                Command::Request {
-                    configuration,
-                    subscription,
-                    reply,
-                    ..
-                } => {
-                    if owner.as_ref() == Some(&configuration)
-                        && let Some(thread) = subscription
-                    {
-                        watched.retain(|id| id != &thread);
-                        watched.push_back(thread);
-                        if watched.len() > 32 {
-                            watched.pop_front();
-                        }
-                    }
-                    let _ = reply.send(Reply::NotSent);
-                }
-                Command::Answer { reply, .. } => {
-                    let _ = reply.send(Reply::Stale);
-                }
-            }
+            offline(command, owner.as_ref(), &mut watched);
         }
         let mut bytes = [0u8; 8];
         if SystemRandom::new().fill(&mut bytes).is_err() {
@@ -733,7 +730,20 @@ async fn run(
             break;
         }
         let jitter = u64::from_le_bytes(bytes) % delay;
-        tokio::select! { _ = stopped.changed() => break, _ = changes.changed() => {}, _ = tokio::time::sleep(Duration::from_millis(delay + jitter)) => {} }
+        let backoff = tokio::time::sleep(Duration::from_millis(delay + jitter));
+        tokio::pin!(backoff);
+        loop {
+            tokio::select! {
+                _ = signals.stopped.changed() => break 'running,
+                _ = signals.retired.changed() => break 'running,
+                _ = signals.changes.changed() => break,
+                _ = &mut backoff => break,
+                command = commands.recv() => match command {
+                    Some(command) => offline(command, owner.as_ref(), &mut watched),
+                    None => break 'running,
+                },
+            }
+        }
         delay = (delay * 2).min(10000);
     }
     let mut shared = shared.lock().unwrap_or_else(|error| error.into_inner());
@@ -752,6 +762,37 @@ async fn run(
     }
 }
 
+fn offline(command: Command, owner: Option<&Configuration>, watched: &mut VecDeque<String>) {
+    match command {
+        Command::Request {
+            configuration,
+            subscription,
+            reply,
+            ..
+        } => {
+            if owner == Some(&configuration)
+                && let Some(thread) = subscription
+            {
+                watched.retain(|id| id != &thread);
+                watched.push_back(thread);
+                if watched.len() > 32 {
+                    watched.pop_front();
+                }
+            }
+            let _ = reply.send(Reply::NotSent);
+        }
+        Command::Answer { reply, .. } => {
+            let _ = reply.send(Reply::Stale);
+        }
+    }
+}
+
+struct Signals {
+    stopped: watch::Receiver<bool>,
+    retired: watch::Receiver<bool>,
+    changes: watch::Receiver<()>,
+}
+
 struct OwnerFence<'a> {
     host: &'a Host,
     owner: &'a (dyn Fn() -> bool + Send + Sync),
@@ -764,9 +805,13 @@ async fn connected(
     commands: &mut mpsc::Receiver<Command>,
     shared: &Mutex<Shared>,
     watched: &mut VecDeque<String>,
-    stopped: &mut watch::Receiver<bool>,
-    changes: &mut watch::Receiver<()>,
+    signals: &mut Signals,
 ) {
+    let Signals {
+        stopped,
+        retired,
+        changes,
+    } = signals;
     let OwnerFence {
         host,
         owner,
@@ -814,8 +859,6 @@ async fn connected(
             break;
         }
     }
-    let mut ticker = tokio::time::interval(Duration::from_millis(250));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut ping_at = Instant::now() + Duration::from_secs(10);
     let mut pong_at = Instant::now();
     loop {
@@ -826,14 +869,23 @@ async fn connected(
         {
             break;
         }
+        let deadline = calls
+            .values()
+            .map(|call| call.deadline)
+            .min()
+            .unwrap_or(ping_at)
+            .min(ping_at)
+            .min(pong_at + Duration::from_secs(60));
         tokio::select! {
             _ = stopped.changed() => break,
+            _ = retired.changed() => break,
             _ = changes.changed() => break,
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(deadline) => {
+                if !owner() || host.configuration().ok().as_ref() != Some(configuration) { break; }
                 let now = Instant::now();
                 let expired = calls.iter().filter(|(_, call)| call.deadline <= now).map(|(id, _)| id.clone()).collect::<Vec<_>>();
                 for id in expired { if let Some(call) = calls.remove(&id) { for answer in call.answers { let _ = answer.send(Reply::Unknown); } } }
-                if now.duration_since(pong_at) > Duration::from_secs(60) { break; }
+                if now >= pong_at + Duration::from_secs(60) { break; }
                 if now >= ping_at {
                     if !write_message(socket, Message::Ping(Default::default())).await { break; }
                     ping_at = now + Duration::from_secs(10);
@@ -883,6 +935,7 @@ async fn connected(
                 }
             }
             message = socket.next() => {
+                if !owner() || host.configuration().ok().as_ref() != Some(configuration) { break; }
                 let Some(Ok(message)) = message else { break; };
                 if matches!(&message, Message::Pong(_)) { pong_at = Instant::now(); continue; }
                 if matches!(&message, Message::Close(_)) { break; }

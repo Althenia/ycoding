@@ -29,7 +29,7 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
         return Catalog::new(1, BOOTSTRAP);
     }
     Catalog::new(
-        5,
+        6,
         CORE.get_or_init(|| {
             project::TABLES
                 .iter()
@@ -40,8 +40,12 @@ pub fn catalog(kind: DatabaseKind) -> Catalog {
                 .chain(resources::TABLES)
                 .chain(model_incident::TABLES)
                 .chain(mcp_events::TABLES)
+                .chain(crate::workspace_view::TABLES)
                 .copied()
                 .chain([
+                    TableDeclaration::of::<analytics::facts::FactTable>(),
+                    TableDeclaration::of::<analytics::facts::BackfillTable>(),
+                    TableDeclaration::of::<analytics::facts::CursorTable>(),
                     TableDeclaration::of::<analytics::DeliveryTable>(),
                     TableDeclaration::of::<analytics::IntentTable>(),
                     TableDeclaration::of::<ProvenanceTable>(),

@@ -1,14 +1,15 @@
 mod common;
 
 use redb::{ReadableDatabase, ReadableTable, TableDefinition, TableHandle};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use ycoding_schema::{JsonValue, LosslessString, parse_json};
 use ycoding_store::{
-    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec, backup,
-    database_format, mcp_events, model_incident,
+    Catalog, KeyPart, Metadata, Options, Store, TableDeclaration, TableSpec,
+    analytics::{BATCH_SIZE, Maintenance, facts},
+    backup, database_format, mcp_events, model_incident,
     native::{self, DatabaseKind},
     project, resources, session,
     session::Document,
@@ -55,6 +56,11 @@ const ADDED_SINCE_USAGE: &[&str] = &[
     "usage_cell_backfill",
     "coordination_group",
     "coordination_member",
+    "usage_fact",
+    "usage_fact_backfill",
+    "consumer_cursor",
+    "workspace_view",
+    "workspace_view_source",
 ];
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -344,7 +350,7 @@ fn sessions() -> Vec<session::Session> {
     rows
 }
 
-fn seed(store: &Store) {
+fn seed_project(store: &Store) {
     store
         .submit(|tx| {
             project::ProjectTable::insert(
@@ -368,6 +374,10 @@ fn seed(store: &Store) {
         .unwrap()
         .wait()
         .unwrap();
+}
+
+fn seed(store: &Store) {
+    seed_project(store);
     for chunk in sessions().chunks(300) {
         let chunk = chunk.to_vec();
         store
@@ -465,10 +475,10 @@ fn strip_origin(path: &Path) {
 }
 
 #[test]
-fn the_current_catalog_registers_seven_new_tables_only_in_core() {
+fn the_current_catalog_registers_new_usage_tables_only_in_core() {
     let current = target();
-    assert_eq!(current.version, 5);
-    assert_eq!(current.tables().len(), 52);
+    assert_eq!(current.version, 6);
+    assert_eq!(current.tables().len(), 57);
     let predecessor = without(&[]);
     assert_eq!(predecessor.tables().len(), 58);
     assert_eq!(
@@ -732,6 +742,124 @@ fn open(path: &Path) -> Store {
 }
 
 #[test]
+fn v5_usage_fact_backfill_resumes_without_changing_exact_request_totals() {
+    let directory = Directory::new();
+    let path = directory.database();
+    let previous = Catalog::new(
+        5,
+        Box::leak(
+            target()
+                .tables()
+                .iter()
+                .copied()
+                .filter(|table| {
+                    ![
+                        "usage_fact",
+                        "usage_fact_backfill",
+                        "consumer_cursor",
+                        "workspace_view",
+                        "workspace_view_source",
+                    ]
+                    .contains(&table.name)
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    );
+    let store = Store::initialize(&path, Options::core(), previous, identity()).unwrap();
+    seed_project(&store);
+    const REQUESTS: usize = 3 * (BATCH_SIZE + 1);
+    store
+        .submit(|tx| session::SessionTable::insert(tx, &session_row("ses_root", None)))
+        .unwrap()
+        .wait()
+        .unwrap();
+    for start in (0..REQUESTS).step_by(BATCH_SIZE) {
+        store
+            .submit(move |tx| {
+                for index in start..(start + BATCH_SIZE).min(REQUESTS) {
+                    let mut row = request();
+                    row.id = s(&format!("prq_{index:05}"));
+                    row.request = (index + 1) as i64;
+                    row.cost = match index % 3 {
+                        0 => Some(0.25),
+                        1 => Some(0.0),
+                        _ => None,
+                    };
+                    resources::RequestTable::insert(tx, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    }
+    store.shutdown().unwrap();
+
+    assert_eq!(
+        run(&path).unwrap(),
+        Outcome::Upgraded(Predecessor::BeforeUsageFacts)
+    );
+    let store = open(&path);
+    assert!(facts::backfilling(&store.snapshot().unwrap()).unwrap());
+    assert_eq!(
+        facts::seed_batch(&store.client()).unwrap(),
+        Maintenance::Pending
+    );
+    assert_eq!(
+        facts::seed_batch(&store.client()).unwrap(),
+        Maintenance::Pending
+    );
+    let prefix = facts::page(&store.snapshot().unwrap(), 0, REQUESTS).unwrap();
+    assert_eq!(prefix.len(), BATCH_SIZE);
+    store.shutdown().unwrap();
+
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let store = open(&path);
+    for _ in 0..16 {
+        if facts::seed_batch(&store.client()).unwrap() == Maintenance::Complete {
+            break;
+        }
+    }
+    let snapshot = store.snapshot().unwrap();
+    assert!(!facts::backfilling(&snapshot).unwrap());
+    let facts = facts::page(&snapshot, 0, REQUESTS + 3).unwrap();
+    assert_eq!(&facts[..BATCH_SIZE], &prefix);
+    assert_eq!(facts.len(), REQUESTS + 2);
+    assert!(
+        facts
+            .iter()
+            .map(|fact| fact.sequence)
+            .eq(1..=(REQUESTS + 2) as i64)
+    );
+    let mut seen = BTreeSet::new();
+    let mut costs = [0; 3];
+    let mut total = 0.0;
+    for fact in facts
+        .iter()
+        .filter(|fact| fact.kind.as_str() == Some(resources::RequestTable::NAME))
+    {
+        assert!(seen.insert(&fact.identity));
+        let row = snapshot
+            .get::<resources::RequestTable>(&fact.identity)
+            .unwrap()
+            .unwrap();
+        match row.cost {
+            Some(0.25) => {
+                costs[0] += 1;
+                total += 0.25;
+            }
+            Some(0.0) => costs[1] += 1,
+            None => costs[2] += 1,
+            other => panic!("unexpected recorded cost: {other:?}"),
+        }
+    }
+    assert_eq!(costs, [BATCH_SIZE + 1; 3]);
+    assert_eq!(total, (BATCH_SIZE + 1) as f64 / 4.0);
+    assert_eq!(seen.len(), REQUESTS);
+}
+
+#[test]
 fn a_current_store_is_reported_current_without_any_write_or_copy() {
     let directory = Directory::new();
     let path = directory.database();
@@ -800,6 +928,126 @@ fn three_starts_preserve_the_first_pruning_backup_and_marker() {
     assert!(run(&path).is_err());
     assert_eq!(std::fs::metadata(backup).unwrap().len(), 0);
     assert_eq!(std::fs::read(marker).unwrap(), completion);
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_reclaims_abandoned_recovery_stage_and_keeps_committed_rows() {
+    use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let directory = Directory::new();
+    let path = directory.database();
+    let store = Store::initialize(&path, Options::core(), target(), identity()).unwrap();
+    seed(&store);
+    assert_eq!(
+        store.prepare_pruning(NOW, plenty).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let rows_before = dump(&path);
+    let backup = backup::path(&path);
+    let marker = backup::marker(&path);
+    let backup_before = fs::read(&backup).unwrap();
+    let marker_before = fs::read(&marker).unwrap();
+
+    let old = SystemTime::now() - Duration::from_secs(8 * 86_400);
+    let stage = |name: &str, marker: bool, bytes: &[u8]| {
+        let stage = directory.0.join(name);
+        DirBuilder::new().mode(0o700).create(&stage).unwrap();
+        let put = |name, bytes| {
+            let file = stage.join(name);
+            fs::write(&file, bytes).unwrap();
+            fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+            File::open(&file).unwrap().set_modified(old).unwrap();
+            file
+        };
+        if marker {
+            put(".owned", b"ycoding-redb-recovery\x01".as_slice());
+        }
+        let file = put("recovered.redb", bytes);
+        File::open(&stage).unwrap().set_modified(old).unwrap();
+        file
+    };
+    let legacy = stage("ycoding.redb.tmp-101-3", false, b"unmarked legacy stage");
+    let foreign = stage("ycoding.redb.tmp-foreign-1", true, b"unowned lookalike");
+    let linked = stage("ycoding.redb.tmp-101-2", true, b"retained hard link");
+    fs::hard_link(&linked, directory.0.join("other-db")).unwrap();
+    let recovered = stage("ycoding.redb.tmp-101-4", true, &vec![0x71; 8 * 1024 * 1024]);
+    let before = fs::metadata(&recovered).unwrap();
+    let lease = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(directory.0.join("ycoding.redb.storage-recovery.lock"))
+        .unwrap();
+    lease.lock().unwrap();
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert_eq!(fs::metadata(&recovered).unwrap().len(), before.len());
+    assert!(
+        dump(&path) == rows_before,
+        "canonical rows changed while the recovery lease was held"
+    );
+    let writer = open(&path);
+    writer
+        .submit(|tx| {
+            resources::KvTable::insert(
+                tx,
+                &resources::Kv {
+                    key: s("during-recovery-lease"),
+                    value: Document::new(json("true")).unwrap(),
+                    time_created: 2,
+                    time_updated: 2,
+                },
+            )
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    writer.shutdown().unwrap();
+    let expected = dump(&path);
+    symlink(
+        foreign.parent().unwrap(),
+        directory.0.join("ycoding.redb.tmp-101-1"),
+    )
+    .unwrap();
+    drop(lease);
+
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    let remaining = fs::metadata(&recovered).map_or(0, |meta| meta.len());
+    assert_eq!(
+        remaining,
+        0,
+        "startup retained {remaining} of {} staged bytes",
+        before.len()
+    );
+    assert!(!recovered.parent().unwrap().exists());
+    eprintln!(
+        "reclaimed_apparent={} reclaimed_allocated={}",
+        before.len(),
+        before.blocks() * 512
+    );
+    assert_eq!(fs::read(legacy).unwrap(), b"unmarked legacy stage");
+    assert_eq!(fs::read(foreign).unwrap(), b"unowned lookalike");
+    assert_eq!(fs::read(linked).unwrap(), b"retained hard link");
+    assert!(
+        fs::symlink_metadata(directory.0.join("ycoding.redb.tmp-101-1"))
+            .unwrap()
+            .is_symlink()
+    );
+    assert_eq!(run(&path).unwrap(), Outcome::Current);
+    assert!(
+        dump(&path) == expected,
+        "canonical rows changed after restart"
+    );
+    assert!(
+        fs::read(&backup).unwrap() == backup_before,
+        "pruning backup changed"
+    );
+    assert!(
+        fs::read(&marker).unwrap() == marker_before,
+        "pruning marker changed"
+    );
 }
 
 #[test]
@@ -890,10 +1138,19 @@ fn an_unclean_store_is_not_replaced_if_its_sealed_backup_fails_validation() {
         files.each_ref().map(|file| std::fs::read(file).unwrap()),
         before
     );
-    assert_eq!(
-        std::fs::read_dir(&directory.0).unwrap().count(),
-        files.len()
-    );
+    let lock = directory.0.join("ycoding.redb.storage-budget.lock");
+    let metadata = std::fs::symlink_metadata(&lock).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.len(), 0);
+    let remaining = std::fs::read_dir(&directory.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| file != &lock)
+        .filter(|file| {
+            !cfg!(unix) || file.file_name().unwrap() != "ycoding.redb.storage-recovery.lock"
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(remaining, files.into_iter().collect());
 }
 
 #[test]
@@ -1014,7 +1271,10 @@ fn the_analytics_predecessor_gains_only_the_incident_and_events_tables() {
     expected.extend(added_since_usage());
     expected.sort();
     assert_eq!(added, expected);
-    assert!(added.iter().all(|name| after[*name].is_empty()));
+    for name in &added {
+        let cursor = *name == "usage_fact_backfill";
+        assert_eq!(after[*name].len(), usize::from(cursor), "{name}");
+    }
     let store = open(&path);
     assert_eq!(store.metadata(), &identity());
     store.shutdown().unwrap();
@@ -1052,7 +1312,7 @@ fn the_head_predecessor_rewrites_four_layouts_and_preserves_every_other_row() {
     expected.sort();
     assert_eq!(added, expected);
     for name in &added {
-        let facts = name.starts_with("usage_analytics_request");
+        let facts = name.starts_with("usage_analytics_request") || *name == "usage_fact_backfill";
         assert_eq!(after[*name].len(), usize::from(facts), "{name}");
     }
 
@@ -1477,7 +1737,7 @@ fn all_predecessors_are_recognized_from_the_live_declarations() {
         .map(|table| table.name)
         .collect::<Vec<_>>();
     names.sort();
-    assert_eq!(names.len(), 52);
+    assert_eq!(names.len(), 57);
     assert_eq!(before_mcp_events().tables().len(), 56);
     assert_eq!(before_incidents().tables().len(), 54);
     assert_eq!(before_analytics().tables().len(), 53);

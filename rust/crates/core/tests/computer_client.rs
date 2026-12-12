@@ -99,14 +99,14 @@ async fn private_display_handoff_preserves_typed_request_and_removes_settled_fil
 
 #[tokio::test]
 #[cfg(unix)]
-async fn malformed_mutation_is_unknown_and_read_failure_is_not_started() {
+async fn malformed_mutation_is_unknown_and_invalid_read_response_is_not_started() {
     let launcher = Arc::new(ServiceLauncher::new(Behavior::InvalidResult));
     let client = service_client(launcher.clone(), Duration::from_secs(1));
     let read = client
         .invoke(Request::inspect(owner(), target()).unwrap())
         .await
         .unwrap_err();
-    assert_eq!(read.code, Code::HelperUnavailable);
+    assert_eq!(read.code, Code::InvalidResponse);
     assert_eq!(read.outcome, Some(Outcome::NotStarted));
     let mutate = client
         .invoke(

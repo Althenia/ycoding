@@ -38,15 +38,17 @@ Each `Candidate` reports `bytes`, the size of the document's title, description,
 ## Index storage and lifecycle
 
 - The Tantivy index is a rebuildable cache under the owner's data directory. Every document has a key (`scope`, `kind`, `id`) and a content hash; `sync` upserts changed documents, deletes removed ones, and rebuilds when the analyzer revision changes. A reopen with unchanged content does no work.
-- Lifecycle metadata gates results: superseded, inactive, and stale documents are excluded from results.
-- If the on-disk index cannot be opened or written, retrieval continues from an in-memory index.
+- Automatic repository recall rejects stale, deprecated, and superseded concepts and records their lifecycle and freshness in recall telemetry.
+- If the on-disk index cannot be opened or written, retrieval continues from an in-memory index. An index that cannot be opened is left untouched, together with any other files in its directory.
 - Filters cover kind, scope, tag, document type, implicit-recall eligibility, and the evaluation time. A tag filter matches stored tags exactly, not keywords; exact tag queries normalize case and Unicode.
 
 ## Embedding model provisioning
 
 `provision::provision` downloads the pinned `Xenova/bge-small-en-v1.5` revision (`model.onnx`, tokenizer, and config files, about 133 MB) from Hugging Face into the models directory, verifies each file's size and SHA-256, and writes a `.verified` marker. Downloads run only when a caller invokes provisioning. Until the model is provisioned and loaded, `Semantic::status()` is not `Ready` and retrieval returns lexical results with `semantic: Unavailable` in its signals.
 
-Memory search, repository recall, and skill selection currently open the retriever without a semantic component, so they use Tantivy BM25 and the exact-match tiers.
+Production memory search and skill selection share a semantic model rooted in the data directory's `models` directory. Loading is offline-only; an unprovisioned model falls back to lexical retrieval. Semantic ranking is used when the lexical results are insufficient.
+
+Delegated sessions can restore references selected by their parent. Restoration checks the current source revision, lifecycle, location scope, and the child's permissions before adding references to its prompt. References remain untrusted data and count against the automatic context budget.
 
 ## Build requirement on macOS
 
@@ -75,6 +77,8 @@ Cost on the same corpus (one process, Apple silicon, release profile; the previo
 | -------------- | --------------- | -------- | -------- | ------- | -------- | ------------- | ----------------------------------------------------------- |
 | Previous BM25  | 130 ms          | 67.8 ms  | 444 ms   | 43.9 s  | 47 MB    | 46 KB         | Custom scorer; includes a 4.5 s setup.                      |
 | Tantivy BM25   | 15 ms           | 0.09 ms  | 0.19 ms  | 0.17 s  | 28 MB    | 91 KB         | Reopen sync 32 µs.                                          |
-| Hybrid         | 166 ms          | 0.14 ms  | 3.5 ms   | 5.1 s   | 429 MB   | 91 KB         | 96 of 144 queries skip inference; query embedding p50 2.7 ms. |
+| Hybrid         | 164–172 ms      | 0.14 ms  | 3.5–3.6 ms | 5.1 s | 427–429 MB | 88 KB       | 96 of 144 queries skip inference; query embedding p50 2.8 ms. |
 
-Embedding the 88 documents takes about 0.8 s and produces a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexes in 0.5 s into 2.7 MB, answers queries in 0.6 ms at p50, and applies a single-document update in 96 ms. Latency varies with machine load; repeated runs of the same variant differed by up to 7x.
+The hybrid and BGE rows come from two hybrid runs and one BGE run against the pinned model installed through the `memory` tool `model-install` action. Embedding the 88 documents takes about 0.8 s and produces a 147 KB vector cache. A 1000-document corpus (8 MB of text) indexes in 0.44 s into 2.7 MB, answers queries in 2.4 ms at p50, and applies a single-document update in 84 ms. Latency varies with machine load; repeated runs of the same variant differed by up to 7x.
+
+`recall.automatic_budget_tokens` defaults to 8,192 and accepts a non-negative integer. Set it to `0` to stop automatic additions. Prompt recall and delegation share the budget with automatic skills; admission also checks the remaining provider input capacity. The charge includes the provider message wrapper and provenance, and a reference that does not fit is omitted whole. The transcript records the admitted items and skip reasons without saving recalled bodies. Replay matches durable event identity, so distinct turns that recall the same source stay visible.

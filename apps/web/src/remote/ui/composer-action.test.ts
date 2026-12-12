@@ -23,7 +23,7 @@ test("defer is the only Session deferral slash action", () => {
 
 test("slash goal and Autonomous use Session actions, server commands run, slash skills load, and unsupported local actions are refused", () => {
   expect(optionsForTrigger("/", "go", catalog, []).map((option) => option.label)).toContain("/goal")
-  expect(optionsForTrigger("/", "autonom", catalog, []).map((option) => option.label)).toContain("/autonomous")
+  expect(optionsForTrigger("/", "autonom", catalog, []).map((option) => option.label)).not.toContain("/autonomous")
   expect(submission("/goal keep progress. Ship this safely", [], catalog, "steer")).toEqual({ kind: "goal", input: { goal: "keep progress. Ship this safely" } })
   expect(submission("/plan now", [], catalog, "queue")).toEqual({ kind: "command", input: { command: "plan", arguments: "now", delivery: "queue" } })
   expect(submission("/research", [], catalog, "steer")).toEqual({ kind: "skill", input: { skill: "research" } })
@@ -46,24 +46,18 @@ test("defer and keep-awake are Session actions that never become prompts", () =>
   expect(optionsForTrigger("/", "guardrail-decision", catalog, [])).toEqual([])
 })
 
-test("autonomous opens the Session control and never becomes a prompt", () => {
-  expect(optionsForTrigger("/", "autonomous", catalog, [])[0]).toEqual({ label: "/autonomous", description: "Open Autonomous controls", kind: "command", value: "autonomous" })
-  expect(optionsForTrigger("/", "autonomous", catalog, [], false)).toEqual([])
-  expect(submission("/autonomous", [], catalog, "steer")).toEqual({ kind: "autonomous" })
-  expect(submission("  /autonomous  ", [], catalog, "queue")).toEqual({ kind: "autonomous" })
-  for (const argument of ["on", "off", "auto", "yolo", "manual", "1"])
-    expect(submission(`/autonomous ${argument}`, [], catalog, "steer")).toEqual({ kind: "invalid", message: "Use /autonomous without arguments." })
-  const configured = { ...catalog, commands: [...catalog.commands, { name: "autonomous" }] }
-  expect(submission("/autonomous", [], configured, "steer")).toEqual({ kind: "autonomous" })
-  expect(optionsForTrigger("/", "autonomous", configured, []).filter((option) => option.label === "/autonomous")).toHaveLength(1)
+test("the retired approval command is not suggested or resolved as a local action", () => {
+  expect(optionsForTrigger("/", "autonomous", catalog, []).map((option) => option.label)).not.toContain("/autonomous")
+  for (const text of ["/autonomous", "/autonomous auto"]) {
+    expect(submission(text, [], catalog, "steer")).toEqual({ kind: "prompt", input: { text, delivery: "steer" } })
+  }
 })
-
-test("the separate YOLO and auto commands are gone from the Session actions", () => {
+test("approval shortcuts do not restore the retired per-category commands", () => {
   const labels = optionsForTrigger("/", "", catalog, []).map((option) => option.label)
-  for (const name of ["/yolo", "/auto-permission", "/auto-guardrail", "/auto-answer"]) expect(labels).not.toContain(name)
-  for (const name of ["yolo", "auto-permission", "auto-guardrail", "auto-answer"]) expect(submission(`/${name}`, [], catalog, "steer")).toMatchObject({ kind: "prompt" })
-  const configured = { ...catalog, commands: [...catalog.commands, { name: "yolo" }] }
-  expect(submission("/yolo on", [], configured, "steer")).toMatchObject({ kind: "command", input: { command: "yolo", arguments: "on" } })
+  for (const name of ["auto-permission", "auto-guardrail", "auto-answer"]) {
+    expect(labels).not.toContain(`/${name}`)
+    expect(submission(`/${name}`, [], catalog, "steer")).toMatchObject({ kind: "prompt" })
+  }
 })
 
 test("unmatched slash heads, including paths, remain complete ordinary prompts", () => {
@@ -120,4 +114,14 @@ test("dollar activation, at mentions, and hash alias produce the TUI prompt part
   expect(skillMention.text).toBe("$audit ")
   expect(submission(agentMention.text, agentMention.parts, catalog, "steer")).toMatchObject({ kind: "prompt", input: { agents: [{ name: "reviewer" }] } })
   expect(submission(skillMention.text, skillMention.parts, catalog, "steer")).toMatchObject({ kind: "prompt", input: { skills: ["audit"] } })
+})
+
+
+test("approval shortcuts stay local, even with a colliding backend command", () => {
+  for (const [name, mode] of [["always-ask", "manual"], ["auto", "auto"], ["yolo", "yolo"]] as const) {
+    const configured = { ...catalog, commands: [...catalog.commands, { name: name }] }
+    expect(submission(`/${name}`, [], configured, "steer")).toEqual({ kind: "approvalMode", mode })
+    expect(submission(`/${name} extra`, [], configured, "queue")).toEqual({ kind: "invalid", message: `Use /${name} without arguments.` })
+    expect(optionsForTrigger("/", name, configured, []).filter((option) => option.label === `/${name}`)).toHaveLength(1)
+  }
 })

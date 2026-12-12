@@ -458,6 +458,7 @@ impl Service {
                     .map_err(storage)?
                     .await
                     .map_err(storage)?;
+                self.delivery_wake.notify_one();
             }
             if total < 100 {
                 break;

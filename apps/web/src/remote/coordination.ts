@@ -1,6 +1,10 @@
 import type { RemoteAlertDetail, RemoteNoticeCategory } from "@ycoding-ai/remote"
 import { browserStorage, readStored, writeStored, type StorageLike } from "../lib/storage"
 import { isConversationRoot } from "./session-collection"
+import type { QueryClient } from "@tanstack/solid-query"
+import { remoteKeys, type QueryScope } from "./queries"
+import type { BlockedSubagent, SwarmExecutionView, SwarmFeedEntry, SwarmMember, SwarmState } from "./ui/team-model"
+import type { CoordinationBoard } from "../../../../packages/client/src/promise/generated/types"
 
 export const delegatedCategories = ["question", "permission", "review"] as const
 export type DelegatedCategory = (typeof delegatedCategories)[number]
@@ -466,4 +470,197 @@ export function readFilter(storage: StorageLike | null | undefined = browserStor
 
 export function writeFilter(storage: StorageLike | null | undefined, filter: NotificationFilter): boolean {
   return writeStored(storage, FILTER_STORAGE_KEY, JSON.stringify(normalizeFilter(filter)))
+}
+
+export type SwarmTask = { readonly parentID: string; readonly state: SwarmState; readonly description: string; readonly agent?: string }
+export type SwarmLedger = {
+  readonly sessions: Readonly<Record<string, { readonly title: string; readonly agent?: string }>>
+  readonly group?: { readonly groupID: string; readonly masterSessionID: string; readonly memberSessionIDs: readonly string[]; readonly owners: Readonly<Record<string, string>> }
+  readonly executing: readonly string[]
+  readonly failed: readonly string[]
+  readonly stateEvents: readonly string[]
+  readonly pendingEvents: readonly string[]
+  readonly taskEvents: Readonly<Record<string, SwarmState>>
+  readonly ownerEvents: Readonly<Record<string, Readonly<Record<string, string | null>>>>
+  readonly pending: Readonly<Record<string, readonly string[]>>
+  readonly tasks: Readonly<Record<string, SwarmTask>>
+  readonly blocked: readonly (BlockedSubagent & { readonly message: string })[]
+  readonly feed: readonly SwarmFeedEntry[]
+}
+
+export const maxSwarmFeed = 200
+export const emptySwarmLedger: SwarmLedger = { sessions: {}, executing: [], failed: [], stateEvents: [], pendingEvents: [], taskEvents: {}, ownerEvents: {}, pending: {}, tasks: {}, blocked: [], feed: [] }
+
+const swarmTaskState: Readonly<Record<string, SwarmState | undefined>> = {
+  launched: "starting", started: "running", supervising: "supervising", question_asked: "waiting", question_answered: "running", question_timed_out: "running",
+  cancel_requested: "cancelling", cancelled: "cancelled", completed: "completed", failed: "failed", lost: "lost", resumed: "running",
+}
+
+const without = (items: readonly string[], id: string) => items.filter((item) => item !== id)
+const withItem = (items: readonly string[], id: string) => items.includes(id) ? items : [...items, id]
+
+function withPending(ledger: SwarmLedger, sessionID: string, update: (ids: readonly string[]) => readonly string[]): SwarmLedger {
+  const ids = update(ledger.pending[sessionID] ?? [])
+  const { [sessionID]: _removed, ...rest } = ledger.pending
+  return { ...ledger, pendingEvents: withItem(ledger.pendingEvents, sessionID), pending: ids.length === 0 ? rest : { ...rest, [sessionID]: ids } }
+}
+
+function reduceSwarm(ledger: SwarmLedger, event: unknown): SwarmLedger {
+  if (!record(event) || typeof event.type !== "string" || !record(event.data)) return ledger
+  const type = event.type
+  const data = event.data
+  const session = typeof data.sessionID === "string" ? data.sessionID : undefined
+  switch (event.type) {
+    case "session.created": {
+      if (session === undefined || typeof data.title !== "string") return ledger
+      const agent = typeof data.agent === "string" ? data.agent : undefined
+      return { ...ledger, sessions: { ...ledger.sessions, [session]: { title: data.title, ...(agent === undefined ? {} : { agent }) } } }
+    }
+    case "coordination.group.created":
+    case "coordination.group.changed": {
+      if (!groupID(data.groupID) || typeof data.masterSessionID !== "string" || !Array.isArray(data.memberSessionIDs) || !data.memberSessionIDs.every(sessionID)) return ledger
+      const memberSessionIDs = data.memberSessionIDs as readonly string[]
+      const owners = ledger.group?.groupID === data.groupID ? Object.fromEntries(Object.entries(ledger.group.owners).filter(([id]) => memberSessionIDs.includes(id))) : {}
+      return { ...ledger, group: { groupID: data.groupID, masterSessionID: data.masterSessionID, memberSessionIDs, owners } }
+    }
+    case "coordination.group.deleted": return data.groupID === ledger.group?.groupID ? { ...ledger, group: undefined } : ledger
+    case "coordination.member.owner.changed": {
+      const group = ledger.group
+      if (!groupID(data.groupID) || session === undefined) return ledger
+      if (data.ownerSessionID !== undefined && !sessionID(data.ownerSessionID)) return ledger
+      const ownerEvents = { ...ledger.ownerEvents, [data.groupID]: { ...ledger.ownerEvents[data.groupID], [session]: (data.ownerSessionID as string | undefined) ?? null } }
+      if (group === undefined || data.groupID !== group.groupID || !group.memberSessionIDs.includes(session)) return { ...ledger, ownerEvents }
+      const { [session]: _removed, ...owners } = group.owners
+      return { ...ledger, ownerEvents, group: { ...group, owners: data.ownerSessionID === undefined ? owners : { ...owners, [session]: data.ownerSessionID as string } } }
+    }
+    case "session.execution.started": return session === undefined ? ledger : { ...ledger, stateEvents: withItem(ledger.stateEvents, session), executing: withItem(ledger.executing, session), failed: without(ledger.failed, session) }
+    case "session.execution.succeeded":
+    case "session.execution.interrupted": return session === undefined ? ledger : { ...ledger, stateEvents: withItem(ledger.stateEvents, session), executing: without(ledger.executing, session), failed: without(ledger.failed, session) }
+    case "session.execution.failed": return session === undefined ? ledger : { ...ledger, stateEvents: withItem(ledger.stateEvents, session), executing: without(ledger.executing, session), failed: withItem(ledger.failed, session) }
+    case "permission.asked":
+    case "question.asked":
+    case "guardrail.asked": return session === undefined || typeof data.id !== "string" ? ledger : withPending(ledger, session, (ids) => withItem(ids, `${type.split(".")[0]}:${data.id}`))
+    case "permission.replied":
+    case "permission.cancelled":
+    case "question.replied":
+    case "question.rejected":
+    case "question.timed_out":
+    case "guardrail.replied":
+    case "guardrail.cancelled": return session === undefined || typeof data.requestID !== "string" ? ledger : withPending(ledger, session, (ids) => without(ids, `${type.split(".")[0]}:${data.requestID}`))
+    case "form.created": {
+      const form = data.form
+      return !record(form) || typeof form.sessionID !== "string" || typeof form.id !== "string" ? ledger : withPending(ledger, form.sessionID, (ids) => withItem(ids, `form:${form.id}`))
+    }
+    case "form.replied":
+    case "form.cancelled":
+    case "form.timed_out": return session === undefined || typeof data.id !== "string" ? ledger : withPending(ledger, session, (ids) => without(ids, `form:${data.id}`))
+    case "session.task.updated": {
+      if (session === undefined || !record(data.change) || typeof data.change.type !== "string") return ledger
+      const change = data.change
+      const previous = ledger.tasks[session]
+      if (change.type === "launched") {
+        if (typeof change.parentID !== "string" || typeof change.description !== "string") return ledger
+        return { ...ledger, taskEvents: { ...ledger.taskEvents, [session]: "starting" }, tasks: { ...ledger.tasks, [session]: { parentID: change.parentID, state: "starting", description: change.description, ...(typeof change.agent === "string" ? { agent: change.agent } : {}) } } }
+      }
+      const state = swarmTaskState[String(change.type)]
+      return state === undefined ? ledger : { ...ledger, taskEvents: { ...ledger.taskEvents, [session]: state }, ...(previous === undefined ? {} : { tasks: { ...ledger.tasks, [session]: { ...previous, state } } }) }
+    }
+    case "coordination.subagent.request.blocked": {
+      if (session === undefined || typeof event.id !== "string" || typeof data.agent !== "string" || typeof data.reason !== "string" || typeof data.message !== "string") return ledger
+      if (ledger.blocked.some((entry) => entry.id === event.id)) return ledger
+      return { ...ledger, blocked: [...ledger.blocked, { id: event.id, parentID: session, title: data.agent, agent: data.agent, reason: data.reason, message: data.message }] }
+    }
+    default: return ledger
+  }
+}
+
+const taskLabels: Readonly<Record<string, string | undefined>> = { launched: "Subagent launched", started: "Subagent started", failed: "Subagent failed", completed: "Subagent completed" }
+
+function swarmFeedEntry(ledger: SwarmLedger, event: unknown): SwarmFeedEntry | undefined {
+  if (!record(event) || typeof event.id !== "string" || typeof event.type !== "string" || !record(event.data)) return undefined
+  const data = event.data
+  const title = (id: unknown) => typeof id === "string" ? ledger.sessions[id]?.title ?? id : "unknown session"
+  const created = typeof event.created === "number" ? event.created : 0
+  const entry = (label: string, sessionID: unknown, summary: string, focusID?: string): SwarmFeedEntry | undefined =>
+    typeof sessionID !== "string" ? undefined : { eventID: event.id as string, type: event.type as string, label, sessionID, focusID: focusID ?? sessionID, summary, created, detail: data }
+  switch (event.type) {
+    case "session.created": return entry("Session created", data.sessionID, typeof data.parentID === "string" ? `${title(data.sessionID)} created under ${title(data.parentID)}` : `${title(data.sessionID)} created`)
+    case "coordination.group.created": return entry("Project created", data.masterSessionID, `Project ${String(data.name)}: master ${title(data.masterSessionID)}, ${Array.isArray(data.memberSessionIDs) ? data.memberSessionIDs.length : 0} members`)
+    case "session.execution.started": return entry("Execution started", data.sessionID, `${title(data.sessionID)} started running`)
+    case "permission.asked": return entry("Permission requested", data.sessionID, `${title(data.sessionID)} is waiting for permission: ${String(data.action)}`)
+    case "session.task.updated": {
+      if (!record(data.change)) return undefined
+      const label = taskLabels[String(data.change.type)]
+      if (label === undefined) return undefined
+      const summary = data.change.type === "launched" ? `${title(data.sessionID)} launched under ${title(data.change.parentID)}`
+        : data.change.type === "failed" ? `${title(data.sessionID)} failed: ${String(data.change.error)}` : `${title(data.sessionID)} ${String(data.change.type)}`
+      return entry(label, data.sessionID, summary)
+    }
+    case "coordination.subagent.request.blocked": return entry("Subagent blocked", data.sessionID, `${String(data.agent)} blocked under ${title(data.sessionID)}: ${String(data.reason)}`, event.id)
+    default: return undefined
+  }
+}
+
+export function applySwarmEvent(ledger: SwarmLedger, event: unknown): SwarmLedger {
+  const reduced = reduceSwarm(ledger, event)
+  const entry = swarmFeedEntry(reduced, event)
+  if (entry === undefined || reduced.feed.some((existing) => existing.eventID === entry.eventID)) return reduced
+  return { ...reduced, feed: [...reduced.feed, entry].slice(-maxSwarmFeed) }
+}
+
+export function swarmExecution(ledger: SwarmLedger, masterSessionID: string, board?: Pick<CoordinationBoard, "groupID"> & { readonly nodes: ReadonlyArray<CoordinationBoard["nodes"][number]> }): SwarmExecutionView | undefined {
+  const group = ledger.group
+  if (board !== undefined && board.nodes.some((node) => node.role === "master" && node.sessionID === masterSessionID)) {
+    const owners = ledger.ownerEvents[board.groupID] ?? {}
+    const members: SwarmMember[] = board.nodes.map((node) => {
+      const task = ledger.tasks[node.sessionID]
+      const pending = (ledger.pending[node.sessionID]?.length ?? 0) > 0
+      const state = pending ? "waiting" : ledger.taskEvents[node.sessionID] ?? task?.state ?? (ledger.stateEvents.includes(node.sessionID) ? sessionStateFromLedger(ledger, node.sessionID) : ledger.pendingEvents.includes(node.sessionID) && node.state === "waiting" ? "idle" : node.state)
+      const parentID = node.role === "member" && node.sessionID in owners ? owners[node.sessionID] ?? masterSessionID : node.parentSessionID
+      return { id: node.sessionID, ...(parentID === undefined ? {} : { parentID }), role: node.role, title: ledger.sessions[node.sessionID]?.title ?? node.title, state, ...(node.agentID === undefined ? {} : { agent: node.agentID }) }
+    })
+    const reachable = new Set(members.map((member) => member.id))
+    for (let grew = true; grew;) {
+      grew = false
+      for (const [id, task] of Object.entries(ledger.tasks)) {
+        if (reachable.has(id) || !reachable.has(task.parentID)) continue
+        reachable.add(id)
+        grew = true
+        members.push({ id, parentID: task.parentID, role: Object.values(owners).includes(id) || task.state === "supervising" ? "supervisor" : "subagent", title: ledger.sessions[id]?.title ?? task.description, state: task.state, ...(task.agent === undefined ? {} : { agent: task.agent }) })
+      }
+    }
+    return { members, blocked: ledger.blocked.filter((entry) => reachable.has(entry.parentID)), feed: ledger.feed.filter((entry) => reachable.has(entry.sessionID)) }
+  }
+  if (group === undefined || group.masterSessionID !== masterSessionID) return undefined
+  const title = (id: string) => ledger.sessions[id]?.title ?? id
+  const sessionState = (id: string): SwarmState => sessionStateFromLedger(ledger, id)
+  const agent = (id: string) => ledger.sessions[id]?.agent
+  const top: SwarmMember[] = [
+    { id: masterSessionID, role: "master", title: title(masterSessionID), state: sessionState(masterSessionID), ...(agent(masterSessionID) === undefined ? {} : { agent: agent(masterSessionID) }) },
+    ...group.memberSessionIDs.map((id): SwarmMember => ({ id, parentID: group.owners[id] ?? masterSessionID, role: "member", title: title(id), state: sessionState(id), ...(agent(id) === undefined ? {} : { agent: agent(id) }) })),
+  ]
+  const reachable = new Set(top.map((member) => member.id))
+  const subagents: SwarmMember[] = []
+  for (let grew = true; grew;) {
+    grew = false
+    for (const [id, task] of Object.entries(ledger.tasks)) {
+      if (reachable.has(id) || !reachable.has(task.parentID)) continue
+      reachable.add(id)
+      grew = true
+      subagents.push({ id, parentID: task.parentID, role: Object.values(group.owners).includes(id) || task.state === "supervising" ? "supervisor" : "subagent", title: ledger.sessions[id]?.title ?? task.description, state: task.state, ...(task.agent === undefined ? {} : { agent: task.agent }) })
+    }
+  }
+  return { members: [...top, ...subagents], blocked: ledger.blocked.filter((entry) => reachable.has(entry.parentID)), feed: ledger.feed.filter((entry) => reachable.has(entry.sessionID)) }
+}
+
+function sessionStateFromLedger(ledger: SwarmLedger, id: string): SwarmState {
+  return (ledger.pending[id]?.length ?? 0) > 0 ? "waiting" : ledger.executing.includes(id) ? "running" : ledger.failed.includes(id) ? "failed" : "idle"
+}
+
+export const swarmLedgerKey = (scope: QueryScope) => [...remoteKeys.scope(scope), "swarm-ledger"] as const
+
+export function recordSwarmEvents(client: QueryClient, scope: QueryScope, events: readonly unknown[]): void {
+  const current = client.getQueryData<SwarmLedger>(swarmLedgerKey(scope)) ?? emptySwarmLedger
+  const next = events.reduce<SwarmLedger>(applySwarmEvent, current)
+  if (next !== current) client.setQueryData(swarmLedgerKey(scope), next)
 }

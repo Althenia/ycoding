@@ -29,7 +29,7 @@ export function BtwContext(props: { parentID: string }) {
   )
 }
 
-export function BtwFooter(props: { sessionID: string; parentID: string; autonomy?: SessionAutonomyView }) {
+export function BtwFooter(props: { sessionID: string; parentID: string; autonomy?: SessionAutonomyView; onOpenApproval?: () => void }) {
   const route = useRoute()
   const { theme } = useTheme()
   const shortcuts = Keymap.useShortcuts()
@@ -69,7 +69,7 @@ export function BtwFooter(props: { sessionID: string; parentID: string; autonomy
       <text fg={theme.text.action.primary.default} onMouseUp={back} wrapMode="none" flexShrink={0}>
         <span style={{ fg: quiet() }}>{key() ? `${key()} ` : ""}</span>{label()}
       </text>
-      <FooterAutonomy autonomy={props.autonomy} width={Math.max(19, dimensions().width - 6 - stringWidth(`${key() ? `${key()} ` : ""}${label()}`) - stringWidth(palette()) - gap() * 3)} />
+      <FooterAutonomy autonomy={props.autonomy} onOpenApproval={props.onOpenApproval} width={Math.max(19, dimensions().width - 6 - stringWidth(`${key() ? `${key()} ` : ""}${label()}`) - stringWidth(palette()) - gap() * 3)} />
       <box flexGrow={1} minWidth={0} />
       <text fg={theme.text.default} wrapMode="none" flexShrink={0}>
         {paletteShortcut()?.replaceAll("ctrl+", "⌃")}<span style={{ fg: quiet() }}>{dimensions().width >= 80 ? " commands" : ""}</span>

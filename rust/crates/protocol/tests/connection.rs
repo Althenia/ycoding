@@ -947,6 +947,91 @@ fn pair() -> (Binding, Binding) {
     pair_with(Budgets::default())
 }
 
+#[test]
+fn next_deadline_fires_at_handshake_timeout() {
+    let mut client = Binding::new(
+        config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
+        OPERATIONS.clone(),
+        0,
+    )
+    .unwrap();
+    client.start(0).unwrap();
+    let deadline = client.machine.next_deadline().unwrap();
+    assert_eq!(deadline, ycoding_protocol::limits::HANDSHAKE_TIMEOUT_MS);
+    assert!(client.machine.advance(deadline - 1).is_empty());
+    assert!(
+        client
+            .machine
+            .advance(deadline)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+    assert_eq!(client.machine.next_deadline(), None);
+}
+
+#[test]
+fn next_deadline_fires_at_idle_heartbeat() {
+    let (_, mut server) = pair();
+    let deadline = server.machine.next_deadline().unwrap();
+    assert_eq!(deadline, 20_001);
+    assert!(server.machine.advance(deadline - 1).is_empty());
+    assert!(server.machine.advance(deadline).is_empty());
+    assert!(
+        server
+            .machine
+            .next_deadline()
+            .is_none_or(|next| next > deadline)
+    );
+    let prepared = server.machine.prepare_handoff(deadline).unwrap();
+    assert!(matches!(
+        prepared.frame().body,
+        Some(v5::frame::Body::Control(v5::Control {
+            kind: Some(v5::control::Kind::Ping(_))
+        }))
+    ));
+}
+
+#[test]
+fn next_deadline_tracks_uncredited_delivery() {
+    let (mut client, _) = pair();
+    stop(&mut client, 4);
+    send(client.poll(4));
+    let heartbeat = client.machine.next_deadline().unwrap();
+    let ping = client.machine.prepare_handoff(heartbeat).unwrap();
+    let bytes = ping.frame().encoded_len() as u64;
+    client.machine.handoff(ping, bytes, heartbeat).unwrap();
+    assert_eq!(client.machine.next_deadline(), Some(30_004));
+    assert!(client.machine.advance(30_003).is_empty());
+    assert!(
+        client
+            .machine
+            .advance(30_004)
+            .iter()
+            .any(|decision| matches!(decision, Decision::Closed(_)))
+    );
+}
+
+#[test]
+fn next_deadline_tracks_event_coalescing() {
+    let (_, mut server) = subscribed_pair(Budgets::default());
+    push_individual_event(
+        &mut server,
+        batch("background").events.remove(0),
+        event_metadata("sub", "session", "source", v5::PriorityMode::Background),
+        4,
+    )
+    .unwrap();
+    assert_eq!(server.machine.next_deadline(), Some(754));
+    push_individual_event(
+        &mut server,
+        batch("interactive").events.remove(0),
+        event_metadata("sub", "session", "source", v5::PriorityMode::Interactive),
+        5,
+    )
+    .unwrap();
+    assert_eq!(server.machine.next_deadline(), Some(45));
+}
+
 fn pair_with(budgets: Budgets) -> (Binding, Binding) {
     let mut client = Binding::new(
         config(v5::PeerRole::LocalClient, v5::PeerRole::Server),
@@ -2423,10 +2508,12 @@ fn reviewed_consumption_credit_obeys_byte_threshold_or_exact_delay() {
         receiver.receive(frame, bytes, 4);
         receiver.consume(v5::LedgerClass::Normal, 1, 4).unwrap();
         assert!(receiver.poll(4).is_empty());
+        assert_eq!(receiver.machine.next_deadline(), Some(29));
         if threshold {
             let frame = request(2);
             receiver.receive(frame, bytes, 4);
             receiver.consume(v5::LedgerClass::Normal, 2, 4).unwrap();
+            assert_eq!(receiver.machine.next_deadline(), Some(4));
         } else {
             assert!(receiver.poll(28).is_empty());
         }
@@ -3182,6 +3269,118 @@ fn parity_stream_end_waits_for_queued_and_handed_scoped_resync() {
         client.receive(end.clone(), end.encoded_len() as u64, 29),
         vec![Decision::StreamComplete("sub".into())]
     );
+}
+
+fn sibling_subscription(client: &mut Binding, server: &mut Binding, id: &str, now: u64) {
+    let request_id = client
+        .request(
+            4000,
+            global_scope(),
+            v5::EventSubscribeRequest {
+                scope: batch("a").scope,
+            }
+            .encode_to_vec(),
+            now,
+        )
+        .unwrap();
+    let request = send(client.poll(now));
+    server.receive(request.clone(), request.encoded_len() as u64, now);
+    server
+        .respond(subscription_result(request_id.clone(), id), now)
+        .unwrap();
+    let response = send(server.poll(now));
+    client.receive(response.clone(), response.encoded_len() as u64, now);
+    client
+        .accept_subscription(&request_id, id.into(), "source".into())
+        .unwrap();
+    server
+        .machine
+        .accept_subscription(
+            &request_id,
+            id.into(),
+            batch("a").scope,
+            now,
+            Direction::Send,
+            None,
+        )
+        .unwrap();
+}
+
+fn drain(server: &mut Binding, client: &mut Binding, start: u64) -> Vec<Decision> {
+    let mut received = Vec::new();
+    for now in [start, start + 1_000, start + 2_000] {
+        loop {
+            let frames = server
+                .poll(now)
+                .into_iter()
+                .filter_map(|decision| match decision {
+                    Decision::Send(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if frames.is_empty() {
+                break;
+            }
+            for frame in frames {
+                received.extend(client.receive(frame.clone(), frame.encoded_len() as u64, now));
+            }
+        }
+    }
+    received
+}
+
+#[test]
+fn ending_one_subscription_leaves_a_same_scope_sibling_live_and_endable() {
+    let (mut client, mut server) = subscribed_pair(Budgets::default());
+    sibling_subscription(&mut client, &mut server, "sub2", 4);
+    let sibling = |id: &str| {
+        let mut batch = batch(id);
+        batch.subscription_id = "sub2".into();
+        batch
+    };
+    server
+        .queue_events(batch("first-before"), v5::PriorityMode::Background, 5)
+        .unwrap();
+    server
+        .queue_events(sibling("second-before"), v5::PriorityMode::Background, 5)
+        .unwrap();
+    server.queue_frame(stream_end("sub"), 5).unwrap();
+    server
+        .queue_events(sibling("second-after"), v5::PriorityMode::Background, 5)
+        .unwrap();
+    let decisions = drain(&mut server, &mut client, 6);
+    assert!(
+        decisions
+            .iter()
+            .all(|decision| !matches!(decision, Decision::Closed(_) | Decision::Resync(_))),
+        "{decisions:?}"
+    );
+    assert_eq!(
+        decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                Decision::StreamComplete(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec!["sub"]
+    );
+    let delivered = |id: &str| {
+        decisions
+            .iter()
+            .filter_map(|decision| match decision {
+                Decision::Events(batch) if batch.subscription_id == id => Some(batch),
+                _ => None,
+            })
+            .flat_map(|batch| batch.events.iter().map(|event| event.event_id.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(delivered("sub"), vec!["first-before"]);
+    assert_eq!(delivered("sub2"), vec!["second-before", "second-after"]);
+
+    server.queue_frame(stream_end("sub2"), 3_007).unwrap();
+    let ended = drain(&mut server, &mut client, 3_008);
+    assert_eq!(ended, vec![Decision::StreamComplete("sub2".into())]);
 }
 
 #[test]

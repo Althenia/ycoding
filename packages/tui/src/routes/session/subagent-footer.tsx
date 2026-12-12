@@ -336,6 +336,7 @@ export function SubagentFooterContent(props: {
 export function SubagentFooter(props: {
   reviewing?: boolean
   autonomy?: SessionAutonomyView
+  onOpenApproval?: () => void
   project?: ProjectContext
   onProjectIdentity?: () => void
   onProjectTab?: () => void
@@ -418,7 +419,7 @@ export function SubagentFooter(props: {
       <Show when={props.project && projectWidth() > 0 ? props.project : undefined}>
         {(project) => <box width={projectWidth()} flexShrink={0}><ProjectFooterLine owner={project()} width={projectWidth()} onIdentity={props.onProjectIdentity} /></box>}
       </Show>
-      <FooterAutonomy autonomy={props.autonomy} width={modeWidth()} />
+      <FooterAutonomy autonomy={props.autonomy} width={modeWidth()} onOpenApproval={props.onOpenApproval} />
       <Show when={detail()}>{(label) => <text fg={quiet()} wrapMode="none" flexShrink={0}>{label()}</text>}</Show>
       <Show when={dimensions().width >= 40}><box flexGrow={1} minWidth={0} /></Show>
       <Show when={projectHint()}>

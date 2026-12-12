@@ -52,6 +52,8 @@ pub(super) const TYPES: &[&str] = &[
     "shell.deleted",
 ];
 
+pub(super) const COORDINATION_TYPES: &[&str] = &["coordination.updated"];
+
 pub(super) struct Notifications {
     last_status: Option<v5::Status>,
     due: Option<Instant>,

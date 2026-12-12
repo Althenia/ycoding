@@ -508,7 +508,7 @@ async fn hand_written_root_index_frontmatter_is_preserved() {
 async fn every_template_skeleton_is_a_valid_write() {
     let f = Fixture::new();
     let kinds: Vec<_> = templates::kinds().collect();
-    assert_eq!(kinds.len(), 9, "{kinds:?}");
+    assert_eq!(kinds.len(), 10, "{kinds:?}");
     for (index, kind) in kinds.iter().enumerate() {
         let template = templates::by_kind(kind).unwrap();
         let skeleton = templates::skeleton(template);
@@ -517,13 +517,6 @@ async fn every_template_skeleton_is_a_valid_write() {
             .store
             .write(Scope::Repository, &id, &skeleton, None, false)
             .await;
-        if *kind == "experience" {
-            assert!(
-                matches!(result, Err(Error::Rejected("experience-outcome-invalid"))),
-                "an unfilled experience skeleton is not writable"
-            );
-            continue;
-        }
         let written = result.unwrap_or_else(|e| panic!("{kind}: {e}\n{skeleton}"));
         assert!(written.created, "{kind}");
     }
@@ -586,12 +579,17 @@ fn write_tree(root: &Path, files: &[(&str, &str)]) {
 #[tokio::test]
 async fn reset_purges_legacy_state_and_keeps_everything_else() {
     let f = Fixture::new();
+    f.write("seed", &note("An existing concept")).await;
+    let root = f.root();
+    let repository = root.file_name().unwrap().to_str().unwrap().to_owned();
     let base = f.store.status(Scope::Knowledge).unwrap().base;
+    write_tree(
+        &root,
+        &[("old.md", "legacy"), ("trash/x.md", "legacy trash")],
+    );
     write_tree(
         &base,
         &[
-            ("repository/repo_abc/old.md", "legacy"),
-            ("repository/repo_abc/trash/x.md", "legacy trash"),
             ("knowledge/shared.md", "legacy shared"),
             ("unrelated/keep.txt", "keep"),
         ],
@@ -604,25 +602,14 @@ async fn reset_purges_legacy_state_and_keeps_everything_else() {
             ("sessions/history.json", "history"),
         ],
     );
-    let migration = base
-        .parent()
-        .unwrap()
-        .join(".ycoding-memory-migration-deadbeef/control.json");
-    write_tree(
-        migration.parent().unwrap().parent().unwrap(),
-        &[(".ycoding-memory-migration-deadbeef/control.json", "{}")],
-    );
-
     let plan = f.store.reset_plan().unwrap();
-    assert!(plan.repositories.contains(&"repo_abc".to_owned()));
+    assert!(plan.repositories.contains(&repository));
     let archive = f.path.join("rollback");
-    fs::create_dir(&archive).unwrap();
     let report = f.store.reset(&plan.digest, &archive).unwrap();
 
-    assert!(!base.join("repository/repo_abc/old.md").exists());
+    assert!(!root.join("old.md").exists());
     assert!(!base.join("knowledge/shared.md").exists());
     assert!(!data.join("recall").exists());
-    assert!(!migration.exists());
     assert!(base.join("unrelated/keep.txt").exists());
     assert!(data.join("sessions/history.json").exists());
     assert!(
@@ -643,23 +630,25 @@ async fn reset_purges_legacy_state_and_keeps_everything_else() {
 #[tokio::test]
 async fn reset_refuses_a_stale_plan_digest() {
     let f = Fixture::new();
-    let base = f.store.status(Scope::Knowledge).unwrap().base;
-    write_tree(&base, &[("repository/repo_abc/old.md", "legacy")]);
+    f.write("seed", &note("An existing concept")).await;
+    let root = f.root();
+    write_tree(&root, &[("old.md", "legacy")]);
     let plan = f.store.reset_plan().unwrap();
-    write_tree(
-        &base,
-        &[("repository/repo_abc/extra.md", "added after planning")],
-    );
+    write_tree(&root, &[("extra.md", "added after planning")]);
     let archive = f.path.join("rollback");
-    fs::create_dir(&archive).unwrap();
-    assert!(f.store.reset(&plan.digest, &archive).is_err());
-    assert!(base.join("repository/repo_abc/old.md").exists());
+    assert!(matches!(
+        f.store.reset(&plan.digest, &archive),
+        Err(Error::StaleContent)
+    ));
+    assert!(root.join("old.md").exists());
 }
 #[tokio::test]
 async fn reset_refuses_a_non_empty_or_inside_archive() {
     let f = Fixture::new();
+    f.write("seed", &note("An existing concept")).await;
+    let root = f.root();
     let base = f.store.status(Scope::Knowledge).unwrap().base;
-    write_tree(&base, &[("repository/repo_abc/old.md", "legacy")]);
+    write_tree(&root, &[("old.md", "legacy")]);
     let plan = f.store.reset_plan().unwrap();
     let busy = f.path.join("busy");
     write_tree(&busy, &[("x", "y")]);
@@ -667,22 +656,35 @@ async fn reset_refuses_a_non_empty_or_inside_archive() {
     let inside = base.join("archive");
     fs::create_dir_all(&inside).unwrap();
     assert!(f.store.reset(&plan.digest, &inside).is_err());
-    assert!(base.join("repository/repo_abc/old.md").exists());
+    assert!(root.join("old.md").exists());
 }
 #[cfg(unix)]
 #[tokio::test]
 async fn reset_never_follows_symlinks() {
     let f = Fixture::new();
-    let base = f.store.status(Scope::Knowledge).unwrap().base;
+    f.write("seed", &note("An existing concept")).await;
+    let root = f.root();
     let outside = f.path.join("outside");
     write_tree(&outside, &[("precious.txt", "keep")]);
-    fs::create_dir_all(base.join("repository/repo_abc")).unwrap();
-    std::os::unix::fs::symlink(&outside, base.join("repository/repo_abc/link")).unwrap();
-    let archive = f.path.join("rollback");
-    fs::create_dir(&archive).unwrap();
-    let plan = f.store.reset_plan().unwrap();
-    let _ = f.store.reset(&plan.digest, &archive);
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    assert!(matches!(f.store.reset_plan(), Err(Error::UnsafePath)));
     assert!(outside.join("precious.txt").exists());
+}
+
+#[tokio::test]
+async fn reset_refuses_unrecognized_migration_data() {
+    let f = Fixture::new();
+    f.write("seed", &note("An existing concept")).await;
+    let base = f.store.status(Scope::Knowledge).unwrap().base;
+    let migration = base
+        .parent()
+        .unwrap()
+        .join(".ycoding-memory-migration-deadbeef/control.json");
+    fs::create_dir_all(migration.parent().unwrap()).unwrap();
+    fs::write(&migration, "{}").unwrap();
+    assert!(matches!(f.store.reset_plan(), Err(Error::UnsafePath)));
+    assert!(migration.exists());
+    assert!(f.root().join("seed.md").exists());
 }
 #[tokio::test]
 async fn reset_does_not_recur() {
@@ -886,7 +888,29 @@ mod experiences {
             .await
             .unwrap()
     }
-    async fn rejects(f: &Fixture, content: &str, reason: &str) {
+    async fn rejects(f: &Fixture, content: &str, reason: &'static str) {
+        if reason.starts_with("experience-")
+            && reason != "experience-transcript"
+            && reason != "experience-body-too-long"
+        {
+            let concept =
+                ycoding_core::resources::memory::format::parse("probe", content, f.now()).unwrap();
+            assert_eq!(
+                experience::validate(&concept),
+                Err(Error::Rejected(reason)),
+                "{content}"
+            );
+            let ordinary = Fixture::new();
+            assert!(
+                ordinary
+                    .store
+                    .write(Scope::Repository, "probe", content, None, false)
+                    .await
+                    .is_ok(),
+                "{content}"
+            );
+            return;
+        }
         match f.reject("experiences/probe", content).await {
             Error::Rejected(found) => assert_eq!(found, reason, "{content}"),
             other => panic!("expected {reason}, got {other}"),
@@ -973,8 +997,8 @@ mod experiences {
         assert_eq!(f.summary(&written.id).meta.trust(), Trust::Unverified);
         let at = f.now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let machine = experience::render(&sample).replacen(
-            "x-ycoding-cue:",
-            &format!("verified:\n  - by: ycoding/0.1\n    at: \"{at}\"\nx-ycoding-cue:"),
+            "verified: []",
+            &format!("verified:\n  - by: ycoding/0.1\n    at: \"{at}\""),
             1,
         );
         rejects(&f, &machine, "verified-requires-evidence").await;
@@ -2125,7 +2149,7 @@ mod content_schema {
         let written = f
             .write(
                 "a",
-                "---\ntype: Note\ntitle: 123\nsources:\n  - title: no resource\nverified:\n  - by: human:x\n---\nBody\n",
+                "---\ntype: Note\ntitle: 123\nsources:\n  - title: no resource\nverified:\n  - by: agent:x\n---\nBody\n",
             )
             .await;
         assert!(written.created);
@@ -2340,7 +2364,7 @@ mod acceptance {
             ("ci/1.0", "verified-requires-evidence"),
             ("agent:planner", "verified-requires-evidence"),
             ("Human:alice", "verified-requires-evidence"),
-            (" human:alice", "verified-requires-evidence"),
+            (" human:alice", "human-actor-unconfirmed"),
         ] {
             let claimed = format!(
                 "---\ntype: Note\nverified:\n  - by: \"{by}\"\n    at: \"{at}\"\n---\nBody\n"

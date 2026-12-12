@@ -34,15 +34,18 @@ const entry = (data: Record<string, unknown> = {}): RecallEntry => {
   return state.entries[0]!
 }
 
-test("summary counts injected memories and activated skills with elapsed time and tokens", () => {
+test("summary counts and names injected memories and activated skills, names the cue, and shows elapsed time and tokens", () => {
   const summary = recallSummary(entry())
   expect(summary).toMatchObject({ memories: 1, skills: 1, elapsed: "18 ms", tokens: "~340 tokens" })
-  expect(summary.label).toBe("Recalled 1 memory · 1 skill · 18 ms · ~340 tokens")
+  expect(summary.label).toBe("Recalled 1 memory · 1 skill: build/linker, rust-build · command cargo build · 18 ms · ~340 tokens")
+  expect(recallSummary(foldRecallEvents([recorded({ cueID: undefined, trigger: "prompt" })]).entries[0]!).title).toBe("Recalled 1 memory · 1 skill: build/linker, rust-build")
 })
 
 test("summary pluralizes, formats seconds and labels restoration", () => {
   const two = { ...memory, id: "build/other" }
-  expect(recallSummary(entry({ items: [memory, two, skill], elapsedMs: 1250, injectedTokens: 1 })).label).toBe("Recalled 2 memories · 1 skill · 1.3 s · ~1 token")
+  expect(recallSummary(entry({ items: [memory, two, skill], elapsedMs: 1250, injectedTokens: 1 })).label).toBe("Recalled 2 memories · 1 skill: build/linker, build/other, rust-build · command cargo build · 1.3 s · ~1 token")
+  const many = ["a", "b", "c", "d", "e"].map((id) => ({ ...memory, id }))
+  expect(recallSummary(entry({ items: many })).title).toBe("Recalled 5 memories: a, b, c +2 more · command cargo build")
   expect(recallSummary(entry({ outcome: "restored", trigger: "compaction", items: [{ ...memory, stage: "restored" }] })).label.startsWith("Restored 1 memory")).toBe(true)
 })
 
@@ -54,7 +57,7 @@ test("detail exposes trigger, cue, methods, relevance, provenance, trust, freshn
     { label: "method", value: "cue, rrf" },
     { label: "budget", value: "340 of 2048 tokens" },
   ])
-  const [first, second] = detail.items
+  const [first] = detail.items
   expect(first!.title).toBe("memory build/linker")
   expect(first!.rows).toEqual([
     { label: "method", value: "rrf" },
@@ -82,10 +85,35 @@ test("rejected, selected-only and candidate items stay in a separate diagnostics
   expect(detail.counts).toEqual({ candidates: 4, selected: 2, injected: 1 })
 })
 
-test("abstentions and entries with nothing injected are not transcript rows", () => {
-  expect(recallVisible(entry({ outcome: "abstained", abstention: "no_match", items: [{ ...memory, stage: "candidate" }], injectedTokens: 0 }))).toBe(false)
+test("abstentions without a cue and entries with nothing injected are not transcript rows", () => {
+  const uncued = foldRecallEvents([recorded({ cueID: undefined, trigger: "prompt", outcome: "abstained", abstention: "no_match", items: [{ ...memory, stage: "candidate" }], injectedTokens: 0 })]).entries[0]!
+  expect(recallVisible(uncued)).toBe(false)
   expect(recallVisible(entry({ items: [] }))).toBe(false)
   expect(recallVisible(entry())).toBe(true)
+})
+
+test("a cue whose recall abstains is a transcript row that reads No match with the cue and any non-default reason", () => {
+  const duplicate = { ...skill, stage: "rejected", rejection: "duplicate" }
+  const missed = entry({ outcome: "abstained", abstention: "no_match", items: [duplicate], injectedTokens: 0 })
+  expect(recallVisible(missed)).toBe(true)
+  expect(recallSummary(missed)).toMatchObject({ title: "No match · command cargo build", memories: 0, skills: 0, label: "No match · command cargo build · 18 ms · ~0 tokens · rust-build: duplicate" })
+  expect(recallDetails(missed).header).toContainEqual({ label: "outcome", value: "no match · no_match" })
+  expect(recallDetails(missed).withheld.map((item) => item.title)).toEqual(["skill rust-build"])
+  const budget = entry({ outcome: "abstained", abstention: "out_of_budget", items: [{ ...skill, stage: "rejected", rejection: "over_budget" }], injectedTokens: 0 })
+  expect(recallSummary(budget).title).toBe("No match (out of budget) · command cargo build")
+  expect(recallDetails(budget).header).toContainEqual({ label: "outcome", value: "no match · out_of_budget" })
+  expect(recallDetails(entry()).header.map((row) => row.label)).not.toContain("outcome")
+})
+
+test("replaying a durable log into folded state adds no entry and keeps the order", () => {
+  const log = [cue, recorded(), { ...cue, id: "evt_cue2", created: 110, data: { ...cue.data, cueID: "c2", subject: "cargo check" } }, recorded({ key: "k2", cueID: "c2", outcome: "abstained", abstention: "no_match", items: [{ ...skill, stage: "rejected", rejection: "duplicate" }], injectedTokens: 0 }, "evt_r2", 120)]
+  const once = foldRecallEvents(log)
+  const twice = foldRecallEvents(log, once)
+  expect(twice.entries.map((item) => [item.id, recallSummary(item).title])).toEqual([
+    ["evt_r1", "Recalled 1 memory · 1 skill: build/linker, rust-build · command cargo build"],
+    ["evt_r2", "No match · command cargo check"],
+  ])
+  expect(twice.entries).toEqual(once.entries)
 })
 
 test("folding replaces a repeated record by key, orders by time and ignores malformed events", () => {
@@ -102,6 +130,7 @@ test("unknown methods, stages and kinds drop the item rather than displaying it"
 })
 
 test("a cue arriving after its record does not attach, and control characters are escaped", () => {
+  expect(recallSummary(foldRecallEvents([{ ...cue, data: { ...cue.data, subject: "x\u001b[2J" } }, recorded()]).entries[0]!).title).toContain("command x\\u001b[2J")
   const late = foldRecallEvents([recorded(), cue])
   expect(late.entries[0]!.cue).toBeUndefined()
   const hostile = entry({ items: [{ ...memory, id: "a\u0007b", reason: "x\u001b[2Jy" }] })

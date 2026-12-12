@@ -4,6 +4,7 @@ import { macOSInteractionApplication, macOSInteractionBundleID, macOSInteraction
 import { interactionSigningSHA1 } from "../src/update/interaction-layout"
 
 const sources = path.resolve(import.meta.dir, "../../core/interaction-macos")
+const computer = path.resolve(import.meta.dir, "../../core/computer-use")
 const icon = path.resolve(import.meta.dir, "../../../assets/brand/ycoding-icon-512.png")
 
 function run(command: string[]) {
@@ -13,7 +14,7 @@ function run(command: string[]) {
     stdin: "ignore", stdout: "pipe", stderr: "pipe",
   })
   if (result.success) return
-  const diagnostics = result.stderr.toString().split("\n").filter((line) => /\/interaction-macos\/[^/:]+\.swift:\d+:\d+: (?:warning|error):/.test(line))
+  const diagnostics = result.stderr.toString().split("\n").filter((line) => /\/(?:interaction-macos|computer-use)\/[^/:]+\.swift:\d+:\d+: (?:warning|error):/.test(line))
   for (const diagnostic of diagnostics.slice(0, 15)) console.error(diagnostic)
   throw new Error(`${path.basename(command[0])} exited ${result.exitCode}`)
 }
@@ -29,7 +30,8 @@ export async function buildInteractionMacOS(application: string, identity: strin
   const resources = path.join(contents, "Resources")
   await mkdir(macOS, { recursive: true })
   await mkdir(resources)
-  run(["/usr/bin/xcrun", "swiftc", "-O", "-target", `${arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx14.0`,
+  run(["/usr/bin/xcrun", "swiftc", "-O", "-parse-as-library", "-D", "YCODING_INTERACTION", "-target", `${arch === "arm64" ? "arm64" : "x86_64"}-apple-macosx14.0`,
+    "-import-objc-header", path.join(computer, "CGVirtualDisplay.h"), path.join(computer, "main.swift"),
     ...["Fence.swift", "WindowHost.swift", "ControlPanel.swift", "Service.swift"].map((name) => path.join(sources, name)),
     "-o", path.join(macOS, macOSInteractionExecutable)])
   run(["/usr/bin/sips", "-s", "format", "icns", icon, "--out", path.join(resources, "YCoding.icns")])

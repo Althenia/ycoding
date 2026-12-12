@@ -61,9 +61,11 @@ pub struct Service {
     alerts: Arc<super::alert_queue::Queue<AlertJob>>,
     publication: Arc<Mutex<PublicationState>>,
     observers: Arc<Mutex<Vec<Observer>>>,
+    publication_observers: Arc<Mutex<Vec<PublicationObserver>>>,
 }
 
 type Observer = Arc<dyn Fn() -> bool + Send + Sync>;
+type PublicationObserver = Box<dyn Fn(&location::Ref, u64) + Send + Sync>;
 
 #[derive(Default)]
 struct PublicationState {
@@ -73,7 +75,13 @@ struct PublicationState {
     refresh: BTreeSet<(LosslessString, Option<LosslessString>, u64)>,
     requests: u64,
     polled: BTreeMap<(LosslessString, Option<LosslessString>), Polled>,
-    demands: BTreeMap<(LosslessString, Option<LosslessString>), (u64, Instant)>,
+    demands: BTreeMap<(LosslessString, Option<LosslessString>), Demand>,
+}
+
+struct Demand {
+    generation: u64,
+    used: Instant,
+    pending: bool,
 }
 
 struct Polled {
@@ -90,7 +98,7 @@ struct Published {
     observation: u64,
     epoch: Arc<Mutex<u64>>,
     expected_epoch: u64,
-    credentials: ycoding_store::Versions,
+    credentials: Option<ycoding_store::Versions>,
     accounting: Accounting,
     value: Result<Arc<Publication>, Error>,
     expires: Instant,
@@ -185,6 +193,7 @@ impl Service {
             alerts: Arc::new(alerts),
             publication: Arc::default(),
             observers: Arc::default(),
+            publication_observers: Arc::default(),
         })
     }
 
@@ -200,6 +209,16 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .retain(|observer| observer());
+    }
+
+    pub fn observe_publications(
+        &self,
+        observer: impl Fn(&location::Ref, u64) + Send + Sync + 'static,
+    ) {
+        self.publication_observers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(Box::new(observer));
     }
 
     fn accept(
@@ -413,9 +432,9 @@ impl Service {
                 publication_key(location) == *key && *generation == value.generation
             })
         });
-        state.demands.retain(|key, (requested, _)| {
+        state.demands.retain(|key, demand| {
             locations.iter().any(|(location, generation)| {
-                publication_key(location) == *key && generation == requested
+                publication_key(location) == *key && *generation == demand.generation
             })
         });
     }
@@ -425,17 +444,53 @@ impl Service {
         location: &location::Ref,
         generation: u64,
     ) -> Result<(), Error> {
+        self.request_publication(location, generation, false)
+    }
+
+    fn request_publication(
+        &self,
+        location: &location::Ref,
+        generation: u64,
+        refresh: bool,
+    ) -> Result<(), Error> {
         let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
         if state.closed {
             return Err(Error::Closed);
         }
         let key = publication_key(location);
-        let wake = state.demands.get(&key).is_none_or(|(owner, used)| {
-            *owner != generation || used.elapsed() >= Duration::from_secs(300)
+        let demand = state.demands.get(&key);
+        if demand.is_some_and(|owner| owner.generation > generation) {
+            return Ok(());
+        }
+        let wake = demand.is_none_or(|owner| {
+            owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300)
         });
-        state.demands.insert(key, (generation, Instant::now()));
+        let pending = demand.is_some_and(|owner| owner.pending);
+        let expired = state
+            .values
+            .get(&key)
+            .is_some_and(|value| value.generation == generation && Instant::now() >= value.expires);
+        if expired {
+            state.values.remove(&key);
+        }
+        let refresh = refresh
+            && state
+                .refresh
+                .insert((key.0.clone(), key.1.clone(), generation));
+        if refresh {
+            state.requests = state.requests.wrapping_add(1);
+            state.values.remove(&key);
+        }
+        state.demands.insert(
+            key,
+            Demand {
+                generation,
+                used: Instant::now(),
+                pending: pending || wake || expired || refresh,
+            },
+        );
         drop(state);
-        if wake {
+        if wake || expired || refresh {
             self.notify_changes();
         }
         Ok(())
@@ -447,9 +502,16 @@ impl Service {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let key = publication_key(location);
+        if state
+            .demands
+            .get(&key)
+            .is_some_and(|owner| owner.generation > generation)
+        {
+            return false;
+        }
         if state.closed
-            || state.demands.get(&key).is_none_or(|(owner, used)| {
-                *owner != generation || used.elapsed() >= Duration::from_secs(300)
+            || state.demands.get(&key).is_none_or(|owner| {
+                owner.generation != generation || owner.used.elapsed() >= Duration::from_secs(300)
             })
         {
             state.values.remove(&key);
@@ -461,22 +523,7 @@ impl Service {
     }
 
     pub fn request_refresh(&self, location: &location::Ref, generation: u64) -> Result<(), Error> {
-        self.request_preparation(location, generation)?;
-        let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
-        if state.closed {
-            return Err(Error::Closed);
-        }
-        let key = publication_key(location);
-        if state
-            .refresh
-            .insert((key.0.clone(), key.1.clone(), generation))
-        {
-            state.requests = state.requests.wrapping_add(1);
-            state.values.remove(&key);
-        }
-        drop(state);
-        self.notify_changes();
-        Ok(())
+        self.request_publication(location, generation, true)
     }
 
     pub fn prepared(
@@ -485,39 +532,73 @@ impl Service {
         generation: u64,
     ) -> Result<Option<Arc<Publication>>, Error> {
         self.request_preparation(location, generation)?;
-        let state = self.publication.lock().map_err(|_| Error::Worker)?;
-        if state.closed {
-            return Err(Error::Closed);
-        }
-        let Some(value) = state.values.get(&publication_key(location)).cloned() else {
-            return Ok(None);
+        let key = publication_key(location);
+        let candidate = {
+            let state = self.publication.lock().map_err(|_| Error::Worker)?;
+            if state.closed {
+                return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&key)
+                .is_none_or(|owner| owner.generation != generation)
+            {
+                return Ok(None);
+            }
+            state
+                .values
+                .get(&key)
+                .filter(|value| {
+                    value.generation == generation
+                        && value.observation == state.revision
+                        && Instant::now() < value.expires
+                })
+                .cloned()
         };
-        if value.generation != generation
-            || value.observation != state.revision
-            || Instant::now() >= value.expires
-        {
-            return Ok(None);
-        }
-        drop(state);
-        if *value.epoch.lock().map_err(|_| Error::Worker)? != value.expected_epoch
-            || !self.credentials.versions_current(&value.credentials)
-        {
-            return Ok(None);
-        }
-        let current = value.accounting.current(self.store.as_ref());
-        let state = self.publication.lock().map_err(|_| Error::Worker)?;
+        let current = match &candidate {
+            Some(value) => {
+                *value.epoch.lock().map_err(|_| Error::Worker)? == value.expected_epoch
+                    && value
+                        .credentials
+                        .as_ref()
+                        .is_none_or(|versions| self.credentials.versions_current(versions))
+                    && value.accounting.current(self.store.as_ref())
+            }
+            None => false,
+        };
+        let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
         if state.closed {
             return Err(Error::Closed);
         }
-        if !current
-            || state.revision != value.observation
-            || Instant::now() >= value.expires
-            || *value.epoch.lock().map_err(|_| Error::Worker)? != value.expected_epoch
-            || !self.credentials.versions_current(&value.credentials)
+        if state
+            .demands
+            .get(&key)
+            .is_none_or(|owner| owner.generation != generation)
         {
             return Ok(None);
         }
-        value.value.clone().map(Some)
+        if current
+            && let Some(value) = &candidate
+            && state.revision == value.observation
+            && Instant::now() < value.expires
+            && state.values.get(&key).is_some_and(|stored| {
+                stored.generation == generation
+                    && stored.observation == value.observation
+                    && stored.expected_epoch == value.expected_epoch
+                    && stored.expires == value.expires
+            })
+        {
+            return value.value.clone().map(Some);
+        }
+        let wake = state
+            .demands
+            .get_mut(&key)
+            .is_some_and(|owner| !std::mem::replace(&mut owner.pending, true));
+        drop(state);
+        if wake {
+            self.notify_changes();
+        }
+        Ok(None)
     }
 
     pub async fn publish(
@@ -535,13 +616,20 @@ impl Service {
             .collect::<Vec<_>>();
         let providers = active.as_slice();
         let started = Instant::now();
-        let credentials = self.credentials.versions().map_err(|_| Error::Storage)?;
+        let credentials = self.credentials.versions().map_err(|_| Error::Storage);
         let (refresh, requests, poll) = {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
             }
             let key = publication_key(location);
+            if state
+                .demands
+                .get(&key)
+                .is_some_and(|owner| owner.generation > generation)
+            {
+                return Ok(false);
+            }
             let refresh = state
                 .refresh
                 .remove(&(key.0.clone(), key.1.clone(), generation));
@@ -554,9 +642,9 @@ impl Service {
                 });
             (refresh, state.requests, poll)
         };
-        if poll {
+        if poll && let Ok(credentials) = &credentials {
             let snapshots = self.bound_list(providers, refresh, now.get()).await;
-            if !self.credentials.versions_current(&credentials) {
+            if !self.credentials.versions_current(credentials) {
                 return Ok(false);
             }
             let auxiliary = snapshots
@@ -566,6 +654,13 @@ impl Service {
             let mut state = self.publication.lock().map_err(|_| Error::Worker)?;
             if state.closed {
                 return Err(Error::Closed);
+            }
+            if state
+                .demands
+                .get(&publication_key(location))
+                .is_some_and(|owner| owner.generation > generation)
+            {
+                return Ok(false);
             }
             state.polled.insert(
                 publication_key(location),
@@ -587,21 +682,27 @@ impl Service {
             if state.closed {
                 return Err(Error::Closed);
             }
-            let mut snapshots = self.snapshots(providers, now.get())?;
-            if let Some(polled) = state.polled.get(&publication_key(location)) {
-                let auxiliary = polled
-                    .auxiliary
-                    .iter()
-                    .filter(|(snapshot, _)| {
-                        !snapshots.iter().any(|(current, _)| {
-                            current.provider_id == snapshot.provider_id
-                                && current.profile == snapshot.profile
-                        })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                snapshots.extend(auxiliary);
-            }
+            let snapshots = credentials
+                .as_ref()
+                .map_err(|error| *error)
+                .and_then(|_| self.snapshots(providers, now.get()))
+                .map(|mut snapshots| {
+                    if let Some(polled) = state.polled.get(&publication_key(location)) {
+                        let auxiliary = polled
+                            .auxiliary
+                            .iter()
+                            .filter(|(snapshot, _)| {
+                                !snapshots.iter().any(|(current, _)| {
+                                    current.provider_id == snapshot.provider_id
+                                        && current.profile == snapshot.profile
+                                })
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        snapshots.extend(auxiliary);
+                    }
+                    snapshots
+                });
             (state.revision, snapshots)
         };
         let lifetime = self
@@ -624,6 +725,7 @@ impl Service {
             .min(60_000);
         let expires = started + Duration::from_millis(lifetime);
         let value = (|| {
+            let snapshots = snapshots?;
             let local = self
                 .store
                 .as_ref()
@@ -703,27 +805,53 @@ impl Service {
         if state.closed {
             return Err(Error::Closed);
         }
-        if state.revision != observation
+        let key = publication_key(location);
+        if state
+            .demands
+            .get(&key)
+            .is_some_and(|owner| owner.generation > generation)
+            || state.revision != observation
             || state.requests != requests
             || *epoch.lock().map_err(|_| Error::Worker)? != expected_epoch
-            || !self.credentials.versions_current(&credentials)
+            || credentials
+                .as_ref()
+                .is_ok_and(|versions| !self.credentials.versions_current(versions))
             || !accounting.current(self.store.as_ref())
         {
             return Ok(false);
         }
+        let terminal = Instant::now() < expires
+            && value
+                .as_ref()
+                .map_or(true, |value| value.accounting_revision.is_some());
+        let notify = terminal
+            && state.demands.get_mut(&key).is_some_and(|owner| {
+                owner.generation == generation && std::mem::take(&mut owner.pending)
+            });
         state.values.insert(
-            publication_key(location),
+            key,
             Published {
                 generation,
                 observation,
                 epoch,
                 expected_epoch,
-                credentials,
+                credentials: credentials.ok(),
                 accounting,
                 value,
                 expires,
             },
         );
+        drop(state);
+        if notify {
+            for observer in self
+                .publication_observers
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .iter()
+            {
+                observer(location, generation);
+            }
+        }
         Ok(true)
     }
     pub fn with_version(mut self, version: &str) -> Self {

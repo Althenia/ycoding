@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { FollowError, followID, followDefaultReaders, followReaderLimit, followPageLimit, followLedgerLimit, followRequestKey, requestKinds, type FollowRequest, type FollowState } from "./follow-state"
 import { ClientError, isSessionNotFoundError } from "@ycoding-ai/client/promise"
+import { V5ClientError } from "@ycoding-ai/client/v5"
 
 export type FollowEvent = { type: string; id?: string; created?: number; sourceEpoch?: string; aggregateID?: string; seq?: number;
   durable?: { aggregateID: string; seq: number }; data?: unknown }
@@ -59,7 +60,7 @@ const identity = (item: FollowRequest): FollowRequest => {
 
 export function ownedFollowAbort(error: unknown, signal: AbortSignal): boolean {
   for (let depth = 0; signal.aborted && depth < 8; depth++) {
-    if (error === signal.reason) return true
+    if (error === signal.reason || error instanceof V5ClientError) return true
     if (typeof error !== "object" || error === null) break
     error = Reflect.get(error, "cause")
   }
@@ -560,7 +561,7 @@ export async function followFamily(client: FollowClient, options: {
       let iterator: AsyncIterator<FollowEvent> | undefined
       let volatileError: unknown
       let connected = false
-      let oversizedDrop = false
+      let dropped = false
       try {
       try { iterator = client.event.subscribe({ signal: reading })[Symbol.asyncIterator]() }
       catch (error) { volatileError = error; throw error }
@@ -721,12 +722,13 @@ export async function followFamily(client: FollowClient, options: {
       }
       } catch (error) {
         const oversizedWake = error === volatileError && error instanceof ClientError && error.reason === "SseEventTooLarge"
-        if (ownedFollowAbort(error, signal) || !transport(error) && !oversizedWake || failure !== undefined) throw error
-        oversizedDrop = oversizedWake && connected
+        const resync = error === volatileError && error instanceof V5ClientError && error.status === "resync"
+        if (ownedFollowAbort(error, signal) || !transport(error) && !oversizedWake && !resync || failure !== undefined) throw error
+        dropped = (oversizedWake || resync) && connected
       } finally { stream.abort() }
       if (signal.aborted) break
-      if (!oversizedDrop && ++globalFailures >= 10) throw new FollowError("budget-exhausted")
-      globalBackoff = oversizedDrop ? Math.min(globalBackoff + 1, 4) : globalBackoff + 1
+      if (!dropped && ++globalFailures >= 10) throw new FollowError("budget-exhausted")
+      globalBackoff = dropped ? Math.min(globalBackoff + 1, 4) : globalBackoff + 1
       reconnect = true
     }
     graceful = true

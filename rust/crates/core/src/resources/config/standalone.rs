@@ -36,6 +36,7 @@ impl Snapshot {
                     "guardrails",
                     "coordination",
                     "memory",
+                    "recall",
                     "capabilities",
                     "compaction",
                     "experimental",

@@ -30,6 +30,7 @@ export function DialogHelp(props: { shortcuts?: Readonly<Record<string, string>>
             : `${shortcut(shortcuts.get("session.child.next"))} / ${shortcut(shortcuts.get("session.child.previous"))}`,
         ),
         option("Back to parent", "session.parent", "Subagents"),
+        option("Open swarm board", "swarm.board", "Subagents"),
         option("Switch model", "model.list", "Model"),
         option("Cycle variant", "variant.cycle", "Model"),
       ]}

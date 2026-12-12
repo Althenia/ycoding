@@ -485,14 +485,14 @@ describe("autonomy mode chips", () => {
   test("shows goal off and manual autonomy for a normal session", () => {
     expect(modeChips({ autonomy: localAutonomyView(autonomyState()) })).toEqual([
       { key: "goal", label: "goal off", tone: "off" },
-      { key: "autonomy", label: "autonomy manual", tone: "off" },
+      { key: "autonomy", label: "Always Ask", tone: "off" },
     ])
   })
 
-  test("inverts a YOLO category chip because an evaluator decides", () => {
+  test("shows one warning chip for uniform YOLO", () => {
     expect(modeChips({ autonomy: localAutonomyView(autonomyState({ permissions: "yolo", guardrails: "yolo", answers: "yolo" })) })[1]).toEqual({
-      key: "permissions",
-      label: "permissions yolo",
+      key: "autonomy",
+      label: "YOLO",
       tone: "danger",
     })
   })
@@ -533,11 +533,11 @@ describe("autonomy mode chips", () => {
       { width: 80, height: 4 },
     )
     app.renderer.start()
-    await app.waitForFrame((frame) => frame.includes("permissions yolo"))
+    await app.waitForFrame((frame) => frame.includes("YOLO"))
     const frame = app.captureCharFrame()
     expect(frame).toContain("goal off")
-    expect(frame).toContain("answers yolo")
-    expect(frame).not.toContain("autonomy manual")
+    expect(frame).toContain("YOLO")
+    expect(frame).not.toContain("Always Ask")
     app.renderer.destroy()
   })
 })

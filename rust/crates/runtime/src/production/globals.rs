@@ -151,32 +151,15 @@ impl Globals {
             "windows" => "win32",
             other => other,
         };
-        let computer_client = Arc::new(
-            match helper_application(
-                production
-                    .configuration
-                    .env
-                    .get(crate::launch::FRONTEND_EXECUTABLE_KEY)
-                    .map(String::as_str),
-            ) {
-                Ok(application) => ComputerClient::Ready(Arc::new(computer::bridged::Client {
-                    native: Arc::new(ycoding_core::platform::computer::macos::NativeClient::new(
-                        platform,
-                        application,
-                        Arc::new(ycoding_core::platform::computer::macos::LaunchServices),
-                        std::time::Duration::from_secs(30),
-                    )),
-                    electron: Arc::new(
-                        ycoding_core::platform::computer::electron::Bridge::new(Arc::new(
-                            ycoding_core::platform::computer::electron::NativeRuntime,
-                        ))
-                        .map_err(|_| unavailable("computer Electron bridge"))?,
-                    ),
-                    platform: platform.into(),
-                })),
-                Err(error) => ComputerClient::Unavailable(error),
-            },
-        );
+        let computer_client = Arc::new(ComputerClient::new(
+            platform,
+            production
+                .configuration
+                .env
+                .get(crate::launch::FRONTEND_EXECUTABLE_KEY)
+                .map(String::as_str),
+            Arc::new(computer::macos::LaunchServices),
+        )?);
         let computer = ycoding_core::platform::computer::service::Coordinator::new(
             computer_client.clone(),
             platform,
@@ -523,7 +506,7 @@ impl browser::isolated::Executor for UnsupportedIsolated {
 fn helper_application(
     frontend: Option<&str>,
 ) -> Result<std::path::PathBuf, computer::types::NativeError> {
-    frontend.and_then(|executable| std::path::Path::new(executable).parent()).map(|directory| directory.join(computer::macos::HELPER_APPLICATION)).ok_or_else(|| computer::types::NativeError::new(
+    frontend.and_then(|executable| std::path::Path::new(executable).parent()).map(|directory| directory.join(ycoding_core::platform::interaction::macos::APPLICATION)).ok_or_else(|| computer::types::NativeError::new(
         computer::types::Code::HelperUnavailable,
         "Computer use requires --frontend-executable with the installed YCoding frontend path",
         computer::types::Outcome::NotStarted,
@@ -771,6 +754,30 @@ impl computer::service::Invoke for ComputerClient {
     }
 }
 impl ComputerClient {
+    fn new(
+        platform: &str,
+        frontend: Option<&str>,
+        launcher: Arc<dyn computer::macos::Launcher>,
+    ) -> Result<Self, Failure> {
+        let application = match helper_application(frontend) {
+            Ok(application) => application,
+            Err(error) => return Ok(Self::Unavailable(error)),
+        };
+        Ok(Self::Ready(Arc::new(computer::bridged::Client {
+            native: Arc::new(computer::macos::NativeClient::new(
+                platform,
+                application,
+                launcher,
+                std::time::Duration::from_secs(30),
+            )),
+            electron: Arc::new(
+                computer::electron::Bridge::new(Arc::new(computer::electron::NativeRuntime))
+                    .map_err(|_| unavailable("computer Electron bridge"))?,
+            ),
+            platform: platform.into(),
+        })))
+    }
+
     async fn shutdown(&self) -> Result<(), computer::types::NativeError> {
         match self {
             Self::Ready(client) => client.shutdown().await,
@@ -897,6 +904,221 @@ mod frontend_helper_tests {
         types::{Code, Outcome, Owner, Request},
     };
 
+    #[cfg(unix)]
+    mod packaged {
+        use super::super::ComputerClient;
+        use std::{
+            path::{Path, PathBuf},
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use ycoding_core::platform::computer::{Future, boundary, macos, service, types::*};
+        use ycoding_core::platform::interaction::Value;
+
+        struct Policy;
+        impl boundary::Reservation for Policy {
+            fn release(&self) {}
+        }
+        impl boundary::Policy for Policy {
+            fn permission<'a>(
+                &'a self,
+                _: &'a boundary::Context,
+                request: boundary::Permission,
+            ) -> Future<'a, Result<(), boundary::PermissionFailure>> {
+                assert_eq!(request.resources, ["macos.desktop/list"]);
+                Box::pin(async { Ok(()) })
+            }
+            fn review<'a>(
+                &'a self,
+                _: &'a boundary::Context,
+                request: boundary::Review,
+            ) -> Future<'a, Result<Box<dyn boundary::Reservation>, String>> {
+                assert_eq!(request.metadata["operation"], "desktop.list");
+                Box::pin(async { Ok(Box::new(Policy) as Box<dyn boundary::Reservation>) })
+            }
+            fn resolve<'a>(
+                &'a self,
+                _: &'a str,
+                _: bool,
+            ) -> Future<'a, Result<boundary::Resolved, String>> {
+                panic!("desktop.list must not resolve a file")
+            }
+        }
+
+        struct Launcher {
+            application: PathBuf,
+            reply: Option<&'static str>,
+            launches: AtomicUsize,
+            task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+        }
+        impl macos::Launcher for Launcher {
+            fn launch<'a>(
+                &'a self,
+                application: &'a Path,
+                request: &'a Path,
+                response: Option<&'a Path>,
+            ) -> Future<'a, Result<(), NativeError>> {
+                Box::pin(async move {
+                    self.launches.fetch_add(1, Ordering::Relaxed);
+                    if application != self.application
+                        || !application
+                            .join("Contents/MacOS/ycoding-interaction")
+                            .is_file()
+                    {
+                        return Err(NativeError::new(
+                            Code::HelperUnavailable,
+                            "The installed YCoding Interaction helper is missing",
+                            Outcome::NotStarted,
+                        ));
+                    }
+                    let reply = self.reply.ok_or_else(|| {
+                        NativeError::new(
+                            Code::NativeFailure,
+                            "Native computer helper launch failed",
+                            Outcome::NotStarted,
+                        )
+                    })?;
+                    assert!(response.is_none());
+                    let directory = request.parent().unwrap();
+                    let launch: Value = tokio::fs::read_to_string(request)
+                        .await
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert_eq!(launch["action"], "service");
+                    assert_eq!(launch["controlDirectory"], directory.to_str().unwrap());
+                    assert_eq!(launch["ownerPID"], std::process::id());
+                    let listener =
+                        tokio::net::UnixListener::bind(directory.join("computer-use.sock"))
+                            .unwrap();
+                    *self.task.lock().unwrap() = Some(tokio::spawn(async move {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        for method in ["ping", "request", "shutdown"] {
+                            let mut frame = vec![0; socket.read_u32_le().await.unwrap() as usize];
+                            socket.read_exact(&mut frame).await.unwrap();
+                            let message: Value =
+                                std::str::from_utf8(&frame).unwrap().parse().unwrap();
+                            assert_eq!(message["method"], method);
+                            let result = match method {
+                                "ping" => {
+                                    assert_eq!(message["params"]["clientApiVersion"], 1);
+                                    r#"{"serverApiVersion":1}"#
+                                }
+                                "request" => {
+                                    let expected: Value = r#"{"action":"desktop.list","owner":{"sessionID":"ses_fixture","callID":"call_fixture"}}"#.parse().unwrap();
+                                    assert_eq!(message["params"]["request"], expected);
+                                    reply
+                                }
+                                _ => r#""ok""#,
+                            };
+                            let reply = format!(
+                                r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                                message["id"]
+                            );
+                            socket.write_u32_le(reply.len() as u32).await.unwrap();
+                            socket.write_all(reply.as_bytes()).await.unwrap();
+                        }
+                    }));
+                    Ok(())
+                })
+            }
+        }
+
+        #[tokio::test]
+        async fn desktop_list_uses_the_shipped_interaction_bundle() {
+            let result = desktop_list(true, Some(r#"{"status":"ok","action":"desktop.list","revision":"fixture-revision","apps":[]}"#)).await;
+            let output = result.unwrap();
+            assert_eq!(output["action"], "desktop.list");
+            assert_eq!(output["revision"], "fixture-revision");
+            assert!(output["apps"].as_array().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn desktop_list_distinguishes_missing_helper_launch_failure_and_invalid_response() {
+            for (installed, reply, error) in [
+                (
+                    false,
+                    None,
+                    "helper_unavailable: The installed YCoding Interaction helper is missing",
+                ),
+                (
+                    true,
+                    None,
+                    "native_failure: Native computer helper launch failed",
+                ),
+                (
+                    true,
+                    Some(
+                        r#"{"status":"ok","action":"desktop.list","revision":"fixture-revision","apps":false}"#,
+                    ),
+                    "invalid_response: Native computer helper returned invalid output",
+                ),
+            ] {
+                assert_eq!(desktop_list(installed, reply).await.unwrap_err(), error);
+            }
+        }
+
+        async fn desktop_list(
+            installed: bool,
+            reply: Option<&'static str>,
+        ) -> Result<Value, String> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-desktop-list-{}",
+                ycoding_core::meeting::store::uuid().unwrap()
+            ));
+            let frontend = root.join("ycoding");
+            let application = root.join("YCoding Interaction.app");
+            let executable = application.join("Contents/MacOS/ycoding-interaction");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&frontend, []).unwrap();
+            if installed {
+                std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+                std::fs::write(&executable, []).unwrap();
+                std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
+            let launcher = Arc::new(Launcher {
+                application,
+                reply,
+                launches: AtomicUsize::new(0),
+                task: Default::default(),
+            });
+            let client = Arc::new(
+                ComputerClient::new("darwin", frontend.to_str(), launcher.clone()).unwrap(),
+            );
+            let coordinator = service::Coordinator::new(client.clone(), "darwin");
+            let result = boundary::execute(
+                &coordinator.service(),
+                &Policy,
+                &boundary::Context {
+                    owner: Owner {
+                        session_id: "ses_fixture".into(),
+                        call_id: "call_fixture".into(),
+                    },
+                    message_id: "msg_fixture".into(),
+                    agent: "fixture".into(),
+                },
+                boundary::decode_input(
+                    &r#"{"platform":"macos","action":"desktop.list"}"#.parse().unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+            client.shutdown().await.unwrap();
+            let task = launcher.task.lock().unwrap().take();
+            if let Some(task) = task {
+                task.await.unwrap();
+            }
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(launcher.launches.load(Ordering::Relaxed), 1);
+            result
+        }
+    }
+
     #[test]
     fn frontend_helper_uses_installed_directory_not_runtime_extraction_directory() {
         let root = std::env::temp_dir().join("ycoding-helper-path");
@@ -905,17 +1127,11 @@ mod frontend_helper_tests {
         let application = helper_application(Some(frontend.to_str().unwrap())).unwrap();
         assert_eq!(
             application,
-            frontend
-                .parent()
-                .unwrap()
-                .join(ycoding_core::platform::computer::macos::HELPER_APPLICATION)
+            frontend.parent().unwrap().join("YCoding Interaction.app")
         );
         assert_ne!(
             application,
-            runtime
-                .parent()
-                .unwrap()
-                .join(ycoding_core::platform::computer::macos::HELPER_APPLICATION)
+            runtime.parent().unwrap().join("YCoding Interaction.app")
         );
         assert!(application.starts_with(Path::new(&root.join("installed"))));
     }

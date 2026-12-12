@@ -187,6 +187,20 @@ pub(crate) fn entries_after(
     }
 }
 
+pub(crate) fn latest_seq(snapshot: &Snapshot, id: &session::Id) -> Result<Option<i64>, Error> {
+    Ok(tables::messages(
+        snapshot,
+        id.as_lossless(),
+        Bound::Unbounded,
+        Bound::Unbounded,
+        IndexOrder::Descending,
+        None,
+        1,
+    )?
+    .first()
+    .map(|row| row.record.seq))
+}
+
 pub fn transcript(
     snapshot: &Snapshot,
     id: &session::Id,

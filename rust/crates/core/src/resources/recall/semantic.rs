@@ -127,6 +127,15 @@ impl Semantic {
         }
     }
 
+    pub fn with_embedder(config: Config, embedder: Box<dyn Embedder>) -> Arc<Self> {
+        let semantic = Self::new(config);
+        if let Ok(mut model) = semantic.shared.model.lock() {
+            *model = Some(embedder);
+            semantic.shared.status.store(2, Ordering::Release);
+        }
+        semantic
+    }
+
     pub fn cache(&self) -> &VectorCache {
         &self.shared.cache
     }
@@ -141,7 +150,9 @@ impl Semantic {
         let tx = sender.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel();
             let shared = self.shared.clone();
-            self.shared.status.store(1, Ordering::Release);
+            if self.status() != Status::Ready {
+                self.shared.status.store(1, Ordering::Release);
+            }
             let _ = std::thread::Builder::new()
                 .name("cue-embedding".into())
                 .spawn(move || worker(shared, rx));
@@ -152,6 +163,23 @@ impl Semantic {
 
     pub fn warm(&self) {
         self.send(Job::Warm);
+    }
+
+    pub async fn install(&self) -> Result<PathBuf, Error> {
+        let config = &self.shared.config;
+        let directory =
+            provision::provision(&config.models, &config.pin, config.base_url.as_deref()).await?;
+        if self.status() == Status::Failed
+            && let Ok(mut sender) = self.sender.lock()
+        {
+            *sender = None;
+            self.shared.status.store(0, Ordering::Release);
+        }
+        Ok(directory)
+    }
+
+    pub fn model(&self) -> (&'static str, &'static str) {
+        (provision::MODEL_ID, self.shared.config.pin.revision)
     }
 
     pub fn enqueue(&self, hash: &str, text: String) {
@@ -203,16 +231,11 @@ impl Semantic {
 }
 
 fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Error::Model(e.to_string()))?;
-    let dir = runtime.block_on(provision::provision(
-        &config.models,
-        &config.pin,
-        config.base_url.as_deref(),
-    ))?;
-    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| Error::Model(e.to_string()));
+    let dir = provision::directory(&config.models, &config.pin);
+    if !provision::is_provisioned(&dir, &config.pin) {
+        return Err(Error::Model("model is not provisioned".into()));
+    }
+    let read = |name: &str| provision::read_artifact(&dir, &config.pin, name);
     let model = UserDefinedEmbeddingModel::new(
         read("model.onnx")?,
         TokenizerFiles {
@@ -235,9 +258,16 @@ fn load(config: &Config) -> Result<Box<dyn Embedder>, Error> {
 }
 
 fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
-    match load(&shared.config) {
+    let loaded = shared.model.lock().is_ok_and(|model| model.is_some());
+    match if loaded {
+        Ok(None)
+    } else {
+        load(&shared.config).map(Some)
+    } {
         Ok(model) => {
-            if let Ok(mut slot) = shared.model.lock() {
+            if let Some(model) = model
+                && let Ok(mut slot) = shared.model.lock()
+            {
                 *slot = Some(model);
             }
             shared.status.store(2, Ordering::Release);
@@ -282,5 +312,32 @@ fn worker(shared: Arc<Shared>, rx: mpsc::Receiver<Job>) {
         if shared.queued.lock().is_ok_and(|q| q.is_empty()) {
             let _ = shared.cache.persist();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provision::tests::{FIXTURE, scratch, serve};
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn install_provisions_the_pin_and_lets_a_failed_load_retry() {
+        let (base, _) = serve(vec![("onnx/model.onnx", b"abc"), ("config.json", b"hello")]);
+        let root = scratch("semantic-install");
+        let mut config = Config::new(root.0.clone(), None);
+        config.pin = FIXTURE;
+        config.base_url = Some(base);
+        let semantic = Semantic::new(config);
+        semantic.warm();
+        let started = Instant::now();
+        while semantic.status() != Status::Failed {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let directory = semantic.install().await.unwrap();
+        assert_eq!(directory, provision::directory(&root.0, &FIXTURE));
+        assert!(provision::is_provisioned(&directory, &FIXTURE));
+        assert_eq!(semantic.status(), Status::Idle);
     }
 }

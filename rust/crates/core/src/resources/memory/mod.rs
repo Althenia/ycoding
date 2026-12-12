@@ -15,6 +15,7 @@ use std::{
 use ycoding_schema::JsonValue;
 pub mod boundary;
 mod bundle;
+pub mod cutover;
 mod edit;
 pub mod experience;
 pub mod format;
@@ -34,6 +35,7 @@ use format::{parse, require_id, require_readable_id, sha256, text_value};
 
 const SIDECAR_LIMIT: usize = 4096;
 const TRASH: &str = ".trash";
+pub(crate) const LEGACY_TRASH: &str = "trash";
 const GENERATED_INDEX: &str = "Generated index. Edit concept Markdown, not this file.";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scope {
@@ -116,7 +118,7 @@ pub struct State {
     pub repository: Option<RepositoryInfo>,
     pub limits: Limits,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Disabled,
     NotFound,
@@ -128,20 +130,32 @@ pub enum Error {
     TooLarge,
     Unavailable,
     Rejected(&'static str),
+    Incomplete(String),
+    Migration(cutover::Refusal),
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Self::Migration(refusal) = self {
+            return write!(
+                f,
+                "Workspace memory migration was refused for {}: {}. The existing memory stays authoritative and unchanged; resolve the cause and reopen the store.",
+                refusal.root, refusal.reason
+            );
+        }
         if let Self::Rejected(reason) = self {
+            return write!(f, "Memory write rejected: {reason}.");
+        }
+        if let Self::Incomplete(reason) = self {
             return write!(f, "Memory write rejected: {reason}.");
         }
         f.write_str(match self {
         Self::Disabled => "Workspace memory is disabled.", Self::NotFound => "Concept, trash entry, or Git repository not found.",
-        Self::InvalidConcept => "Invalid concept: begin with a --- line, supply a nonempty YAML string type, valid optional metadata, and defined source footnotes.",
+        Self::InvalidConcept => "Invalid concept: begin with a --- line and supply a nonempty YAML string type.",
         Self::InvalidYaml => "Invalid YAML frontmatter: provide a single YAML mapping with unique keys between the --- lines. Quote a string containing a colon followed by a space.",
         Self::UnterminatedFrontmatter => "Unterminated frontmatter: add a closing --- line after the YAML fields and before the Markdown body. To repair an existing entry, read it first and supply its digest to write.",
         Self::UnsafePath => "Unsafe memory path or changed memory location.", Self::StaleContent => "Content changed or preview is stale; read and supply its current digest.",
         Self::TooLarge => "Workspace memory exceeds a configured concept or bundle limit.", Self::Unavailable => "Workspace memory is unavailable; check storage access and configuration.",
-        Self::Rejected(_) => unreachable!(),
+        Self::Rejected(_) | Self::Incomplete(_) | Self::Migration(_) => unreachable!(),
     })
     }
 }
@@ -238,7 +252,7 @@ pub struct SearchHit {
     pub summary: Summary,
     pub score: f64,
     pub snippet: ycoding_schema::LosslessString,
-    pub(crate) automatic_reason: Option<&'static str>,
+    pub(crate) candidate: crate::resources::recall::candidate::Candidate,
 }
 #[derive(Debug)]
 pub struct SearchResult {
@@ -255,6 +269,8 @@ pub struct Service {
     options: std::sync::RwLock<Options>,
     indexes: [std::sync::Mutex<recall::Cache>; 2],
     clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
+    migration: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<cutover::Refusal>>>,
 }
 impl Service {
     pub fn new(options: Options) -> Result<Self, Error> {
@@ -274,15 +290,72 @@ impl Service {
             options: std::sync::RwLock::new(options),
             indexes: Default::default(),
             clock,
+            semantic: None,
+            migration: Default::default(),
         })
+    }
+    pub fn with_semantic(
+        mut self,
+        semantic: std::sync::Arc<crate::resources::recall::semantic::Semantic>,
+    ) -> Self {
+        self.semantic = Some(semantic);
+        self
+    }
+    pub fn semantic(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::resources::recall::semantic::Semantic>> {
+        self.semantic.as_ref()
     }
     pub fn now(&self) -> DateTime<Utc> {
         (self.clock)()
     }
     fn reset_locations(&self) -> Result<reset::Locations, Error> {
-        let base = self.describe(Scope::Knowledge)?.base;
+        let base = self.layout(Scope::Knowledge)?.base;
         let data = canonical(&self.options.read().map_err(|_| Error::Unavailable)?.data)?;
         Ok(reset::Locations { base, data })
+    }
+    pub fn cut_over(&self) -> Result<cutover::Run, Error> {
+        self.cut_over_with(&mut |_| Ok(()))
+    }
+    pub fn cut_over_with(
+        &self,
+        hook: &mut dyn FnMut(cutover::Stage) -> Result<(), cutover::Interrupted>,
+    ) -> Result<cutover::Run, Error> {
+        let state = self.layout(Scope::Knowledge)?;
+        if !state.enabled {
+            return Err(Error::Disabled);
+        }
+        cutover::Cutover {
+            locations: self.reset_locations()?,
+            limits: state.limits,
+            drain: std::time::Duration::from_secs(5),
+            now: self.now(),
+            swap: cutover::exchange,
+        }
+        .run(hook)
+    }
+    pub fn migration_refusal(&self) -> Option<cutover::Refusal> {
+        let base = self.layout(Scope::Knowledge).ok()?.base;
+        self.migration.lock().ok()?.get(&base)?.clone()
+    }
+    fn migrate_once(&self) -> Result<(), Error> {
+        let state = self.layout(Scope::Knowledge)?;
+        if !state.enabled {
+            return Ok(());
+        }
+        let mut known = self.migration.lock().map_err(|_| Error::Unavailable)?;
+        if known.contains_key(&state.base) {
+            return Ok(());
+        }
+        let refusal = match cutover::published(&state.base)? {
+            Some(_) => None,
+            None => match self.cut_over_with(&mut |_| Ok(()))?.outcome {
+                cutover::Outcome::Refused(refusal) => Some(refusal),
+                _ => None,
+            },
+        };
+        known.insert(state.base, refusal);
+        Ok(())
     }
     pub fn reset_plan(&self) -> Result<reset::Plan, Error> {
         reset::plan(&self.reset_locations()?)
@@ -307,6 +380,27 @@ impl Service {
         self.describe(scope)
     }
     fn describe(&self, scope: Scope) -> Result<State, Error> {
+        self.migrate_once()?;
+        self.layout(scope)
+    }
+    fn check_logical(&self, scope: Scope, approved_root: &Path) -> Result<(), Error> {
+        if self.resolve(scope, false)?.root.as_os_str() != approved_root.as_os_str() {
+            return Err(Error::UnsafePath);
+        }
+        Ok(())
+    }
+    pub fn approved(&self, scope: Scope, approved_root: &Path) -> Result<State, Error> {
+        self.check_logical(scope, approved_root)?;
+        self.layout(scope)
+    }
+    pub fn open(&self, scope: Scope, approved_root: &Path) -> Result<State, Error> {
+        self.check_logical(scope, approved_root)?;
+        self.describe(scope)
+    }
+    fn layout(&self, scope: Scope) -> Result<State, Error> {
+        self.resolve(scope, true)
+    }
+    fn resolve(&self, scope: Scope, published_generation: bool) -> Result<State, Error> {
         let input = self.options.read().map_err(|_| Error::Unavailable)?;
         let directory = fs::canonicalize(&input.directory)?;
         if scope == Scope::Repository && input.repository.is_none() {
@@ -360,11 +454,17 @@ impl Service {
             }
         };
         let base = canonical(&configured_base)?;
-        let knowledge_root = base.join("knowledge");
+        let active = if published_generation {
+            cutover::published(&base)?.unwrap_or_else(|| base.clone())
+        } else {
+            base.clone()
+        };
+        let knowledge_root = active.join("knowledge");
         let root = if scope == Scope::Knowledge {
             knowledge_root.clone()
         } else {
-            base.join("repository")
+            active
+                .join("repository")
                 .join(&repository.as_ref().ok_or(Error::NotFound)?.id)
         };
         Ok(State {
@@ -379,14 +479,28 @@ impl Service {
         })
     }
     fn operate(&self, scope: Scope) -> Result<State, Error> {
-        let state = self.status(scope)?;
+        let state = self.describe(scope)?;
+        if !state.enabled {
+            return Err(Error::Disabled);
+        }
+        Ok(state)
+    }
+    fn mutate(&self, scope: Scope) -> Result<State, Error> {
+        let state = self.operate(scope)?;
+        match self.migration_refusal() {
+            Some(refusal) => Err(Error::Migration(refusal)),
+            None => Ok(state),
+        }
+    }
+    fn current(&self, scope: Scope) -> Result<State, Error> {
+        let state = self.layout(scope)?;
         if !state.enabled {
             return Err(Error::Disabled);
         }
         Ok(state)
     }
     fn require_current(&self, state: &State) -> Result<(), Error> {
-        if self.operate(state.scope)? != *state {
+        if self.current(state.scope)? != *state {
             return Err(Error::UnsafePath);
         }
         Ok(())
@@ -457,6 +571,21 @@ impl Service {
         self.search_at(&self.describe(scope)?, options)
     }
     pub fn search_at(&self, state: &State, options: Search<'_>) -> Result<SearchResult, Error> {
+        self.search_ranked(state, options, false)
+    }
+    pub(crate) fn automatic_search(
+        &self,
+        state: &State,
+        options: Search<'_>,
+    ) -> Result<SearchResult, Error> {
+        self.search_ranked(state, options, true)
+    }
+    fn search_ranked(
+        &self,
+        state: &State,
+        options: Search<'_>,
+        automatic: bool,
+    ) -> Result<SearchResult, Error> {
         self.require_current(state)?;
         let limit = options.limit.unwrap_or(10);
         if !(1..=50).contains(&limit)
@@ -486,11 +615,15 @@ impl Service {
                 &mut index,
                 &cache,
                 bundle.concepts,
+                state.scope,
+                &bundle.edges,
+                self.semantic.clone(),
                 &search::Query {
                     text: options.query,
                     limit,
                     type_: options.type_,
                     tag: options.tag,
+                    automatic,
                 },
             )?,
             warnings: bundle.warnings,
@@ -504,7 +637,37 @@ impl Service {
         expected_digest: Option<&str>,
         allow_human_actor: bool,
     ) -> Result<WriteResult, Error> {
-        let state = self.operate(scope)?;
+        self.write_with(
+            scope,
+            id,
+            content,
+            expected_digest,
+            allow_human_actor,
+            false,
+        )
+        .await
+    }
+    pub async fn write_managed(
+        &self,
+        scope: Scope,
+        id: &str,
+        content: &str,
+        expected_digest: Option<&str>,
+        allow_human_actor: bool,
+    ) -> Result<WriteResult, Error> {
+        self.write_with(scope, id, content, expected_digest, allow_human_actor, true)
+            .await
+    }
+    async fn write_with(
+        &self,
+        scope: Scope,
+        id: &str,
+        content: &str,
+        expected_digest: Option<&str>,
+        allow_human_actor: bool,
+        strict: bool,
+    ) -> Result<WriteResult, Error> {
+        let state = self.mutate(scope)?;
         require_id(id)?;
         if content.len() > state.limits.max_concept_bytes {
             return Err(Error::TooLarge);
@@ -524,12 +687,20 @@ impl Service {
         }
         let bundle = scan(&state, now)?;
         let previous = bundle.concepts.iter().find(|c| c.summary.id == id);
+        if previous.is_none()
+            && before
+                .as_ref()
+                .is_some_and(|before| Some(sha256(before).as_str()) != expected_digest)
+        {
+            return Err(Error::StaleContent);
+        }
         let draft = lifecycle::prepare(
             id,
             content,
             &lifecycle::Authoring {
                 now,
                 allow_human_actor,
+                strict,
                 before: previous,
                 others: &bundle.concepts,
             },
@@ -625,14 +796,10 @@ impl Service {
         experience: &experience::Experience,
         expected_digest: Option<&str>,
     ) -> Result<WriteResult, Error> {
-        self.write(
-            scope,
-            id,
-            &experience::render(experience),
-            expected_digest,
-            false,
-        )
-        .await
+        let content = experience::render(experience);
+        experience::validate(&parse(id, &content, self.now())?)?;
+        self.write_managed(scope, id, &content, expected_digest, false)
+            .await
     }
     pub async fn supersede(
         &self,
@@ -641,7 +808,7 @@ impl Service {
         replacement: Option<&str>,
         expected_digest: &str,
     ) -> Result<LifecycleResult, Error> {
-        let state = self.operate(scope)?;
+        let state = self.mutate(scope)?;
         require_readable_id(id)?;
         if let Some(replacement) = replacement {
             require_readable_id(replacement)?;
@@ -770,7 +937,7 @@ impl Service {
         id: &str,
         expected_digest: &str,
     ) -> Result<DeleteResult, Error> {
-        let state = self.operate(scope)?;
+        let state = self.mutate(scope)?;
         require_id(id)?;
         require_root(&state.root)?;
         let _lock = lock(&state.root).await?;
@@ -797,7 +964,7 @@ impl Service {
         scan(&state, self.now())?;
         create_parents(&state.root, stored.parent().ok_or(Error::UnsafePath)?)?;
         if archived {
-            let (entry, content) = read_trash(&state, &trash_id)?;
+            let (entry, content, _) = read_trash(&state, &trash_id)?;
             if entry.id != id || content != before {
                 return Err(Error::StaleContent);
             }
@@ -839,10 +1006,10 @@ impl Service {
         trash_id: &str,
         expected_digest: &str,
     ) -> Result<RestoreResult, Error> {
-        let state = self.operate(scope)?;
+        let state = self.mutate(scope)?;
         require_root(&state.root)?;
         let _lock = lock(&state.root).await?;
-        let (entry, content) = read_trash(&state, trash_id)?;
+        let (entry, content, folder) = read_trash(&state, trash_id)?;
         if entry.digest != expected_digest {
             return Err(Error::StaleContent);
         }
@@ -860,11 +1027,11 @@ impl Service {
         filesystem::move_across(
             &state.root,
             &state.root,
-            &state.root.join(TRASH).join(format!("{trash_id}.md")),
+            &state.root.join(folder).join(format!("{trash_id}.md")),
             &target,
             &Hooks::default(),
         )?;
-        let mut warnings = remove_sidecar(&state, trash_id);
+        let mut warnings = remove_sidecar(&state, folder, trash_id);
         warnings.extend(refresh(
             &state,
             self.now(),
@@ -888,20 +1055,20 @@ impl Service {
         trash_id: &str,
         expected_digest: &str,
     ) -> Result<PurgeResult, Error> {
-        let state = self.operate(scope)?;
+        let state = self.mutate(scope)?;
         require_root(&state.root)?;
         let _lock = lock(&state.root).await?;
-        let (entry, _) = read_trash(&state, trash_id)?;
+        let (entry, _, folder) = read_trash(&state, trash_id)?;
         if entry.digest != expected_digest {
             return Err(Error::StaleContent);
         }
         filesystem::remove(
             &state.root,
-            &state.root.join(TRASH).join(format!("{trash_id}.md")),
+            &state.root.join(folder).join(format!("{trash_id}.md")),
             false,
             &Hooks::default(),
         )?;
-        let mut warnings = remove_sidecar(&state, trash_id);
+        let mut warnings = remove_sidecar(&state, folder, trash_id);
         warnings.extend(refresh(&state, self.now(), None, &entry.id, None));
         Ok(PurgeResult {
             trash_id: trash_id.into(),
@@ -915,8 +1082,12 @@ impl Service {
         dry_run: Option<bool>,
         expected_digest: Option<&str>,
     ) -> Result<VacuumResult, Error> {
-        let state = self.operate(scope)?;
         let dry_run = dry_run.unwrap_or(true);
+        let state = if dry_run {
+            self.operate(scope)?
+        } else {
+            self.mutate(scope)?
+        };
         if !safe_path(&state.root, &state.root)? {
             let digest = inventory_digest(&[], &[], &[]);
             if !dry_run {
@@ -1233,11 +1404,15 @@ fn valid_receipt(id: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
-fn read_trash(state: &State, trash_id: &str) -> Result<(TrashEntry, String), Error> {
+fn read_trash_in(
+    state: &State,
+    folder: &str,
+    trash_id: &str,
+) -> Result<(TrashEntry, String), Error> {
     if !valid_receipt(trash_id) {
         return Err(Error::NotFound);
     }
-    let directory = state.root.join(TRASH);
+    let directory = state.root.join(folder);
     let content = read_content(state, &directory.join(format!("{trash_id}.md")))?;
     let metadata = directory.join(format!("{trash_id}.json"));
     safe_path(&state.root, &metadata)?;
@@ -1260,6 +1435,18 @@ fn read_trash(state: &State, trash_id: &str) -> Result<(TrashEntry, String), Err
         },
         content,
     ))
+}
+fn read_trash(state: &State, trash_id: &str) -> Result<(TrashEntry, String, &'static str), Error> {
+    let mut failure = Error::NotFound;
+    for folder in [TRASH, LEGACY_TRASH] {
+        match read_trash_in(state, folder, trash_id) {
+            Ok((entry, content)) => return Ok((entry, content, folder)),
+            Err(Error::NotFound) => {}
+            Err(error) if matches!(failure, Error::NotFound) => failure = error,
+            Err(_) => {}
+        }
+    }
+    Err(failure)
 }
 struct Trash {
     entries: Vec<TrashEntry>,
@@ -1296,7 +1483,6 @@ fn orphan_receipt(directory: &Path, trash_id: &str) -> Option<(String, String)> 
     format::is_receipt(&text).then(|| (format!("{TRASH}/{trash_id}.json"), sha256(&text)))
 }
 fn list_trash(state: &State) -> Result<Trash, Error> {
-    let directory = state.root.join(TRASH);
     let mut trash = Trash {
         entries: Vec::new(),
         bytes: 0,
@@ -1304,14 +1490,36 @@ fn list_trash(state: &State) -> Result<Trash, Error> {
         orphans: Vec::new(),
     };
     let mut advisory = Vec::new();
+    for folder in [TRASH, LEGACY_TRASH] {
+        if list_folder(state, folder, &mut trash, &mut advisory)? {
+            break;
+        }
+    }
+    trash
+        .entries
+        .sort_by(|a, b| format::compare(&a.trash_id, &b.trash_id));
+    let room = state
+        .limits
+        .max_concepts
+        .saturating_sub(trash.warnings.len());
+    trash.warnings.extend(advisory.into_iter().take(room));
+    Ok(trash)
+}
+fn list_folder(
+    state: &State,
+    folder: &str,
+    trash: &mut Trash,
+    advisory: &mut Vec<Warning>,
+) -> Result<bool, Error> {
+    let directory = state.root.join(folder);
     match fs::symlink_metadata(&directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(trash),
-        Ok(info) if info.is_symlink() || !info.is_dir() => return Ok(trash),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Ok(info) if info.is_symlink() || !info.is_dir() => return Ok(false),
         Err(error) => return Err(error.into()),
         _ => {}
     }
     if fs::canonicalize(&directory)? != directory {
-        return Ok(trash);
+        return Ok(false);
     }
     let warning_limit = state.limits.max_concepts.saturating_sub(1);
     for entry in entries(&directory)? {
@@ -1329,40 +1537,36 @@ fn list_trash(state: &State) -> Result<Trash, Error> {
         }
         if trash.entries.len() >= state.limits.max_concepts {
             trash.warnings.push(warning(trash_id, "trash-limit"));
-            break;
+            return Ok(true);
         }
-        if let Ok((entry, content)) = read_trash(state, trash_id) {
+        if trash.entries.iter().any(|known| known.trash_id == trash_id) {
+            continue;
+        }
+        if let Ok((entry, content)) = read_trash_in(state, folder, trash_id) {
             if trash.bytes + content.len() > state.limits.max_bundle_bytes {
                 trash.warnings.push(warning(trash_id, "trash-limit"));
-                break;
+                return Ok(true);
             }
             trash.bytes += content.len();
             trash.entries.push(entry);
             continue;
         }
-        if trash.orphans.len() < state.limits.max_concepts
+        if folder == TRASH
+            && trash.orphans.len() < state.limits.max_concepts
             && let Some(orphan) = orphan_receipt(&directory, trash_id)
         {
             trash.orphans.push(orphan);
         }
         if trash.warnings.len() >= warning_limit {
             trash.warnings.push(warning(trash_id, "trash-limit"));
-            break;
+            return Ok(true);
         }
         trash.warnings.push(warning(trash_id, "unreadable-trash"));
     }
-    trash
-        .entries
-        .sort_by(|a, b| format::compare(&a.trash_id, &b.trash_id));
-    let room = state
-        .limits
-        .max_concepts
-        .saturating_sub(trash.warnings.len());
-    trash.warnings.extend(advisory.into_iter().take(room));
-    Ok(trash)
+    Ok(false)
 }
-fn remove_sidecar(state: &State, trash_id: &str) -> Vec<Warning> {
-    let target = state.root.join(TRASH).join(format!("{trash_id}.json"));
+fn remove_sidecar(state: &State, folder: &str, trash_id: &str) -> Vec<Warning> {
+    let target = state.root.join(folder).join(format!("{trash_id}.json"));
     match safe_path(&state.root, &target).and_then(|exists| {
         if exists {
             filesystem::remove(&state.root, &target, false, &Hooks::default())?;
@@ -1420,7 +1624,11 @@ fn find_obsolete_in(
 ) -> Result<(), Error> {
     for entry in entries(directory)? {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == TRASH || entry.file_type()?.is_symlink() {
+        if name.starts_with('.')
+            || name == TRASH
+            || (name == LEGACY_TRASH && directory == state.root)
+            || entry.file_type()?.is_symlink()
+        {
             continue;
         }
         if entry.file_type()?.is_dir() {
@@ -1492,4 +1700,90 @@ fn json_string(text: &str) -> String {
 }
 fn json_lossless(text: &ycoding_schema::LosslessString) -> String {
     ycoding_schema::stringify_json(&JsonValue::String(text.clone()))
+}
+
+#[cfg(test)]
+mod experience_writer_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Fixture {
+        root: PathBuf,
+        service: Service,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-experience-writer-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let service = Service::new(Options {
+                directory: root.clone(),
+                home: root.clone(),
+                data: root.join("data"),
+                repository: None,
+                limits: Limits::default(),
+            })
+            .unwrap();
+            Self { root, service }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn sample() -> experience::Experience {
+        experience::Experience {
+            cue: "synthetic cue".into(),
+            lesson: "synthetic lesson".into(),
+            applicability: "synthetic context".into(),
+            outcome: experience::Outcome::Success,
+            confidence: 0.8,
+            evidence: vec![experience::Evidence {
+                resource: "/source.md".into(),
+                title: "Synthetic source".into(),
+            }],
+            harness_change: None,
+            tags: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_rejects_invalid_experience_before_creating_a_bundle() {
+        let fixture = Fixture::new();
+        let mut input = sample();
+        input.confidence = 2.0;
+        assert!(matches!(
+            fixture
+                .service
+                .record_experience(Scope::Knowledge, "experience", &input, None)
+                .await,
+            Err(Error::Rejected("experience-confidence-invalid"))
+        ));
+        assert!(!fixture.root.join("data/memory").exists());
+    }
+
+    #[tokio::test]
+    async fn producer_stores_valid_experience() {
+        let fixture = Fixture::new();
+        let input = sample();
+        fixture
+            .service
+            .record_experience(Scope::Knowledge, "experience", &input, None)
+            .await
+            .unwrap();
+        let result = fixture
+            .service
+            .read(Scope::Knowledge, "experience")
+            .unwrap();
+        assert!(result.content.contains("synthetic lesson"));
+    }
 }

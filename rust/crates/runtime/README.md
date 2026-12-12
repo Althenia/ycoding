@@ -172,6 +172,14 @@ An oversized subscribed event emits a scoped `ResyncRequired` after the precedin
 
 The real-workerd test also publishes a projected 2,320,000-character assistant text event, verifies scoped resync and exact canonical typed-bulk recovery, and proves that the affected stream resumes while another Session keeps delivering with unchanged browser connection epochs.
 
+### Native event subscriptions
+
+Each native `event.subscribe` stream reads a strict feed subscriber with a bounded queue (4,096 items). A subscriber whose queue overflows is dropped from the feed and its subscription ends with a plain `StreamEnd` after the batches already queued for it; that is the only frame the overflow produces. The connection stays open and every other subscription, including another on the same scope and socket, keeps delivering in order. No `ResyncRequired` is sent, because it would invalidate every subscription on the scope.
+
+The native TypeScript client delivers the events it already buffered and then rejects that `event.subscribe` iterator with a `V5ClientError` of status `resync`, unless the consumer had already returned it. The consumer resumes once from its last durable `sequence` through `session.log` with `after`, which replays the missed durable events without gaps or duplicates. `tests/events.rs` drives the overflow with a late same-scope sibling through the real wire, and `tests/events_ts_client.rs` drives it through the real TypeScript client against this runtime.
+
+A connector connection also sends `InventoryInvalidated` once it is established. When the derived views still lag at that moment, the connector keeps one invalidation pending and sends it on the first view-progress commit; when the views are current it sends nothing more. `tests/connector_view_push.rs` covers both cases.
+
 ## Dots conversations
 
 The Dots handlers expose thread inventory, task updates, transcript reads,

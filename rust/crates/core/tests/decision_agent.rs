@@ -1291,3 +1291,118 @@ async fn keyed_evaluations_join_one_request_and_reuse_the_settled_result() {
     assert_eq!(world.audits().len(), 2);
     world.stop().await;
 }
+
+fn system_text(body: &Value) -> String {
+    fn text(value: &Value) -> String {
+        match value {
+            Value::String(text) => text.clone(),
+            Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join("\n"),
+            Value::Object(fields) => fields
+                .get("text")
+                .or_else(|| fields.get("content"))
+                .map(text)
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+    let mut parts = Vec::new();
+    for key in ["system", "instructions"] {
+        if let Some(value) = body.get(key) {
+            parts.push(text(value));
+        }
+    }
+    for key in ["messages", "input"] {
+        for item in body
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if matches!(item["role"].as_str(), Some("system" | "developer")) {
+                parts.push(text(&item["content"]));
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+#[tokio::test]
+async fn every_decision_agent_sends_the_shared_line_once_in_its_effective_system() {
+    use ycoding_schema::guardrail::Authority::Yolo;
+    let catalog = agent::builtin::catalog(
+        &ycoding_core::resources::config::Roots::runtime(
+            std::path::Path::new("/home/fixture"),
+            std::path::Path::new("/tmp"),
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap(),
+        ycoding_schema::session_scope::Scope::Bound,
+    )
+    .unwrap();
+    for mode in [Mode::Anthropic, Mode::Responses] {
+        for (purpose, authority, key, agent, label) in [
+            (None, None, None, "decision", None),
+            (
+                Some(decision::Purpose::Permission),
+                Some(Yolo),
+                Some("permission:one"),
+                "yolo-permission",
+                Some("permission"),
+            ),
+            (
+                Some(decision::Purpose::Guardrail),
+                Some(Yolo),
+                Some("guardrail:one"),
+                "yolo-guardrail",
+                Some("guardrail"),
+            ),
+            (
+                Some(decision::Purpose::Answer),
+                Some(Yolo),
+                Some("answer:one"),
+                "yolo-answer",
+                Some("answer"),
+            ),
+        ] {
+            let mut world = World::new(mode, 16384, vec![valid()]).await;
+            world.agents(catalog.clone());
+            bounded(world.evaluate_as(&parse_json(INPUT).unwrap(), purpose, authority, key))
+                .await
+                .unwrap();
+            let seen = world.seen();
+            assert_eq!(seen.len(), 1);
+            let system = system_text(&seen[0]);
+            assert!(
+                system.contains("Judge the supplied state and named questions"),
+                "{system}"
+            );
+            assert_eq!(
+                system.matches("Make no mistakes. :)").count(),
+                1,
+                "{purpose:?} {system}"
+            );
+            let records = world.ledger();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].attempts, 1);
+            assert_eq!(records[0].source.as_str(), Some("decision"));
+            assert_eq!(records[0].agent.as_str(), Some(agent));
+            assert!(records[0].input_id.is_none());
+            assert_eq!(world.started.load(Ordering::SeqCst), 1);
+            assert_eq!(world.settled.load(Ordering::SeqCst), 1);
+            let audits = world.audits();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0]["agent"], agent);
+            if let Some(label) = label {
+                assert_eq!(audits[0]["purpose"], label);
+                assert_eq!(audits[0]["authority"], "yolo");
+                assert!(
+                    audits[0]["invocationKey"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("sha256:")
+                );
+            }
+            world.stop().await;
+        }
+    }
+}

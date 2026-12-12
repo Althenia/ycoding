@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod backup;
+mod budget;
 pub mod bun_import;
 mod catalog;
 pub mod coordination;
@@ -19,6 +20,7 @@ pub mod resources;
 pub mod session;
 pub mod upgrade;
 pub mod usage_cells;
+pub mod workspace_view;
 
 pub use catalog::{Catalog, IndexDefinition, TableDeclaration, TableSpec};
 pub use decimal::Decimal;

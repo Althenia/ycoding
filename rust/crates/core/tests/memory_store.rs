@@ -39,8 +39,26 @@ impl Fixture {
         Self { path, store }
     }
 }
+fn make_writable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_symlink() {
+        return;
+    }
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    if meta.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            make_writable(&entry.path());
+        }
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
+        make_writable(&self.path);
         fs::remove_dir_all(&self.path).unwrap();
     }
 }
@@ -68,7 +86,7 @@ async fn readonly_missing_storage_exact_retries_and_digest_fence() {
         0
     );
     assert!(!f.path.join("data").exists());
-    let content = note("Use the local build command.");
+    let content = "---\ntype: Decision\ntags: [build]\nsources: [{ id: check, resource: repo:///build.md }]\nverified: []\nx-ycoding-non-expiring: true\n---\nUse the local build command.[^check]\n".to_owned();
     let first = f
         .store
         .write(Scope::Repository, "build/rules", &content, None, false)
@@ -833,7 +851,7 @@ async fn typed_boundary_denies_mutations_and_releases_reservations_on_failure() 
         reservations: Cell::new(0),
         releases: Cell::new(0),
     };
-    let content = note("Use the local build command.");
+    let content = "---\ntype: Decision\ntags: [build]\nsources: [{ id: check, resource: repo:///build.md }]\nverified: []\nx-ycoding-non-expiring: true\n---\nUse the local build command.[^check]\n".to_owned();
     assert!(
         boundary::execute(
             &f.store,

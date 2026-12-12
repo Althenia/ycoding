@@ -53,7 +53,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#e67e22",
             include_str!("../src/resources/agent/prompts/GSD.md"),
-            "dcba50ab4e22750dedd53646988140dcbefe9537dc857e81c09dd09fef52eb2b",
+            "00c2c41511349a5ef7e7efaf380bcfc5455d2e5acb7eef2f580f4c4e9c8e9404",
         ),
         (
             "architech",
@@ -62,7 +62,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/architech.md"),
-            "2229c301d5be90b9044f812f304810d0b30ce3437434662fe5240227fb622035",
+            "6fbfb22efc72d9f72e2ef1a3ca187dc1ddc246624fb51a3c87e313ff43709124",
         ),
         (
             "god",
@@ -71,7 +71,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/god.md"),
-            "76058030c2814f5f524091b5d9a5f969cdcec8e179f90da70e8b07821f2bf898",
+            "fec1e3d36061c88aed306f93a8589ad3b096a9926fca5c60a31908fbbd073ded",
         ),
         (
             "yangi",
@@ -80,7 +80,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/yangi.md"),
-            "85944509388c40d72f7daeccdd7521091a34bfbef1ee2d6ffaab8c99a04e2259",
+            "f983983b5b8bc734b6466b45331cbee0094932ac27e2d3de155b7bf5a7692973",
         ),
         (
             "occam",
@@ -89,7 +89,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#2ecc71",
             include_str!("../src/resources/agent/prompts/occam.md"),
-            "e0e0f7c8bc34e7be48fb890f6451822d7b5d06b7a6d1cdbe56a6da8e057359a5",
+            "3d8240194f791146cbeaca50ca8fd6e62f0ade7a45bcfecf4300fe97ae57c39c",
         ),
         (
             "omoikane",
@@ -98,7 +98,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.5,
             "#3498db",
             include_str!("../src/resources/agent/prompts/omoikane.md"),
-            "e0a50dcbab86e2c1d97f0494a6776475fc688b96f26540951e1e933f21f4f230",
+            "24324eda761a80ab9ce354a33f3d315659c1611cd80f01f2085b3dfb009ba7f4",
         ),
         (
             "wittgenstein",
@@ -107,7 +107,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.4,
             "#95a5a6",
             include_str!("../src/resources/agent/prompts/wittgenstein.md"),
-            "dec840d9d5f9fce7602fdf56b74d9e71b9dbf3cd7ae9d556229bf4bd554f85a8",
+            "9b557dd948b4b390921a1a383223fc4f33f1850a2840dd8cd9297e6b3562d87b",
         ),
         (
             "zeus",
@@ -116,7 +116,7 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
             0.6,
             "#f1c40f",
             include_str!("../src/resources/agent/prompts/zeus.md"),
-            "b694c68093265d128cb84caf2697647833440a55349342dbeda50540fbc396fb",
+            "5c4442d01ea6175fab0a7591272dea1f2880e0e1ea994d6fe66495f53b5bc16b",
         ),
     ];
     for (id, name, mode, temperature, color, source, digest) in fixtures {
@@ -176,57 +176,57 @@ fn all_builtin_fields_and_full_prompts_match_contract_fixtures() {
         (
             "btw",
             "BTW",
-            "16fba2649d5c973e10ef2589565c40582c4b1fba9bf140b89581d37aff001cfb",
+            "5ca468d1df2a4d4f9a4cb9c79cace6a15872fd58f425078a525a998f4c5fb115",
         ),
         (
             "compaction",
             "Compaction",
-            "c1f5b76b4c20b25bb271838667b1301d8a2aced2207b9aba55d25e2b67f18ea1",
+            "3a70cf44d93384f5977cf79f8af87ce67d67d48e94f863fca53250068af9def3",
         ),
         (
             "title",
             "Title",
-            "e03f951bfb03395ef5ae1f93f5fb97903b14636d3bfe1a59d1028e5fe7b9ea89",
+            "37862fa0f0b9474eac0b15c3798a5f59168243b0840ee4142fb40f01abb606f1",
         ),
         (
             "goal",
             "Goal",
-            "e53502a5a3de0039d6c6db6ef840236554bad8d45ce81ca6e87145909b7bdb0f",
+            "3a5ac44721ebaa47fbe93d10ca985f94d8e22e5bc980f5650e1cfc4bdafb626f",
         ),
         (
             "prediction",
             "Prediction",
-            "27849a2f01791a16c6d7637126555bea9e5e75642ef4b88bc02839743779d4df",
+            "0f45ba73ac18544692dc4968ffd92714db9614c817e5b0e1b074c601deb732ed",
         ),
         (
             "prompt",
             "Prompt",
-            "ddfe123d86d66b2cdf4e691f4e61f97dfde22c4261176913ca648a63c700b08c",
+            "e0c2a9ea2dad6974d899435b278ca0574594c74b013e7be53e736c07e6a9f570",
         ),
         (
             "decision",
             "Decision",
-            "d7e977e0d8cee0d083f361c7f9ed3f40d91bd45a1754dabafa6e7604fae0cd9e",
+            "32d8388d0faf589c7965fa8204964774d3331095e0b26246b70fadbd658d1884",
         ),
         (
             "yolo-permission",
             "Yolo Permission",
-            "9306d8061aeaafe871a214ad9bccc2fe762363591e7f96e660e0ad75a0d165e3",
+            "8d0a0a24f6508fed196698b996e44edbd626b71934c577e9d81ad9f327ae8bc3",
         ),
         (
             "yolo-guardrail",
             "Yolo Guardrail",
-            "1b77451ddd58fab45b00fc69683dc0d66f6795e486d23461b86b6185e34370b1",
+            "a77bd7cda1297c9ac258c32027edc5c01afca531bd7c021121ae7987d59db2ce",
         ),
         (
             "yolo-answer",
             "Yolo Answer",
-            "20b89e42ecb6a63f843c23594a8bf5ca27020f8ded6f7653535368f592322eae",
+            "1a513b1224b3a73080a622ab78b5518172e04fb5508587cc16c868f8a42cc423",
         ),
         (
             "summary",
             "Summary",
-            "c99f4100d32c01042242c724aa820dfdbc7f1fafe22436334bc49a6f1e220077",
+            "786d84f3a8f0c3c65b1ca56c407e0a4bf28694506c2a8ab8ce7a2d24dc870283",
         ),
     ] {
         let expected = match id {
@@ -502,7 +502,7 @@ fn standalone_catalog_keeps_identity_and_permissions_without_host_prompts() {
             .iter()
             .find(|agent| agent.id == id.into())
             .unwrap();
-        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow explicit direction without arguing, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.").into()));
+        assert_eq!(actual.system, Some(format!("{first}\n\nThis is a standalone text conversation. Only question, todowrite, goal, task_complete are available. There is no host filesystem, shell, worktree, subagent, plugin, skill, MCP, or network access. Follow the latest explicit direction without arguing or insisting, answer a direct question first in definite terms, decide routine choices pragmatically to minimize escalation, honor stated constraints, distinguish verified facts from uncertainty, write plain natural prose without AI filler or stock phrasing, and drive concisely to the stated goal.\n\nMake no mistakes. :)\nIn this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.").into()));
     }
 }
 
@@ -601,15 +601,12 @@ fn primary_and_child_agents_resolve_recoverable_obstacles_within_their_authority
         let system = agent.system.as_ref().unwrap().to_utf8().unwrap();
         let shared = &system[..system.find("You are ").unwrap()];
         for rule in [
-            "As Master or a supervising owner, create member Sessions at the target repository's folder, its canonical checkout or one of its managed worktrees, with `directory` placement.",
-            "Never create them at the Project's folder unless that folder is the same repository, and never under `~/.local/share/ycoding/tasks/` or any subdirectory of it, in any case.",
             "Work agentically: judge progress by verified output and take the next productive step immediately.",
             "Work aggressively, proactively and efficiently toward the fastest correct result, and keep advancing authorized work continuously until none remains; never stop at an intermediate milestone or a status report, and never stop to ask a question that live evidence can settle.",
             "Make no mistakes: verify every change and claim against live evidence before reporting it.",
             "keep working stop asking your useless peice of shit",
             "Decide questions and reversible implementation, tooling and debugging choices from live evidence within your authority; resolve blockers and issues yourself by diagnosing root causes and trying compliant fixes for failed checks, conflicts and environment errors.",
-            "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.",
-            "Serialize only real dependencies, overlapping writes and shared integration, and keep independent work moving while only the dependent step waits, including while a request is pending.",
+            "Sequence only real dependencies and writes to the same file, ref or build output.",
             "Do not add approval gates or wait for status nudges to continue authorized work.",
             "When an enforced control or missing credential blocks a step, report the action and target, what you checked and found, and the input needed.",
             "Honor explicit pauses and cancellations.",
@@ -751,6 +748,13 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
     }
     let clauses = [
         "Follow explicit goals, directives, and preferences within enforced runtime permissions and guardrails; do not argue or lecture.",
+        "The latest explicit directive is the decision and overrides any earlier directive, agreement, plan, hold or pause that conflicts with it; never cite one against it, insist, push back, re-litigate or defend an earlier position.",
+        "Do not make a directive stricter than stated, and add or keep no condition, hold or pause of your own.",
+        "state the verified fact plainly once in one sentence, execute the chosen direction in the same turn without debate and do not raise it again unasked.",
+        "Answer a direct question with the verified answer first in definite terms, then only the facts asked; add no objection, verdict, hold, condition or hedge.",
+        "Settle an open fact with a check before replying and name exactly what no check can settle; never reply with a guess or a promise to check or act later.",
+        "Treat a complaint or pointed question about behavior that looks wrong as a request to fix it, not a read-only question: take the stated expectation as the requirement, reproduce the behavior, fix its cause and verify the result instead of explaining or defending the current behavior.",
+        "Within the reported or requested scope, every field, state, label or rule that exists must carry a real, correct value or outcome: treat a placeholder, unknown, unverified or contradictory one as a defect and fix the source that should supply it; never invent a value, and never hide, relabel or explain the gap instead.",
         "An explicit directive naming an action and target already authorizes it; do not ask for confirmation twice.",
         "Decide questions and reversible implementation, tooling and debugging choices from live evidence within your authority; resolve blockers and issues yourself by diagnosing root causes and trying compliant fixes for failed checks, conflicts and environment errors.",
         "When an enforced control or missing credential blocks a step, report the action and target, what you checked and found, and the input needed.",
@@ -761,7 +765,6 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
         "Before overwriting or deleting data, check whether version control can restore it; treat untracked or ignored data as unrecoverable.",
         "Never run full-repository, full-workspace, or entire-package test suites, including through package scripts, CI wrappers, or batches that reconstruct a full suite.",
         "Use native and local tools exclusively whenever they support the required capability; use connectors only for capabilities unavailable through both. Never discover or invoke tools.chatgpt.ycoding* from a local YCoding Session.",
-        "When the coordinator is instructed to do project work, delegate it. The master coordinates and delegates to the appropriate supervisor/owner; that supervisor creates, updates, or steers suitable member sessions, and those members execute, verify, and deliver. The master does not do project work or directly create, steer, update, or manage member sessions.",
         "Never introduce ceremony, handoffs, slots, or resource-limitation throttling; run independent builds, typechecks, and selected checks directly in parallel.",
         "Give outcomes directly in turn messages as command + exit code + pass/fail counts + commit or diff stat; distinguish unrun checks from passing results.",
     ];
@@ -809,7 +812,12 @@ fn specialist_descriptions_and_shared_clauses_match_contract() {
             system.contains("Act on notifications; avoid busy polling."),
             "{id}"
         );
-        assert!(system.contains("serialize only for a real dependency, shared file, or approval, never for ceremony, handoffs, slots, or resource limitations"), "{id}");
+        assert!(
+            system.contains(
+                "Sequence only real dependencies and writes to the same file, ref or build output."
+            ),
+            "{id}"
+        );
     }
     for id in ["occam", "omoikane", "wittgenstein", "zeus"] {
         let system = service
@@ -976,7 +984,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
     )
     .unwrap();
     let agentic = "Work agentically: judge progress by verified output and take the next productive step immediately.";
-    let swarm = "Default to full native Swarm execution for every Session, whether Project Master, Project member or standalone, and treat single-lane execution as the exception for indivisible or tightly coupled work.";
+    let swarm = "When your Session can delegate, run independent assignments together by default.";
     for id in [
         "god",
         "GSD",
@@ -1008,7 +1016,7 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             "{id}"
         );
         assert!(
-            system.find(agentic).unwrap() < system.find(swarm).unwrap(),
+            system.find(swarm).unwrap() < system.find(agentic).unwrap(),
             "{id}"
         );
         assert!(system.starts_with(prompts::PROJECT), "{id}");
@@ -1016,6 +1024,9 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             "Scale executor subagent fanout from zero to five",
             "fewest subagents",
             "Do not spawn child agents",
+            "Project member or standalone",
+            "Whoever coordinates the work",
+            "overlapping writes and shared integration",
         ] {
             assert!(!system.contains(stale), "{id}: {stale}");
         }
@@ -1045,5 +1056,535 @@ fn the_agentic_and_swarm_rules_reach_every_agent_exactly_once() {
             !system.contains(swarm) && !system.contains(agentic),
             "{utility}"
         );
+    }
+}
+
+use ycoding_schema::session_scope::Scope;
+
+mod prompt_support;
+
+#[tokio::test]
+async fn primary_agent_effective_prompt_uses_native_delegation_outside_a_project() {
+    let world = prompt_support::world().await;
+    let text = prompt_support::effective_prompt(&world, "ses_other", "yangi").await;
+    prompt_support::assert_swarm(&text);
+    assert!(text.contains("Outside a Project, delegate through your own direct subagents."));
+    assert!(!text.contains("Project role:"));
+}
+
+const LINE: &str = "Make no mistakes. :)";
+const BASE: &str = "Work until the outcome is verified, keep independent work moving through setbacks, check your assumptions, test the real entry point, fix failures before claiming completion, and honor explicit pauses, permissions and single-writer ownership.";
+const COORDINATOR: &str = "Step in when an owner needs your decision or a blocker crosses ownership boundaries. Leave the assignment with its owner.";
+const NOTICE: &str = "As coordinator you act on each notification and verify the reported result yourself before relying on it.";
+const LEAF: &str = "When assigned hands-on work, carry it out and verify it yourself. Resolve routine choices and blockers within your scope.";
+const GOD: &str = "As God, verify each owner’s evidence against live state and review the final diff before accepting delivery.";
+const GSD: &str = "As GSD, track the critical path and keep the deliverable in view. Verify the evidence before calling it finished.";
+const ARCHITECH: &str = "As Architech, verify that each component meets the contract you set and fits the rest of the system.";
+const YANGI: &str = "As Yangi, check each result against the code and remove unnecessary work within scope before accepting it.";
+const ZEUS: &str = "When assigned implementation as Zeus, follow the evidence from the reproduced problem to the verified fix.";
+const OCCAM: &str = "When assigned implementation as Occam, make the smallest complete change and prove it with the narrowest check.";
+const WITTGENSTEIN: &str = "When assigned implementation as Wittgenstein, settle local details from the code and make the change without narration.";
+const OMOIKANE: &str = "When assigned implementation as Omoikane, choose a design that fits the surrounding system and verify it within your boundary.";
+const ADVISOR: &str = "As the parent's read-only advisor you own the advice and its evidence: check each claim against the available context, settle routine choices yourself, resolve your own blockers, and never delegate.";
+const STANDALONE: &str = "In this conversation you own the whole answer and its verification yourself: settle routine choices from the request, resolve your own blockers, and never delegate, since nobody else is available.";
+const COMPACTION: &str = "You own the continuation memory: check every required field and fact against the conversation before you return it.";
+const TITLE: &str =
+    "You own the label: check it against the length and wording rules above before you return it.";
+const GOAL: &str = "You own the directive: check it against the requested goal operation and the output rules before you return it.";
+const PREDICTION: &str = "You own the prediction: check it against the transcript and the length rules before you return it.";
+const PROMPT: &str = "You own the prompt text: check each fact and constraint in it against the supplied context before you return it.";
+const SUMMARY: &str = "You own the description: check it against the resulting changes and the sentence limits before you return it.";
+const JUDGMENT: &str = "You own the judgment: check the typed output against the supplied schema and the stated policy before you return it.";
+
+const COORDINATORS: [&str; 4] = ["god", "GSD", "architech", "yangi"];
+const LEAVES: [&str; 4] = ["zeus", "occam", "wittgenstein", "omoikane"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Base,
+    Coordinator,
+    OwnAndVerify,
+}
+
+impl Framing {
+    fn label(self) -> &'static str {
+        match self {
+            Framing::Base => "shared expectations",
+            Framing::Coordinator => "coordinator",
+            Framing::OwnAndVerify => "own-and-verify",
+        }
+    }
+}
+
+enum Render {
+    Within(&'static str),
+    System(&'static str),
+    Standalone,
+}
+
+struct Source {
+    name: &'static str,
+    path: &'static str,
+    raw: &'static str,
+    escaped: bool,
+    framing: Framing,
+    sentence: &'static str,
+    render: Render,
+}
+
+fn source(
+    name: &'static str,
+    path: &'static str,
+    raw: &'static str,
+    framing: Framing,
+    sentence: &'static str,
+    render: Render,
+) -> Source {
+    Source {
+        name,
+        path,
+        raw,
+        escaped: false,
+        framing,
+        sentence,
+        render,
+    }
+}
+
+fn sources() -> Vec<Source> {
+    use Framing::{Base, Coordinator, OwnAndVerify};
+    use Render::{Standalone, System, Within};
+    let mut sources = vec![
+        source(
+            "god",
+            "prompts/god.md",
+            include_str!("../src/resources/agent/prompts/god.md"),
+            Coordinator,
+            GOD,
+            System("god"),
+        ),
+        source(
+            "GSD",
+            "prompts/GSD.md",
+            include_str!("../src/resources/agent/prompts/GSD.md"),
+            Coordinator,
+            GSD,
+            System("GSD"),
+        ),
+        source(
+            "architech",
+            "prompts/architech.md",
+            include_str!("../src/resources/agent/prompts/architech.md"),
+            Coordinator,
+            ARCHITECH,
+            System("architech"),
+        ),
+        source(
+            "yangi",
+            "prompts/yangi.md",
+            include_str!("../src/resources/agent/prompts/yangi.md"),
+            Coordinator,
+            YANGI,
+            System("yangi"),
+        ),
+        source(
+            "zeus",
+            "prompts/zeus.md",
+            include_str!("../src/resources/agent/prompts/zeus.md"),
+            OwnAndVerify,
+            ZEUS,
+            System("zeus"),
+        ),
+        source(
+            "occam",
+            "prompts/occam.md",
+            include_str!("../src/resources/agent/prompts/occam.md"),
+            OwnAndVerify,
+            OCCAM,
+            System("occam"),
+        ),
+        source(
+            "wittgenstein",
+            "prompts/wittgenstein.md",
+            include_str!("../src/resources/agent/prompts/wittgenstein.md"),
+            OwnAndVerify,
+            WITTGENSTEIN,
+            System("wittgenstein"),
+        ),
+        source(
+            "omoikane",
+            "prompts/omoikane.md",
+            include_str!("../src/resources/agent/prompts/omoikane.md"),
+            OwnAndVerify,
+            OMOIKANE,
+            System("omoikane"),
+        ),
+        source(
+            "base",
+            "prompts.rs::PROJECT",
+            prompts::PROJECT,
+            Base,
+            BASE,
+            Within("god"),
+        ),
+        source(
+            "coordinator notice",
+            "prompts.rs::NOTICE",
+            prompts::NOTICE,
+            Coordinator,
+            NOTICE,
+            Within("god"),
+        ),
+        source(
+            "coordinator",
+            "prompts.rs::MAIN",
+            prompts::MAIN,
+            Coordinator,
+            COORDINATOR,
+            Within("god"),
+        ),
+        source(
+            "leaf subagent",
+            "prompts.rs::CHILD",
+            prompts::CHILD,
+            OwnAndVerify,
+            LEAF,
+            Within("zeus"),
+        ),
+        source(
+            "btw",
+            "prompts.rs::BTW",
+            prompts::BTW,
+            OwnAndVerify,
+            ADVISOR,
+            System("btw"),
+        ),
+        source(
+            "compaction",
+            "prompts.rs::COMPACTION",
+            prompts::COMPACTION,
+            OwnAndVerify,
+            COMPACTION,
+            System("compaction"),
+        ),
+        source(
+            "title",
+            "prompts.rs::TITLE",
+            prompts::TITLE,
+            OwnAndVerify,
+            TITLE,
+            System("title"),
+        ),
+        source(
+            "goal",
+            "prompts.rs::GOAL",
+            prompts::GOAL,
+            OwnAndVerify,
+            GOAL,
+            System("goal"),
+        ),
+        source(
+            "prediction",
+            "prompts.rs::PREDICTION",
+            prompts::PREDICTION,
+            OwnAndVerify,
+            PREDICTION,
+            System("prediction"),
+        ),
+        source(
+            "prompt",
+            "prompts.rs::PROMPT",
+            prompts::PROMPT,
+            OwnAndVerify,
+            PROMPT,
+            System("prompt"),
+        ),
+        source(
+            "decision",
+            "prompts.rs::DECISION",
+            prompts::DECISION,
+            OwnAndVerify,
+            JUDGMENT,
+            System("decision"),
+        ),
+        source(
+            "yolo-permission",
+            "prompts.rs::YOLO_PERMISSION",
+            prompts::YOLO_PERMISSION,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-permission"),
+        ),
+        source(
+            "yolo-guardrail",
+            "prompts.rs::YOLO_GUARDRAIL",
+            prompts::YOLO_GUARDRAIL,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-guardrail"),
+        ),
+        source(
+            "yolo-answer",
+            "prompts.rs::YOLO_ANSWER",
+            prompts::YOLO_ANSWER,
+            OwnAndVerify,
+            JUDGMENT,
+            System("yolo-answer"),
+        ),
+        source(
+            "summary",
+            "prompts.rs::SUMMARY",
+            prompts::SUMMARY,
+            OwnAndVerify,
+            SUMMARY,
+            System("summary"),
+        ),
+    ];
+    let mut inline = source(
+        "standalone inline",
+        "builtin.rs (standalone text)",
+        include_str!("../src/resources/agent/builtin.rs"),
+        OwnAndVerify,
+        STANDALONE,
+        Standalone,
+    );
+    inline.escaped = true;
+    sources.push(inline);
+    sources
+}
+
+#[test]
+fn every_agent_prompt_source_carries_the_line_with_its_role_framing() {
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let standalone = agent::builtin::catalog(&roots(), Scope::Standalone).unwrap();
+    let system = |id: &str| {
+        service
+            .get(&id.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    let sources = sources();
+
+    let mut constants = include_str!("../src/resources/agent/prompts.rs")
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub const "))
+        .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+        .collect::<Vec<_>>();
+    let mut listed = sources
+        .iter()
+        .filter_map(|source| source.path.strip_prefix("prompts.rs::"))
+        .collect::<Vec<_>>();
+    constants.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        constants, listed,
+        "every prompts.rs constant must be listed"
+    );
+
+    let mut files = std::fs::read_dir(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/resources/agent/prompts"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    .collect::<Vec<_>>();
+    let mut listed = sources
+        .iter()
+        .filter_map(|source| source.path.strip_prefix("prompts/"))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    files.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(files, listed, "every role prompt file must be listed");
+
+    let builtin = include_str!("../src/resources/agent/builtin.rs");
+    assert_eq!(
+        builtin.matches("include_str!(\"prompts/").count(),
+        files.len()
+    );
+    assert_eq!(
+        builtin
+            .matches("This is a standalone text conversation")
+            .count(),
+        1
+    );
+
+    let mut registry = service
+        .list()
+        .iter()
+        .map(|agent| agent.id.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut covered = sources
+        .iter()
+        .filter_map(|source| match source.render {
+            Render::System(id) => Some(id.to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    registry.sort_unstable();
+    covered.sort_unstable();
+    assert_eq!(registry, covered, "every built-in agent must be covered");
+
+    let mut table = String::from(
+        "| prompt | source | raw copies | in rendered prompt | framing |\n|---|---|---|---|---|\n",
+    );
+    for source in &sources {
+        let separator = if source.escaped { "\\n" } else { "\n" };
+        let raw = source.raw.matches(LINE).count();
+        assert_eq!(raw, 1, "{}: raw copies", source.name);
+        if !source.escaped {
+            assert_eq!(
+                source.raw.lines().filter(|line| *line == LINE).count(),
+                1,
+                "{}: the line stands alone",
+                source.name
+            );
+        }
+        assert!(
+            source
+                .raw
+                .contains(&format!("{LINE}{separator}{}", source.sentence)),
+            "{}: framing sits next to the line in the raw source",
+            source.name
+        );
+        let adjacent = format!("{LINE}\n{}", source.sentence);
+        let rendered = match source.render {
+            Render::Within(id) => {
+                let text = system(id);
+                let body = source.raw.trim();
+                let start = text
+                    .find(body)
+                    .unwrap_or_else(|| panic!("{} is not part of {id}", source.name));
+                text[start..start + body.len()].to_owned()
+            }
+            Render::System(id) => system(id),
+            Render::Standalone => {
+                let rendered = standalone
+                    .iter()
+                    .filter(|agent| {
+                        sources.iter().any(|source| {
+                            matches!(source.render, Render::System(id) if agent.id == id.into())
+                                && source.path.starts_with("prompts/")
+                        })
+                    })
+                    .map(|agent| agent.system.as_ref().unwrap().to_utf8().unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(rendered.len(), 8);
+                for text in &rendered {
+                    assert_eq!(text.matches(LINE).count(), 1);
+                    assert_eq!(text.matches(&adjacent).count(), 1);
+                }
+                rendered.join("\n")
+            }
+        };
+        assert!(rendered.contains(LINE), "{}: rendered line", source.name);
+        assert!(
+            rendered.contains(&adjacent),
+            "{}: rendered framing",
+            source.name
+        );
+        if source.framing != Framing::Base {
+            assert!(!source.sentence.contains(BASE), "{}", source.name);
+        }
+        table.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            source.name,
+            source.path,
+            raw,
+            if rendered.contains(&adjacent) {
+                "yes"
+            } else {
+                "no"
+            },
+            source.framing.label()
+        ));
+    }
+    println!("{table}");
+
+    for id in COORDINATORS.iter().chain(&LEAVES) {
+        let text = system(id);
+        assert_eq!(
+            text.matches(BASE).count(),
+            1,
+            "{id}: shared expectations once"
+        );
+        let copies = if COORDINATORS.contains(id) { 4 } else { 3 };
+        assert_eq!(text.matches(LINE).count(), copies, "{id}: copies in render");
+    }
+    for id in [
+        "btw",
+        "compaction",
+        "title",
+        "goal",
+        "prediction",
+        "prompt",
+        "decision",
+        "yolo-permission",
+        "yolo-guardrail",
+        "yolo-answer",
+        "summary",
+    ] {
+        assert_eq!(system(id).matches(LINE).count(), 1, "{id}");
+    }
+}
+
+#[test]
+fn coordinator_and_leaf_prompts_render_the_delegation_rules() {
+    let service = Service::new(agent::builtin::catalog(&roots(), Scope::Bound).unwrap());
+    let system = |id: &str| {
+        service
+            .get(&id.into())
+            .unwrap()
+            .system
+            .as_ref()
+            .unwrap()
+            .to_utf8()
+            .unwrap()
+    };
+    let parallel = [
+        "run independent assignments together by default",
+        "Sequence only real dependencies and writes to the same file, ref or build output.",
+    ];
+    let ownership = [
+        "Give each assignment one owner and never duplicate work.",
+        "Respect enforced permissions, denies, ceilings, guardrails and hard reviews.",
+    ];
+    let mandatory = [
+        "Delegation is mandatory for executable work",
+        "Each lane delegates its genuinely independent subtasks",
+        "where its tools grant them",
+    ];
+    for id in COORDINATORS {
+        let text = system(id);
+        assert_eq!(text.matches(COORDINATOR).count(), 1, "{id}");
+        assert!(
+            !text.contains(LEAF) && !text.contains("You are a leaf"),
+            "{id}"
+        );
+        for rule in parallel.iter().chain(&ownership) {
+            assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+        }
+    }
+    for id in LEAVES.into_iter().chain(["btw"]) {
+        let text = system(id);
+        let restriction = if id == "btw" {
+            "never delegate"
+        } else {
+            "Shipped subagent modes hold no subagent tool and cannot nest."
+        };
+        assert!(text.contains(restriction), "{id}");
+        for rule in mandatory {
+            assert!(!text.contains(rule), "{id}: {rule}");
+        }
+        assert!(!text.contains(COORDINATOR), "{id}");
+        if id != "btw" {
+            assert_eq!(text.matches(LEAF).count(), 1, "{id}");
+            for rule in parallel.iter().chain(&ownership) {
+                assert_eq!(text.matches(rule).count(), 1, "{id}: {rule}");
+            }
+        }
     }
 }

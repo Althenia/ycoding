@@ -1,0 +1,50 @@
+.swarm-pane { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: var(--yc-space-3); min-inline-size: 0; min-block-size: 0; color: var(--yc-ink); font: var(--yc-size-sm)/var(--yc-leading-sm) var(--yc-font-sans); }
+.swarm-pane :is(p, h4, ul, ol, dl, dd) { margin: 0; }
+.swarm-pane :is(ul, ol) { padding: 0; list-style: none; }
+.swarm-pane__header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--yc-space-2); }
+.swarm-pane__status { color: var(--yc-ink-secondary); font: var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-mono); font-variant-numeric: tabular-nums; }
+.swarm-pane__tabs { display: flex; gap: var(--yc-space-1); border-block-end: var(--yc-border-width) solid var(--yc-line-subtle); }
+.swarm-pane button { min-block-size: var(--yc-control-h-dense); padding-inline: var(--yc-space-3); border: var(--yc-border-width) solid var(--yc-line-field); border-radius: var(--yc-radius-control); background: var(--yc-plane-raised); color: var(--yc-ink); font: var(--yc-weight-medium) var(--yc-size-xs)/var(--yc-leading-xs) var(--yc-font-sans); cursor: pointer; }
+.swarm-pane button:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: 2px; }
+@media (hover: hover) { .swarm-pane button:hover { background: var(--yc-plane-selected); } }
+.swarm-pane__tabs button { border-color: transparent; border-end-start-radius: 0; border-end-end-radius: 0; background: transparent; }
+.swarm-pane__tabs button[aria-selected="true"] { border-block-end: 2px solid var(--yc-focus); background: var(--yc-plane-hover); }
+.swarm-pane__follow[aria-pressed="true"] { background: var(--yc-plane-selected); }
+.swarm-pane__body { min-inline-size: 0; min-block-size: 0; overflow: auto; overscroll-behavior: contain; }
+.swarm-pane__board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: var(--yc-space-3); align-items: start; }
+.swarm-pane__column { display: grid; gap: var(--yc-space-2); min-inline-size: 0; padding: var(--yc-space-2); border-radius: var(--yc-radius-card); background: var(--yc-plane-hover); }
+.swarm-pane__column h4 { display: flex; justify-content: space-between; font-size: var(--yc-size-xs); color: var(--yc-ink-secondary); text-transform: uppercase; letter-spacing: 0; }
+.swarm-pane__column ul, .swarm-pane__roster { display: grid; gap: var(--yc-space-2); }
+.swarm-pane__item { display: grid; gap: var(--yc-space-1); min-inline-size: 0; padding: var(--yc-space-3); border-radius: var(--yc-radius-card); background: var(--yc-plane-raised); overflow-wrap: anywhere; }
+.swarm-pane__roster .swarm-pane__item { margin-inline-start: calc(var(--swarm-depth, 0) * var(--yc-space-4)); }
+.swarm-pane__item[data-focused="true"], .swarm-pane__node[data-focused="true"] { outline: 2px solid var(--yc-focus); outline-offset: -2px; }
+.swarm-pane__item[data-selected="true"], .swarm-pane__node[data-selected="true"] { background: var(--yc-plane-selected); }
+.swarm-pane__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--yc-space-2); }
+.swarm-pane__title { min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; font-weight: var(--yc-weight-semibold); }
+.swarm-pane__meta, .swarm-pane__none, .swarm-pane__empty { color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
+.swarm-pane__state { display: inline-flex; align-items: center; gap: var(--yc-space-1); color: var(--yc-ink-secondary); font-size: var(--yc-size-2xs); white-space: nowrap; }
+.swarm-pane__state::before { content: ""; inline-size: 8px; block-size: 8px; border-radius: 50%; background: var(--yc-ink-tertiary); }
+:is(.swarm-pane__state[data-state="running"], .swarm-pane__state[data-state="starting"], .swarm-pane__state[data-state="supervising"], .swarm-pane__state[data-state="cancelling"])::before { background: var(--yc-sky-ink); }
+:is(.swarm-pane__state[data-state="waiting"], .swarm-pane__state[data-state="blocked"])::before { background: var(--yc-amber-ink); }
+:is(.swarm-pane__state[data-state="failed"], .swarm-pane__state[data-state="lost"])::before { background: var(--yc-coral-ink); }
+.swarm-pane__reason { color: var(--yc-amber-ink); font-size: var(--yc-size-xs); }
+.swarm-pane__latest { justify-self: start; max-inline-size: 100%; border-color: transparent; background: transparent; color: var(--yc-ink-secondary); text-align: start; white-space: normal; }
+.swarm-pane__open { justify-self: start; }
+.swarm-pane__graph-scroll { overflow: auto; }
+.swarm-pane__graph { position: relative; }
+.swarm-pane__graph svg { position: absolute; inset: 0; overflow: visible; }
+.swarm-pane__graph path { fill: none; stroke: var(--yc-line-field); stroke-width: 1.5; }
+.swarm-pane__node { position: absolute; display: flex; align-items: center; justify-content: space-between; gap: var(--yc-space-2); min-inline-size: 0; padding-inline: var(--yc-space-2); text-align: start; }
+.swarm-pane__feed { display: grid; gap: var(--yc-space-2); max-block-size: 30vh; overflow: auto; }
+.swarm-pane__feed h4, .swarm-pane__details h4 { font-size: var(--yc-size-xs); color: var(--yc-ink-secondary); text-transform: uppercase; letter-spacing: 0; }
+.swarm-pane__feed ol { display: grid; gap: var(--yc-space-1); }
+.swarm-pane__feed li button { inline-size: 100%; border-color: transparent; background: transparent; text-align: start; white-space: normal; }
+.swarm-pane__feed li[data-selected="true"] button { background: var(--yc-plane-selected); }
+.swarm-pane__label { color: var(--yc-ink-secondary); }
+.swarm-pane__details { display: grid; gap: var(--yc-space-2); padding: var(--yc-space-3); border-radius: var(--yc-radius-card); background: var(--yc-plane-hover); overflow-wrap: anywhere; }
+.swarm-pane__details dl { display: grid; gap: var(--yc-space-1); }
+.swarm-pane__details dl > div { display: grid; grid-template-columns: minmax(80px, auto) minmax(0, 1fr); gap: var(--yc-space-2); }
+.swarm-pane__details dt { color: var(--yc-ink-secondary); font-size: var(--yc-size-xs); }
+.swarm-pane__details pre { margin: 0; max-block-size: 160px; overflow: auto; font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); }
+@media (max-width: 767px), (pointer: coarse) { .swarm-pane button { min-block-size: var(--yc-hit-min); } .swarm-pane__board { grid-auto-flow: row; grid-auto-columns: auto; } }
+@media (prefers-reduced-motion: no-preference) { .swarm-pane__item, .swarm-pane__node { transition: outline-color 120ms; } }

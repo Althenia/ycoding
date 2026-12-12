@@ -44,6 +44,11 @@ impl Service {
         self.client.submit(move |tx| append(tx, &event))?.await
     }
 
+    pub(crate) fn enqueue(&self, event: NewEvent) -> Result<ycoding_store::Receipt<Event>, Error> {
+        self.client
+            .submit_owned(move |tx| append(tx, &event), |_| {})
+    }
+
     pub async fn create(&self, event: NewEvent) -> Result<ycoding_schema::session::Info, Error> {
         self.create_with_binding(event, None).await
     }

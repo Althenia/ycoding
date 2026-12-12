@@ -49,6 +49,8 @@ Routing, theming, icons, dialogs, and the service worker are implemented here wi
 - **Tool detail keeps what the device sent.** Tool parts retain the `ToolState.*.structured` record (`shellID`, truncation state, exit status) for correlation, and tool text renders as received: the projection rewrites no marker text and strips no device path from the authenticated owner's own output.
 - **Captured file changes come from the connector's own summary.** The store reads every page of `session.capturedChanges.list` for the selected Session and renders one Edited files card on each prompt segment's last assistant message from it; the unfinished segment's card stays hidden while the Session runs. The browser reads no file-change ledger, and an older machine without the operation shows no card and no error.
 
+Usage opens with one dashboard read that requests a provider refresh. The main Refresh button also requests one. Section retries and uncached report filters read without forcing a provider refresh, and filters request only the reports they change. While the dashboard is preparing, an inventory invalidation from the connected machine reads the waiting sections without forcing a refresh. Pushes during a read share one follow-up if sections are still preparing; ready or failed sections do not start another read. If the report selection changes during settlement, the old reply cannot replace the current overview, quotas, or reports.
+
 ## Deployment expectations
 
 The built `dist/` is served at the product origin with an SPA fallback to `index.html`. A separate asset-publishing step (owned by the parent) exports the installer, configuration schema, and example configuration so these canonical paths resolve:

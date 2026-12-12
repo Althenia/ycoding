@@ -379,20 +379,21 @@ fn permission_payload(version: u8, fingerprint: &str) -> Payload {
 }
 
 #[test]
-fn historical_fingerprints_match_only_legacy_permission_payloads() {
-    let (current, historical) = ("a".repeat(64), "b".repeat(64));
-    let (current, historical) = (
+fn permission_fingerprints_match_only_exact_permission_payloads() {
+    let (current, other) = ("a".repeat(64), "b".repeat(64));
+    let (current, other) = (
         LosslessString::from(current.as_str()),
-        LosslessString::from(historical.as_str()),
+        LosslessString::from(other.as_str()),
     );
     let legacy = permission_payload(1, &"b".repeat(64));
     let modern = permission_payload(2, &"b".repeat(64));
-    assert!(permission_matches(&legacy, &current, Some(&historical)));
-    assert!(!permission_matches(&legacy, &current, None));
-    assert!(!permission_matches(&modern, &current, Some(&historical)));
+    assert!(!permission_matches(&legacy, &current));
+    assert!(permission_matches(&legacy, &other));
+    assert!(!permission_matches(&modern, &current));
+    assert!(permission_matches(&modern, &other));
     for version in [1, 2] {
         let exact = permission_payload(version, &"a".repeat(64));
-        assert!(permission_matches(&exact, &current, None), "v{version}");
+        assert!(permission_matches(&exact, &current), "v{version}");
     }
     let guardrail = Payload::decode(
         &parse_json(&format!(
@@ -402,10 +403,11 @@ fn historical_fingerprints_match_only_legacy_permission_payloads() {
         .unwrap(),
     )
     .unwrap();
-    assert!(!permission_matches(&guardrail, &current, Some(&historical)));
-    assert!(guardrail_matches(&guardrail, &historical));
+    assert!(!permission_matches(&guardrail, &current));
+    assert!(!permission_matches(&guardrail, &other));
+    assert!(guardrail_matches(&guardrail, &other));
     assert!(!guardrail_matches(&guardrail, &current));
-    assert!(!guardrail_matches(&legacy, &historical));
+    assert!(!guardrail_matches(&legacy, &other));
 }
 
 #[test]

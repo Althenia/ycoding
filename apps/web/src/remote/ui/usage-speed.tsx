@@ -1,4 +1,4 @@
-import { createMemo, createSignal, createUniqueId, For, Index, Show } from "solid-js"
+import { createMemo, createSignal, createUniqueId, For, Index, Show, type JSX } from "solid-js"
 import { Icon, type IconName } from "../../ui/icon"
 import {
   chartHeight, chartMax, chartWidth, fastestModels, generationFigureIDs, generationFigures, latencyLabel, liveHistory, liveModels, lineSegments, modelSpeedRows, rateLabel, stackedBars, trendDays,
@@ -68,13 +68,15 @@ const danger = "var(--yc-coral-ink)"
 const soft = "var(--yc-mint-graphic)"
 const border = "var(--yc-line-field)"
 
-export function GenerationOverview(props: { readonly live: UsageLive; readonly monthly: UsageReport | undefined }) {
-  const figures = createMemo(() => generationFigures(props.live, props.monthly))
-  const history = createMemo(() => liveHistory(props.live))
-  const models = createMemo(() => liveModels(props.live))
+export function GenerationOverview(props: { readonly live: UsageLive | undefined; readonly monthly: UsageReport | undefined; readonly feedback: JSX.Element }) {
+  const figures = createMemo(() => props.live === undefined ? [] : generationFigures(props.live, props.monthly))
+  const history = createMemo(() => props.live === undefined ? [] : liveHistory(props.live))
+  const models = createMemo(() => props.live === undefined ? [] : liveModels(props.live))
   const modelKeys = createMemo(() => models().map((entry) => entry.key))
   return <section class="usage-generation" aria-labelledby="usage-generation-title">
     <div class="usage-section-head"><UsageHeading level={2} id="usage-generation-title"><Icon name="zap" />Generation</UsageHeading><p>Live figures are estimated from received output; monthly figures come from recorded requests</p></div>
+    {props.feedback}
+    <Show when={props.live}>
     <dl class="usage-figures"><For each={generationFigureIDs}>{(id) => {
       const figure = () => figures().find((entry) => entry.id === id)!
       return <div class="usage-figure" data-figure={id}><dt>{figure().label}</dt><dd class="usage-figure__value">{figure().value}</dd><Show when={figure().note !== ""}><dd class="usage-figure__note">{figure().note}</dd></Show></div>
@@ -89,6 +91,7 @@ export function GenerationOverview(props: { readonly live: UsageLive; readonly m
       const entry = () => models().find((item) => item.key === key)!
       return <li><span class="usage-live-models__name">{entry().model}<span class="usage-provider-chip">{entry().provider}</span></span><span>{grouped.format(entry().active)} active · {grouped.format(entry().streaming)} streaming</span><strong>{entry().rate}</strong></li>
     }}</For></ul></Show>
+    </Show>
   </section>
 }
 

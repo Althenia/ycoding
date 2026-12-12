@@ -43,7 +43,7 @@ for (const [outcome, copy] of [["unsupported", "Update YCoding"], ["error", "Rec
   } finally { await page.close() }
 }, 30_000)
 
-test("Usage reports a failed dashboard envelope as one distinct error with a retry and no loading regions", async () => {
+test("Usage reports a failed dashboard envelope as section errors with Retry and no loading regions", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageDashboard=error`)
@@ -51,7 +51,7 @@ test("Usage reports a failed dashboard envelope as one distinct error with a ret
       const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage error did not render: ' + document.body.innerText.slice(-600))); }, 10000);
       const inspect = () => {
         const page = document.querySelector('.route-panel:not([inert]) .usage-page');
-        const alert = page?.querySelector('[role="alert"]');
+        const alert = page?.querySelector('.usage-quotas [role="alert"]');
         if (!alert?.textContent.includes('Synthetic dashboard failure') || page.querySelectorAll('.loading-placeholder').length > 0) return;
         clearTimeout(timer); observer.disconnect();
         resolve({ alert: alert.textContent, placeholders: 0, retry: [...alert.querySelectorAll('button')].some((button) => button.textContent === 'Retry'), tiles: page.querySelectorAll('.usage-tile').length });
@@ -63,7 +63,7 @@ test("Usage reports a failed dashboard envelope as one distinct error with a ret
   } finally { await page.close() }
 }, 30_000)
 
-test("Usage labels Preparing visibly, then replaces it with the ready dashboard from one composed operation", async () => {
+test("Usage labels Preparing in each missing section and reads again only on Refresh", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=usage&usageDashboard=preparing`)
@@ -72,7 +72,7 @@ test("Usage labels Preparing visibly, then replaces it with the ready dashboard 
       const timer = setTimeout(() => { observer.disconnect(); reject(new Error('Usage did not become ready: ' + document.body.innerText.slice(-600))); }, 20000);
       const inspect = () => {
         const page = document.querySelector('.route-panel:not([inert]) .usage-page');
-        if (page?.textContent.includes('Preparing')) sawPreparing = true;
+        if (!sawPreparing && page?.querySelector('.usage-quotas .loading-placeholder')?.textContent.includes('Preparing')) { sawPreparing = true; page.querySelector('.usage-refresh').click(); }
         if (!page?.querySelector('.usage-provider') || !page.querySelector('.usage-tile') || page.textContent.includes('Preparing usage')) return;
         clearTimeout(timer); observer.disconnect();
         resolve({ sawPreparing, usageOperations: window.requestLog.map((entry) => entry.operation).filter((operation) => operation.startsWith('usage.')) });
@@ -80,7 +80,7 @@ test("Usage labels Preparing visibly, then replaces it with the ready dashboard 
       const observer = new MutationObserver(inspect); observer.observe(document.body, { childList: true, subtree: true, characterData: true }); inspect();
     })`, (value: unknown) => { const record = decodeRecord(value); return { ...record, sawPreparing: (decodeBoolean)(record["sawPreparing"]), usageOperations: (decodeArray(decodeString))(record["usageOperations"]) } })
     expect(shown.sawPreparing).toBe(true)
-    expect(new Set(shown.usageOperations)).toEqual(new Set(["usage.dashboard"]))
+    expect(shown.usageOperations).toEqual(["usage.dashboard", "usage.dashboard"])
   } finally { await page.close() }
 }, 40_000)
 

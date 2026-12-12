@@ -1,12 +1,13 @@
 use super::{
-    Concept, Error, SearchHit,
-    format::{text_value, tokens},
+    Concept, Error, Scope, SearchHit,
+    format::{sha256, tokens},
     recall::Cache,
+    retrieval,
 };
 use crate::resources::discovery;
 use crate::resources::recall::{
-    candidate::{Method, Query as RecallQuery, Reason},
-    document::{Document, Fields, Kind, Lifecycle, Scope, Source},
+    candidate::{Method, Query as RecallQuery},
+    document::{Document, Kind},
     hybrid::Calibration,
     index::Entry,
 };
@@ -15,7 +16,7 @@ use icu_properties::{
     props::{GeneralCategory, GeneralCategoryGroup},
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -32,12 +33,16 @@ pub(super) struct Query<'a> {
     pub limit: usize,
     pub type_: Option<&'a str>,
     pub tag: Option<&'a str>,
+    pub automatic: bool,
 }
 
 pub(super) fn rank(
     cache: &mut Cache,
     cache_path: &std::path::Path,
     concepts: Vec<Concept>,
+    scope: Scope,
+    edges: &BTreeMap<String, BTreeSet<String>>,
+    semantic: Option<std::sync::Arc<crate::resources::recall::semantic::Semantic>>,
     query: &Query<'_>,
 ) -> Result<Vec<SearchHit>, Error> {
     if concepts.is_empty() {
@@ -47,7 +52,17 @@ pub(super) fn rank(
     let matching = words.iter().cloned().collect::<BTreeSet<_>>();
     let documents: HashMap<&str, Document> = concepts
         .iter()
-        .map(|c| (c.summary.id.as_str(), document(c)))
+        .map(|c| {
+            let mut document = retrieval::project(c, scope, edges.get(&c.summary.id));
+            if !document.fields.relationships.is_empty() {
+                document.source.content_hash = sha256(format!(
+                    "{}\0{}",
+                    document.source.content_hash,
+                    document.fields.relationships.join("\0")
+                ));
+            }
+            (c.summary.id.as_str(), document)
+        })
         .collect();
     let manifest: Vec<Entry> = documents
         .values()
@@ -58,7 +73,7 @@ pub(super) fn rank(
             hash: d.source.content_hash.clone(),
         })
         .collect();
-    let retriever = cache.retriever(cache_path);
+    let retriever = cache.retriever(cache_path, semantic);
     retriever
         .sync(
             &manifest,
@@ -84,22 +99,17 @@ pub(super) fn rank(
         limit: query.limit,
         ..RecallQuery::default()
     };
-    let ranked = retriever.search_with(
-        &request,
-        &Calibration {
-            bm25_floor: 0.0,
-            ..Calibration::default()
-        },
-    );
-    let automatic: HashMap<String, Reason> = retriever
-        .search(&RecallQuery {
-            limit: 50,
-            ..request
-        })
-        .candidates
-        .into_iter()
-        .map(|c| (c.id, c.reason))
-        .collect();
+    let ranked = if query.automatic {
+        retriever.search(&request)
+    } else {
+        retriever.search_with(
+            &request,
+            &Calibration {
+                bm25_floor: 0.0,
+                ..Calibration::default()
+            },
+        )
+    };
     let by_id: HashMap<&str, &Concept> = concepts
         .iter()
         .map(|c| (c.summary.id.as_str(), c))
@@ -109,51 +119,21 @@ pub(super) fn rank(
         .into_iter()
         .filter_map(|candidate| {
             let concept = by_id.get(candidate.id.as_str())?;
-            let score = [Method::Bm25, Method::Exact]
+            let score = [Method::Bm25, Method::Exact, candidate.method]
                 .into_iter()
-                .find_map(|m| candidate.score(m))
-                .map_or(0.0, |s| s.score);
-            Some((
-                concept,
-                score,
-                automatic.get(&candidate.id).map(|r| r.as_str()),
-            ))
+                .find_map(|method| candidate.score(method))
+                .map_or(0.0, |score| score.score);
+            Some((concept, score, candidate))
         })
-        .map(|(concept, score, automatic_reason)| {
+        .map(|(concept, score, candidate)| {
             Ok(SearchHit {
                 summary: concept.summary.clone(),
                 score,
                 snippet: snippet(&concept.body, &matching)?,
-                automatic_reason,
+                candidate,
             })
         })
         .collect()
-}
-
-fn document(concept: &Concept) -> Document {
-    let summary = &concept.summary;
-    let text = |value: &Option<ycoding_schema::LosslessString>| {
-        value.as_ref().map(text_value).unwrap_or_default()
-    };
-    Document {
-        id: summary.id.clone(),
-        kind: Kind::Concept,
-        scope: Scope::Knowledge,
-        source: Source {
-            path: format!("{}.md", summary.id),
-            revision: summary.digest.clone(),
-            content_hash: summary.digest.clone(),
-        },
-        fields: Fields {
-            doc_type: text_value(&summary.type_),
-            title: text(&summary.title),
-            description: text(&summary.description),
-            body: concept.body.clone(),
-            tags: summary.tags.iter().flatten().map(text_value).collect(),
-            ..Fields::default()
-        },
-        lifecycle: Lifecycle::default(),
-    }
 }
 
 fn snippet(body: &str, terms: &BTreeSet<String>) -> Result<ycoding_schema::LosslessString, Error> {

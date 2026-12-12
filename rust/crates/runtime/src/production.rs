@@ -12,6 +12,7 @@ pub(crate) mod standalone;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tools;
+mod view_consumers;
 
 use crate::{
     Configuration, Core, LocationServices, Locations, SnapshotSettings, dispatch::Failure, ids,
@@ -983,6 +984,7 @@ impl Core {
             telemetry: ycoding_core::telemetry::Service::new(client, telemetry_settings.clone()),
             keep_awake,
             provider_usage: Some(provider_usage),
+            quota_published: Some(factory.globals.composition.quota_published()),
             retention: telemetry_settings,
             state: factory.options.roots.state.clone(),
             sessions: sessions.clone(),
@@ -1544,6 +1546,9 @@ impl Factory {
             .git
             .discover(&directory)
             .map_err(|_| unavailable("Location repository"))?;
+        let semantic = ycoding_core::resources::recall::semantic::Semantic::new(
+            ycoding_core::resources::recall::semantic::Config::new(roots.data.join("models"), None),
+        );
         let memory = Arc::new(
             memory::Service::new(memory::Options {
                 directory: directory.clone(),
@@ -1567,7 +1572,8 @@ impl Factory {
                     .transpose()?,
                 limits: memory::Limits::from_configuration(&prepared.disk),
             })
-            .map_err(|_| unavailable("workspace memory"))?,
+            .map_err(|_| unavailable("workspace memory"))?
+            .with_semantic(semantic.clone()),
         );
         let mcp_owner = match previous {
             Some(previous) => previous.mcp_owner.clone(),
@@ -1795,7 +1801,8 @@ impl Factory {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unavailable("compaction configuration"))?;
             let harness = ycoding_core::session::harness_config::resolve(prepared.disk.values("harness"))
-                .map_err(|_| unavailable("harness configuration"))?;
+                .map_err(|_| unavailable("harness configuration"))?
+                .filter(|harness| harness.settings.mode != ycoding_core::harness::Mode::Disabled);
             let attachments = Arc::new(
                 attachment_store::Store::new(roots.data.clone())
                     .map_err(|_| unavailable("managed attachments"))?,
@@ -2217,7 +2224,7 @@ impl Factory {
                 cursor,
                 claude: Some(self.globals.claude.clone()),
                 auth: Some(preparation),
-                skill_resolver: Some(Arc::new(SkillResolver(skills.clone()))),
+                skill_resolver: Some(Arc::new(SkillResolver(skills.clone(), semantic.clone()))),
             })
             .with_instructions(instruction_context)
             .with_recall(ycoding_core::session::recall::Context {
@@ -3626,7 +3633,10 @@ impl Drop for Maintenance {
     }
 }
 
-struct SkillResolver(Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>);
+struct SkillResolver(
+    Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>,
+    Arc<ycoding_core::resources::recall::semantic::Semantic>,
+);
 
 async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
     let started = Instant::now();
@@ -3648,6 +3658,9 @@ async fn reconcile(sessions: &Service, client: &Client) -> Result<(), Failure> {
 }
 
 impl ycoding_core::session::skill::Resolver for SkillResolver {
+    fn semantic(&self) -> Option<Arc<ycoding_core::resources::recall::semantic::Semantic>> {
+        Some(self.1.clone())
+    }
     fn list(&self) -> ycoding_core::session::skill::SkillsFuture<'_> {
         Box::pin(async move {
             self.0

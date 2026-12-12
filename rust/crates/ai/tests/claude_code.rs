@@ -446,8 +446,40 @@ struct FixtureAccount {
     samples: Mutex<Vec<String>>,
     observations: Mutex<Vec<Observation>>,
     observer_fails: bool,
+    bindings: Mutex<BTreeSet<String>>,
+}
+fn binding_key(session: &str, provider: &LosslessString, model: &LosslessString) -> String {
+    format!("{session}|{:?}|{:?}", provider.as_str(), model.as_str())
 }
 impl Account for FixtureAccount {
+    fn binding_recovery(
+        &self,
+        session: &str,
+        provider: &LosslessString,
+        model: &LosslessString,
+    ) -> Result<bool, ycoding_ai::Error> {
+        Ok(self
+            .bindings
+            .lock()
+            .unwrap()
+            .contains(&binding_key(session, provider, model)))
+    }
+    fn remember_binding<'a>(
+        &'a self,
+        session: &'a str,
+        provider: &'a LosslessString,
+        model: &'a LosslessString,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ycoding_ai::Error>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.bindings
+                .lock()
+                .unwrap()
+                .insert(binding_key(session, provider, model));
+            Ok(())
+        })
+    }
     fn resolve(&self, force: bool) -> Resolution<'_> {
         Box::pin(async move {
             self.forced.lock().unwrap().push(force);
@@ -547,12 +579,18 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(responses: Vec<(u16, &'static str)>) -> Self {
+        Self::with_validation(responses, |_, _| {}).await
+    }
+    async fn with_validation(
+        responses: Vec<(u16, &'static str)>,
+        validate: impl Fn(usize, &str) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
         let task = tokio::spawn(async move {
-            for (status, response) in responses {
+            for (index, (status, response)) in responses.into_iter().enumerate() {
                 let (mut socket, _) =
                     tokio::time::timeout(Duration::from_secs(10), listener.accept())
                         .await
@@ -578,10 +616,9 @@ impl Fixture {
                         }
                     }
                 }
-                captured
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8(bytes).unwrap());
+                let request = String::from_utf8(bytes).unwrap();
+                validate(index, &request);
+                captured.lock().unwrap().push(request);
                 socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nanthropic-ratelimit-unified-5h-utilization: 0.42\r\nConnection: close\r\n\r\n", response.len()).as_bytes()).await.unwrap();
                 for chunk in response.as_bytes().chunks(7) {
                     socket.write_all(chunk).await.unwrap();
@@ -627,6 +664,374 @@ fn request(fixture: &Fixture, account: Arc<FixtureAccount>) -> Request {
         native: None,
     }];
     request
+}
+
+#[tokio::test]
+async fn unchanged_signed_replay_does_not_enable_binding_controls() {
+    let account = Arc::new(FixtureAccount::default());
+    let mut fixture = Fixture::new(vec![(200, SUCCESS)]).await;
+    let mut request = request(&fixture, account);
+    request.model.id = "claude-opus-5-5".into();
+    request.messages = vec![
+        Message::user("Original prompt"),
+        Message::assistant(vec![ycoding_ai::llm::Part::Reasoning(
+            ycoding_ai::llm::Reasoning {
+                text: "".into(),
+                encrypted: None,
+                provider_metadata: Some(
+                    parse_json(r#"{"anthropic":{"signature":"fixture-signature"}}"#).unwrap(),
+                ),
+            },
+        )]),
+        Message::user("Continue"),
+    ];
+    Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await
+        .unwrap();
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
+    assert!(
+        requests[0]
+            .lines()
+            .find_map(|line| line.strip_prefix("anthropic-beta: "))
+            .is_some_and(|betas| !betas.is_empty())
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(requests[0].contains("fixture-signature"));
+    assert!(body["thinking"].get("block_binding").is_none());
+}
+
+#[tokio::test]
+async fn disabled_thinking_does_not_retry_binding_rejection() {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-4-5".into();
+    request.provider_options =
+        Some(parse_json(r#"{"anthropic":{"thinking":{"type":"disabled"}}}"#).unwrap());
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    assert!(result.is_err());
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["thinking"]["type"], "disabled");
+    assert!(body["thinking"].get("block_binding").is_none());
+}
+
+#[tokio::test]
+async fn between_tools_thinking_does_not_retry_binding_rejection() {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
+    let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-5-5".into();
+    request.provider_options =
+        Some(parse_json(r#"{"anthropic":{"thinking":{"type":"between_tools"}}}"#).unwrap());
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    assert!(result.is_err());
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["thinking"]["type"], "between_tools");
+    assert!(body["thinking"].get("block_binding").is_none());
+}
+
+#[tokio::test]
+async fn manual_thinking_does_not_retry_binding_rejection() {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
+    let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-4-5".into();
+    request.provider_options = Some(
+        parse_json(r#"{"anthropic":{"thinking":{"type":"enabled","budgetTokens":1024}}}"#).unwrap(),
+    );
+    assert!(
+        Executor::new(Executor::http_client().unwrap())
+            .generate(&request)
+            .await
+            .is_err()
+    );
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["thinking"]["type"], "enabled");
+    assert!(body["thinking"].get("block_binding").is_none());
+}
+
+#[tokio::test]
+async fn mismatch_phrase_outside_error_message_is_not_retried() {
+    const INVALID: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request"},"unrelated":"The block is bound to a different conversation"}"#;
+    let mut fixture = Fixture::new(vec![(400, INVALID)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-5-5".into();
+    assert!(
+        Executor::new(Executor::http_client().unwrap())
+            .generate(&request)
+            .await
+            .is_err()
+    );
+    fixture.finish().await;
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn final_input_transformations_override_stream_start() {
+    const START: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":\"done\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    const STREAM: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1},\"input_transformations\":[]}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let mut fixture = Fixture::new(vec![(200, START), (200, STREAM)]).await;
+    let request = request(&fixture, Arc::new(FixtureAccount::default()));
+    let executor = Executor::new(Executor::http_client().unwrap());
+    let initial = executor.generate(&request).await.unwrap();
+    let response = executor.generate(&request).await.unwrap();
+    fixture.finish().await;
+    let first_metadata = initial
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ycoding_ai::llm::Event::Finish(finish) => finish.provider_metadata.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    let first: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(first_metadata)).unwrap();
+    assert_eq!(first["anthropic"]["stopSequence"], "done");
+    assert_eq!(
+        first["anthropic"]["inputTransformations"][0]["reason"],
+        "prefix_binding_mismatch"
+    );
+    let metadata = response
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ycoding_ai::llm::Event::Finish(finish) => finish.provider_metadata.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    let value: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(metadata)).unwrap();
+    assert_eq!(
+        value["anthropic"]["inputTransformations"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn unrelated_bad_request_is_not_retried() {
+    const INVALID: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request body"}}"#;
+    let mut fixture = Fixture::new(vec![(400, INVALID)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-5-5".into();
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    assert!(result.is_err());
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
+}
+
+#[tokio::test]
+async fn binding_rejection_is_retried_at_most_once() {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
+    let mut fixture = Fixture::new(vec![(400, MISMATCH), (400, MISMATCH)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-5-5".into();
+    request.messages = vec![
+        Message::user("Edited prompt"),
+        Message::assistant(vec![ycoding_ai::llm::Part::Reasoning(
+            ycoding_ai::llm::Reasoning {
+                text: "".into(),
+                encrypted: None,
+                provider_metadata: Some(
+                    parse_json(r#"{"anthropic":{"signature":"fixture-signature"}}"#).unwrap(),
+                ),
+            },
+        )]),
+        Message::user("Continue"),
+    ];
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 2);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+#[rustfmt::skip]
+async fn binding_rejection_retries_the_real_claude_code_route_once() {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    let account = Arc::new(FixtureAccount::default());
+    let mut fixture = Fixture::new(vec![(400, MISMATCH), (200, SUCCESS)]).await;
+    let mut request = request(&fixture, account);
+    request.model.id = "claude-opus-5-5".into();
+    request.messages = vec![
+        Message::user("Edited prompt"),
+        Message::assistant(vec![ycoding_ai::llm::Part::Reasoning(
+            ycoding_ai::llm::Reasoning {
+                text: "".into(),
+                encrypted: None,
+                provider_metadata: Some(
+                    parse_json(r#"{"anthropic":{"signature":"fixture-signature"}}"#).unwrap(),
+                ),
+            },
+        )]),
+        Message::user("Continue"),
+    ];
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(result.is_ok());
+    assert!(requests[1].contains("thinking-binding-controls-2026-08-01"));
+    let first: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(first["messages"], second["messages"]);
+    assert_eq!(second["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block");
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn binding_rejection_retries_the_real_claude_code_route_once_and_reports_input_transformations()
+ {
+    const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
+    const DROPPED: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let account = Arc::new(FixtureAccount::default());
+    let mut fixture = Fixture::with_validation(
+        vec![(400, MISMATCH), (200, DROPPED), (200, SUCCESS)],
+        |index, request| {
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            let controlled = request.contains("thinking-binding-controls-2026-08-01");
+            assert_eq!(controlled, index > 0);
+            assert_eq!(
+                body["thinking"]["block_binding"]["prefix_mismatch_behavior"] == "drop_block",
+                index > 0
+            );
+        },
+    )
+    .await;
+    let mut request = request(&fixture, account);
+    request.model.id = "claude-opus-5-5".into();
+    request.messages = vec![
+        Message::user("Edited prompt"),
+        Message::assistant(vec![ycoding_ai::llm::Part::Reasoning(
+            ycoding_ai::llm::Reasoning {
+                text: "".into(),
+                encrypted: None,
+                provider_metadata: Some(
+                    parse_json(r#"{"anthropic":{"signature":"fixture-signature"}}"#).unwrap(),
+                ),
+            },
+        )]),
+        Message::user("Continue"),
+    ];
+    let result = Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    let response = result.unwrap();
+    let dropped = response
+        .events
+        .iter()
+        .find_map(|event| match event {
+            ycoding_ai::llm::Event::Finish(finish) => finish.provider_metadata.as_ref(),
+            _ => None,
+        })
+        .unwrap();
+    let dropped: serde_json::Value =
+        serde_json::from_str(&ycoding_schema::stringify_json(dropped)).unwrap();
+    assert_eq!(
+        dropped["anthropic"]["inputTransformations"][0]["path"],
+        "messages.1.content.0"
+    );
+    assert!(requests[1].contains("thinking-binding-controls-2026-08-01"));
+    let first: serde_json::Value =
+        serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let mut second: serde_json::Value =
+        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+        second["thinking"]["block_binding"]["prefix_mismatch_behavior"],
+        "drop_block"
+    );
+    second["thinking"]
+        .as_object_mut()
+        .unwrap()
+        .remove("block_binding");
+    assert_eq!(first, second);
+    let betas = |request: &str| {
+        request
+            .lines()
+            .find_map(|line| line.strip_prefix("anthropic-beta: "))
+            .unwrap()
+            .split(',')
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(betas(&requests[0]).is_subset(&betas(&requests[1])));
+    Executor::new(Executor::http_client().unwrap())
+        .generate(&request)
+        .await
+        .unwrap();
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    let later: serde_json::Value =
+        serde_json::from_str(requests[2].split_once("\r\n\r\n").unwrap().1).unwrap();
+    let retried: serde_json::Value =
+        serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(later, retried);
+    assert_eq!(betas(&requests[2]), betas(&requests[1]));
+}
+
+#[tokio::test]
+async fn signature_error_without_bound_conversation_phrase_is_not_retried() {
+    const INVALID_SIGNATURE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block."}}"#;
+    let mut fixture = Fixture::new(vec![(400, INVALID_SIGNATURE)]).await;
+    let mut request = request(&fixture, Arc::new(FixtureAccount::default()));
+    request.model.id = "claude-opus-5-5".into();
+    assert!(
+        Executor::new(Executor::http_client().unwrap())
+            .generate(&request)
+            .await
+            .is_err()
+    );
+    fixture.finish().await;
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
 }
 
 #[tokio::test]

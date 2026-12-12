@@ -165,8 +165,7 @@ test("companion clusters retain readable model width before moving into overflow
   expect(base(".composer .composer__controls")["flex-wrap"]).toBeUndefined()
   const companion = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 1280px) and (pointer: fine)"))
   expect(companion(".app--team-open .composer__controls .model-control")).toMatchObject({ flex: "1 1 var(--yc-space-16)", "min-inline-size": "var(--yc-space-16)" })
-  expect(companion(".app--team-open .composer__controls .session-status__autonomous-full").display).toBe("none")
-  expect(companion(".app--team-open .composer__controls .session-status__autonomous-word").display).toBe("inline")
+  expect(source).toContain("<ComposerStatus />")
 })
 
 test("below 768px the overflow popover uses the combined agent and model picker", () => {
