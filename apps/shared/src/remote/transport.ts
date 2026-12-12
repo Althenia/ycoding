@@ -40,7 +40,14 @@ import {
   type Scope,
   type Presentation,
 } from "./index"
-import { CONTRACT_DIGEST, decodeCompatible, IndexNoticeSchema } from "../protocol/v5/index"
+import {
+  CONTRACT_DIGEST,
+  decodeCompatible,
+  EventRecordSchema,
+  IndexNoticeSchema,
+  TrackEventFragmentSchema,
+  type EventBatch,
+} from "../protocol/v5/index"
 import {
   MOQ_REQUEST_ERROR_DOES_NOT_EXIST,
   MOQ_REQUEST_ERROR_UNAUTHORIZED,
@@ -240,6 +247,15 @@ type PendingTrackSub = {
   readonly cleanup: () => void
   superseded: boolean
 }
+type PartialTrackEvent = {
+  readonly eventID: string
+  readonly createdMs: bigint
+  readonly subscriptionID: string
+  readonly sourceEpoch: string
+  readonly bytes: Uint8Array
+  offset: number
+}
+
 type Owner = {
   readonly socket: WebSocket
   readonly connection: Connection
@@ -255,6 +271,8 @@ type Owner = {
   readonly trackSubsByID: Map<string, TrackSub>
   readonly sentAt: number[]
   readonly assets: ReservationBudget
+  readonly trackFragments: Map<number, PartialTrackEvent>
+  readonly trackFragmentBudget: ReservationBudget
   carrier?: MoqCarrier
   moqMode?: MoqActiveMode
   started: boolean
@@ -269,6 +287,57 @@ type Owner = {
   ping?: { readonly id: bigint; readonly at: number }
   rtt?: number
   remove?: () => void
+}
+
+function releaseTrackFragment(owner: Owner, requestID: number) {
+  const fragment = owner.trackFragments.get(requestID)
+  if (!fragment) return
+  owner.trackFragments.delete(requestID)
+  owner.trackFragmentBudget.release(fragment.bytes.byteLength)
+}
+
+function assembleTrackBatch(owner: Owner, requestID: number, batch: EventBatch) {
+  const marker = batch.events.find((record) => record.event?.typeName === TrackEventFragmentSchema.typeName)
+  const pending = owner.trackFragments.get(requestID)
+  if (!marker) {
+    if (pending) throw new Error("interrupted event fragment")
+    return { batch, bytes: 0 }
+  }
+  if (batch.events.length !== 1 || marker.durable || !marker.event) throw new Error("invalid event fragment")
+  const piece = decodeCompatible(TrackEventFragmentSchema, marker.event.payload)
+  const end = piece.offset + piece.data.byteLength
+  if (
+    piece.totalBytes > WireLimit.BULK_MESSAGE_BYTES ||
+    !piece.data.byteLength ||
+    piece.offset % WireLimit.BULK_PIECE_BYTES !== 0 ||
+    end > piece.totalBytes ||
+    piece.data.byteLength !== Math.min(WireLimit.BULK_PIECE_BYTES, piece.totalBytes - piece.offset)
+  ) throw new Error("invalid event fragment extent")
+  if (!pending && (piece.offset !== 0 || !owner.trackFragmentBudget.reserve(piece.totalBytes)))
+    throw new Error("event fragment budget or position")
+  const fragment = pending ?? {
+    eventID: marker.eventId,
+    createdMs: marker.createdMs,
+    subscriptionID: batch.subscriptionId,
+    sourceEpoch: batch.sourceEpoch,
+    bytes: new Uint8Array(piece.totalBytes),
+    offset: 0,
+  }
+  owner.trackFragments.set(requestID, fragment)
+  if (
+    fragment.offset !== piece.offset || fragment.bytes.byteLength !== piece.totalBytes ||
+    fragment.eventID !== marker.eventId || fragment.createdMs !== marker.createdMs ||
+    fragment.subscriptionID !== batch.subscriptionId || fragment.sourceEpoch !== batch.sourceEpoch
+  ) throw new Error("event fragment identity changed")
+  fragment.bytes.set(piece.data, piece.offset)
+  fragment.offset = end
+  if (end !== fragment.bytes.byteLength) return undefined
+  releaseTrackFragment(owner, requestID)
+  const record = decodeCompatible(EventRecordSchema, fragment.bytes)
+  if (record.eventId !== fragment.eventID || record.createdMs !== fragment.createdMs ||
+      !record.event || record.event.typeName === TrackEventFragmentSchema.typeName)
+    throw new Error("event record does not match its fragments")
+  return { batch: { ...batch, events: [record] }, bytes: end }
 }
 
 const deliveryOrdinalField = FrameSchema.fields.find((field) => field.localName === "deliveryOrdinal")!
@@ -410,6 +479,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     value.pendingTrackSubs.clear()
     value.trackSubsByRequest.clear()
     value.trackSubsByID.clear()
+    for (const id of value.trackFragments.keys()) releaseTrackFragment(value, id)
     value.logs.clear()
     value.snapshots.clear()
     value.subscriptions.clear()
@@ -767,6 +837,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
     trackSub: TrackSub,
     options?: { readonly notify?: boolean; readonly detail?: RemoteSubscriptionLostDetail; readonly unsubscribe?: boolean },
   ) => {
+    releaseTrackFragment(value, trackSub.moqRequestID)
     value.trackSubsByRequest.delete(trackSub.moqRequestID)
     value.trackSubsByID.delete(trackSub.id)
     value.liveByID.delete(trackSub.id)
@@ -935,6 +1006,8 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       trackSubsByID: new Map(),
       sentAt: [],
       assets: new ReservationBudget(32 * 1024 * 1024),
+      trackFragments: new Map(),
+      trackFragmentBudget: new ReservationBudget(WireLimit.BULK_MESSAGE_BYTES),
       started: false,
       outbox: [],
       writing: false,
@@ -1016,6 +1089,9 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
       }
     }
     const receiveTrackLifecycleEvent = (trackEvent: MoqTrackEvent) => {
+      if (trackEvent.type === "publishDone" || trackEvent.type === "trackFailed" ||
+          (trackEvent.type === "subgroupReset" && trackEvent.subgroup === 0))
+        releaseTrackFragment(value, trackEvent.requestID)
       if ((trackEvent.type === "subgroupReset" || trackEvent.type === "subgroupEnded") && trackEvent.subgroup >= 1)
         return
       if (trackEvent.type === "publishDone") {
@@ -1049,9 +1125,43 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
           removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "malformed_track_frame" } })
         return
       }
+      if (
+        trackFrame.subgroup === 0 &&
+        isFieldSet(decoded, deliveryOrdinalField) &&
+        decoded.deliveryOrdinal > 0n
+      ) {
+        process(
+          value,
+          value.connection.consumeTrack(
+            trackFrame.track,
+            LedgerClass.EVENT,
+            Number(decoded.deliveryOrdinal),
+            now(),
+            trackFrame.bytes.byteLength,
+          ),
+        )
+      }
       if (decoded.body.case === "eventBatch") {
-        const batch = decoded.body.value
-        if (isIndex || batch.scope?.target.case === "machine") {
+        const incoming = decoded.body.value
+        let assembled: ReturnType<typeof assembleTrackBatch>
+        try {
+          if ((isIndex && incoming.scope?.target.case !== "machine") ||
+            (!isIndex && (!trackSub || incoming.scope?.target.case !== "session" ||
+              incoming.scope.target.value !== trackSub.sessionID))) throw new Error("event track scope changed")
+          assembled = trackFrame.subgroup === 0
+            ? assembleTrackBatch(value, trackFrame.requestID, incoming)
+            : { batch: incoming, bytes: 0 }
+        } catch {
+          releaseTrackFragment(value, trackFrame.requestID)
+          if (trackSub)
+            removeTrackSub(value, trackSub, { notify: true, unsubscribe: true, detail: { reason: "invalid_event_fragment" } })
+          else if (value.carrier) write(value, value.carrier.unsubscribe(trackFrame.requestID))
+          return
+        }
+        if (!assembled) return
+        const batch = assembled.batch
+        const eventBytes = assembled.bytes || trackFrame.bytes.byteLength
+        if (isIndex) {
           try {
             const notices = batch.events.flatMap((record) => {
               if (record.event?.typeName !== IndexNoticeSchema.typeName) return []
@@ -1082,7 +1192,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             return
           }
           if (trackSub.subscription.hydration === "active") {
-            if (trackSub.bufferedBytes + trackFrame.bytes.byteLength > value.connection.budgets.eventQueueBytes) {
+            if (trackSub.bufferedBytes + eventBytes > value.connection.budgets.eventQueueBytes) {
               trackSub.buffered.length = 0
               trackSub.bufferedBytes = 0
               trackSub.subscription.hydration = "invalidated"
@@ -1090,7 +1200,7 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
             }
             if (trackSub.subscription.hydration === "active") {
               trackSub.buffered.push({ sourceEpoch: batch.sourceEpoch, events })
-              trackSub.bufferedBytes += trackFrame.bytes.byteLength
+              trackSub.bufferedBytes += eventBytes
             }
           }
           if (trackSub.subscription.hydration === "idle") {
@@ -1102,22 +1212,6 @@ export function createRemoteTransport(options: RemoteTransportOptions): RemoteTr
               handlers.onEvents?.(trackSub.sessionID, events)
           }
         }
-      }
-      if (
-        trackFrame.subgroup === 0 &&
-        isFieldSet(decoded, deliveryOrdinalField) &&
-        decoded.deliveryOrdinal > 0n
-      ) {
-        process(
-          value,
-          value.connection.consumeTrack(
-            trackFrame.track,
-            LedgerClass.EVENT,
-            Number(decoded.deliveryOrdinal),
-            now(),
-            trackFrame.bytes.byteLength,
-          ),
-        )
       }
       if (decoded.body.case === "streamEnd" && trackSub && currentOwner(value)) {
         removeTrackSub(value, trackSub, { notify: true, detail: { reason: "stream_ended" } })

@@ -1022,7 +1022,7 @@ async fn accounting(client: &Client, session_gen: u64, id: String, revision: u64
     };
     let (diagnostics, usage, tree) = futures_util::join!(
         read("session.diagnostics", None),
-        read("session.usage", None),
+        read("session.usage", Some(json!({"scope":"session"}))),
         read("session.usage", Some(json!({"scope":"subtree"})))
     );
     Reply::Accounting(
@@ -1048,6 +1048,7 @@ struct SessionView {
     location: Location,
     epoch: String,
     transcript: Transcript,
+    layout: view::TranscriptCache,
     autonomy: Value,
     todos: Vec<Value>,
     shells: Vec<shell::Shell>,
@@ -1359,12 +1360,17 @@ impl App {
     pub(crate) fn usage_summary(&self) -> Option<&Value> {
         self.usage
             .as_ref()
-            .filter(|value| value.is_object())
+            .filter(|value| {
+                value.is_object() && (value["scope"].is_null() || value["scope"] == "session")
+            })
             .or_else(|| {
                 self.diagnostics
                     .as_ref()
                     .map(|value| &value["requests"])
-                    .filter(|value| value.is_object())
+                    .filter(|value| {
+                        value.is_object()
+                            && (value["scope"].is_null() || value["scope"] == "session")
+                    })
             })
     }
 
@@ -2886,6 +2892,7 @@ impl App {
             location,
             epoch: self.epoch.clone(),
             transcript,
+            layout: self.transcript_layout.take(),
             autonomy: std::mem::take(&mut self.autonomy),
             todos: std::mem::take(&mut self.todos),
             shells: std::mem::take(&mut self.shells),
@@ -2898,6 +2905,7 @@ impl App {
             return;
         };
         self.transcript = view.transcript;
+        *self.transcript_layout.get_mut() = view.layout;
         self.autonomy = view.autonomy;
         self.todos = view.todos;
         self.shells = view.shells;
@@ -4403,8 +4411,20 @@ impl App {
                     if let Some(url) = frame.lines.get(row).and_then(|line| line.link_at(col)) {
                         return Action::OpenUrl(url.to_owned());
                     }
-                    if let Some(hit) = frame.lines.get(row).and_then(|line| line.hit.clone()) {
+                    if let Some(line) = frame.lines.get(row)
+                        && let Some(hit) = line.hit.clone()
+                    {
                         match hit {
+                            Hit::CopyMessage { message, col: icon } => {
+                                if (col == icon || col == icon + 1)
+                                    && terminal::cells(line, frame.width).get(icon).is_some_and(
+                                        |(_, cell)| cell == crate::message_menu::COPY_ICON,
+                                    )
+                                {
+                                    return crate::message_menu::content(self, &message)
+                                        .map_or(Action::None, Action::Copy);
+                                }
+                            }
                             Hit::Toggle { target, .. } if target == "project-member-actions" => {
                                 if crate::composer::project_confirmation(self).is_none()
                                     && let Some(key) = crate::project_members::inline_action_key(
@@ -4501,13 +4521,6 @@ impl App {
                                 }
                             }
                         }
-                    } else if let Some(menu) = self.message_menu_at(
-                        dimensions,
-                        row,
-                        col,
-                        crate::message_menu::Context::default(),
-                    ) {
-                        self.open_message_menu(Some(menu), dimensions);
                     } else if self.id.is_none()
                         && let Some(text) = frame.lines.get(row).map(|line| line.text.as_str())
                     {
@@ -5133,6 +5146,11 @@ impl App {
                         if let Some(choice) =
                             choices.into_iter().nth(*selected).map(|choice| choice.pick)
                         {
+                            let current = self
+                                .preferred_models
+                                .get(&self.id)
+                                .unwrap_or(&self.transcript.info["model"]);
+                            let mut next_index = 0;
                             let selection = match choice {
                                 Pick::Model(model) => {
                                     if is_antigravity(&model) {
@@ -5150,16 +5168,13 @@ impl App {
                                             )
                                         }
                                     } else if !matches!(stage, Stage::Speed(_))
-                                        && let Some(next) =
-                                            crate::model::speed_stage(&self.models, &model)
+                                        && let Some((next, index)) =
+                                            crate::model::speed_stage(&self.models, &model, current)
                                     {
                                         *stage = next;
+                                        next_index = index;
                                         None
                                     } else {
-                                        let current = self
-                                            .preferred_models
-                                            .get(&self.id)
-                                            .unwrap_or(&self.transcript.info["model"]);
                                         match crate::model::choose_catalog_model(
                                             model,
                                             current,
@@ -5174,10 +5189,6 @@ impl App {
                                     }
                                 }
                                 Pick::Profile(model, profile) => {
-                                    let current = self
-                                        .preferred_models
-                                        .get(&self.id)
-                                        .unwrap_or(&self.transcript.info["model"]);
                                     match crate::model::advance(
                                         model,
                                         profile,
@@ -5193,7 +5204,7 @@ impl App {
                                 }
                                 Pick::Selection(r) => Some(r),
                             };
-                            *selected = 0;
+                            *selected = next_index;
                             filter.clear();
                             if let Some(value) = &selection
                                 && let Some(op) = crate::drafting::chosen(self, value)
@@ -7118,6 +7129,9 @@ impl App {
         self.transcript.sample_execution(controls.running);
         self.reconcile_receipt(true);
         self.fresh = true;
+        if self.notice == "Synchronizing Session" || self.notice.starts_with("Connection lost") {
+            self.status("Connected", false);
+        }
         crate::composer::invalidate(self);
         self.shell_sync.invalidate();
     }
@@ -7145,6 +7159,7 @@ impl App {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        let had_reconciled = !reconciled.is_empty();
         for id in reconciled {
             self.uncertain.remove(&Identity::Decision(id.clone()));
             if open.contains(&id)
@@ -7159,6 +7174,13 @@ impl App {
                     false,
                 ));
             }
+        }
+        if had_reconciled
+            && self.uncertain.is_empty()
+            && self.notice == "Decision outcome uncertain. This request will not be repeated."
+        {
+            self.notice.clear();
+            self.danger = false;
         }
     }
 
@@ -7349,7 +7371,7 @@ impl App {
         }
     }
 
-    fn bind_connection(&mut self, location: Location, epoch: &str) {
+    pub(crate) fn bind_connection(&mut self, location: Location, epoch: &str) {
         if self.epoch != epoch {
             self.views.clear();
             self.inline_projects = None;
@@ -8635,9 +8657,6 @@ fn settle_session_sync(app: &mut App, state: &mut LiveState) -> SyncSettle {
     }) {
         Ok(controls) => {
             app.establish_controls(controls);
-            if app.notice == "Synchronizing Session" || app.notice.starts_with("Connection lost") {
-                app.status("Connected", false);
-            }
         }
         Err(error) => app.session_sync_error = Some(error.to_string()),
     }
@@ -13215,6 +13234,72 @@ mod tests {
     }
 
     #[test]
+    fn message_copy_design_uses_small_controls_instead_of_body_popovers() {
+        let user = "Prompt with **formatting**";
+        let reply = "Answer with `code`";
+        let file = json!({"name":"attachment.png","mime":"image/png","content":{"type":"managed","digest":"synthetic"}});
+        for (size, files) in [((80, 24), Vec::new()), ((110, 40), vec![file])] {
+            let mut app = transcript_app(
+                "ses_copy_icon",
+                vec![
+                    json!({"id":"user","type":"user","text":user,"files":files,"time":{"consumed":1}}),
+                    json!({"id":"answer","type":"assistant","content":[{"type":"text","text":reply}]}),
+                ],
+            );
+            for text in ["Prompt with", "Answer with"] {
+                let at = locate(&app, size, text);
+                assert!(matches!(click_at(&mut app, size, at), Action::None));
+                assert!(app.message_menu.is_none());
+            }
+            let grid = crate::testing::grid(&view::frame(&app, size));
+            let rows = grid.rows();
+            let icons = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(row, text)| {
+                    let byte = text.find('⧉')?;
+                    Some((row, terminal::cell_width(&text[..byte])))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(icons.len(), 2);
+            let bubble_left = rows[icons[0].0 - 1]
+                .find('╰')
+                .map(|byte| terminal::cell_width(&rows[icons[0].0 - 1][..byte]));
+            assert_eq!(Some(icons[0].1), bubble_left);
+            assert!(rows[icons[0].0].contains("✓✓"));
+            assert!(rows[icons[1].0].contains("YCODING ⧉"));
+            for ((row, col), expected) in icons.into_iter().zip([user, reply]) {
+                assert!(matches!(
+                    click_at(&mut app, size, (row, col - 1)),
+                    Action::None
+                ));
+                assert!(matches!(
+                    click_at(&mut app, size, (row, col)),
+                    Action::Copy(text) if text == expected
+                ));
+                assert!(matches!(
+                    click_at(&mut app, size, (row, col + 1)),
+                    Action::Copy(text) if text == expected
+                ));
+                let start = locate(
+                    &app,
+                    size,
+                    if expected == user {
+                        "Prompt with"
+                    } else {
+                        "Answer with"
+                    },
+                );
+                assert!(matches!(
+                    drag_between(&mut app, size, start, (row, col)),
+                    Action::None
+                ));
+                assert!(!app.selection_text(size).contains('⧉'));
+            }
+        }
+    }
+
+    #[test]
     fn message_actions_copy_canonical_markdown_and_selection_copies_tables_as_markdown() {
         let size = (100, 40);
         let source = "Intro line for the answer.\n\n| Host | State |\n| :--- | ---: |\n| alpha | ready |\n| beta | down |\n\n```text\n  +--+\n  |  |\n  +--+\n```";
@@ -13228,7 +13313,13 @@ mod tests {
             })],
         );
         let intro = locate(&app, size, "Intro line");
-        assert!(matches!(click_at(&mut app, size, intro), Action::None));
+        app.edit(
+            Key::MenuClick {
+                row: intro.0,
+                col: intro.1,
+            },
+            size,
+        );
         assert_eq!(
             app.message_menu.as_ref().map(|menu| menu.id.as_str()),
             Some("msg_a1")
@@ -13238,7 +13329,13 @@ mod tests {
         assert!(!frame.lines.iter().any(|line| line.text.contains(" Undo")));
         assert!(matches!(app.edit(Key::Enter, size), Action::Copy(text) if text == source));
         assert!(app.message_menu.is_none());
-        click_at(&mut app, size, intro);
+        app.edit(
+            Key::MenuClick {
+                row: intro.0,
+                col: intro.1,
+            },
+            size,
+        );
         assert!(matches!(app.edit(Key::Escape, size), Action::None));
         assert!(app.message_menu.is_none());
 
@@ -13291,7 +13388,13 @@ mod tests {
             "data": {"text": "Queued **follow-up**"}
         })];
         let queued = locate(&app, size, "Queued");
-        click_at(&mut app, size, queued);
+        app.edit(
+            Key::MenuClick {
+                row: queued.0,
+                col: queued.1,
+            },
+            size,
+        );
         let frame = view::frame(&app, size);
         for label in [" Copy", " Undo", " Edit"] {
             assert!(
@@ -13315,7 +13418,13 @@ mod tests {
         assert!(app.message_menu.is_none());
 
         for accepted in [false, true] {
-            click_at(&mut app, size, queued);
+            app.edit(
+                Key::MenuClick {
+                    row: queued.0,
+                    col: queued.1,
+                },
+                size,
+            );
             app.edit(Key::Down, size);
             app.edit(Key::Down, size);
             let Action::Control(identity, call, _) = app.edit(Key::Enter, size) else {
@@ -17450,7 +17559,7 @@ mod tests {
             json!({"model":{"providerID":"antigravity","id":"gemini-4-neon"},"context":{"total":120,"limit":1000,"percent":12},"tokens":{"uncachedInput":100,"output":20,"reasoning":0,"cacheRead":0,"cacheWrite":0},"cache":{"readReported":true,"writeReported":false,"hitRatio":0}}),
         );
         app.usage = Some(
-            json!({"logical":1,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}),
+            json!({"scope":"session","logical":1,"tokens":{"input":100,"output":20,"reasoning":0,"cache":{"read":0,"write":0}}}),
         );
         app.run(Command::Context, 100);
         let render = |app: &App| {
@@ -17474,21 +17583,20 @@ mod tests {
         );
         assert!(
             text.lines()
-                .any(|row| row.contains("Estimated total cost") && row.contains("—")),
+                .any(|row| row.contains("Session estimated cost") && row.contains("—")),
             "{text}"
         );
         app.usage.as_mut().unwrap()["cost"] = json!(0);
         assert!(
             render(&app)
                 .lines()
-                .any(|row| row.contains("Estimated total cost") && row.contains("$0.00"))
+                .any(|row| row.contains("Session estimated cost") && row.contains("$0.00"))
         );
-        app.usage.as_mut().unwrap()["scope"] = json!("family");
         app.usage.as_mut().unwrap()["cost"] = json!(0.004);
         assert!(
             render(&app)
                 .lines()
-                .any(|row| row.contains("Family estimated cost") && row.contains("<$0.01"))
+                .any(|row| row.contains("Session estimated cost") && row.contains("<$0.01"))
         );
         app.diagnostics.as_mut().unwrap()["model"]["providerID"] = json!("anthropic");
         app.diagnostics.as_mut().unwrap()["cache"]["mechanism"] = json!("provider-reported");

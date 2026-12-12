@@ -143,6 +143,7 @@ pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Resul
     {
         return Ok(());
     }
+    reclaim_backup_temporaries(&parent, &database, name, &original, budget)?;
     let mut prefix = name.as_encoded_bytes().to_vec();
     prefix.extend(b".tmp-");
     let owned_name = |name: &std::ffi::OsStr| {
@@ -254,6 +255,101 @@ pub(crate) fn reclaim_recovery_stages(database: &Path, budget: &Budget) -> Resul
         sync_parent(&database)?;
     }
     Ok(())
+}
+
+// Backup and marker staging files are named `<target>.tmp-<pid>-<counter>` and are
+// written only by their owning process, so a dead owner proves abandonment.
+#[cfg(unix)]
+fn reclaim_backup_temporaries(
+    parent: &Path,
+    database: &Path,
+    name: &std::ffi::OsStr,
+    original: &std::fs::Metadata,
+    budget: &Budget,
+) -> Result<(), Error> {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    let same = |a: &fs::Metadata, b: &fs::Metadata| (a.dev(), a.ino()) == (b.dev(), b.ino());
+    let mut removed = 0_usize;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let Some(pid) = backup_temporary_owner(name, &entry.file_name()) else {
+            continue;
+        };
+        if process_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !meta.is_file() || meta.uid() != original.uid() || meta.mode() & 0o077 != 0 {
+            continue;
+        }
+        let unlinked = budget.publish(|| {
+            let current = fs::symlink_metadata(&path)?;
+            if !same(&meta, &current)
+                || !same(original, &fs::symlink_metadata(database)?)
+                || process_alive(pid)
+            {
+                return Ok(false);
+            }
+            fs::remove_file(&path)?;
+            Ok(true)
+        });
+        match unlinked {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if removed > 0 {
+        sync_parent(database)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn backup_temporary_owner(database: &std::ffi::OsStr, name: &std::ffi::OsStr) -> Option<u32> {
+    let suffix = name
+        .as_encoded_bytes()
+        .strip_prefix(database.as_encoded_bytes())?;
+    let (target, owner) = std::str::from_utf8(suffix).ok()?.rsplit_once(".tmp-")?;
+    if !(target.starts_with(".pre-prune-backup") || target.starts_with(".pre-upgrade"))
+        || target.contains(".tmp-")
+    {
+        return None;
+    }
+    let (pid, counter) = owner.split_once('-')?;
+    counter
+        .parse::<u64>()
+        .ok()
+        .filter(|n| n.to_string() == counter)?;
+    pid.parse::<u32>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == pid)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    const ESRCH: i32 = 3;
+    if pid == std::process::id() {
+        return true;
+    }
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    if unsafe { kill(pid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(ESRCH)
 }
 
 fn stage_recovery(source: &mut File, staged: &Path, bytes: u64) -> io::Result<()> {

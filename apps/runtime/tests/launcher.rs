@@ -668,6 +668,40 @@ fn managed_contender_waits_for_a_retiring_owner_that_still_holds_the_store() {
 }
 
 #[test]
+fn managed_contender_outlasts_a_retiring_owner_that_releases_after_fifteen_seconds() {
+    let directory = Directory::new();
+    let file = directory.registration("local");
+    // A wedged owner withdraws its registration but keeps the election lease until its
+    // shutdown deadline ends the process; admission must not give up before that.
+    let election = hold(&file.with_file_name("service-local.json.lock"));
+    let retiring = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(17));
+        drop(election);
+    });
+    let mut contender = Runtime::spawn(
+        directory.isolated("test-v1", "local"),
+        &["serve", "--service", "--port", "0"],
+    );
+    let line = contender.ready();
+    retiring.join().unwrap();
+    let registration = read(&file);
+    let url = string(&registration, "url");
+    assert_eq!(line, format!("server listening on {url}"));
+    assert_eq!(
+        request(
+            &url,
+            "/api/health",
+            Some(&string(&registration, "password")),
+            None
+        )
+        .0,
+        200
+    );
+    contender.signal("-TERM");
+    assert!(contender.wait().success());
+}
+
+#[test]
 fn managed_service_yields_with_a_recorded_reason_when_a_private_runtime_owns_the_store() {
     let directory = Directory::new();
     let mut private = Runtime::spawn(
@@ -1561,6 +1595,21 @@ mod store_path {
     fn store_files(root: &Path) -> Vec<String> {
         tree(root)
             .into_keys()
+            .filter(|name| {
+                let path = Path::new(name);
+                !path.parent().is_some_and(|parent| {
+                    parent
+                        .file_name()
+                        .is_some_and(|component| component == "log")
+                        && path
+                            .file_stem()
+                            .and_then(|stem| stem.to_str())
+                            .is_some_and(|stem| stem == "ycoding" || stem.starts_with("ycoding-"))
+                        && path
+                            .extension()
+                            .is_some_and(|extension| extension == "lock")
+                })
+            })
             .filter(|name| {
                 ["redb", "stable-import", ".lock", "pre-prune", "analytics"]
                     .iter()

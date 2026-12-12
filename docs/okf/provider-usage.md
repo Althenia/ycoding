@@ -17,10 +17,11 @@ sources:
 - id: runtime-doc
   resource: repo:///docs/runtime.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-09T04:52:07Z'
+  by: ycoding/0.16.1
+  at: '2026-12-10T00:04:22Z'
 verified: []
 ---
+
 
 ## Operations
 
@@ -86,7 +87,7 @@ Usage publication stages prompt and task costs per Session subtree and prompt an
 
 A published Usage revision stays current only while its source tables are unchanged, and admission receipts are among them because prompt attribution resolves through them and receipt backfill or re-admission after a revert can change the attribution of retained requests; event, message and credential writes do not invalidate it.[^runtime-doc]
 
-Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`.[^runtime-doc]
+Usage reads never register, queue, or refresh a prepared presentation: the publisher registers the backend summary and standard reports, each publication that replaces the revision queues refreshes for retained Session-scoped and custom presentations while reads serve the last good revision, and a custom presentation is prepared only on an explicit request, which `session.usage`, `session.usageReport`, and `usage.report` issue only when no presentation exists for their scope and input, and which `usage.dashboard` issues with `refresh: true`. A normal dashboard read can return its ready summary with missing or failed optional report sections omitted.[^runtime-doc]
 
 ## Related Concepts
 

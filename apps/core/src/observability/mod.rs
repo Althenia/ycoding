@@ -3,6 +3,8 @@ mod format;
 mod layer;
 pub mod memory;
 mod otlp;
+pub mod rotation;
+pub use rotation::Rotation;
 
 use crate::{
     event_feed::{Feed, Payload, Scope, Subscriber},
@@ -12,7 +14,6 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
@@ -58,6 +59,7 @@ pub struct Options {
     pub local: bool,
     pub environment: BTreeMap<String, String>,
     pub events: Option<Feed>,
+    pub rotation: Rotation,
 }
 
 impl Options {
@@ -69,6 +71,7 @@ impl Options {
             local,
             environment: std::env::vars().collect(),
             events: None,
+            rotation: Rotation::default(),
         }
     }
 }
@@ -132,7 +135,7 @@ pub(crate) fn ensure_log_directory(path: &Path) -> io::Result<()> {
     })
 }
 
-fn open_log(options: &Options) -> Result<File, Error> {
+fn open_log(options: &Options) -> Result<rotation::RotatingFile, Error> {
     ensure_log_directory(&options.log_directory).map_err(|error| {
         if error.kind() == io::ErrorKind::InvalidData {
             Error::UnsafeDirectory
@@ -140,32 +143,19 @@ fn open_log(options: &Options) -> Result<File, Error> {
             Error::File
         }
     })?;
-    let mut open = OpenOptions::new();
-    open.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let file = open.open(config::file(options)).map_err(|_| Error::File)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|_| Error::File)?;
-    }
-    Ok(file)
+    rotation::RotatingFile::open(config::file(options), options.rotation, SystemTime::now())
+        .map_err(|_| Error::File)
 }
 
 fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
-    let (file, persistent): (Box<dyn Write + Send>, bool) = match open_log(&options) {
-        Ok(file) => (Box::new(file), true),
+    let (file, persistent) = match open_log(&options) {
+        Ok(file) => (Some(file), true),
         Err(Error::UnsafeDirectory) if allow_nonpersistent => {
             eprintln!(
                 "YCoding diagnostic logging disabled: {}",
                 Error::UnsafeDirectory
             );
-            (Box::new(io::sink()), false)
+            (None, false)
         }
         Err(error) => return Err(error),
     };
@@ -213,6 +203,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                     },
                     shared: worker_shared,
                     events,
+                    warned: None,
                 };
                 let mut log_deadline: Option<Instant> = None;
                 let mut span_deadline: Option<Instant> = None;
@@ -241,7 +232,9 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                             if let Some(exporter) = &mut worker.exporter {
                                 runtime.block_on(exporter.flush(true));
                             }
-                            worker.file.flush().map_err(|_| Error::File)?;
+                            if let Some(file) = &mut worker.file {
+                                let _ = file.flush();
+                            }
                             return Ok(());
                         }
                         Ok(Command::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -354,12 +347,13 @@ struct Record {
     trace: Option<(String, String)>,
 }
 struct Worker {
-    file: Box<dyn Write + Send>,
+    file: Option<rotation::RotatingFile>,
     print: bool,
     run: String,
     shared: Arc<Shared>,
     events: Option<EventSubscription>,
     exporter: Option<otlp::Exporter>,
+    warned: Option<Instant>,
 }
 impl Worker {
     fn log(&mut self, record: Record) -> Result<(), Error> {
@@ -367,9 +361,19 @@ impl Worker {
             return Ok(());
         }
         let text = format::record(&record, &self.run);
-        self.file
-            .write_all(text.as_bytes())
-            .map_err(|_| Error::File)?;
+        if let Some(file) = &mut self.file
+            && let Err(error) = file.write_record(text.as_bytes(), record.time)
+            && self
+                .warned
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.warned = Some(Instant::now());
+            let _ = writeln!(
+                io::stderr().lock(),
+                "YCoding diagnostic log write failed: {:?}",
+                error.kind()
+            );
+        }
         if self.print {
             io::stderr()
                 .lock()

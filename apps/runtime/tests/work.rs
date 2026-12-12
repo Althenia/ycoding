@@ -227,6 +227,7 @@ async fn outstanding_reports_work_owed_running_failed_and_lost_sessions() {
         admit_pending("ses_out_pending").await;
         let lease = world().core.execution.job_shells().background(&Job {
             session_id: id("ses_out_shell"),
+            shell_id: "shl_out_running".into(),
             call_id: "call_out_shell".into(),
             command: "sleep 600".into(),
         });
@@ -499,10 +500,10 @@ async fn a_job_shell_notice_for_a_missing_session_fails_as_not_found() {
             .deliver(Notice::Completed {
                 job: Job {
                     session_id: id("ses_job_notice_missing"),
+                    shell_id: "sh_job_notice_missing".into(),
                     call_id: "call_job_notice_missing".into(),
                     command: "echo done".into(),
                 },
-                shell_id: "sh_job_notice_missing".into(),
                 state: "completed",
                 text: "done".into(),
                 resume: true,

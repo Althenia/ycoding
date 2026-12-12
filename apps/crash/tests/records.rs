@@ -171,7 +171,11 @@ fn the_log_directory_follows_the_runtime_data_layout() {
     );
     assert_eq!(
         log_directory("local", os("relative"), os("/home/me")).unwrap(),
-        Path::new("/home/me/.local/share/ycoding/log")
+        Path::new("/home/me/.ycoding/data/log")
+    );
+    assert_eq!(
+        log_directory("beta", os("relative"), os("/home/me")).unwrap(),
+        Path::new("/home/me/.ycoding/beta/data/log")
     );
     assert_eq!(log_directory("latest", None, os("relative")), None);
     assert_eq!(log_directory("latest", None, None), None);

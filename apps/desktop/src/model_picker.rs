@@ -22,18 +22,12 @@ pub(crate) fn record_usage(
 #[cfg(any(test, target_os = "macos"))]
 mod rows {
     use crate::{
-        ui::{ModelChoice, ModelIdentity, ModelItem},
+        ui::{ModelChoice, ModelIdentity, ModelItem, SpeedTier},
         view,
     };
 
     #[derive(Debug, PartialEq, Eq)]
-    pub struct Key(ModelIdentity);
-
-    impl From<&ModelIdentity> for Key {
-        fn from(identity: &ModelIdentity) -> Self {
-            Self(identity.clone())
-        }
-    }
+    pub struct Key(ModelIdentity, Option<String>);
 
     pub struct Row<'a> {
         pub item: &'a ModelItem,
@@ -44,8 +38,92 @@ mod rows {
 
     impl Row<'_> {
         pub fn key(&self) -> Key {
-            Key::from(&self.item.identity)
+            Key(
+                self.item.identity.clone(),
+                self.recent.and_then(|choice| choice.profile.clone()),
+            )
         }
+    }
+
+    pub fn family(item: &ModelItem) -> &str {
+        item.speed
+            .as_ref()
+            .map_or(&item.identity.id, |speed| &speed.base)
+    }
+
+    pub fn display_name(items: &[ModelItem], item: &ModelItem) -> String {
+        let Some(speed) = &item.speed else {
+            return item.name.clone();
+        };
+        if let Some(base) = items.iter().find(|base| {
+            base.identity.provider_id == item.identity.provider_id
+                && base.identity.id == speed.base
+                && base.speed.is_none()
+        }) {
+            return base.name.clone();
+        }
+        let name = item.name.trim_end();
+        let tail = match speed.tier {
+            SpeedTier::Fast => "fast",
+            SpeedTier::Ultrafast => "ultrafast",
+        };
+        if name.len() > tail.len()
+            && name
+                .get(name.len() - tail.len()..)
+                .is_some_and(|end| end.eq_ignore_ascii_case(tail))
+        {
+            let prefix = &name[..name.len() - tail.len()];
+            if prefix.ends_with([' ', '-', '–', '—', ':']) {
+                let base = prefix.trim_end_matches([' ', '-', '–', '—', ':']);
+                if !base.is_empty() {
+                    return base.to_owned();
+                }
+            }
+        }
+        name.to_owned()
+    }
+
+    fn tier(item: &ModelItem) -> usize {
+        match item.speed.as_ref().map(|speed| speed.tier) {
+            None => 0,
+            Some(SpeedTier::Fast) => 1,
+            Some(SpeedTier::Ultrafast) => 2,
+        }
+    }
+
+    pub fn speeds(
+        items: &[ModelItem],
+        selected: &ModelItem,
+        profile: Option<&str>,
+        variant: Option<&str>,
+    ) -> impl Iterator<Item = (&'static str, bool, ModelChoice)> + use<> {
+        let routes = ["Standard", "Fast", "Ultrafast"].map(|label| (label, None));
+        let routes = items.iter().fold(routes, |mut routes, candidate| {
+            if candidate.identity.provider_id == selected.identity.provider_id
+                && family(candidate) == family(selected)
+                && let Some(variants) = view::variants(candidate, profile)
+            {
+                let route = &mut routes[tier(candidate)].1;
+                if route.is_none() || candidate.identity == selected.identity {
+                    *route = Some((
+                        candidate.identity == selected.identity,
+                        ModelChoice {
+                            identity: candidate.identity.clone(),
+                            profile: profile.map(str::to_owned),
+                            variant: variant
+                                .filter(|name| variants.iter().any(|value| value == name))
+                                .map(str::to_owned),
+                        },
+                    ));
+                }
+            }
+            routes
+        });
+        let show = selected.speed.is_some() || routes[1].1.is_some() || routes[2].1.is_some();
+        routes.into_iter().filter_map(move |(label, route)| {
+            let (active, choice) = route.filter(|_| show)?;
+            Some((label, active, choice))
+        })
     }
 
     pub fn rows<'a>(
@@ -55,20 +133,32 @@ mod rows {
     ) -> Vec<Row<'a>> {
         let query = query.trim().to_lowercase();
         let matches = |item: &ModelItem| {
+            let name = display_name(items, item);
             [
-                item.name.as_str(),
-                item.identity.id.as_str(),
+                name.as_str(),
+                family(item),
                 item.identity.provider_id.as_str(),
             ]
             .into_iter()
             .any(|value| value.to_lowercase().contains(&query))
         };
+        let key = |item: &'a ModelItem| (item.identity.provider_id.as_str(), family(item));
+        let rank = |item: &ModelItem| (!item.enabled && item.profiles.is_empty(), tier(item));
+        let mut families = std::collections::HashMap::new();
+        for item in items {
+            let base = families.entry(key(item)).or_insert(item);
+            if rank(item) < rank(base) {
+                *base = item;
+            }
+        }
         let mut shown = std::collections::HashSet::new();
+        let mut recent_profiles = std::collections::HashSet::new();
         let mut rows = Vec::new();
         for (_, choice) in recent.iter().filter(|_| query.is_empty()) {
             if let Some(item) = items.iter().find(|item| item.identity == choice.identity)
-                && shown.insert((&item.identity.provider_id, &item.identity.id))
+                && recent_profiles.insert((key(item), choice.profile.as_deref()))
             {
+                shown.insert(key(item));
                 let heading = rows.is_empty().then_some("Recent");
                 rows.push(Row {
                     item,
@@ -77,11 +167,9 @@ mod rows {
                 });
             }
         }
-        let mut all = items
-            .iter()
-            .filter(|item| {
-                matches(item) && shown.insert((&item.identity.provider_id, &item.identity.id))
-            })
+        let mut all = families
+            .into_iter()
+            .filter_map(|(key, item)| (!shown.contains(&key) && matches(item)).then_some(item))
             .collect::<Vec<_>>();
         all.sort_by(|left, right| {
             (&left.identity.provider_id, &left.name, &left.identity.id).cmp(&(
@@ -105,21 +193,32 @@ mod rows {
     }
 
     pub fn choose(
+        items: &[ModelItem],
         item: &ModelItem,
         prior: Option<(&ModelIdentity, Option<&str>, Option<&str>)>,
         recent: Option<&ModelChoice>,
     ) -> ModelChoice {
+        let item = prior
+            .filter(|_| recent.is_none())
+            .and_then(|(identity, _, _)| {
+                items.iter().find(|candidate| {
+                    candidate.identity == *identity
+                        && candidate.identity.provider_id == item.identity.provider_id
+                        && family(candidate) == family(item)
+                })
+            })
+            .unwrap_or(item);
+        if let Some(recent) = recent {
+            return recent.clone();
+        }
         let (profile, variant) = if let Some((model, profile, variant)) = prior
             && model == &item.identity
         {
             (profile, variant)
         } else if let Some((model, Some(profile), _)) = prior
             && model.provider_id == item.identity.provider_id
-            && recent.is_none_or(|choice| choice.profile.is_none())
         {
             (Some(profile), None)
-        } else if let Some(recent) = recent {
-            (recent.profile.as_deref(), recent.variant.as_deref())
         } else if !item.enabled && item.profiles.len() == 1 && item.profiles[0].active {
             (Some(item.profiles[0].name.as_str()), None)
         } else {
@@ -173,12 +272,12 @@ mod rows {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use rows::{Key, choose, context, needs_profile, rows};
+pub(crate) use rows::{Key, choose, context, display_name, family, needs_profile, rows, speeds};
 
 #[cfg(test)]
 mod tests {
     use super::{record_usage, rows::*};
-    use crate::ui::{ModelChoice, ModelIdentity, ModelItem, ModelProfile};
+    use crate::ui::{ModelChoice, ModelIdentity, ModelItem, ModelProfile, ModelSpeed, SpeedTier};
 
     fn item(provider_id: &str, id: &str) -> ModelItem {
         ModelItem {
@@ -197,6 +296,7 @@ mod tests {
                     variants: vec!["high".into()],
                 })
                 .into(),
+            speed: None,
         }
     }
 
@@ -206,6 +306,59 @@ mod tests {
             profile: profile.map(str::to_owned),
             variant: Some("high".into()),
         }
+    }
+
+    #[test]
+    fn speed_families_project_recents_and_orphans_without_losing_targets() {
+        let mut base = item("p", "standard");
+        base.profiles[1].variants = vec!["max".into()];
+        let mut fast = item("p", "priority");
+        fast.name = "Shared Fast".into();
+        fast.speed = Some(ModelSpeed {
+            base: "standard".into(),
+            tier: SpeedTier::Fast,
+        });
+        let mut orphan = item("p", "orphan-route");
+        orphan.name = "Other Ultrafast".into();
+        orphan.speed = Some(ModelSpeed {
+            base: "absent".into(),
+            tier: SpeedTier::Ultrafast,
+        });
+        let mut unrelated = item("p", "unrelated-fast");
+        unrelated.name = "Unrelated Fast".into();
+        let items = [base, fast, orphan, unrelated];
+        let recent_choice = choice(&items[1], Some("Home"));
+        let recent = [
+            (3, recent_choice.clone()),
+            (2, choice(&items[0], Some("Home"))),
+        ];
+        let listed = rows(&items, &recent, "");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(display_name(&items, listed[0].item), "Shared");
+        assert_eq!(
+            choose(&items, listed[0].item, None, listed[0].recent),
+            recent_choice
+        );
+        assert_eq!(display_name(&items, &items[2]), "Other");
+        assert_eq!(display_name(&items, &items[3]), "Unrelated Fast");
+        assert_eq!(rows(&items, &[], "shared").len(), 1);
+        assert_eq!(
+            choose(
+                &items,
+                &items[0],
+                Some((&items[1].identity, Some("Home"), Some("high"))),
+                None
+            ),
+            recent_choice
+        );
+        let speeds = speeds(&items, &items[1], Some("Home"), Some("high")).collect::<Vec<_>>();
+        assert_eq!(speeds.len(), 2);
+        assert_eq!((speeds[0].0, speeds[0].1), ("Standard", false));
+        assert_eq!((speeds[1].0, speeds[1].1), ("Fast", true));
+        assert_eq!(speeds[1].2, recent_choice);
+        assert_eq!(speeds[0].2.identity, items[0].identity);
+        assert_eq!(speeds[0].2.profile.as_deref(), Some("Home"));
+        assert_eq!(speeds[0].2.variant, None);
     }
 
     #[test]
@@ -259,12 +412,12 @@ mod tests {
                 .filter_map(|row| row.recent)
                 .map(|choice| choice.profile.as_deref())
                 .collect::<Vec<_>>(),
-            [Some("Work")],
+            [Some("Work"), None, Some("Home")],
         );
         let prior = Some((&model.identity, Some("Home"), Some("high")));
         assert_eq!(
-            choose(model, prior, listed[0].recent),
-            choice(model, Some("Home"))
+            choose(&items, model, prior, listed[0].recent),
+            choice(model, Some("Work"))
         );
         assert!(needs_profile(model, &choice(model, Some("Home"))));
         assert!(rows(&items, &restored, " HOME ").is_empty());
@@ -320,7 +473,7 @@ mod tests {
             crate::management::provider_display_name("anthropic", None),
             "Anthropic"
         );
-        let chosen = choose(&model, None, None);
+        let chosen = choose(&[], &model, None, None);
         assert!(needs_profile(&model, &chosen));
         assert_eq!(
             crate::view::variants(&model, Some("Home")).unwrap(),
@@ -328,11 +481,11 @@ mod tests {
         );
         model.enabled = false;
         model.profiles.retain(|profile| profile.active);
-        let only = choose(&model, None, None);
+        let only = choose(&[], &model, None, None);
         assert_eq!(only.profile.as_deref(), Some("Home"));
         assert!(!needs_profile(&model, &only));
         let prior = Some((&model.identity, Some("missing"), Some("high")));
-        let stale = choose(&model, prior, None);
+        let stale = choose(&[], &model, prior, None);
         assert_eq!(stale.profile.as_deref(), Some("missing"));
         assert!(needs_profile(&model, &stale));
     }
@@ -343,14 +496,12 @@ mod tests {
         let second = item("a", "two");
         let other = item("b", "two");
         let prior = Some((&first.identity, Some("Work"), Some("high")));
-        let carried = choose(&second, prior, None);
+        let carried = choose(&[], &second, prior, None);
         assert_eq!(carried.profile.as_deref(), Some("Work"));
         assert!(needs_profile(&second, &carried));
-        assert_eq!(choose(&other, prior, None).profile, None);
+        assert_eq!(choose(&[], &other, prior, None).profile, None);
         let default = choice(&second, None);
-        let selected = choose(&second, prior, Some(&default));
-        assert_eq!(selected.profile.as_deref(), Some("Work"));
-        assert_eq!(selected.variant, None);
-        assert!(needs_profile(&second, &selected));
+        let selected = choose(&[], &second, prior, Some(&default));
+        assert_eq!(selected, default);
     }
 }

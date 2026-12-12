@@ -2,7 +2,7 @@ pub(crate) mod event_streams;
 
 use crate::{
     convert,
-    dispatch::{Boxed, Bulk, Settled},
+    dispatch::{Boxed, Bulk, Failure, Settled},
     log,
     server::Shared,
     wire_trace::Trace,
@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use ycoding_core::event_feed::Subscriber;
-use ycoding_core::exec::TaskHandle;
+use ycoding_core::exec::{TaskError, TaskHandle};
 use ycoding_core::ycoding_schema::{DomainDecode, JsonValue, LosslessString, session};
 use ycoding_moq::{
     Carrier, Incoming, Mapping, PublishDoneCode, REQUEST_ERROR_DOES_NOT_EXIST, TrackPublisher,
@@ -133,47 +133,85 @@ impl Lanes {
         senders.insert(key.clone(), (lane_id, sender));
         let weak_senders = Arc::downgrade(&self.senders);
         let core_key = key.clone().unwrap_or_default();
-        offload(&core_key, async move {
-            loop {
-                match ycoding_core::exec::timeout(LANE_IDLE_TIMEOUT, receiver.recv()).await {
-                    Ok(Ok(job)) => job.await,
-                    Ok(Err(_)) => break,
-                    Err(_) => {
-                        let Some(senders) = weak_senders.upgrade() else {
-                            break;
-                        };
-                        let should_exit = {
-                            let mut map = senders
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if receiver.is_empty() {
-                                if map.get(&key).is_some_and(|(id, _)| *id == lane_id) {
-                                    map.remove(&key);
+        offload(
+            &core_key,
+            async move {
+                loop {
+                    match ycoding_core::exec::timeout(LANE_IDLE_TIMEOUT, receiver.recv()).await {
+                        Ok(Ok(job)) => job.await,
+                        Ok(Err(_)) => break,
+                        Err(_) => {
+                            let Some(senders) = weak_senders.upgrade() else {
+                                break;
+                            };
+                            let should_exit = {
+                                let mut map = senders
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if receiver.is_empty() {
+                                    if map.get(&key).is_some_and(|(id, _)| *id == lane_id) {
+                                        map.remove(&key);
+                                    }
+                                    receiver.close();
+                                    true
+                                } else {
+                                    false
                                 }
-                                receiver.close();
-                                true
-                            } else {
-                                false
+                            };
+                            if should_exit {
+                                while let Ok(job) = receiver.try_recv() {
+                                    job.await;
+                                }
+                                break;
                             }
-                        };
-                        if should_exit {
-                            while let Ok(job) = receiver.try_recv() {
-                                job.await;
-                            }
-                            break;
                         }
                     }
                 }
-            }
-        })
+            },
+            None,
+        )
         .detach();
+    }
+}
+
+/// Settles a request whose handler never completed on the pool (worker exit, overload or
+/// panic) so the connection never waits on it forever.
+struct Unsettled {
+    completions: async_channel::Sender<(String, Option<Settled>)>,
+    cancelled: Arc<AtomicBool>,
+    request_id: String,
+    descriptor: v5::OperationDescriptor,
+}
+
+impl Unsettled {
+    async fn settle(self, error: TaskError) {
+        if self.cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        let message = match error {
+            TaskError::Cancelled => "Request worker stopped before the request completed",
+            TaskError::Overloaded => "Request worker is overloaded",
+            TaskError::Panicked => "Request handler failed",
+        };
+        let settled = Settled::Result(v5::Result {
+            request_id: self.request_id.clone(),
+            operation_id: self.descriptor.operation_id,
+            settlement: self.descriptor.settlement,
+            outcome: Some(v5::result::Outcome::Error(
+                Failure::Unavailable(message.into()).payload(&self.descriptor),
+            )),
+        });
+        let _ = self
+            .completions
+            .send((self.request_id, Some(settled)))
+            .await;
     }
 }
 
 // Request handlers run on the CorePool, pinned by Session, so the runtime thread that accepts
 // connections, drives QUIC and WebSocket I/O and answers /api/health never runs handler work.
 // The local shim owns the remote handle: aborting or dropping it cancels the handler.
-fn offload<F>(key: &str, job: F) -> TaskHandle<()>
+fn offload<F>(key: &str, job: F, unsettled: Option<Unsettled>) -> TaskHandle<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -182,7 +220,28 @@ where
     };
     let core = pool.core_for_session(key);
     ycoding_core::exec::spawn_local(async move {
-        let _ = pool.spawn_on_core_bounded(core, job).await.await;
+        let outcome = pool.spawn_on_core_bounded(core, job).await.await;
+        if let (Err(error), Some(unsettled)) = (outcome, unsettled) {
+            unsettled.settle(error).await;
+        }
+    })
+}
+
+fn offload_read<F>(session: Option<&str>, job: F, unsettled: Unsettled) -> TaskHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let Some(pool) = ycoding_core::exec::CorePool::global() else {
+        return ycoding_core::exec::spawn(job);
+    };
+    let exclude = session.map(|id| pool.core_for_session(id));
+    ycoding_core::exec::spawn_local(async move {
+        if let Err(error) = pool
+            .read_responsive(exclude, crate::liveness::STALL_BOUND, job)
+            .await
+        {
+            unsettled.settle(error).await;
+        }
     })
 }
 
@@ -595,27 +654,33 @@ impl Driver {
                 let epoch = self.epoch.clone();
                 let stop = self.track_stop.subscribe();
                 let key = session_id.clone();
-                offload(&key, async move {
-                    let sessions = core.sessions.clone();
-                    let lookup = id.clone();
-                    match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup)).await {
-                        Ok(Ok(Some(_))) => {}
-                        _ => {
-                            request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
-                            return;
+                offload(
+                    &key,
+                    async move {
+                        let sessions = core.sessions.clone();
+                        let lookup = id.clone();
+                        match ycoding_core::exec::spawn_blocking(move || sessions.get(&lookup))
+                            .await
+                        {
+                            Ok(Ok(Some(_))) => {}
+                            _ => {
+                                request.reject(REQUEST_ERROR_DOES_NOT_EXIST, "session not found");
+                                return;
+                            }
                         }
-                    }
-                    crate::tracks::run_session_live_track(
-                        request,
-                        core,
-                        id,
-                        epoch,
-                        source_epoch,
-                        None,
-                        stop,
-                    )
-                    .await;
-                })
+                        crate::tracks::run_session_live_track(
+                            request,
+                            core,
+                            id,
+                            epoch,
+                            source_epoch,
+                            None,
+                            stop,
+                        )
+                        .await;
+                    },
+                    None,
+                )
                 .detach();
             }
             crate::tracks::TrackName::SessionLog { session, sub_id } => {
@@ -732,8 +797,8 @@ impl Driver {
         let Some(descriptor) = shared.dispatcher.descriptor(request.operation_id) else {
             return self.fail(ProtocolError::Malformed);
         };
-        let serialized = descriptor.mutation == v5::MutationClass::Mutation as i32
-            && descriptor.diagnostic_name != "native.mcp.call";
+        let mutation = descriptor.mutation == v5::MutationClass::Mutation as i32;
+        let serialized = mutation && descriptor.diagnostic_name != "native.mcp.call";
         let trace = Trace::start(descriptor);
         let lane = match &request.scope.target {
             Some(v5::scope::Target::Session(id)) => Some(id.clone()),
@@ -746,6 +811,12 @@ impl Driver {
                 .insert(request.request_id.clone(), scope);
         }
         let cancelled = Arc::new(AtomicBool::new(false));
+        let unsettled = Unsettled {
+            completions: self.completions.clone(),
+            cancelled: cancelled.clone(),
+            request_id: request_id.clone(),
+            descriptor: descriptor.clone(),
+        };
         let job = {
             let completions = self.completions.clone();
             let cancelled = cancelled.clone();
@@ -770,8 +841,14 @@ impl Driver {
         let abort = if serialized {
             self.lanes.submit(lane, Box::pin(job));
             None
+        } else if mutation {
+            Some(offload(
+                lane.as_deref().unwrap_or(&request_id),
+                job,
+                Some(unsettled),
+            ))
         } else {
-            Some(offload(lane.as_deref().unwrap_or(&request_id), job))
+            Some(offload_read(lane.as_deref(), job, unsettled))
         };
         if let Some(stashed) = stashed {
             self.pending_logs.insert(request_id.clone(), stashed);
@@ -1218,6 +1295,16 @@ impl Driver {
                     self.subs[position].last_created_ms = record.created_ms;
                 }
                 Err(ProtocolError::Limit) => return Progress::Blocked,
+                Err(ProtocolError::UnsupportedVariant) => {
+                    tracing::warn!(
+                        connection = %self.epoch,
+                        subscription = %sub_id,
+                        event_type = versioned,
+                        sequence = entry.seq,
+                        "log stream ended because the event requires a track transfer"
+                    );
+                    return self.end_sub(position);
+                }
                 Err(error) => return Progress::Failed(error),
             }
         }

@@ -109,6 +109,32 @@ async fn append_rename(session_id: &str, event_id: &str, title: &str) {
         .unwrap();
 }
 
+async fn append_tool_success(session_id: &str, text: &str) {
+    let session_id = session_id.to_owned();
+    let text = text.to_owned();
+    world()
+        .store
+        .submit(move |tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: format!("evt_large_tool_success_{session_id}").into(),
+                    aggregate_id: session_id.clone().into(),
+                    created: 1_000,
+                    type_: "session.tool.success.1".into(),
+                    data: parse_json(&format!(
+                        r#"{{"sessionID":"{session_id}","assistantMessageID":"msg_assistant","callID":"call_1","structured":{{}},"content":[{{"type":"text","text":"{text}"}}],"executed":true}}"#
+                    )).unwrap(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .await
+        .unwrap();
+}
+
 async fn append_unrepresentable(session_id: &str, event_id: &str) {
     let sid = session_id.to_owned();
     let eid = event_id.to_owned();
@@ -890,6 +916,42 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
     assert_eq!(notice.directory, None);
     assert_eq!(control.status().state, ConnectorState::On);
 
+    append_tool_success(
+        "ses_remote_valid",
+        &"R".repeat(limits::SERVER_FRAME_BYTES as usize),
+    )
+    .await;
+    let mut assembled = Vec::new();
+    let mut ordinal = 2;
+    loop {
+        let TrackEvent::Frame {
+            subgroup: 0,
+            payload,
+        } = next_track_event(&mut valid).await
+        else {
+            panic!("expected ordered fragments on the remote durable track");
+        };
+        assert!(payload.len() <= limits::SERVER_FRAME_BYTES as usize);
+        let (frame, batch) = decode_batch(&payload);
+        assert_eq!(frame.delivery_ordinal, Some(ordinal));
+        ordinal += 1;
+        assert_eq!(
+            batch.events[0].event.type_name,
+            v5::TrackEventFragment::full_name()
+        );
+        let piece =
+            decode_strict::<v5::TrackEventFragment>(&batch.events[0].event.payload).unwrap();
+        assert_eq!(piece.offset as usize, assembled.len());
+        assembled.extend(piece.data);
+        if assembled.len() == piece.total_bytes as usize {
+            break;
+        }
+    }
+    let record = decode_strict::<v5::EventRecord>(&assembled).unwrap();
+    assert_eq!(record.event_id, "evt_large_tool_success_ses_remote_valid");
+    assert!(record.durable.is_some());
+    assert!(assembled.len() > limits::SERVER_FRAME_BYTES as usize);
+
     drop((missing, unplaced, valid, index, relay_carrier));
     connector.shutdown().await.unwrap();
     relay_task.abort();
@@ -954,6 +1016,8 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
 async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongside_control_rpcs() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_direct_log", "/project", None).await;
+    let oversized = "x".repeat(limits::SERVER_FRAME_BYTES as usize);
+    append_tool_success("ses_tracks_direct_log", &oversized).await;
     append_batch_renames("ses_tracks_direct_log", "evt_direct_log", 80).await;
 
     let server = start(
@@ -985,6 +1049,7 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
 
     let mut renames = 0usize;
     let mut synced = false;
+    let mut saw_oversized = false;
     while let Some(event) = timeout(WAIT, log.next()).await.unwrap().unwrap() {
         let json = ycoding_client::to_json(event).unwrap();
         if let ycoding_core::ycoding_schema::JsonValue::Object(map) = json
@@ -992,6 +1057,28 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
                 map.get(&LosslessString::from("type"))
         {
             match kind.as_str() {
+                Some("session.tool.success") => {
+                    use ycoding_core::ycoding_schema::JsonValue;
+                    let Some(JsonValue::Object(data)) = map.get(&LosslessString::from("data"))
+                    else {
+                        panic!("tool result missing data");
+                    };
+                    let Some(JsonValue::Array(content)) =
+                        data.get(&LosslessString::from("content"))
+                    else {
+                        panic!("tool result missing content");
+                    };
+                    let Some(JsonValue::Object(text)) = content.first() else {
+                        panic!("tool result missing text part");
+                    };
+                    assert_eq!(
+                        text.get(&LosslessString::from("text")),
+                        Some(&JsonValue::String(oversized.as_str().into()))
+                    );
+                    assert_eq!(renames, 0, "large record must retain its position");
+                    assert!(!saw_oversized, "logical event must appear only once");
+                    saw_oversized = true;
+                }
                 Some("session.renamed") => renames += 1,
                 Some("log.synced") => synced = true,
                 _ => {}
@@ -999,6 +1086,7 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
         }
     }
     assert_eq!(renames, 80);
+    assert!(saw_oversized);
     assert!(synced);
 
     client.shutdown().await.unwrap();

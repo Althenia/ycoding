@@ -3,6 +3,8 @@ mod backend;
 #[cfg(any(windows, test))]
 mod console;
 mod images;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) mod progress;
 mod screen;
 #[cfg(windows)]
 mod windows;
@@ -26,5 +28,12 @@ pub(crate) struct Scene {
 pub(crate) fn ansi(frame: &Frame) -> Vec<u8> {
     let mut bytes = Vec::new();
     ansi::diff(None, &render(frame), false, &mut bytes);
+    bytes
+}
+
+#[cfg(test)]
+pub(crate) fn diff(previous: Option<&iocraft::Canvas>, next: &iocraft::Canvas) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    ansi::diff(previous, next, false, &mut bytes);
     bytes
 }

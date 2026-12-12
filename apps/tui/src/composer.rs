@@ -517,33 +517,31 @@ pub(crate) fn economics(app: &App, width: usize) -> Vec<Line> {
             values.push(("Step hit".to_owned(), format!("{:.0}%", hit * 100.0)));
         }
     }
-    if let Some(summary) = app.usage_summary() {
-        let label = |name: &str| {
-            crate::rail::usage_scope(summary).map_or_else(
-                || format!("{}{}", name[..1].to_uppercase(), &name[1..]),
-                |scope| format!("{scope} {name}"),
-            )
-        };
-        let cache = crate::rail::cache_totals(summary);
-        if let Some(hit) = cache.hit {
-            values.push((label("hit"), format!("{:.0}%", hit * 100.0)));
-        }
-        if let Some((read, exact)) = cache.read {
-            let prefix = if exact { "" } else { "≥" };
-            values.push((
-                label("reads"),
-                format!("{prefix}{}", count(read.round() as u64)),
-            ));
-        }
-        if let Some(write) = cache.write {
-            values.push((label("writes"), count(write.round() as u64)));
-        }
-        if let Some(cost) = summary["cost"].as_f64() {
-            values.push((label("est. cost"), crate::rail::money(cost)));
-        }
+    for (label, flag, key) in [
+        ("Step read", "readReported", "cacheRead"),
+        ("Step write", "writeReported", "cacheWrite"),
+    ] {
+        let tokens = app
+            .diagnostics
+            .as_ref()
+            .and_then(|value| crate::rail::step_cache_count(value, flag, key));
+        values.push((
+            label.to_owned(),
+            tokens.map_or_else(|| "unreported".to_owned(), |n| count(n.round() as u64)),
+        ));
     }
-    if values.is_empty() {
-        return Vec::new();
+    if let Some(summary) = app.usage_summary()
+        && let Some(cost) = summary["cost"].as_f64()
+    {
+        values.push((
+            if summary["scope"] == "session" {
+                "Session est. cost"
+            } else {
+                "Est. cost"
+            }
+            .to_owned(),
+            crate::rail::money(cost),
+        ));
     }
     let width = width.max(1);
     let mut groups: Vec<Vec<(String, String, usize)>> = Vec::new();
@@ -2594,10 +2592,12 @@ mod tests {
     }
 
     #[test]
-    fn child_economics_reads_session_usage_cache_totals_as_floats() {
+    fn child_economics_shows_last_step_cache_and_preserves_missing_counts() {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
-        app.usage = Some(json!({"cost":1.25,"tokens":{"cache":{"read":145000.0,"write":32000.0}}}));
+        app.usage = Some(
+            json!({"scope":"session","cost":1.25,"tokens":{"cache":{"read":145000.0,"write":32000.0}}}),
+        );
         app.diagnostics = Some(
             json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":false},"tokens":{"cacheRead":12500,"cacheWrite":0}}),
         );
@@ -2606,10 +2606,10 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for value in ["145k", "32k"] {
+        for value in ["Step read", "Step write", "12.5k", "unreported"] {
             assert!(text.contains(value), "missing {value}: {text}");
         }
-        assert!(!text.contains("12.5k"), "unexpected step count: {text}");
+        assert!(!text.contains("145k") && !text.contains("32k"), "{text}");
     }
 
     #[test]
@@ -2617,7 +2617,7 @@ mod tests {
         let mut app = app();
         app.transcript.info = json!({"id":"ses_palette_keyboard","parentID":"ses_parent","agent":"worker","cost":1.25});
         app.usage = Some(
-            json!({"cost":1.25,"cacheReadReported":true,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12500,"write":999}}}),
+            json!({"scope":"session","cost":1.25,"cacheReadReported":true,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":12500,"write":999}}}),
         );
         app.diagnostics = Some(
             json!({"context":{"total":500000,"limit":1500000,"percent":33},"cache":{"readReported":true,"writeReported":true},"tokens":{"cacheRead":40,"cacheWrite":2}}),
@@ -2627,7 +2627,7 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        for value in ["500k / 1.5M", "12.5k", "999", "$1.25"] {
+        for value in ["500k / 1.5M", "40", "2", "$1.25"] {
             assert!(text.contains(value), "missing {value}: {text}");
         }
     }
@@ -2695,20 +2695,18 @@ mod tests {
             "120 / 1k",
             "Step hit",
             "50%",
-            "Session hit",
-            "60%",
-            "Session reads",
-            "60",
-            "Session writes",
-            "20",
+            "Step read",
+            "987.7k",
+            "Step write",
+            "10",
             "Session est. cost",
             "$1.25",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
         assert!(
-            !text.contains("987.7k"),
-            "step reads must not replace Session totals: {text}"
+            !text.contains("Session reads") && !text.contains("Session writes"),
+            "{text}"
         );
     }
 

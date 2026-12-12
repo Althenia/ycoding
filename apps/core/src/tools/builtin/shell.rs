@@ -49,6 +49,7 @@ const AUTO_BACKGROUND_STEER: &str = "The foreground shell exceeded 300 seconds a
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub session_id: SessionId,
+    pub shell_id: String,
     pub call_id: String,
     pub command: String,
 }
@@ -61,7 +62,6 @@ pub enum Notice {
     },
     Completed {
         job: Job,
-        shell_id: String,
         state: &'static str,
         text: String,
         resume: bool,
@@ -111,27 +111,30 @@ impl JobShells {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         holds.retain(|_, hold| hold.strong_count() > 0);
-        if let Some(hold) = holds.get(&job.call_id).and_then(Weak::upgrade) {
+        if let Some(hold) = holds.get(&job.shell_id).and_then(Weak::upgrade) {
             return hold;
         }
         let (released, done) = oneshot::channel::<()>();
         let hold = Arc::new(Hold {
             _released: released,
         });
-        holds.insert(job.call_id.clone(), Arc::downgrade(&hold));
+        holds.insert(job.shell_id.clone(), Arc::downgrade(&hold));
         self.jobs
             .start(job::StartInput {
-                id: Some(job.call_id.clone()),
+                id: Some(job.shell_id.clone()),
                 kind: "shell".into(),
                 title: Some(job.command.clone()),
-                metadata: Some(serde_json::Map::from_iter([(
-                    "sessionID".into(),
-                    job.session_id
-                        .as_lossless()
-                        .to_utf8()
-                        .unwrap_or_default()
-                        .into(),
-                )])),
+                metadata: Some(serde_json::Map::from_iter([
+                    (
+                        "sessionID".into(),
+                        job.session_id
+                            .as_lossless()
+                            .to_utf8()
+                            .unwrap_or_default()
+                            .into(),
+                    ),
+                    ("invocationID".into(), job.call_id.clone().into()),
+                ])),
                 run: Box::pin(async move {
                     let _ = done.await;
                     Ok(String::new())
@@ -147,7 +150,7 @@ impl Jobs for JobShells {
         let hold = self.hold(job);
         let jobs = self.jobs.clone();
         let input = job::BlockInput {
-            id: job.call_id.clone(),
+            id: job.shell_id.clone(),
             session_id: job.session_id.clone(),
             background_after: None,
         };
@@ -166,7 +169,7 @@ impl Jobs for JobShells {
 
     fn background(&self, job: &Job) -> Lease {
         let hold = self.hold(job);
-        self.jobs.background(&job.call_id);
+        self.jobs.background(&job.shell_id);
         Box::new(hold)
     }
 
@@ -178,16 +181,14 @@ impl Jobs for JobShells {
                 state,
                 text,
                 resume,
-                ..
             } => {
-                if state == "cancelled" {
-                    self.jobs.mark_cancelled(&job.call_id);
-                }
+                self.jobs
+                    .settle_shell_notice(&job.shell_id, state == "cancelled");
                 (
                     job.session_id,
                     format!(
                         "<shell id=\"{}\" state=\"{state}\" command=\"{}\">\n{text}\n</shell>",
-                        job.call_id, job.command
+                        job.shell_id, job.command
                     ),
                     Some(job.command),
                     Some(
@@ -196,7 +197,7 @@ impl Jobs for JobShells {
                             .field("state", state)
                             .finish(),
                     ),
-                    Some(job.call_id),
+                    Some(job.shell_id),
                     resume,
                 )
             }
@@ -309,14 +310,10 @@ impl ShellTool {
             other => other,
         };
         let generic = || Failure::message(format!("Unable to execute command: {command}"));
-        let job = Job {
-            session_id: context.session_id.clone(),
-            call_id: context
-                .invocation_id()
-                .to_utf8()
-                .map_err(|_| Failure::message("Invalid tool call identity"))?,
-            command: command.clone(),
-        };
+        let call_id = context
+            .invocation_id()
+            .to_utf8()
+            .map_err(|_| Failure::message("Invalid tool call identity"))?;
         let target = self
             .paths
             .resolve(input.workdir.as_deref().unwrap_or("."), true)
@@ -445,6 +442,12 @@ impl ShellTool {
             .await
             .map_err(|_| generic())?;
         let id = info.id.clone();
+        let job = Job {
+            session_id: context.session_id.clone(),
+            shell_id: id_text(&id),
+            call_id,
+            command: command.clone(),
+        };
         self.shell
             .retain_until_exit(&id, reservation)
             .map_err(|_| generic())?;
@@ -589,7 +592,6 @@ impl ShellTool {
             let delivered = jobs
                 .deliver(Notice::Completed {
                     job,
-                    shell_id: id_text(&watch.id),
                     state,
                     text,
                     resume: true,

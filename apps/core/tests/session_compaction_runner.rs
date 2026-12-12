@@ -2,7 +2,13 @@ use compio::{
     io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -57,6 +63,17 @@ async fn scripted(
     async_channel::Receiver<JsonValue>,
     ycoding_core::exec::TaskHandle<()>,
 ) {
+    scripted_with(replies, || ()).await
+}
+
+async fn scripted_with(
+    replies: Vec<(u16, String)>,
+    on_request: impl Fn() + 'static,
+) -> (
+    String,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (send, receive) = async_channel::unbounded();
@@ -104,6 +121,7 @@ async fn scripted(
                 );
             }
             send.try_send(body).unwrap();
+            on_request();
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -3555,4 +3573,81 @@ async fn fallback_model_with_prior_history_skips_over_cap_candidate_without_comp
             ("gpt-helper".to_string(), "context.limit".to_string()),
         ]
     );
+}
+
+#[compio::test]
+async fn a_mandatory_compaction_that_fails_non_deterministically_ends_the_gate_without_readmitting()
+{
+    let store = support::store();
+    let service = Service::new(store.client());
+    seed_context(&store);
+    seed_history(
+        &store,
+        format!(
+            "OLD-HISTORY-MARKER {}",
+            "earlier answer detail. ".repeat(1_200)
+        ),
+    );
+    admit(&service, "Answer the prompt").await;
+    let client = store.client();
+    let bumped = AtomicBool::new(false);
+    let advance_revision = move || {
+        if bumped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        client
+            .submit(|tx| {
+                RevisionTable::insert(
+                    tx,
+                    &Revision {
+                        session_id: "ses_one".into(),
+                        revision: 1,
+                        parent_revision: Some(0),
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activation_event_id: None,
+                        activation_sequence: None,
+                        time_created: 0,
+                    },
+                )?;
+                ContextStateTable::put(
+                    tx,
+                    &ContextState {
+                        session_id: "ses_one".into(),
+                        status: "active".into(),
+                        revision: 1,
+                        manifest_digest: None,
+                        covered_through_message_id: None,
+                        covered_through_seq: None,
+                        activated_event_id: None,
+                        time_activated: None,
+                        error_code: None,
+                    },
+                )
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+    };
+    let (endpoint, _requests, _server) = scripted_with(
+        (0..3).map(|_| (200, helper_reply(2))).collect(),
+        advance_revision,
+    )
+    .await;
+    let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
+    let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
+    assert!(outcome.is_err());
+    let recorded = events(&store);
+    assert_eq!(count(&recorded, "session.compaction.admitted.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.failed.2"), 1);
+    assert_eq!(count(&recorded, "session.compaction.ended.2"), 0);
+    let failed = recorded
+        .iter()
+        .find(|(name, _)| name == "session.compaction.failed.2")
+        .map(|(_, data)| text_of(data.clone()))
+        .unwrap();
+    assert!(failed.contains("protected_state_changed"), "{failed}");
+    assert_context_limit_failure(&store);
+    coordinator.shutdown().await.unwrap();
 }

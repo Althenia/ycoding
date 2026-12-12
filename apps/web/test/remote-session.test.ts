@@ -1483,7 +1483,7 @@ describe("remote store integration", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length === 2)
       test.relay.dropConnections(1012, "Relay restarted")
-      await test.runUntil(() => test.store.state().transport.kind === "open" && test.relay.connections >= 2)
+      await test.runUntil(() => test.store.state().connection.kind === "connected" && test.relay.connections >= 2)
       expect(test.store.state().notifications.filter((entry) => entry.category === "machine-offline")).toEqual([])
       expect(test.store.state().lastRelayDrop).toEqual({ code: 1012, reason: "Relay restarted" })
       expect(test.store.state().connection.kind).toBe("connected")
@@ -4502,7 +4502,7 @@ describe("prompt receipt after missed execution events", () => {
     if (request.operation === "session.snapshot" && request.sessionID === options.sessionID) return { ok: true, value: {
       sourceEpoch: "epoch_1", session: info, messages: [options.consumed?.() === true ? { ...user, time: { created: 1, consumed: 2 } } : user], watermark: { type: "log.synced", aggregateID: options.sessionID, seq: options.snapshotWatermark() },
     } }
-    if (request.operation === "session.log" && request.sessionID === options.sessionID) return { ok: true, value: { data: options.log() } }
+    if (request.operation === "session.log.read" && request.sessionID === options.sessionID) return { ok: true, value: { data: options.log() } }
     return "default"
   }
 
@@ -4551,7 +4551,7 @@ describe("prompt receipt after missed execution events", () => {
         await test.runUntil(() => test.store.state().view?.status !== "running")
         expect(test.store.state().view?.status).toBe(status)
         expect(receiptOf(test.store)).toBe("read")
-        expect(test.relay.requests.some((request) => request.operation === "session.log" && request.input?.after === 2)).toBe(true)
+        expect(test.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.after === 2)).toBe(true)
       } finally { await test.stop() }
     })
   }
@@ -4594,7 +4594,7 @@ describe("prompt receipt after missed execution events", () => {
       await test.runUntil(() => test.store.state().transport.kind === "open" && test.store.state().view?.watermark === 4 && test.store.state().sessionStatus !== undefined)
       await test.flush()
       await test.flush()
-      expect(test.relay.requests.some((request) => request.operation === "session.log")).toBe(true)
+      expect(test.relay.requests.some((request) => request.operation === "session.log.read")).toBe(true)
       expect(test.store.state().view?.status).toBe("running")
       expect(receiptOf(test.store)).toBe("processing")
     } finally { await test.stop() }

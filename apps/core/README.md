@@ -255,7 +255,9 @@ releases the optional event-feed subscription; Drop performs the same cleanup.
 Close is idempotent. File and worker failures return safe categories; exporter
 failures leave local logging available without recording transport errors.
 
-Files append under `Roots.log` (`$XDG_DATA_HOME/ycoding/log`): `ycoding.log`, or
+The runtime guide specifies diagnostic log rotation, archive recovery and disk limits in [Diagnostic logs](../../docs/runtime.md#diagnostic-logs).
+
+Files append under `Roots.log` (`$XDG_DATA_HOME/ycoding/log`, defaulting to `~/.ycoding/data/log`): `ycoding.log`, or
 `ycoding-<sanitized-channel>.log` for local installs. Unix files are created and
 tightened to 0600 and the log directory to 0700. Records use timestamp/level/run
 key-value text, flattened structured fields and span annotations, JSON quoting
@@ -3148,6 +3150,12 @@ Caller metadata never establishes durable Session ownership. `notice_owed` binds
 an owed notice to a validated Session ID; removal preserves that row until
 `notice_admitted` deletes it. Exited rows remain available for notice binding
 until command removal or retention eviction.
+
+The shared job registry tracks shell-tool invocations by physical shell ID.
+Process settlement and delivery of the owning Session's completion notice are
+separate: a settled job leaves the running inventory while an owed notice still
+counts as outstanding work. The runner reads the inventory for
+[TeamView](../../docs/runtime.md#durable-runtime-observations).
 
 `platform::shell::ledger::Ledger::reconcile(grace)` leaves live owners and reused
 PIDs untouched, terminates orphaned groups including groups without a leader,

@@ -23,7 +23,7 @@ async function harness(reviewRead?: () => Promise<void>) {
         return { ok: true, value: { data: items } }
       }
       if (request.operation === "session.permission.list") return { ok: true, value: { data: permissions } }
-      if (request.operation === "session.log") return { ok: true, value: { data: events } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: events } }
       return "default"
     },
   })
@@ -120,7 +120,7 @@ test("case b: reconnect restores review and permission changes missed before the
     await h.until(() => h.store.state().view?.review?.items.length === 1)
     expect(h.store.state().view?.review?.items.map((item) => item.itemID)).toEqual(["rvw_recovery"])
     expect(h.store.state().view?.requests.map((request) => request.id)).toEqual(["per_1"])
-    expect(h.relay.requests.some((request) => request.operation === "session.log" && request.input?.after === 1)).toBe(true)
+    expect(h.relay.requests.some((request) => request.operation === "session.log.read" && request.input?.after === 1)).toBe(true)
   } finally { await h.stop() }
 })
 

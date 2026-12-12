@@ -12,8 +12,11 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context as PollContext, Poll, Waker},
+    time::Duration,
 };
 use ycoding_core::{cca::error::ExecutorError, ycoding_store::Client};
+
+const HEARTBEAT: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OwnerFailure {
@@ -98,17 +101,56 @@ impl ProductionOwner {
                 failures: Vec::new(),
             }),
             wake: WaitQueue::new(),
+            health: Arc::new(DriverHealth {
+                heartbeat: crate::liveness::Heartbeat::new(),
+                failed: crate::liveness::Tripwire::new(),
+                finished: AtomicBool::new(false),
+            }),
         });
+        let health = shared.health.clone();
+        let _probe = crate::liveness::register_probe(
+            "production_owner",
+            Arc::new(move |bound| health.stall(bound)),
+        );
         let driver_shared = shared.clone();
         let (finished_tx, finished_rx) = futures_channel::oneshot::channel::<()>();
         let driver = std::thread::Builder::new()
             .name("ycoding-production-owner".into())
             .spawn(move || {
-                let runtime = Runtime::new().expect("production owner compio runtime");
-                runtime.block_on(drive(driver_shared));
+                let driven = Runtime::new().map(|runtime| {
+                    let heartbeat = driver_shared.health.heartbeat.clone();
+                    let shared = driver_shared.clone();
+                    catch_unwind(AssertUnwindSafe(|| {
+                        runtime.block_on(async move {
+                            let beating = ycoding_core::exec::spawn_local(async move {
+                                loop {
+                                    heartbeat.beat();
+                                    ycoding_core::exec::sleep_local(HEARTBEAT).await;
+                                }
+                            });
+                            drive(shared).await;
+                            drop(beating);
+                        })
+                    }))
+                });
+                match driven {
+                    Ok(Ok(())) => driver_shared.health.finished.store(true, Ordering::Release),
+                    Ok(Err(_)) => {
+                        tracing::error!("production owner runtime panicked");
+                        driver_shared.fail_driver();
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "production owner runtime could not start");
+                        driver_shared.fail_driver();
+                    }
+                }
                 let _ = finished_tx.send(());
             })
+            .inspect_err(|error| tracing::error!(%error, "production owner thread could not start"))
             .ok();
+        if driver.is_none() {
+            shared.fail_driver();
+        }
         let mut owner = Self { shared, driver };
         let handle = Handle {
             shared: Arc::downgrade(&owner.shared),
@@ -167,6 +209,31 @@ struct Shared {
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
     state: Mutex<State>,
     wake: WaitQueue,
+    health: Arc<DriverHealth>,
+}
+
+/// Liveness of the `ycoding-production-owner` reactor. A normal finish after admission closed
+/// is healthy; a reactor that stops beating or a driver that could not run or panicked is not.
+struct DriverHealth {
+    heartbeat: Arc<crate::liveness::Heartbeat>,
+    failed: Arc<crate::liveness::Tripwire>,
+    finished: AtomicBool,
+}
+
+impl DriverHealth {
+    fn stall(&self, bound: Duration) -> Option<&'static str> {
+        if self.finished.load(Ordering::Acquire) {
+            return None;
+        }
+        if self.failed.tripped(bound) {
+            return Some("owner_exited");
+        }
+        self.heartbeat.stalled(bound).then_some("reactor_stalled")
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.tripped(Duration::ZERO)
+    }
 }
 
 struct State {
@@ -255,6 +322,21 @@ impl Group {
 }
 
 impl Shared {
+    /// Settles every queued operation as closed once the driver can no longer run them, so a
+    /// caller awaiting a `Request` or a resource close never waits on a dead owner. Each queued
+    /// future owns a settlement guard that fails its reply or completes its record on drop.
+    fn fail_driver(&self) {
+        self.health.failed.trip();
+        let queued = std::mem::take(
+            &mut self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .queued,
+        );
+        drop(queued);
+    }
+
     fn record(&self, group: Option<&Group>, class: Class, report: Report) {
         if class == Class::Library
             && let Some(group) = group
@@ -407,12 +489,18 @@ impl Handle {
             changed: WaitQueue::new(),
         });
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if !state.admitting || !group.admitting.load(Ordering::Acquire) {
+        if !state.admitting || !group.admitting.load(Ordering::Acquire) || shared.health.failed() {
             return Err(closed());
         }
         if class == Class::Library {
             group.jobs.fetch_add(1, Ordering::AcqRel);
         }
+        let settle = Settle {
+            reply: reply.clone(),
+            group: group.clone(),
+            class,
+            settled: false,
+        };
         let request = Request {
             reply: reply.clone(),
             group: group.clone(),
@@ -426,7 +514,10 @@ impl Handle {
         };
         let retained = shared.clone();
         state.queued.push(Box::pin(async move {
-            run_job(retained, group, class, reply, context, start, abandoned).await;
+            run_job(
+                retained, group, class, reply, context, start, abandoned, settle,
+            )
+            .await;
         }));
         drop(state);
         shared.wake.wake();
@@ -502,11 +593,18 @@ impl Context {
             .insert(id, Arc::downgrade(&record));
         state.resources.insert(id, record.clone());
         let work = record.clone();
-        state
-            .queued
-            .push(Box::pin(async move { work.run(cleanup).await }));
+        let settle = RecordSettle(record.clone());
+        let work: Boxed<()> = Box::pin(async move { work.run(cleanup, settle).await });
         let closing = !state.admitting || !self.group.admitting.load(Ordering::Acquire);
+        let unowned = shared.health.failed();
+        let unowned_work = if unowned {
+            Some(work)
+        } else {
+            state.queued.push(work);
+            None
+        };
         drop(state);
+        drop(unowned_work);
         if closing {
             record.signal();
         }
@@ -607,6 +705,28 @@ impl<T> Drop for Request<T> {
     }
 }
 
+/// Ends a queued or running operation exactly once: a job dropped before it settled (its
+/// driver died or never ran) fails its reply as closed instead of leaving the caller waiting.
+struct Settle<T> {
+    reply: Arc<Reply<T>>,
+    group: Arc<Group>,
+    class: Class,
+    settled: bool,
+}
+
+impl<T> Drop for Settle<T> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.reply.fail();
+        }
+        if self.class == Class::Library {
+            self.group.jobs.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.group.changed.wake_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_job<T: Send + 'static>(
     shared: Arc<Shared>,
     group: Arc<Group>,
@@ -615,6 +735,7 @@ async fn run_job<T: Send + 'static>(
     context: Context,
     start: impl FnOnce(Context) -> Boxed<T> + Send + 'static,
     abandoned: impl FnOnce(T) -> Boxed<Report> + Send + 'static,
+    mut settle: Settle<T>,
 ) {
     let skip = reply
         .state
@@ -676,10 +797,7 @@ async fn run_job<T: Send + 'static>(
             }
         }
     }
-    if class == Class::Library {
-        group.jobs.fetch_sub(1, Ordering::AcqRel);
-    }
-    group.changed.wake_all();
+    settle.settled = true;
 }
 
 #[derive(Clone)]
@@ -723,6 +841,45 @@ impl Resource {
     }
 }
 
+/// Completes a record whose cleanup future was dropped before it ran to completion, so
+/// `Resource::close` and group drains observe a settled report instead of waiting forever.
+struct RecordSettle(Arc<Record>);
+
+impl Drop for RecordSettle {
+    fn drop(&mut self) {
+        let record = &self.0;
+        {
+            let mut completion = record
+                .completion
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if completion.is_some() {
+                return;
+            }
+            *completion = Some(Report::join("production owner stopped before cleanup"));
+        }
+        if let Some(shared) = record.shared.upgrade() {
+            shared
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .resources
+                .remove(&record.id);
+        }
+        record
+            .group
+            .records
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&record.id);
+        if record.class == Class::Library {
+            record.group.resources.fetch_sub(1, Ordering::AcqRel);
+        }
+        record.changed.wake_all();
+        record.group.changed.wake_all();
+    }
+}
+
 struct Record {
     id: u64,
     shared: Weak<Shared>,
@@ -763,7 +920,7 @@ impl Record {
         self.changed.wake_all();
     }
 
-    async fn run(self: Arc<Self>, cleanup: Boxed<Report>) {
+    async fn run(self: Arc<Self>, cleanup: Boxed<Report>, _settle: RecordSettle) {
         loop {
             let mut changed = std::pin::pin!(self.changed.wait());
             let _ = changed.as_mut().subscribe();

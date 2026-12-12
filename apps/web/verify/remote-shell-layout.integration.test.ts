@@ -318,7 +318,7 @@ describe("remote shell layout", () => {
         for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.session-status__slot .transcript-dot-trail') !== null && /^[0-9]+:[0-9]{2}$/.test(document.querySelector('.session-status__mobile')?.textContent?.trim() ?? '')`); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(`document.querySelector('.session-status__slot .transcript-dot-trail') !== null && /^[0-9]+:[0-9]{2}$/.test(document.querySelector('.session-status__mobile')?.textContent?.trim() ?? '')`)).toBe(true)
         await page.evaluate(`document.querySelector('.fixture__controls button:nth-child(2)')?.click()`)
-        for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.session-status__slot')?.classList.contains('session-status__slot--empty') === true && (window.remoteOperationReport().operations['session.status'] ?? 0) > ${statusReads} && document.querySelector('.status-strip__body')?.textContent?.includes('Connected') === true`); attempt += 1) await Bun.sleep(50)
+        for (let attempt = 0; attempt < 100 && !await page.evaluate(`document.querySelector('.session-status__slot')?.classList.contains('session-status__slot--empty') === true && (window.remoteOperationReport().operations['session.status'] ?? 0) > ${statusReads} && document.querySelector('.remote-connection')?.getAttribute('aria-label') === 'Connected'`); attempt += 1) await Bun.sleep(50)
         expect(await page.evaluate(`({ empty: document.querySelector('.session-status__slot')?.classList.contains('session-status__slot--empty') === true, dots: document.querySelector('.session-status__slot .transcript-dot-trail') !== null, label: document.querySelector('.session-status__label')?.textContent?.trim() ?? '', timer: document.querySelector('.session-status__mobile')?.textContent?.trim() ?? '' })`)).toEqual({ empty: true, dots: false, label: "", timer: "" })
       } finally { await page.close() }
     }
@@ -1212,7 +1212,7 @@ describe("remote shell layout", () => {
       } finally { await page.close() }
     }
   }, 30_000)
-  test("keeps the selected Session and draft stable through a rendered reconnect and shows the connection strip only while reconnecting", async () => {
+  test("keeps the selected Session and draft stable through a rendered reconnect and shows connection status while reconnecting", async () => {
     const page = await fixture("view=chat", 390, "Stream remote output safely")
     try {
       const initial = await page.evaluate(`(() => {
@@ -1220,9 +1220,8 @@ describe("remote shell layout", () => {
         input.value = 'Keep this unsent draft';
         input.dispatchEvent(new InputEvent('input', { bubbles: true }));
         const read = () => {
-          const strip = document.querySelector('.status-strip');
           return {
-            status: strip?.querySelector('.status-strip__body')?.textContent?.trim() ?? '',
+            status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
             title: document.querySelector('.conversation-breadcrumb strong')?.textContent?.trim() ?? '',
             draft: document.querySelector('.composer__input')?.value ?? '',
             disabled: document.querySelector('button[aria-label="Send prompt"]')?.disabled ?? true,
@@ -1233,14 +1232,14 @@ describe("remote shell layout", () => {
           const next = read();
           if (JSON.stringify(window.reconnectSamples.at(-1)) !== JSON.stringify(next)) window.reconnectSamples.push(next);
         });
-        window.reconnectObserver.observe(document.querySelector('.app'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'disabled'] });
+        window.reconnectObserver.observe(document.querySelector('.app'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'disabled', 'aria-label'] });
         return read();
       })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, status: (decodeString)(record["status"]), title: (decodeString)(record["title"]), draft: (decodeString)(record["draft"]), disabled: (decodeBoolean)(record["disabled"]) } })
-      expect(initial).toMatchObject({ status: "", title: "Stream remote output safely", draft: "Keep this unsent draft", disabled: false })
+      expect(initial).toMatchObject({ status: "Connected", title: "Stream remote output safely", draft: "Keep this unsent draft", disabled: false })
 
       await page.evaluate(`document.querySelector('.fixture__controls button:nth-child(2)')?.click()`)
       const drop = " · Last browser relay drop (1006): synthetic disconnect"
-      expect(await page.evaluate(`window.reconnectSamples.at(-1)`)).toMatchObject({ status: `Connecting — Opening the relay connection.${drop}`, disabled: true })
+      expect(await page.evaluate(`window.reconnectSamples.at(-1)`)).toMatchObject({ status: `Connecting — Opening the relay connection.${drop}`, disabled: false })
       for (let attempt = 0; attempt < 30; attempt += 1) {
         if (await page.evaluate(`document.querySelector('.notice-strip')?.textContent?.includes('Reconnected.') ?? false`)) break
         await Bun.sleep(50)
@@ -1250,7 +1249,7 @@ describe("remote shell layout", () => {
         window.reconnectObserver.disconnect();
         return window.reconnectSamples;
       })()`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, status: (decodeString)(record["status"]), title: (decodeString)(record["title"]), draft: (decodeString)(record["draft"]), disabled: (decodeBoolean)(record["disabled"]) } }))
-      expect(samples.at(-1)).toMatchObject({ status: "", title: initial.title, draft: initial.draft, disabled: false })
+      expect(samples.at(-1)).toMatchObject({ status: "Connected", title: initial.title, draft: initial.draft, disabled: false })
       expect(samples.some((sample) => sample.status.startsWith("Connecting"))).toBe(true)
       expect(samples.every((sample) => sample.title === initial.title && sample.draft === initial.draft && !sample.status.startsWith("Signed out"))).toBe(true)
       expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(0)

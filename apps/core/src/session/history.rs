@@ -232,10 +232,13 @@ pub fn transcript(
             });
         }
     }
-    merge(
+    Ok(merge(
         entries,
         retained_notices(snapshot, id, &floor, floor.lower, None)?,
     )
+    .into_iter()
+    .map(|entry| entry.message)
+    .collect())
 }
 
 fn retained_notices(
@@ -258,10 +261,7 @@ fn retained_notices(
     Ok(notices)
 }
 
-fn merge(
-    mut entries: Vec<Entry>,
-    notices: Vec<Entry>,
-) -> Result<Vec<session_message::Info>, Error> {
+fn merge(mut entries: Vec<Entry>, notices: Vec<Entry>) -> Vec<Entry> {
     let ids = entries
         .iter()
         .map(|entry| entry.message.id().clone())
@@ -272,7 +272,7 @@ fn merge(
         }
     }
     entries.sort_by_key(|entry| entry.seq);
-    Ok(entries.into_iter().map(|entry| entry.message).collect())
+    entries
 }
 
 pub fn window(
@@ -308,26 +308,29 @@ pub fn window(
                 && oldest.is_none_or(|oldest| notice.seq >= oldest || rows.len() <= limit)
         })
         .collect();
-    Ok(Window {
-        messages: merge(
-            returned
-                .iter()
-                .rev()
-                .map(|row| {
-                    Ok(Entry {
-                        seq: row.record.seq,
-                        message: row.record.info()?,
-                    })
+    let entries = merge(
+        returned
+            .iter()
+            .rev()
+            .map(|row| {
+                Ok(Entry {
+                    seq: row.record.seq,
+                    message: row.record.info()?,
                 })
-                .collect::<Result<Vec<_>, Error>>()?,
-            notices,
-        )?,
-        before: (rows.len() > limit).then(|| {
-            encode_cursor(
-                id,
-                returned.last().expect("nonempty limited window").record.seq,
-            )
-        }),
+            })
+            .collect::<Result<Vec<_>, Error>>()?,
+        notices,
+    );
+    let start = entries.len().saturating_sub(limit);
+    let has_older = rows.len() > limit || start > 0;
+    let before = has_older.then(|| encode_cursor(id, entries[start].seq));
+    Ok(Window {
+        messages: entries
+            .into_iter()
+            .skip(start)
+            .map(|entry| entry.message)
+            .collect(),
+        before,
     })
 }
 

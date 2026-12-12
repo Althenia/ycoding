@@ -446,6 +446,11 @@ type HydrationWindow = {
 
 const publicDurableVersions = new Map<string, number>(Object.entries(durableVersions))
 
+function isLoggedExecution(event: unknown) {
+  const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
+  return typeof type === "string" && type.startsWith("session.execution.")
+}
+
 function sessionLogPosition(event: unknown, sessionID: string): number | null | undefined {
   if (typeof event !== "object" || event === null || Array.isArray(event)) return undefined
   const type = Reflect.get(event, "type")
@@ -3000,15 +3005,15 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
   const confirmWatermark = async (owner: RemoteTransport, sessionID: string, token: number) => {
     const asked = container.state.view?.watermark
     if (asked === undefined) return
-    const outcome = await owner.request("session.log", { sessionID, input: { after: asked, follow: false } })
+    const outcome = await readLog(owner, sessionID, { execution: true }, asked)
     if (token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
     if (outcome.status === "failed" && outcome.error.code === "unknown_operation") return
     if (outcome.status !== "ok") {
       void resyncSelected()
       return
     }
-    const watermark = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "watermark") : undefined
-    const execution = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "execution") : undefined
+    const watermark = outcome.watermark
+    const execution = outcome.items.findLast(isLoggedExecution)
     const applied = container.state.view?.watermark
     if (typeof watermark === "number" && applied !== undefined && watermark <= applied) return
     if (execution !== undefined) {
@@ -3035,22 +3040,48 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
     setState({ view: applySessionEvent(view, newest.event, now()) })
   }
 
+  /** Reads the selected durable log views after a cursor, following `next` until the page chain ends. Items keep Session sequence order and the watermark is the log position when the last page was read. */
+  const readLog = async (
+    owner: RemoteTransport,
+    sessionID: string,
+    views: { readonly recall?: boolean; readonly lifecycle?: boolean; readonly execution?: boolean },
+    after?: number,
+  ): Promise<Exclude<RemoteRequestOutcome, { status: "ok" }> | { readonly status: "ok"; readonly items: readonly unknown[]; readonly watermark?: number }> => {
+    const items: unknown[] = []
+    let cursor = after
+    for (;;) {
+      const outcome = await owner.request("session.log.read", { sessionID, input: { ...views, ...(cursor === undefined ? {} : { after: cursor }) } })
+      if (outcome.status !== "ok") return outcome
+      const data = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "data") : undefined
+      const page = typeof data === "object" && data !== null ? Reflect.get(data, "items") : undefined
+      if (!Array.isArray(page)) return { status: "failed", error: { code: "invalid_message", message: "The log read returned no items" } }
+      items.push(...page)
+      const next = Reflect.get(data, "next")
+      if (typeof next !== "number") {
+        const watermark = Reflect.get(data, "watermark")
+        return { status: "ok", items, ...(typeof watermark === "number" ? { watermark } : {}) }
+      }
+      if (cursor !== undefined && next <= cursor) return { status: "failed", error: { code: "invalid_message", message: "The log read cursor did not advance" } }
+      cursor = next
+    }
+  }
+
   const loadRecall = async (owner: RemoteTransport, sessionID: string, token: number) => {
-    const outcome = await owner.request("session.log", { sessionID, input: { after: 0, follow: false } })
+    const outcome = await readLog(owner, sessionID, { recall: true, lifecycle: true })
     if (outcome.status !== "ok" || token !== selectionToken || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-    const recall = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "recall") : undefined
-    const lifecycle = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "lifecycle") : undefined
     const view = container.state.view
     if (view?.id !== sessionID) return
-    const recalled = Array.isArray(recall) ? recall.reduce<SessionView>((next, event) => applyRecallEvent(next, event), view) : view
-    const folded = Array.isArray(lifecycle) ? lifecycle.reduce<SessionView>((next, event) => applyLifecycleEvent(next, event), recalled) : recalled
+    const folded = outcome.items.reduce<SessionView>((next, event) => {
+      const type = typeof event === "object" && event !== null ? Reflect.get(event, "type") : undefined
+      return type === "session.cue.detected" || type === "session.recall.recorded" ? applyRecallEvent(next, event) : applyLifecycleEvent(next, event)
+    }, view)
     if (folded !== view) setState({ view: folded })
   }
 
   const reconcileLogAfter = async (owner: RemoteTransport, sessionID: string, token: number, after: number) => {
-    const outcome = await owner.request("session.log", { sessionID, input: { after, follow: false } })
+    const outcome = await readLog(owner, sessionID, { execution: true }, after)
     if (outcome.status !== "ok" || !isCurrentConnection(owner) || container.state.activeSessionID !== sessionID) return
-    const execution = typeof outcome.value === "object" && outcome.value !== null ? Reflect.get(outcome.value, "execution") : undefined
+    const execution = outcome.items.findLast(isLoggedExecution)
     if (execution !== undefined) reconcileLoggedExecution(sessionID, token, [execution])
   }
 
@@ -3634,7 +3665,7 @@ export function createRemoteStore(options: RemoteStoreOptions): RemoteStore {
       const outcome = await owner.request("telemetry.consent.get", { timeoutMs: 5_000 })
       if (transport !== owner || container.state.activeDeviceID !== deviceID || container.state.generation !== generation) return { status: "unavailable" }
       if (outcome.status !== "ok") {
-        const unsupported = outcome.status === "unknown"
+        const unsupported = outcome.status === "failed" && outcome.error.code === "unknown_operation"
         setState({ telemetryConsent: { status: unsupported ? "unsupported" : "failed", ...(unsupported ? {} : { error: "Could not read telemetry consent." }) } })
         return { status: unsupported ? "unsupported" : "failed" }
       }

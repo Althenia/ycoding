@@ -136,7 +136,7 @@ describe("notification center and live toasts", () => {
     }
   }, 60_000)
 
-  test("attributes a browser relay reconnect in the connection strip without a machine-disconnected notice", async () => {
+  test("attributes a browser relay reconnect in the connection status without a machine-disconnected notice", async () => {
     if (!browser) throw new Error("Browser not started")
     const page = await browser.openPage()
     try {
@@ -145,7 +145,7 @@ describe("notification center and live toasts", () => {
       for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected'`); attempt += 1) await Bun.sleep(50)
       expect(await page.evaluate(`document.querySelector('.status-strip') === null`)).toBe(true)
       await page.evaluate(`[...document.querySelectorAll('.fixture__controls button')].find(button => button.textContent?.includes('Simulate disconnect and reconnect'))?.click()`)
-      expect(await page.evaluate(`document.querySelector('.status-strip__body')?.textContent?.trim() ?? ''`)).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1006): synthetic disconnect")
+      expect(await page.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? ''`)).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1006): synthetic disconnect")
       for (let attempt = 0; attempt < 80 && !await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() === 'Connected' && document.querySelector('.status-strip') === null`); attempt += 1) await Bun.sleep(50)
       await page.evaluate(`document.querySelector('.yc-notification-center__trigger')?.click()`)
       expect(await page.evaluate(`document.querySelectorAll('.yc-notification--machine-offline').length`)).toBe(0)

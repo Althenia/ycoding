@@ -284,7 +284,7 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
         ok: true,
         value: { data: [], truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0 },
       }
-    if (request.operation === "session.log") return { ok: true, value: { data: [] } }
+    if (request.operation === "session.log.read") return { ok: true, value: { data: [] } }
     if (request.operation === "telemetry.consent.get")
       return {
         ok: true,
@@ -760,6 +760,25 @@ export async function startRelayDouble(options: RelayDoubleOptions = {}): Promis
   }
 }
 
+/** Answers `session.log.read` from a handler's `{ data: events }` log: only the requested views come back as items while every logged position, marker included, moves the watermark like the server's latest sequence. */
+export function logReadResult(value: unknown, input: Readonly<Record<string, unknown>> | undefined) {
+  const events = typeof value === "object" && value !== null ? Reflect.get(value, "data") : undefined
+  const logged = Array.isArray(events) ? events : []
+  const viewed = (type: unknown) =>
+    typeof type === "string" &&
+    ((input?.recall === true && (type === "session.cue.detected" || type === "session.recall.recorded")) ||
+      (input?.lifecycle === true && (type === "session.lifecycle.recorded" || type.startsWith("session.harness."))) ||
+      (input?.execution === true && type.startsWith("session.execution.")))
+  const items = logged
+    .filter((event) => viewed(Reflect.get(event, "type")))
+    .map((event, index) => ({ id: `log-${index}`, created: 1, sourceEpoch: "fixture-source", ...event }))
+  const positions = logged
+    .map((event) => (Reflect.get(event, "type") === "log.synced" ? Reflect.get(event, "seq") : Reflect.get(event, "durable")?.seq))
+    .filter((seq): seq is number => typeof seq === "number")
+  const after = input?.after
+  return { data: { items, watermark: Math.max(typeof after === "number" ? after : 0, ...positions) } }
+}
+
 export function fixtureResult(operation: string, value: unknown, sessionID?: string) {
   const record =
     typeof value === "object" && value !== null && !Array.isArray(value)
@@ -924,6 +943,10 @@ function respond(peer: BinarySocket, dispatch: Extract<Decision, { type: "dispat
     return
   }
   try {
+    if (dispatch.operation.diagnosticName === "session.log.read") {
+      peer.result(dispatch, logReadResult(result.value, requestView(dispatch).input))
+      return
+    }
     if (dispatch.operation.diagnosticName === "session.log") {
       const request = requestView(dispatch)
       const events =

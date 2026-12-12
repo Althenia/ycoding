@@ -22,10 +22,11 @@ sources:
 - id: agents
   resource: repo:///AGENTS.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: ycoding/0.16.3
+  at: '2026-12-10T07:22:55Z'
 verified: []
 ---
+
 
 ## Durable Admission
 
@@ -60,6 +61,10 @@ Unmerged branches, working-tree changes, plans and backlog files are not current
 ## Compaction and Transcript
 
 YCoding compaction writes a Session checkpoint and summary and is neither memory nor Recall.[^arch-doc] The YCoding TUI opens a Session from a newest-window `session.snapshot`, pages older history with the snapshot cursor, and discards durable events at or below the watermark.[^agents]
+
+A YCoding compaction checkpoint carries bounded excerpts of the first covered user request and up to two recent distinct covered requests into subsequent checkpoints, within the checkpoint size limit. The excerpts are historical context, not newly promoted inputs.[^runtime-doc]
+
+YCoding presents a bounded current view of running shell work to the owning agent, including after compaction, and updates that view as work changes.[^runtime-doc]
 
 ## Related Concepts
 

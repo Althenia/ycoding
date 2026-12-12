@@ -4,6 +4,7 @@ import { createRemoteStore } from "../src/remote/store"
 import { createRemoteTransport } from "../src/remote/transport"
 import type { RelayRequestView } from "../src/remote/wire-views"
 import { BinarySocket, fixtureSession, fixtureSnapshot, fixtureSourceEpoch } from "./wire-peer"
+import { logReadResult } from "./relay-double"
 
 export class VisibilitySignals extends EventTarget {
   hidden = false
@@ -82,11 +83,7 @@ function answer(request: RelayRequestView, dispatch: Dispatch, peer: BinarySocke
     snapshots.set(request.sessionID, (snapshots.get(request.sessionID) ?? 0) + 1)
     return peer.result(dispatch, fixtureSnapshot(request.sessionID))
   }
-  if (request.operation === "session.log" && request.sessionID) {
-    const sub = `log_${dispatch.requestID}`
-    peer.result(dispatch, { subscription_id: sub })
-    return peer.log(request.sessionID, sub, [], 0)
-  }
+  if (request.operation === "session.log.read" && request.sessionID) return peer.result(dispatch, logReadResult({ data: [] }, { after: 0 }))
   if (request.operation === "session.autonomy.get") return peer.result(dispatch, defaultAutonomy)
   if (request.operation === "session.compaction.list")
     return peer.result(dispatch, { data: { data: [], truncated: false, completedBefore: 0, completedCount: 0, totalSavedTokens: 0 } })

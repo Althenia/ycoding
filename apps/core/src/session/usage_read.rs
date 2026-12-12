@@ -49,6 +49,13 @@ impl Service {
         id: &session::Id,
         selection: Option<Selection>,
     ) -> Result<provider_request::Summary, Error> {
+        {
+            let snapshot = self.client.snapshot()?;
+            session_exists(&snapshot, id)?;
+            if let Some((id, Selection::Session)) = target(&snapshot, Some(id), selection, None)? {
+                return session_summary(&self.client, &snapshot, id);
+            }
+        }
         Ok(presentation(&self.client, Some(id), selection, &[], false)?.summary)
     }
     pub fn usage_all(&self) -> Result<provider_request::Summary, Error> {
@@ -74,12 +81,15 @@ impl Service {
         selection: Option<Selection>,
         input: Option<&provider_request::ReportInput>,
     ) -> Result<(), Error> {
-        let target = target(id, selection, input);
-        let key = presentation_key(target, input)?;
         let snapshot = self.client.snapshot()?;
         if let Some(id) = id {
             session_exists(&snapshot, id)?;
         }
+        let target = target(&snapshot, id, selection, input)?;
+        if input.is_none() && matches!(target, Some((_, Selection::Session))) {
+            return Ok(());
+        }
+        let key = presentation_key(target, input)?;
         let handle = self.client.analytics().map_err(analytics_error)?;
         let missing = handle
             .read_presentations_in(std::slice::from_ref(&key), &snapshot)
@@ -110,19 +120,31 @@ impl Service {
 type Target<'a> = Option<(&'a session::Id, Selection)>;
 
 fn target<'a>(
+    snapshot: &Snapshot,
     id: Option<&'a session::Id>,
     selection: Option<Selection>,
     input: Option<&provider_request::ReportInput>,
-) -> Target<'a> {
-    id.map(|id| {
-        (
-            id,
-            selection.unwrap_or_else(|| match input.and_then(|input| input.group.0.as_str()) {
-                Some("prompt" | "task") => Selection::Subtree,
-                _ => Selection::Session,
-            }),
-        )
-    })
+) -> Result<Target<'a>, Error> {
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let selection =
+        selection.unwrap_or_else(|| match input.and_then(|input| input.group.0.as_str()) {
+            Some("prompt" | "task") => Selection::Subtree,
+            _ => Selection::Session,
+        });
+    let childless = selection == Selection::Subtree
+        && snapshot
+            .index::<SessionTable>("session_parent_idx", &super::key(id.as_lossless()), None, 1)?
+            .is_empty();
+    Ok(Some((
+        id,
+        if childless {
+            Selection::Session
+        } else {
+            selection
+        },
+    )))
 }
 
 pub fn prepared_or_request<T>(
@@ -604,11 +626,24 @@ pub(crate) fn correct(
     key: &[u8],
     cell: &mut Cell,
 ) -> Result<(i64, Option<analytics::UsagePriceKey>), Error> {
-    let (corrections, price_ref) = if let Some(correction) = data.corrections.get(key) {
-        cell.amounts[0] = cell.amounts[0].checked_add(&correction.amount)?;
-        (correction.requests, Some(correction.price_ref.clone()))
-    } else {
-        (0, None)
+    let correction = data.corrections.get(key);
+    let corrections = apply_correction(cell, correction)?;
+    Ok((
+        corrections,
+        correction.map(|correction| correction.price_ref.clone()),
+    ))
+}
+
+fn apply_correction(
+    cell: &mut Cell,
+    correction: Option<&analytics::UsageCorrection>,
+) -> Result<i64, Error> {
+    let corrections = match correction {
+        Some(correction) => {
+            cell.amounts[0] = cell.amounts[0].checked_add(&correction.amount)?;
+            correction.requests
+        }
+        None => 0,
     };
     cell.counts[6] = cell.counts[6]
         .checked_add(corrections)
@@ -617,7 +652,52 @@ pub(crate) fn correct(
         .checked_sub(corrections)
         .filter(|value| *value >= 0)
         .ok_or(Error::Rejected("Invalid Usage coverage"))?;
-    Ok((corrections, price_ref))
+    Ok(corrections)
+}
+
+fn session_summary(
+    client: &ycoding_store::Client,
+    snapshot: &Snapshot,
+    id: &session::Id,
+) -> Result<provider_request::Summary, Error> {
+    if !ycoding_store::usage_cells::ready(snapshot)? {
+        return Err(unavailable());
+    }
+    let handle = client.analytics().map_err(analytics_error)?;
+    let data = handle
+        .usage_data_latest_in(snapshot)
+        .map_err(analytics_error)?
+        .ok_or_else(unavailable)?;
+    let cells = ycoding_store::usage_cells::session_totals(snapshot, id.as_lossless())?;
+    if cells.iter().any(|cell| cell.counts[7] > 0)
+        && !handle
+            .is_active_usage_data(&data)
+            .map_err(analytics_error)?
+    {
+        return Err(unavailable());
+    }
+    let mut totals = Totals::default();
+    for mut cell in cells {
+        let key = cell.key();
+        let correction = data
+            .corrections
+            .get(&key)
+            .filter(|correction| correction.requests <= cell.counts[7]);
+        let corrections = apply_correction(&mut cell, correction)?;
+        totals.add(&PreparedCell {
+            cell,
+            key,
+            corrections,
+            price_ref: None,
+        })?;
+    }
+    let representative = data
+        .representatives
+        .get(&("session".into(), id.as_lossless().clone()));
+    totals.summary(
+        provider_request::Scope("session".into()),
+        latest_of(representative)?,
+    )
 }
 
 fn read_report(
@@ -626,11 +706,11 @@ fn read_report(
     selection: Option<Selection>,
     input: &provider_request::ReportInput,
 ) -> Result<provider_request::Report, Error> {
-    let key = presentation_key(target(id, selection, Some(input)), Some(input))?;
     let snapshot = client.snapshot()?;
     if let Some(id) = id {
         session_exists(&snapshot, id)?;
     }
+    let key = presentation_key(target(&snapshot, id, selection, Some(input))?, Some(input))?;
     let handle = client.analytics().map_err(analytics_error)?;
     let Some(batch) = handle
         .read_presentations_in(std::slice::from_ref(&key), &snapshot)
@@ -753,19 +833,19 @@ fn presentation_inner(
     refresh: bool,
     isolate_reports: bool,
 ) -> Result<crate::usage_view::PreparedDashboard, Error> {
+    let snapshot = client.snapshot()?;
+    if let Some(id) = id {
+        session_exists(&snapshot, id)?;
+    }
     let mut targets = Vec::with_capacity(inputs.len() + 1);
-    targets.push(target(id, selection, None));
+    targets.push(target(&snapshot, id, selection, None)?);
     for input in inputs {
-        targets.push(target(id, selection, Some(input)));
+        targets.push(target(&snapshot, id, selection, Some(input))?);
     }
     let mut keys = Vec::with_capacity(inputs.len() + 1);
     keys.push(presentation_key(targets[0], None)?);
     for (input, target) in inputs.iter().zip(&targets[1..]) {
         keys.push(presentation_key(*target, Some(input))?);
-    }
-    let snapshot = client.snapshot()?;
-    if let Some(id) = id {
-        session_exists(&snapshot, id)?;
     }
     let handle = client.analytics().map_err(analytics_error)?;
     let Some(mut batch) = handle
@@ -1311,22 +1391,60 @@ fn prepare_presentation(
         .into(),
     );
     let summary = if inputs.is_empty() {
-        let mut total = Aggregate::default();
-        let mut models = BTreeMap::<String, (model::Ref, Aggregate)>::new();
+        let mut totals = Totals::default();
         read.cells(family, members.as_ref(), 900_000, None, None, |row| {
-            let model = row.cell.dimensions.model.domain()?;
-            let key = ycoding_schema::stringify_json(&model.encode());
             read.track(&row);
-            total.add(&row)?;
-            models
-                .entry(key)
-                .or_insert_with(|| (model, Aggregate::default()))
-                .1
-                .add(&row)
+            totals.add(&row)
         })?;
-        let totals =
-            provider_request::ReportMetrics::decode(&total.metrics()?).map_err(record_error)?;
-        let mut models = models
+        Some(totals.summary(scope.clone(), latest(&read, id, members.as_ref())?)?)
+    } else {
+        None
+    };
+    let reports = inputs
+        .iter()
+        .map(|input| {
+            let mut report = report(&read, id, members.as_ref(), input)?;
+            report.scope = Some(scope.clone());
+            Ok(report)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    read.finish()?;
+    Ok(analytics::UsagePresentation {
+        summary,
+        reports,
+        revision: read.data.revision.clone(),
+        as_of: read.data.as_of,
+        price_refs: read.price_refs.take().into_iter().collect(),
+    })
+}
+
+#[derive(Default)]
+struct Totals {
+    total: Aggregate,
+    models: BTreeMap<String, (model::Ref, Aggregate)>,
+}
+
+impl Totals {
+    fn add(&mut self, row: &PreparedCell) -> Result<(), Error> {
+        let model = row.cell.dimensions.model.domain()?;
+        let key = ycoding_schema::stringify_json(&model.encode());
+        self.total.add(row)?;
+        self.models
+            .entry(key)
+            .or_insert_with(|| (model, Aggregate::default()))
+            .1
+            .add(row)
+    }
+
+    fn summary(
+        self,
+        scope: provider_request::Scope,
+        latest: Latest,
+    ) -> Result<provider_request::Summary, Error> {
+        let totals = provider_request::ReportMetrics::decode(&self.total.metrics()?)
+            .map_err(record_error)?;
+        let mut models = self
+            .models
             .into_values()
             .map(|(model, spend)| {
                 let metrics = provider_request::ReportMetrics::decode(&spend.metrics()?)
@@ -1350,9 +1468,8 @@ fn prepare_presentation(
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| model_order(&left.model).cmp(&model_order(&right.model)))
         });
-        let latest = latest(&read, id, members.as_ref())?;
-        Some(provider_request::Summary {
-            scope: Some(scope.clone()),
+        Ok(provider_request::Summary {
+            scope: Some(scope),
             logical: totals.logical,
             physical: totals.physical,
             helpers: totals.helpers,
@@ -1366,25 +1483,7 @@ fn prepare_presentation(
             latest_namespace: latest.1,
             latest_timing: latest.2,
         })
-    } else {
-        None
-    };
-    let reports = inputs
-        .iter()
-        .map(|input| {
-            let mut report = report(&read, id, members.as_ref(), input)?;
-            report.scope = Some(scope.clone());
-            Ok(report)
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
-    read.finish()?;
-    Ok(analytics::UsagePresentation {
-        summary,
-        reports,
-        revision: read.data.revision.clone(),
-        as_of: read.data.as_of,
-        price_refs: read.price_refs.take().into_iter().collect(),
-    })
+    }
 }
 
 type Latest = (
@@ -1470,7 +1569,11 @@ fn latest(
             std::thread::yield_now();
         }
     }
-    match selected {
+    latest_of(selected)
+}
+
+fn latest_of(representative: Option<&analytics::UsageRepresentative>) -> Result<Latest, Error> {
+    match representative {
         None => Ok((None, None, None)),
         Some(rep) => Ok((
             Some(

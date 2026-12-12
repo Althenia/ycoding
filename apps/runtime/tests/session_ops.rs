@@ -2,7 +2,7 @@ mod support;
 
 use prost::{Message, Name};
 use support::*;
-use ycoding_core::ycoding_schema::{ObjectEncoder, session};
+use ycoding_core::ycoding_schema::{DomainDecode, ObjectEncoder, session, session_pending};
 use ycoding_core::ycoding_store::{
     KeyPart,
     session::{NewEvent, SessionTable},
@@ -412,17 +412,17 @@ async fn synthetic_default_resume_wakes_but_staged_revert_holds_admission() {
         v5::SessionAdmissionReceiptType::Synthetic as i32
     );
     assert_eq!(units(&admitted.data.session_id), "ses_ops_resume");
-    assert!(
-        world()
-            .core
-            .sessions
-            .transcript(&id)
+    let pending = world().core.sessions.pending_list(&id).unwrap();
+    let [input] = pending.as_slice() else {
+        panic!("the admitted input must stay pending without a Location runner");
+    };
+    assert_eq!(input.type_.as_str(), Some("synthetic"));
+    assert_eq!(
+        session_pending::SyntheticData::decode(&input.data)
             .unwrap()
-            .iter()
-            .any(|message| {
-                let json = ycoding_core::ycoding_schema::DomainEncode::encode(message);
-                ycoding_core::ycoding_schema::stringify_json(&json).contains("wake")
-            })
+            .text
+            .as_str(),
+        Some("wake")
     );
     world()
         .core

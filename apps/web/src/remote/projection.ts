@@ -160,7 +160,17 @@ function readAssistantContext(value: unknown): ContextWindowView | undefined {
   const total = recordField(value.metadata)?.["ycoding.contextUsed"] ??
     (model?.providerID === "antigravity" || estimated ? undefined : positiveInteger(usage.total))
   const window = readContextWindow(value.model, total, diagnostics?.contextLimit, diagnostics?.contextBreakdown)
-  return window && { ...window, ...(estimated ? { estimated: true } : {}), stepDiagnostics: usage.stepDiagnostics }
+  if (!window) return undefined
+  const cacheRead = usage.stepDiagnostics.cacheRead
+  const stepDiagnostics = cacheRead !== undefined && (cacheRead > window.limit || cacheRead > window.used)
+    ? {
+        uncachedInput: usage.stepDiagnostics.uncachedInput,
+        output: usage.stepDiagnostics.output,
+        reasoning: usage.stepDiagnostics.reasoning,
+        ...(usage.stepDiagnostics.cacheWrite !== undefined ? { cacheWrite: usage.stepDiagnostics.cacheWrite } : {}),
+      }
+    : usage.stepDiagnostics
+  return { ...window, ...(estimated ? { estimated: true } : {}), stepDiagnostics }
 }
 
 const claudeContextEstimate = (model: ModelRefView | undefined, cache: unknown) =>

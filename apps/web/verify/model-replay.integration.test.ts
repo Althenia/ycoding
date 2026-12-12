@@ -19,11 +19,11 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(async () => { await browser?.close(); server?.kill(); if (server) await server.exited })
 
-const models = [
+const models: ModelOption[] = [
   { providerID: "anthropic", providerName: "Anthropic", id: "claude-1", name: "Claude 1", variants: ["low", "high"] },
   { providerID: "anthropic", providerName: "Anthropic", id: "claude-2", name: "Claude 2", variants: ["low", "high"] },
   { providerID: "openai", providerName: "OpenAI", id: "model-a", name: "Model A", variants: ["low", "high", "max"], profiles: [{ name: "profileA", active: true, variants: ["high"] }, { name: "profileB", active: false, variants: ["low"] }] },
-  { providerID: "openai", providerName: "OpenAI", id: "model-a-fast", name: "Model A Fast", variants: ["medium", "high"] },
+  { providerID: "openai", providerName: "OpenAI", id: "model-a-fast", name: "Model A Fast", variants: ["medium", "high"], speed: { base: "model-a", tier: "fast" } },
   { providerID: "openai", providerName: "OpenAI", id: "model-b", name: "Model B", variants: ["low", "high"] },
   { providerID: "openai", providerName: "OpenAI", id: "model-c", name: "Model C", variants: ["medium", "high"] },
   { providerID: "openai", providerName: "OpenAI", id: "model-d", name: "Model D", variants: ["default", "none"] },
@@ -33,6 +33,7 @@ const speedModels: ModelOption[] = ["", "-fast", "-500k", "-500k-fast"].map((suf
   providerID: "openrouter", providerName: "OpenRouter", id: `router-pro${suffix}`,
   name: `Router Pro${suffix.endsWith("-fast") ? " Fast" : ""}${suffix.includes("500k") ? " 500k" : ""}`,
   variants: ["low", "medium", "high", "xhigh"],
+  ...(suffix.endsWith("-fast") ? { speed: { base: `router-pro${suffix.slice(0, -5)}`, tier: "fast" as const } } : {}),
   profiles: [{ name: "Research and development account", active: true, variants: ["low", "high"] }],
 }))
 type Page = Awaited<ReturnType<NonNullable<typeof browser>["openPage"]>>
@@ -52,9 +53,9 @@ async function harness(initial: ModelRefView | null = { providerID: "openai", id
   const session = () => ({ id: "ses_a", title: "Model replay", agent: "god", model: current === undefined ? undefined : { ...current }, time: { created: 1, updated: sessionRevision++ } })
   const relay = await startRelayDouble({
     advertisedSessions: ["ses_a"],
-    snapshot: () => ({ session: session(), messages: [], watermark: { type: "log.synced", aggregateID: "ses_a", seq: 0 } }),
+    snapshot: () => ({ sourceEpoch: "epoch_1", session: session(), messages: [], watermark: { type: "log.synced", aggregateID: "ses_a", seq: 0 } }),
     handler: (request) => {
-      if (request.operation === "session.catalog" || request.operation === "workspace.catalog") return { ok: true, value: { defaultModel, agents: [{ id: "god", name: "God", mode: "primary" }], models: catalogModels, commands: [{ name: "plan", description: "Plan" }], skills: [], references: [], resources: [] } }
+      if (request.operation === "catalog.get") return { ok: true, value: { defaultModel, agents: [{ id: "god", name: "God", mode: "primary", hidden: false }], models: catalogModels, commands: [{ name: "plan", description: "Plan" }], skills: [], references: [], resources: [] } }
       if (request.operation === "session.list") return { ok: true, value: { data: [session()], cursor: {} } }
       if (request.operation === "session.get") return { ok: true, value: { data: session() } }
       if (request.operation === "session.prompt" && promptRejected) {
@@ -130,7 +131,11 @@ test("Choose model returns focus to its model chip and Effort/Profile invokers",
       const draft = "Keep this unsent model draft"
       await page.evaluate(`(() => { window.modelDraft = document.querySelector('textarea[aria-label="Message your agent"]'); window.modelDraft.focus(); window.modelDraft.value = ${JSON.stringify(draft)}; window.modelDraft.dispatchEvent(new InputEvent('input', {bubbles:true})); })()`)
       if (width === 390) {
-        await page.evaluate(`window.selectionTrigger = document.querySelector('.composer__mobile-trigger'); window.selectionTrigger.focus(); window.selectionTrigger.click()`)
+        await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false`)
+        await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
+        await page.evaluate(`window.selectionTrigger = document.querySelector('.composer__mobile-trigger'); window.selectionTrigger.focus()`)
+        await wait(page, `document.activeElement === window.selectionTrigger`)
+        await page.pressKey("Enter", "Enter", 13, "\r")
         await wait(page, `document.querySelector(${JSON.stringify(chip)})?.disabled === false`)
         await page.evaluate(`window.selectionSheet = document.querySelector('.composer__selection-sheet').closest('dialog')`)
       }
@@ -204,34 +209,17 @@ test("Choose model returns focus to its model chip and Effort/Profile invokers",
   }
 }, 45_000)
 
-test("composer effort slider submits a provider-offered variant", async () => {
+test("model settings effort slider submits a provider-offered variant", async () => {
   const h = await harness({ providerID: "openai", id: "model-a" })
   try {
-    await h.page.evaluate(`document.querySelector('.reasoning-effort input').focus()`)
+    await openModelSettings(h.page)
+    await h.page.evaluate(`document.querySelector('[role="slider"]').focus()`)
     await h.page.pressKey("End", "End", 35)
-    expect(await h.page.evaluate(`document.querySelector('.reasoning-effort input').getAttribute('aria-valuetext')`)).toBe("Max")
+    expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("Max")
+    await h.page.evaluate(`document.querySelector('[aria-label="Close model picker"]').click()`)
     await send(h.page, "Use maximum effort")
     await wait(h.page, `document.querySelector('textarea').value === ''`)
     expect(h.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "openai", id: "model-a", variant: "max" })
-  } finally { await h.close() }
-})
-
-test("composer default effort is a separate slider stop", async () => {
-  const h = await harness({ providerID: "openai", id: "model-a" })
-  try {
-    expect(await h.page.evaluate(`[...document.querySelectorAll('.reasoning-effort__labels span')].map(node => node.textContent)`)).toEqual(["Default", "Low", "High", "Max"])
-    expect(await h.page.evaluate(`document.querySelector('.reasoning-effort input').value`)).toBe("0")
-    await h.page.evaluate(`document.querySelector('.reasoning-effort input').focus()`)
-    await h.page.pressKey("ArrowRight", "ArrowRight", 39)
-    expect(await h.page.evaluate(`document.querySelector('.reasoning-effort input').getAttribute('aria-valuetext')`)).toBe("Low")
-  } finally { await h.close() }
-})
-
-test("composer does not offer effort for a model without variants", async () => {
-  const h = await harness({ providerID: "openai", id: "model-plain" })
-  try {
-    expect(await h.page.evaluate(`document.querySelector('.reasoning-effort input') === null`)).toBe(true)
-    expect(await h.page.evaluate(`document.querySelector('.reasoning-effort').textContent`)).toContain("No adjustable effort")
   } finally { await h.close() }
 })
 
@@ -351,7 +339,11 @@ test("a long selected profile stays inside the composer model trigger without hi
 test("catalog speeds and effort labels submit their exact original IDs", async () => {
   const h = await harness({ providerID: "openrouter", id: "router-pro", variant: "low" })
   try {
-    h.setCatalogModels([...models, ...["", "-fast", "-ultrafast"].map((suffix) => ({ providerID: "openrouter", providerName: "OpenRouter", id: `router-pro${suffix}`, name: `Router Pro${suffix === "" ? "" : suffix === "-fast" ? " Fast" : " Ultrafast"}`, variants: suffix === "" ? ["low", "medium", "high", "xhigh"] : ["low", "high", "xhigh"] }))])
+    h.setCatalogModels([...models,
+      { providerID: "openrouter", providerName: "OpenRouter", id: "router-pro", name: "Router Pro", variants: ["low", "medium", "high", "xhigh"] },
+      { providerID: "openrouter", providerName: "OpenRouter", id: "router-pro-fast", name: "Router Pro Fast", variants: ["low", "high", "xhigh"], speed: { base: "router-pro", tier: "fast" } },
+      { providerID: "openrouter", providerName: "OpenRouter", id: "router-pro-ultrafast", name: "Router Pro Ultrafast", variants: ["low", "high", "xhigh"], speed: { base: "router-pro", tier: "ultrafast" } },
+    ])
     await h.page.evaluate(`window.modelReplayStore.loadCatalog({sessionID:'ses_a'}, {refresh:true})`)
     await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.some(item=>item.id==='router-pro-ultrafast')`)
     await openModelSettings(h.page)
@@ -361,8 +353,8 @@ test("catalog speeds and effort labels submit their exact original IDs", async (
     await waitForOperation(h.relay, "session.prompt")
     expect(h.current()?.variant).toBe("low")
     await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click()`)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].map(node=>node.textContent)`)).toEqual(["Standard", "Fast", "Ultrafast"])
-    await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(node=>node.textContent==='Ultrafast').click()`)
+    expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__choices [role="option"]')].map(node=>node.getAttribute('aria-label'))`)).toEqual(["Standard", "Fast", "Ultrafast"])
+    await h.page.evaluate(`document.querySelector('.model-control__choices [role="option"][aria-label="Ultrafast"]').click()`)
     expect(await h.page.evaluate(`document.querySelector('[role="slider"]').getAttribute('aria-valuetext')`)).toBe("Low")
     await h.page.evaluate(`document.querySelector('[role="slider"]').focus()`)
     await h.page.pressKey("End", "End", 35)
@@ -377,7 +369,7 @@ test("effort particles actually move within the fill and every automatic animati
   const h = await harness()
   try {
     await openModelSettings(h.page)
-    const motion = await h.page.evaluate(`(async () => { const field=document.querySelector('.model-control__sparkles'), before=getComputedStyle(field).transform, animations=field.getAnimations({subtree:true}); await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))); const moved=getComputedStyle(field).transform!==before; return { moved, bounded:animations.every(animation=>animation.effect.getComputedTiming().endTime<=5000), clipped:getComputedStyle(field.parentElement).overflow==='hidden' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, moved: (decodeBoolean)(record["moved"]), bounded: (decodeBoolean)(record["bounded"]), clipped: (decodeBoolean)(record["clipped"]) } })
+    const motion = await h.page.evaluate(`(async () => { const field=document.querySelector('.model-control__sparkles'), drift=field.getAnimations().find(animation=>animation.animationName==='composer-drift'); await drift.ready; drift.pause(); drift.currentTime=0; const before=getComputedStyle(field).transform; drift.currentTime=drift.effect.getTiming().duration/2; const moved=getComputedStyle(field).transform!==before; drift.play(); return { moved, bounded:field.getAnimations({subtree:true}).every(animation=>animation.effect.getComputedTiming().endTime<=5000), clipped:getComputedStyle(field.parentElement).overflow==='hidden' }; })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, moved: (decodeBoolean)(record["moved"]), bounded: (decodeBoolean)(record["bounded"]), clipped: (decodeBoolean)(record["clipped"]) } })
     expect(motion.moved).toBe(true)
     expect(motion.clipped).toBe(true)
     expect(motion.bounded).toBe(true)
@@ -429,7 +421,7 @@ test("effort slider, profile, and speed controls retain cancellation and keyboar
       if ((width === 390 || width === 1440) && process.env.YCODING_WEB_CAPTURE_DIR) await Bun.write(`${process.env.YCODING_WEB_CAPTURE_DIR}/model-profiles-${theme}-${width}.png`, Buffer.from(await h.page.screenshot(), "base64"))
       await h.page.pressKey("Escape", "Escape", 27)
       await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click()`)
-      expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__choices [role="option"]')].map(node=>node.childNodes[0].textContent)`)).toEqual(["Standard", "Fast"])
+      expect(await h.page.evaluate(`[...document.querySelectorAll('.model-control__choices [role="option"]')].map(node=>node.getAttribute('aria-label'))`)).toEqual(["Standard", "Fast"])
       await h.page.pressKey("Escape", "Escape", 27)
       expect(await h.page.evaluate(`document.activeElement===document.querySelector('[aria-label="Model speed"]')`)).toBe(true)
       await h.page.evaluate(`document.querySelector(${JSON.stringify(width < 768 ? '[aria-label="Close Model settings"]' : '[aria-label="Close model picker"]')}).click()`)
@@ -480,12 +472,12 @@ test("a speed without the selected profile is unavailable until an explicit elig
     await wait(h.page, `window.modelReplayStore.state().catalogs['session:ses_a']?.models.find(item=>item.id==='model-a-fast')?.profiles?.[0]?.name === 'profileB'`)
     await openModelSettings(h.page)
     await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click()`)
-    expect(await h.page.evaluate(`[...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.startsWith('Fast')).disabled`)).toBe(true)
+    expect(await h.page.evaluate(`document.querySelector('.model-control__choices [role="option"][aria-label="Fast"]').disabled`)).toBe(true)
     await h.page.pressKey("Escape", "Escape", 27)
     expect(await h.page.evaluate(`document.querySelector('.model-control__trigger').textContent`)).toContain("profileA")
     expect(h.relay.requests.filter((request) => request.operation === "session.switchModel" || request.operation === "session.prompt")).toHaveLength(0)
     await h.page.evaluate(`document.querySelector('[aria-label="Profile"]').click(); [...document.querySelectorAll('[role="option"]')].find(option=>option.textContent.includes('Use provider default')).click()`)
-    await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click(); [...document.querySelectorAll('[role="option"]')].find(option=>option.textContent==='Fast').click()`)
+    await h.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click(); document.querySelector('.model-control__choices [role="option"][aria-label="Fast"]').click()`)
     expect(await h.page.evaluate(`document.querySelector('.composer__model-warning') === null`)).toBe(true)
     await send(h.page, "Use provider default explicitly")
     await waitForOperation(h.relay, "session.prompt")
@@ -755,7 +747,7 @@ test("a no-effort model needs explicit clear intent for obsolete effort and a fa
   const fast = await harness()
   try {
     await openModelSettings(fast.page)
-    await fast.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click(); [...document.querySelectorAll('[role="option"]')].find(option=>option.textContent==='Fast').click(); document.querySelector('[aria-label="Close model picker"]').click()`)
+    await fast.page.evaluate(`document.querySelector('[aria-label="Model speed"]').click(); document.querySelector('.model-control__choices [role="option"][aria-label="Fast"]').click(); document.querySelector('[aria-label="Close model picker"]').click()`)
     await send(fast.page, "Use fast model")
     await wait(fast.page, `document.querySelector('textarea').value === ''`)
     expect(fast.relay.requests.find((request) => request.operation === "session.switchModel")?.input?.model).toEqual({ providerID: "openai", id: "model-a-fast" })

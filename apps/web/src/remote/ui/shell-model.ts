@@ -5,7 +5,7 @@ import type { RemoteTransportStatus } from "../transport"
 import type { IconName } from "../../ui/icon"
 import { WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import {
-  connectionBanner,
+  connectionDetail,
   lostResultLabel,
   relayCloseText,
   sessionActivityGroup,
@@ -65,29 +65,23 @@ export function remoteSurfaceComposition(path: RemoteView, hasSession: boolean) 
   return { showComposer: selectedConversation }
 }
 
-export type ConnectionStripView = {
+type ConnectionStatusView = {
   readonly tone: ConnectionTone
   readonly body: string
   readonly showReconnect: boolean
-  readonly showSettings: boolean
 }
 
-/**
- * What the connection strip states, and which controls it offers. A healthy connection
- * says nothing the header's connection label does not, so the strip appears only for a
- * state that carries a message or a recovery action.
- */
-export function connectionStripView(input: {
+export function connectionStatusView(input: {
   readonly connection: RemoteConnectionState
   readonly transportKind: RemoteTransportStatus["kind"]
   readonly activeDeviceID?: string
   readonly advertised: number
   readonly lastRelayDrop?: { readonly code: number; readonly reason: string }
-}): ConnectionStripView | undefined {
+}): ConnectionStatusView | undefined {
   if (input.connection.kind === "connected" && input.transportKind === "open") return undefined
   const summary = summarizeConnection(input.connection)
-  const banner = connectionBanner(input.connection)
-  const body = banner === undefined ? `${summary.label} — ${summary.detail}` : `${banner.title} — ${banner.body}`
+  const detail = connectionDetail(input.connection)
+  const body = detail === undefined ? `${summary.label} — ${summary.detail}` : `${detail.title} — ${detail.body}`
   const dropText = input.lastRelayDrop === undefined ? undefined : relayCloseText(input.lastRelayDrop.reason)
   const drop = input.activeDeviceID !== undefined && input.lastRelayDrop !== undefined &&
     (input.connection.kind === "connected" || input.connection.kind === "connecting" || input.connection.kind === "error")
@@ -98,8 +92,7 @@ export function connectionStripView(input: {
     showReconnect:
       input.activeDeviceID !== undefined &&
       input.transportKind !== "open" &&
-      ((banner?.showReconnect ?? false) || input.advertised > 0),
-    showSettings: banner?.showSettings ?? false,
+      ((detail?.showReconnect ?? false) || input.advertised > 0),
   }
 }
 

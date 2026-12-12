@@ -376,6 +376,28 @@ impl TrackPublisher {
         })
     }
 
+    pub async fn send_wait(&self, frame: impl Into<Bytes>) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Some(cmds) = &self.cmds else {
+            return false;
+        };
+        let command = match cmds.try_send(session::PublishCmd::Frame(frame.into())) {
+            Ok(()) => return true,
+            Err(async_channel::TrySendError::Closed(_)) => return false,
+            Err(async_channel::TrySendError::Full(command)) => command,
+        };
+        let send = cmds.send(command).fuse();
+        let deadline =
+            compio::runtime::spawn(compio::time::sleep(session::DELIVERY_TIMEOUT)).fuse();
+        pin_mut!(send, deadline);
+        select_biased! {
+            result = send => result.is_ok(),
+            _ = deadline => false,
+        }
+    }
+
     pub fn open_subgroup(&self, priority: u8) -> Result<SubgroupPublisher, Error> {
         if self.is_closed() {
             return Err(Error::Closed(None));

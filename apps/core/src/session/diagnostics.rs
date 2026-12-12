@@ -388,7 +388,12 @@ pub(crate) fn calculate(input: Calculation) -> Result<cache_diagnostics::Info, E
     let read_reported = input
         .provider_cache
         .as_ref()
-        .map_or(cache_read > 0.0, |cache| cache.read_reported);
+        .map_or(cache_read > 0.0, |cache| cache.read_reported)
+        && super::cache_diagnostics::cache_read_within_context(
+            cache_read,
+            input.context_used.map(NonNegativeInt::get),
+            input.context_limit.map(NonNegativeInt::get),
+        );
     let write_reported = input
         .provider_cache
         .as_ref()

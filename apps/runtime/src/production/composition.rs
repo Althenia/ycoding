@@ -14,10 +14,49 @@ use std::{
 };
 
 type CompositionJob = Box<dyn FnOnce() + Send + 'static>;
+type Erased = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct Inbox(async_channel::Receiver<CompositionJob>);
+
+impl Inbox {
+    async fn recv(&self) -> Result<CompositionJob, async_channel::RecvError> {
+        self.0.recv().await
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        self.0.close();
+        while self.0.try_recv().is_ok() {}
+    }
+}
 
 #[derive(Clone)]
 struct CompositionHandle {
     jobs: async_channel::Sender<CompositionJob>,
+}
+
+/// Owns a lifetime-erased `block_on` future. It drops the future before it signals the waiting
+/// caller on every path (completion, a cancelled task, or a job dropped unrun), so the caller's
+/// borrowed frame always outlives the future.
+struct Completion {
+    future: Option<Erased>,
+    done: std::sync::mpsc::SyncSender<()>,
+}
+
+impl Completion {
+    async fn run(mut self) {
+        if let Some(future) = self.future.as_mut() {
+            future.await;
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        drop(self.future.take());
+        let _ = self.done.send(());
+    }
 }
 
 impl CompositionHandle {
@@ -35,16 +74,20 @@ impl CompositionHandle {
                 *(outcome_ptr as *mut Option<std::thread::Result<F::Output>>) = Some(value);
             }
         });
-        let erased: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>> =
-            unsafe { std::mem::transmute(boxed) };
+        // SAFETY: `Completion` drops the future before it signals `done_rx` on every path, and
+        // this frame returns only after that signal or after the sender is gone with the
+        // future, so the erased borrows never outlive `future` and `outcome`.
+        let erased: Erased = unsafe { std::mem::transmute(boxed) };
+        let completion = Completion {
+            future: Some(erased),
+            done: done_tx,
+        };
         let job: CompositionJob = Box::new(move || {
-            compio::runtime::spawn(async move {
-                erased.await;
-                let _ = done_tx.send(());
-            })
-            .detach();
+            compio::runtime::spawn(completion.run()).detach();
         });
-        if self.jobs.try_send(job).is_err() {
+        if let Err(rejected) = self.jobs.try_send(job) {
+            drop(rejected);
+            let _ = done_rx.recv();
             return Err(unavailable("composition runtime"));
         }
         match done_rx.recv() {
@@ -208,6 +251,7 @@ impl Composition {
         let task = std::thread::Builder::new()
             .name("ycoding-composition".into())
             .spawn(move || {
+                let inbox = Inbox(jobs_rx);
                 let runtime = compio::runtime::Runtime::new();
                 match runtime {
                     Ok(runtime) => {
@@ -227,7 +271,7 @@ impl Composition {
                         runtime.block_on(async move {
                             let mut stopped = std::pin::pin!(stopped.fuse());
                             loop {
-                                let mut next = std::pin::pin!(jobs_rx.recv().fuse());
+                                let mut next = std::pin::pin!(inbox.recv().fuse());
                                 futures_util::select! {
                                     _ = stopped => break,
                                     job = next => match job {
@@ -282,7 +326,7 @@ impl Composition {
             .consumers
             .lock()
             .unwrap_or_else(PoisonError::into_inner) =
-            ViewConsumers::start(client.clone(), self.ready.clone());
+            Some(ViewConsumers::start(client.clone(), self.ready.clone()));
         let wake = self.wake.clone();
         client.observe_commits(move |tables| {
             if wake.stopped.load(Ordering::Acquire) {
@@ -328,7 +372,35 @@ impl Composition {
         self.wake.clone()
     }
 
-    pub fn stop_reports(&self) -> Result<(), Failure> {
+    /// Stops the report workers without blocking the calling reactor: their thread joins run on
+    /// the blocking pool, in the same order as `close`.
+    pub async fn stop_reports(&self) -> Result<(), Failure> {
+        self.wake.stopped.store(true, Ordering::Release);
+        let consumers = self
+            .consumers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut consumers) = consumers {
+            ycoding_core::exec::spawn_blocking(move || consumers.stop())
+                .await
+                .map_err(|_| unavailable("view consumers"))?;
+        }
+        self.retire_inputs();
+        let owner = self
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match owner {
+            Some(mut owner) => ycoding_core::exec::spawn_blocking(move || owner.stop())
+                .await
+                .map_err(|_| unavailable("analytics maintainer"))?,
+            None => Ok(()),
+        }
+    }
+
+    fn stop_reports_now(&self) -> Result<(), Failure> {
         self.wake.stopped.store(true, Ordering::Release);
         if let Some(mut consumers) = self
             .consumers
@@ -338,15 +410,7 @@ impl Composition {
         {
             consumers.stop();
         }
-        if let Some(inputs) = self
-            .inputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-        {
-            inputs.views.invalidate();
-            inputs.quota.retire_publications();
-        }
+        self.retire_inputs();
         let owner = self
             .reports
             .lock()
@@ -356,6 +420,18 @@ impl Composition {
             owner.stop()?;
         }
         Ok(())
+    }
+
+    fn retire_inputs(&self) {
+        if let Some(inputs) = self
+            .inputs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            inputs.views.invalidate();
+            inputs.quota.retire_publications();
+        }
     }
 
     pub fn run<T: Send>(
@@ -369,7 +445,7 @@ impl Composition {
     }
 
     pub fn close(&self) -> Result<(), Failure> {
-        let reports = self.stop_reports();
+        let reports = self.stop_reports_now();
         self.closed.store(true, Ordering::Release);
         self.handle.jobs.close();
         let owner = self
@@ -389,6 +465,19 @@ impl Composition {
 struct Maintainer {
     wake: Wake,
     task: Option<JoinHandle<()>>,
+    _probe: crate::liveness::ProbeGuard,
+}
+
+/// Runs one unit of report-worker work, logging a panic as a failed attempt so the worker
+/// retries on its bounded schedule instead of dying silently.
+fn contained<T>(stage: &'static str, work: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            tracing::error!(stage, "report worker step panicked; retrying");
+            None
+        }
+    }
 }
 
 impl Maintainer {
@@ -422,13 +511,26 @@ fn start_analytics(
     runtime: CompositionHandle,
 ) -> Option<Maintainer> {
     let signal = wake.clone();
+    let exited = crate::liveness::Tripwire::new();
+    let failed = exited.clone();
     match std::thread::Builder::new()
         .name("ycoding-analytics-rebuild".into())
-        .spawn(move || maintain(reports, inputs, signal, incoming, runtime))
-    {
+        .spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                maintain(reports, inputs, signal, incoming, runtime)
+            }));
+            if outcome.is_err() {
+                tracing::error!("analytics maintainer panicked; report reads remain unavailable");
+                failed.trip();
+            }
+        }) {
         Ok(task) => Some(Maintainer {
             wake,
             task: Some(task),
+            _probe: crate::liveness::register_probe(
+                "analytics_maintainer",
+                Arc::new(move |bound| exited.tripped(bound).then_some("worker_exited")),
+            ),
         }),
         Err(error) => {
             tracing::error!(
@@ -537,26 +639,28 @@ fn maintain(
         }
         while !wake.stopped.load(Ordering::Acquire) {
             let mut needs_retry = false;
-            let result = (|| {
+            let result = contained("analytics maintenance", || {
                 if !usage_cells::ready(&client.snapshot()?)? {
                     waiting_for_usage_cells.store(true, Ordering::Release);
                     wake.notify_usage();
-                    needs_retry = true;
-                    return Ok(None);
+                    return Ok((None, true));
                 }
                 waiting_for_usage_cells.store(false, Ordering::Release);
-                handle.maintain().map(Some)
-            })();
+                handle
+                    .maintain()
+                    .map(|maintenance| (Some(maintenance), false))
+            });
             match result {
-                Ok(Some(Maintenance::Pending)) => {
+                Some(Ok((Some(Maintenance::Pending), _))) => {
                     std::thread::yield_now();
                     continue;
                 }
-                Ok(_) => {}
-                Err(error) => {
+                Some(Ok((_, waiting))) => needs_retry |= waiting,
+                Some(Err(error)) => {
                     needs_retry = true;
                     tracing::error!("Analytics maintenance failed ({error})");
                 }
+                None => needs_retry = true,
             }
             let wait = if needs_retry {
                 mirror_incoming.recv_timeout(std::time::Duration::from_secs(30))
@@ -586,14 +690,16 @@ fn maintain_presentations(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        if let Some(source) = source
-            && let Err(error) = source.views.register_standard(crate::ids::now_millis())
-        {
-            tracing::error!("Usage standard recipes unavailable ({error})");
-        }
-        if let Err(error) = handle.prepare_presentations() {
-            tracing::error!("Usage presentation worker unavailable ({error})");
-        }
+        contained("usage presentations", || {
+            if let Some(source) = source
+                && let Err(error) = source.views.register_standard(crate::ids::now_millis())
+            {
+                tracing::error!("Usage standard recipes unavailable ({error})");
+            }
+            if let Err(error) = handle.prepare_presentations() {
+                tracing::error!("Usage presentation worker unavailable ({error})");
+            }
+        });
     }
 }
 
@@ -658,18 +764,25 @@ fn maintain_usage(
         }
         let mut needs_retry = false;
         use ycoding_core::ycoding_store::analytics::{Maintenance, facts};
-        match facts::seed_batch(client) {
-            Ok(Maintenance::Pending) => {
+        match contained("usage fact backfill", || facts::seed_batch(client)) {
+            Some(Ok(Maintenance::Pending)) => {
                 needs_retry = true;
                 wake.notify_usage();
             }
-            Ok(Maintenance::Complete) => {}
-            Err(error) => {
+            Some(Ok(Maintenance::Complete)) => {}
+            Some(Err(error)) => {
                 needs_retry = true;
                 tracing::error!("Usage fact backfill failed ({error})");
             }
+            None => needs_retry = true,
         }
-        let result = match ycoding_core::ycoding_store::usage_cells::maintain(client) {
+        let maintained = contained("usage cell maintenance", || {
+            ycoding_core::ycoding_store::usage_cells::maintain(client)
+        })
+        .unwrap_or(Err(ycoding_core::ycoding_store::Error::Rejected(
+            "usage cell maintenance panicked",
+        )));
+        let result = match maintained {
             Ok(false) => {
                 std::thread::yield_now();
                 continue;
@@ -679,7 +792,9 @@ fn maintain_usage(
                     wake.notify_mirror();
                 }
                 source.views.canonical_capacity_blocked(false);
-                source.views.publish()
+                contained("usage publication", || source.views.publish()).unwrap_or(Err(
+                    ycoding_core::ycoding_store::Error::Rejected("usage publication panicked"),
+                ))
             }
             Err(error) => Err(error),
         };
@@ -895,6 +1010,21 @@ impl Drop for Composition {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn closing_composition_releases_queued_callers_while_a_handle_survives() {
+        let (jobs, receiver) = async_channel::unbounded::<CompositionJob>();
+        let inbox = Inbox(receiver);
+        let (done, finished) = std::sync::mpsc::sync_channel(1);
+        let pending = Completion {
+            future: Some(Box::pin(async { panic!("queued job must not run") })),
+            done,
+        };
+        assert!(jobs.try_send(Box::new(move || drop(pending))).is_ok());
+        drop(inbox);
+        assert!(finished.try_recv().is_ok());
+        assert!(jobs.is_closed());
+    }
 
     #[test]
     fn capacity_retry_processes_wakes_and_exits_on_shutdown() {

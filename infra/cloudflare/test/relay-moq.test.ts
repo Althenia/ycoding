@@ -12,6 +12,8 @@ import {
   SessionLogItemSchema,
   StatusSchema,
   StreamEndSchema,
+  TrackEventFragmentSchema,
+  WireLimit,
   PeerRole,
   create,
   decodeStrict,
@@ -467,14 +469,32 @@ test("two browsers share one upstream session track with zero payload retention 
 
     for (const peer of [agent, first, second]) {
       expectBounded(peer)
-      expect(JSON.stringify(peer.attachment())).not.toContain(secretMarker)
+      expect(JSON.stringify(peer.attachment(), (_, value) => typeof value === "bigint" ? value.toString() : value)).not.toContain(secretMarker)
     }
 
     await first.unsubscribeTrack(req1)
     await agent.exchange()
     expect(agent.trackEvents.filter((event) => event.type === "unsubscribe")).toEqual([])
 
-    const afterOneLeft = sampleEventFrame("ses_shared", "sub_shared", "epoch-s", "evt_still_open", 2n)
+    const part = new TextEncoder().encode(secretMarker.padEnd(WireLimit.BULK_PIECE_BYTES, "x"))
+    const record = sampleEventRecord("fragmented")
+    record.event = {
+      $typeName: "ycoding.v5.TypedPayload",
+      typeName: TrackEventFragmentSchema.typeName,
+      payload: encodeStrict(TrackEventFragmentSchema, create(TrackEventFragmentSchema, {
+        totalBytes: WireLimit.SERVER_FRAME_BYTES + 1, offset: 0, data: part,
+      })),
+    }
+    const fragment = sampleEventFrame("ses_shared", "sub_shared", "epoch-s", record.eventId, 2n, record)
+    await agent.sendOnTrack(upstream.requestID, fragment, { subgroup: 0, priority: 1 })
+    await second.exchange()
+    expect(second.trackFrames.at(-1)?.bytes).toEqual(fragment)
+    for (const peer of [agent, second]) {
+      expectBounded(peer)
+      expect(JSON.stringify(peer.attachment(), (_, value) => typeof value === "bigint" ? value.toString() : value)).not.toContain(secretMarker)
+    }
+
+    const afterOneLeft = sampleEventFrame("ses_shared", "sub_shared", "epoch-s", "evt_still_open", 3n)
     await agent.sendOnTrack(upstream.requestID, afterOneLeft, { subgroup: 0, priority: 1 })
     await second.exchange()
     expect(second.trackFrames.at(-1)?.bytes).toEqual(afterOneLeft)
@@ -955,7 +975,7 @@ function sampleEventRecord(id: string) {
   })
 }
 
-function sampleEventFrame(sessionID: string, subscriptionID: string, sourceEpoch: string, eventID: string, ordinal: bigint) {
+function sampleEventFrame(sessionID: string, subscriptionID: string, sourceEpoch: string, eventID: string, ordinal: bigint, record = sampleEventRecord(eventID)) {
   const scope = create(ScopeSchema, { target: { case: "session", value: sessionID } })
   return encodeStrict(
     FrameSchema,
@@ -969,7 +989,7 @@ function sampleEventFrame(sessionID: string, subscriptionID: string, sourceEpoch
           subscriptionId: subscriptionID,
           scope,
           sourceEpoch,
-          events: [sampleEventRecord(eventID)],
+          events: [record],
         }),
       },
     }),

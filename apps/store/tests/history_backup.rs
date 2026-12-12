@@ -400,3 +400,51 @@ fn held_snapshot_keeps_its_rows_and_later_writes_reuse_the_freed_pages() {
     }
     assert!(std::fs::metadata(scratch.database()).unwrap().len() <= before);
 }
+
+#[cfg(unix)]
+#[test]
+fn startup_reclaims_backup_staging_files_of_dead_owners_only() {
+    use std::os::unix::fs::PermissionsExt;
+    use ycoding_store::native::{DatabaseKind, catalog};
+
+    let scratch = Scratch::new();
+    let database = scratch.database();
+    let store = Store::initialize(
+        &database,
+        Options::core(),
+        catalog(DatabaseKind::Core),
+        Metadata::new([9; 16], 1),
+    )
+    .unwrap();
+    assert_eq!(
+        store.prepare_pruning(0, |_| Ok(u64::MAX)).unwrap(),
+        backup::Status::Ready
+    );
+    store.shutdown().unwrap();
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    let dead = exited.id();
+    exited.wait().unwrap();
+    let live = std::process::id();
+    let staged = |suffix: String| {
+        let path = scratch.0.join(format!("core.redb{suffix}"));
+        std::fs::write(&path, [0x5a_u8; 4096]).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let abandoned = [
+        staged(format!(".pre-prune-backup.tmp-{dead}-0")),
+        staged(format!(".pre-prune-backup.complete.tmp-{dead}-1")),
+        staged(format!(".pre-upgrade-backup.tmp-{dead}-2")),
+    ];
+    let running = staged(format!(".pre-prune-backup.tmp-{live}-0"));
+
+    ycoding_store::upgrade::core(&database, Options::core(), |_| Ok(u64::MAX)).unwrap();
+
+    for path in &abandoned {
+        assert!(!path.exists(), "{} was not reclaimed", path.display());
+    }
+    assert!(running.exists());
+    assert!(backup::path(&database).is_file());
+    assert!(backup::marker(&database).is_file());
+    assert!(database.is_file());
+}

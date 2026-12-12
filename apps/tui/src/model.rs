@@ -21,7 +21,7 @@ fn model_ref(model: &Value) -> Value {
 
 impl Stage {
     fn model<'a>(&self, models: &'a [Value]) -> Option<&'a Value> {
-        let (Self::Profile(target) | Self::Speed(target) | Self::Variant(target, _)) = self else {
+        let (Self::Profile(target) | Self::Variant(target, _)) = self else {
             return None;
         };
         models.iter().find(|model| {
@@ -56,25 +56,70 @@ fn selectable(model: &Value) -> bool {
         && (model["enabled"] == true || profiles(model).next().is_some())
 }
 
-fn speed_of(model: &Value) -> Option<(&str, &str)> {
+const SPEEDS: [(&str, &str); 3] = [
+    ("standard", "Standard"),
+    ("fast", "Fast"),
+    ("ultrafast", "Ultrafast"),
+];
+
+fn speed_of(model: &Value) -> Option<(&str, usize)> {
+    let tier = field(&model["speed"], "tier")?;
     Some((
-        model["speed"]["base"].as_str()?,
-        model["speed"]["tier"].as_str()?,
+        field(&model["speed"], "base")?,
+        SPEEDS
+            .iter()
+            .position(|(name, _)| *name == tier && tier != "standard")?,
     ))
 }
 
-fn speed_rows<'a>(models: &'a [Value], base: &Value) -> Vec<(&'static str, &'a Value)> {
-    if speed_of(base).is_some() {
-        return Vec::new();
+pub(crate) fn speed_family(model: &Value) -> Option<(&str, &str)> {
+    Some((
+        field(model, "providerID")?,
+        speed_of(model)
+            .map(|(base, _)| base)
+            .or_else(|| field(model, "id"))?,
+    ))
+}
+
+pub(crate) fn display_name<'a>(model: &'a Value, models: &'a [Value]) -> Option<&'a str> {
+    let name = field(model, "name");
+    let Some((base, tier)) = speed_of(model) else {
+        return name;
+    };
+    if let Some(name) = models
+        .iter()
+        .find(|entry| {
+            entry["providerID"] == model["providerID"]
+                && entry["id"] == base
+                && speed_of(entry).is_none()
+        })
+        .and_then(|entry| field(entry, "name"))
+    {
+        return Some(name);
     }
-    [("fast", "Fast"), ("ultrafast", "Ultrafast")]
+    let name = name.unwrap_or(base);
+    let label = SPEEDS[tier].1;
+    Some(
+        name.split_at_checked(name.len().saturating_sub(label.len()))
+            .and_then(|(prefix, suffix)| {
+                (suffix.eq_ignore_ascii_case(label) && prefix.ends_with([' ', '-', '–', '—', ':']))
+                    .then(|| prefix.trim_end_matches([' ', '-', '–', '—', ':']))
+                    .filter(|prefix| !prefix.is_empty())
+            })
+            .unwrap_or(name),
+    )
+}
+
+fn speed_rows<'a>(models: &'a [Value], family: (&str, &str)) -> Vec<(&'static str, &'a Value)> {
+    SPEEDS
         .into_iter()
-        .filter_map(|(tier, label)| {
+        .enumerate()
+        .filter_map(|(tier, (_, label))| {
             models
                 .iter()
                 .find(|model| {
-                    model["providerID"] == base["providerID"]
-                        && speed_of(model) == base["id"].as_str().map(|id| (id, tier))
+                    speed_family(model) == Some(family)
+                        && speed_of(model).map_or(0, |(_, tier)| tier) == tier
                         && selectable(model)
                 })
                 .map(|model| (label, model))
@@ -82,8 +127,25 @@ fn speed_rows<'a>(models: &'a [Value], base: &Value) -> Vec<(&'static str, &'a V
         .collect()
 }
 
-pub(crate) fn speed_stage(models: &[Value], base: &Value) -> Option<Stage> {
-    (!speed_rows(models, base).is_empty()).then(|| Stage::Speed(model_ref(base)))
+pub(crate) fn speed_stage(
+    models: &[Value],
+    model: &Value,
+    current: &Value,
+) -> Option<(Stage, usize)> {
+    let (provider, base) = speed_family(model)?;
+    let rows = speed_rows(models, (provider, base));
+    (rows.len() > 1).then(|| {
+        let selected = rows
+            .iter()
+            .position(|(_, route)| {
+                route["providerID"] == current["providerID"] && route["id"] == current["id"]
+            })
+            .unwrap_or_default();
+        (
+            Stage::Speed(json!({"providerID":provider,"id":base})),
+            selected,
+        )
+    })
 }
 
 pub(crate) enum Pick {
@@ -740,53 +802,67 @@ fn catalog_rows(
     providers: &[Value],
     searching: bool,
 ) -> Vec<OptionRow> {
-    let mut identities = std::collections::HashSet::new();
-    let mut catalog = models
+    let mut families = std::collections::HashMap::new();
+    let mut routes = std::collections::HashMap::new();
+    for model in models.iter().filter(|model| {
+        selectable(model)
+            || is_antigravity(model)
+                && model["status"] != "deprecated"
+                && model["variants"]
+                    .as_array()
+                    .is_some_and(|variants| !variants.is_empty())
+    }) {
+        let (Some((provider, base)), Some(id)) = (speed_family(model), field(model, "id")) else {
+            continue;
+        };
+        let std::collections::hash_map::Entry::Vacant(route) = routes.entry((provider, id)) else {
+            continue;
+        };
+        route.insert(base);
+        let tier = speed_of(model).map_or(0, |(_, tier)| tier);
+        let entry = families.entry((provider, base)).or_insert((tier, model));
+        if tier < entry.0 {
+            *entry = (tier, model);
+        }
+    }
+    let mut catalog = families
         .iter()
-        .filter(|model| model["status"] != "deprecated")
-        .filter(|model| {
-            model["enabled"] == true
-                || profiles(model).next().is_some()
-                || is_antigravity(model)
-                    && model["variants"]
-                        .as_array()
-                        .is_some_and(|variants| !variants.is_empty())
+        .map(|(&(provider, id), &(_, model))| {
+            (
+                provider,
+                id,
+                display_name(model, models).unwrap_or(id),
+                model,
+            )
         })
-        .filter_map(|model| Some((field(model, "providerID")?, field(model, "id")?, model)))
-        .filter(|(provider, id, _)| identities.insert((*provider, *id)))
         .collect::<Vec<_>>();
     let mut names = std::collections::HashMap::new();
-    for (provider, id, model) in &catalog {
-        *names
-            .entry((*provider, field(model, "name").unwrap_or(id)))
-            .or_insert(0) += 1;
+    for &(provider, _, name, _) in &catalog {
+        *names.entry((provider, name)).or_insert(0) += 1;
     }
-    let model_title = |provider, id, model: &Value| {
-        let name = field(model, "name").unwrap_or(id);
+    let model_title = |provider, id, name: &str| {
         if names.get(&(provider, name)).is_some_and(|count| *count > 1) {
             format!("{name} · {id}")
         } else {
             name.to_owned()
         }
     };
-    catalog.sort_by(|&(a_provider, a_id, a), &(b_provider, b_id, b)| {
-        let released = |model: &Value| {
-            model["time"]["released"]
-                .as_f64()
-                .filter(|date| date.is_finite() && *date > 0.0)
-                .unwrap_or_default()
-        };
-        provider_name(providers, a_provider)
-            .cmp(&provider_name(providers, b_provider))
-            .then_with(|| a_provider.cmp(b_provider))
-            .then_with(|| released(b).total_cmp(&released(a)))
-            .then_with(|| {
-                field(a, "name")
-                    .unwrap_or(a_id)
-                    .cmp(field(b, "name").unwrap_or(b_id))
-            })
-            .then_with(|| a_id.cmp(b_id))
-    });
+    catalog.sort_by(
+        |&(a_provider, a_id, a_name, a), &(b_provider, b_id, b_name, b)| {
+            let released = |model: &Value| {
+                model["time"]["released"]
+                    .as_f64()
+                    .filter(|date| date.is_finite() && *date > 0.0)
+                    .unwrap_or_default()
+            };
+            provider_name(providers, a_provider)
+                .cmp(&provider_name(providers, b_provider))
+                .then_with(|| a_provider.cmp(b_provider))
+                .then_with(|| released(b).total_cmp(&released(a)))
+                .then_with(|| a_name.cmp(b_name))
+                .then_with(|| a_id.cmp(b_id))
+        },
+    );
     let mut rows = Vec::new();
     let mut shown = std::collections::HashSet::new();
     if !searching && let Some(preference) = preference {
@@ -795,15 +871,19 @@ fn catalog_rows(
             ("Favorites", &preference.favorite),
         ] {
             for entry in entries {
-                let Some(&(provider, id, model)) = catalog.iter().find(|&&(provider, id, _)| {
-                    entry["providerID"] == provider && entry["modelID"] == id
-                }) else {
+                let (Some(provider), Some(route)) =
+                    (field(entry, "providerID"), field(entry, "modelID"))
+                else {
+                    continue;
+                };
+                let Some(&id) = routes.get(&(provider, route)) else {
                     continue;
                 };
                 if !shown.insert((provider, id)) {
                     continue;
                 }
-                let title = model_title(provider, id, model);
+                let model = families[&(provider, id)].1;
+                let title = model_title(provider, id, display_name(model, models).unwrap_or(id));
                 let display = provider_name(providers, provider);
                 let mut row = if category == "Favorites" {
                     OptionRow::new(format!("{display}/{title}"), Pick::Model(model.clone()))
@@ -818,20 +898,12 @@ fn catalog_rows(
             }
         }
     }
-    let bases = catalog
-        .iter()
-        .filter(|(_, _, model)| speed_of(model).is_none())
-        .map(|(provider, id, _)| (*provider, *id))
-        .collect::<std::collections::HashSet<_>>();
-    for (provider, id, model) in catalog {
-        if speed_of(model).is_some_and(|(base, _)| bases.contains(&(provider, base))) {
-            continue;
-        }
+    for (provider, id, model_name, model) in catalog {
         if !shown.insert((provider, id)) {
             continue;
         }
         let name = provider_name(providers, provider);
-        let title = model_title(provider, id, model);
+        let title = model_title(provider, id, model_name);
         let mut row = OptionRow::new(
             if searching {
                 title.clone()
@@ -905,13 +977,11 @@ pub(crate) fn options(
                 ));
             }
         }
-        Stage::Speed(_) => {
-            let Some(model) = stage.model(models) else {
-                return rows;
-            };
-            rows.push(OptionRow::new("Standard", Pick::Model(model.clone())));
-            for (label, speed) in speed_rows(models, model) {
-                rows.push(OptionRow::new(label, Pick::Model(speed.clone())));
+        Stage::Speed(family) => {
+            if let Some(family) = speed_family(family) {
+                for (label, speed) in speed_rows(models, family) {
+                    rows.push(OptionRow::new(label, Pick::Model(speed.clone())));
+                }
             }
         }
         Stage::Variant(_, profile) => {
@@ -962,7 +1032,9 @@ pub(crate) fn options(
     if matches!(stage, Stage::List | Stage::Provider { .. }) {
         matches.sort_by(|a, b| {
             let key = |row: &OptionRow| match &row.pick {
-                Pick::Model(model) => search_model_key(model),
+                Pick::Model(model) => {
+                    search_model_key(model, row.heading_title.as_deref().unwrap_or(&row.title))
+                }
                 _ => (
                     String::new(),
                     Vec::new(),
@@ -983,9 +1055,7 @@ pub(crate) fn options(
     matches
 }
 
-fn search_model_key(model: &Value) -> (String, Vec<u64>, String, String, String) {
-    let id = field(model, "id").unwrap_or_default();
-    let name = field(model, "name").unwrap_or(id);
+fn search_model_key(model: &Value, name: &str) -> (String, Vec<u64>, String, String, String) {
     let start = name
         .char_indices()
         .find(|(_, ch)| ch.is_ascii_digit())
@@ -1853,7 +1923,8 @@ mod tests {
     fn speed_stage_offers_only_genuinely_selectable_tiers_and_selects_that_exact_model() {
         let models = speed_catalog();
         let base = models[0].clone();
-        let stage = speed_stage(&models, &base).unwrap();
+        let (stage, selected) = speed_stage(&models, &base, &model_ref(&models[1])).unwrap();
+        assert_eq!(selected, 1);
         assert_eq!(title(&stage, &models, &[]), "Select speed");
         let rows = options(&models, &stage, "", None, &[]);
         assert_eq!(titles(&rows), ["Standard", "Fast"]);
@@ -1863,12 +1934,26 @@ mod tests {
         assert_eq!(fast["id"], "sol-fast");
         let selected = choose_catalog_model(fast.clone(), &Value::Null, None).unwrap_err();
         assert!(matches!(selected, Stage::Variant(..)));
-        assert!(speed_stage(&models, &models[3]).is_none());
-        assert!(speed_stage(&models, &models[1]).is_none());
+        assert!(speed_stage(&models, &models[3], &Value::Null).is_none());
+        let orphans = [
+            json!({"providerID":"openai","id":"orphan-b","name":"Orphan Ultrafast","enabled":true,"speed":{"base":"orphan","tier":"ultrafast"}}),
+            json!({"providerID":"openai","id":"orphan-a","name":"Orphan Fast","enabled":true,"speed":{"base":"orphan","tier":"fast"}}),
+        ];
+        let list = options(&orphans, &Stage::List, "", None, &[]);
+        assert_eq!(titles(&list), ["OpenAI/Orphan"]);
+        let Pick::Model(model) = &list[0].pick else {
+            panic!("model row should pick an offered route")
+        };
+        assert_eq!(model["id"], "orphan-a");
+        let (stage, _) = speed_stage(&orphans, model, &Value::Null).unwrap();
+        assert_eq!(
+            titles(&options(&orphans, &stage, "", None, &[])),
+            ["Fast", "Ultrafast"]
+        );
     }
 
     #[test]
-    fn speed_picker_panel_renders_base_row_and_selectable_speed_tiers() {
+    fn speed_picker_panel_renders_base_rows_for_existing_recent_and_favorite_routes() {
         let mut app = crate::session::App::new(
             ycoding_client::Location {
                 directory: "/repo".into(),
@@ -1876,8 +1961,23 @@ mod tests {
             },
             crate::launch::Selection::Exact("ses_speed".into()),
         );
-        app.providers = vec![json!({"id":"openai","name":"OpenAI"})];
+        app.providers = vec![
+            json!({"id":"openai","name":"OpenAI"}),
+            json!({"id":"anthropic","name":"Anthropic"}),
+        ];
         app.models = speed_catalog();
+        app.models.extend([
+            json!({"providerID":"anthropic","id":"opus","name":"Claude Opus","enabled":true}),
+            json!({"providerID":"anthropic","id":"accelerated-opus","name":"Claude Opus Fast","enabled":true,"speed":{"base":"opus","tier":"fast"}}),
+        ]);
+        app.actions.models = Some(crate::cycle::Preference {
+            recent: vec![
+                json!({"providerID":"openai","modelID":"sol-fast"}),
+                json!({"providerID":"openai","modelID":"sol"}),
+            ],
+            favorite: vec![json!({"providerID":"anthropic","modelID":"accelerated-opus"})],
+            ..Default::default()
+        });
         app.modal = crate::session::Modal::Models {
             selected: 0,
             filter: Default::default(),
@@ -1892,14 +1992,39 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(list_text.contains("Sol"), "{list_text}");
+        assert_eq!(list_text.matches("Sol").count(), 1, "{list_text}");
+        assert!(list_text.contains("Recent"), "{list_text}");
+        assert!(list_text.contains("Favorites"), "{list_text}");
+        assert_eq!(list_text.matches("Claude Opus").count(), 1, "{list_text}");
         assert!(!list_text.contains("Sol Fast"), "{list_text}");
         assert!(!list_text.contains("Sol Ultrafast"), "{list_text}");
+        assert!(!list_text.contains("Claude Opus Fast"), "{list_text}");
+
+        let searched = options(&app.models, &Stage::List, "opus", None, &app.providers);
+        assert_eq!(titles(&searched), ["Claude Opus"]);
+        let scoped = Stage::Provider {
+            integration: "anthropic".into(),
+            serial: 0,
+            loading: false,
+        };
+        assert_eq!(
+            titles(&options(&app.models, &scoped, "opus", None, &app.providers)),
+            ["Claude Opus"]
+        );
+
+        app.modal = crate::session::Modal::None;
+        app.transcript.info = json!({"id":"ses_speed","model":{"providerID":"openai","id":"sol-fast","variant":"low"}});
+        let frame = crate::view::session_frame(&app, size, "test", None, &[], 0);
+        let header = &frame.lines[1].text;
+        assert!(header.contains("OpenAI/Sol"), "{header}");
+        assert!(!header.contains("Sol Fast"), "{header}");
 
         app.modal = crate::session::Modal::Models {
             selected: 0,
             filter: Default::default(),
-            stage: speed_stage(&app.models, &app.models[0]).unwrap(),
+            stage: speed_stage(&app.models, &app.models[0], &Value::Null)
+                .unwrap()
+                .0,
         };
         let speed_panel = panel(&app, size).expect("speed panel");
         let speed_text = speed_panel

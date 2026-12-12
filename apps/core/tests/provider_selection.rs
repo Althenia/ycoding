@@ -419,6 +419,11 @@ async fn terra_fast_omits_agent_temperature_on_codex_and_api_key_routes() {
 
 #[compio::test]
 async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
+    use ycoding_core::{
+        job,
+        tools::builtin::shell::{Job, JobShells, Jobs},
+    };
+
     let root = Root::new("codex-turn-state");
     let store = support::store();
     let service = Service::new(store.client());
@@ -462,9 +467,10 @@ async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
         providers: Some(context),
         ..Default::default()
     });
-    let coordinator = Coordinator::new(Arc::new(ycoding_core::session::runner::Local::new(
-        services,
-    )));
+    let jobs = job::Jobs::new();
+    let coordinator = Coordinator::new(Arc::new(
+        ycoding_core::session::runner::Local::new(services).with_shell_jobs(jobs.clone()),
+    ));
     service
         .publish(ycoding_store::session::NewEvent {
             id: "evt_selection_codex".into(),
@@ -490,6 +496,13 @@ async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
     let id = session::Id::new("ses_one").unwrap();
     support::admit(&service, "ses_one", 1, "First prompt").await;
     coordinator.run(&id).await.unwrap();
+    let shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let lease = shells.background(&Job {
+        session_id: id.clone(),
+        shell_id: "shl_codex_check".into(),
+        call_id: "call_codex_check".into(),
+        command: "cargo check --lib".into(),
+    });
     service
         .admit(ycoding_core::session::pending::Request {
             id: ycoding_schema::session_message::Id::new("msg_observation").unwrap(),
@@ -530,12 +543,22 @@ async fn codex_http_turn_state_follows_the_latest_typed_user_prompt() {
             .any(|item| item["role"] == "user"
                 && item["content"][0]["text"] == "Child task finished")
     );
+    let shell_update = second["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(shell_update["role"], "user");
+    assert!(
+        shell_update["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("call_codex_check")
+    );
     assert!(
         captured[1]
             .headers
             .contains("x-codex-turn-state: fixture-turn\r\n")
     );
     assert!(!captured[2].headers.contains("x-codex-turn-state:"));
+    drop(lease);
+    jobs.shutdown().await.unwrap();
     coordinator.shutdown().await.unwrap();
     credentials.shutdown().await.unwrap();
     store.shutdown().unwrap();
@@ -749,7 +772,7 @@ async fn codex_http_turn_state_does_not_reuse_pre_compaction_user_id_after_compa
                 policy,
                 helper_context_window: None,
                 generate: None,
-                live_state: &|_| Ok(compaction::LiveState::default()),
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
             .await
         })
@@ -2851,7 +2874,7 @@ async fn test_041_runner_instruction_tool_permission_profile_variant_away_back_a
                 policy,
                 helper_context_window: None,
                 generate: None,
-                live_state: &|_| Ok(compaction::LiveState::default()),
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
             .await
         })

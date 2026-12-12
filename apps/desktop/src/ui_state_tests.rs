@@ -474,6 +474,7 @@ fn model_switch_keeps_the_exact_listed_profile_and_variant_without_a_running_tur
     let mut catalog = ui::ModelCatalog {
         source: ui::ModelSource::Session("ses_example".into()),
         items: vec![ui::ModelItem {
+            speed: None,
             identity: identity.clone(),
             name: "Model X".into(),
             enabled: false,

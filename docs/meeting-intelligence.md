@@ -104,7 +104,7 @@ The writer must advertise required `id`, `content` and `expectedRevision` fields
 
 ## Persistence, privacy and recovery
 
-Each canonical Location has an owner-only directory at `$XDG_DATA_HOME/ycoding/meeting/<key>`, defaulting to `~/.local/share/ycoding/meeting/<key>`, where `<key>` is the first 32 characters of a digest of the canonical Location path (`apps/store/src/meeting/mod.rs:36`). A separate native store (`apps/store/src/meeting`) holds meetings, segments, references, findings, checkpoints, proposals, plans, approvals and processing jobs. The Session store is not shared with it. The directory also holds `settings.json`, `bridge.json` and `runtime.lock`.
+Each canonical Location has an owner-only directory at `$XDG_DATA_HOME/ycoding/meeting/<key>`, defaulting to `~/.ycoding/data/meeting/<key>`, where `<key>` is the first 32 characters of a digest of the canonical Location path (`apps/store/src/meeting/mod.rs:36`). A separate native store (`apps/store/src/meeting`) holds meetings, segments, references, findings, checkpoints, proposals, plans, approvals and processing jobs. The Session store is not shared with it. The directory also holds `settings.json`, `bridge.json` and `runtime.lock`.
 
 Raw audio is not stored. A packet acknowledgement means bounded volatile admission, not durable audio recovery. A crash can lose untranscribed audio while preserving completed transcripts and partial analysis. Recovery marks formerly recording meetings interrupted, and a new capture needs re-arming and fresh consent in the page. A failed window can be retried only while the process retains it.
 

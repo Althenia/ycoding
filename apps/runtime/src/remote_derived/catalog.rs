@@ -79,13 +79,34 @@ pub async fn get(
     {
         return Err(target::error(2, "Catalog exceeds the bounded list size"));
     }
+    let core = invocation.core()?;
     let catalog = services.models.catalog();
-    let providers = catalog
+    let linked =
+        crate::catalog_ops::discover_antigravity(core.antigravity.as_ref(), &catalog).await;
+    let ag_provider = linked
+        .as_ref()
+        .map(|linked| linked.provider_for(catalog.antigravity_route()))
+        .filter(|provider| provider.disabled != Some(true));
+    let mut providers = catalog
         .available_providers(&saved)
         .into_iter()
         .filter(|provider| provider.disabled != Some(true))
         .collect::<Vec<_>>();
-    let models = connector_models(catalog.available(&saved), &providers);
+    if let Some(provider) = ag_provider.as_ref()
+        && !providers.iter().any(|existing| existing.id == provider.id)
+    {
+        providers.push(provider);
+    }
+    let mut available_models = catalog.available(&saved);
+    if let Some(linked) = linked.as_ref()
+        && let Ok(mut discovered) = linked.models_for(catalog.antigravity_route())
+    {
+        for model in &mut discovered {
+            catalog.cap_model_context_window(model);
+        }
+        available_models.extend(discovered);
+    }
+    let models = connector_models(available_models, &providers);
     let agents = agents
         .iter()
         .map(|agent| {
@@ -185,7 +206,10 @@ fn connector_models(
                 let provider = providers
                     .iter()
                     .find(|provider| provider.id == model.provider_id)?;
+                let variant_only = !model.variants.is_empty()
+                    && provider.package.as_str() == Some("antigravity-acp");
                 if !model.enabled
+                    && !variant_only
                     && model
                         .profiles
                         .as_ref()
@@ -324,5 +348,31 @@ mod tests {
                 ("claude-x".to_owned(), Some(("claude".to_owned(), 1))),
             ]
         );
+    }
+
+    #[test]
+    fn remote_catalog_keeps_antigravity_acp_variant_only_and_solo_models() {
+        let solo = model::Info::decode(&parse_json(r#"{"id":"solo","modelID":"solo","providerID":"antigravity","name":"Solo","package":"antigravity-acp","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[],"time":{"released":1},"cost":[],"status":"active","enabled":true,"limit":{"context":4096,"output":96}}"#).unwrap()).unwrap();
+        let family = model::Info::decode(&parse_json(r#"{"id":"gemini-4-neon","modelID":"gemini-4-neon","providerID":"antigravity","name":"Gemini 4 Neon","package":"antigravity-acp","capabilities":{"tools":true,"input":["text"],"output":["text"]},"variants":[{"id":"low"},{"id":"high"}],"time":{"released":1},"cost":[],"status":"active","enabled":false,"limit":{"context":4096,"output":96}}"#).unwrap()).unwrap();
+        let ag_provider = provider::Info::decode(
+            &parse_json(r#"{"id":"antigravity","name":"Antigravity","package":"antigravity-acp"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let providers = [&ag_provider];
+        let items = connector_models(vec![solo, family], &providers).items;
+        let ids = items
+            .iter()
+            .map(|item| {
+                crate::convert::domain(&item.id)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["solo", "gemini-4-neon"]);
+        assert_eq!(items[1].enabled, Some(false));
+        assert_eq!(items[1].variants.items.len(), 2);
     }
 }

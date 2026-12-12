@@ -1,9 +1,9 @@
 use super::{Bundle, Managed, registration};
-use crate::wire;
+use crate::{ui::progress::ProgressBar, wire};
 use serde_json::json;
 use std::{
     ffi::OsString,
-    io,
+    io::{self, BufRead as _, BufReader, Write as _},
     path::{Path, PathBuf},
     process::{Command, ExitCode, Stdio},
 };
@@ -13,6 +13,7 @@ use ycoding_client::Scope;
 // pinned designated requirements, receipt and rollback). Embedding it means the code that
 // runs is covered by this executable's own signature; nothing is fetched and executed.
 const INSTALLER: &str = include_str!("../../../../../script/install.sh");
+const PROGRESS_PREFIX: &str = "YCODING_PROGRESS ";
 const RESTART: &str = "`ycoding service restart`";
 const HELP: &str = "\
 Usage: ycoding update [--version <version>] [--force]
@@ -25,8 +26,8 @@ then restarted onto the new release.
 
 Options:
   --version <version>  Install this published release instead of the newest one
-  -f, --force          Restart the background server even while Sessions have running
-                       work, interrupting them
+  -f, --force          Reinstall even when already up to date and restart the background
+                       server regardless of its state or running Sessions
   -h, --help           Print this help
 ";
 
@@ -87,11 +88,15 @@ fn parse(args: &[OsString]) -> Result<Option<Options>, String> {
 }
 
 fn update(options: &Options) -> io::Result<ExitCode> {
-    let directory = install_directory()?;
+    let target_install = install_directory()?;
+    let mut progress = ProgressBar::stderr("Checking ycoding release");
+    progress.update(10, "Checking release");
     let check = installer(options.version.as_deref(), true)
         .stdout(Stdio::piped())
         .output()?;
     if !check.status.success() {
+        progress.fail("Release check failed");
+        let _ = io::stderr().write_all(&check.stderr);
         return Err(io::Error::other(
             "could not select a release; the installer reported the cause above",
         ));
@@ -101,18 +106,22 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         .strip_suffix('\n')
         .and_then(|line| line.split_once(' '))
     else {
+        progress.fail("Invalid release selection");
         return Err(io::Error::other(
             "the installer returned an invalid selection",
         ));
     };
     if installed == "-" {
+        progress.fail("Installation not verified");
         return Err(io::Error::other(format!(
             "no verified YCoding installation was found in {}; reinstall with the shell installer",
-            directory.display()
+            target_install.directory.display()
         )));
     }
     let (current, selected) = (Version::parse(installed)?, Version::parse(target)?);
-    if selected.core == current.core && selected.pre == current.pre {
+    let same_version = selected.core == current.core && selected.pre == current.pre;
+    if !target_install.migrating && !options.force && same_version {
+        progress.clear();
         if options.version.is_some() {
             println!("ycoding {installed} is already installed");
         } else {
@@ -120,44 +129,143 @@ fn update(options: &Options) -> io::Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    if options.version.is_none() && selected.rank() < current.rank() {
+    if !target_install.migrating
+        && !options.force
+        && options.version.is_none()
+        && selected.rank() < current.rank()
+    {
+        progress.clear();
         println!(
             "ycoding {installed} is newer than the latest release {target}; nothing to update"
         );
         return Ok(ExitCode::SUCCESS);
     }
-    println!("Updating ycoding from {installed} to {target}");
-    if !installer(Some(target), false).status()?.success() {
+
+    progress.clear();
+    if same_version && target_install.migrating {
+        println!(
+            "Migrating ycoding {target} to {}",
+            target_install.directory.display()
+        );
+        progress.set_title(format!("Migrating ycoding {target}"));
+    } else if same_version {
+        println!("Reinstalling ycoding {target}");
+        progress.set_title(format!("Reinstalling ycoding {target}"));
+    } else {
+        println!("Updating ycoding from {installed} to {target}");
+        progress.set_title(format!("Updating ycoding {target}"));
+    }
+    progress.update(15, "Preparing update");
+    if let Err(error) = run_installer_with_progress(target, &mut progress) {
+        progress.fail("Installation failed");
+        return Err(error);
+    }
+    progress.clear();
+    println!("Updated ycoding to {target}");
+    Ok(restart(
+        &target_install.directory,
+        target,
+        options.force,
+        &mut progress,
+    ))
+}
+
+fn run_installer_with_progress(target: &str, progress: &mut ProgressBar) -> io::Result<()> {
+    let mut child = installer(Some(target), false)
+        .env("YCODING_PROGRESS", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("installer stdout was not captured"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("installer stderr was not captured"))?;
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let mut reader = stderr;
+        let _ = io::Read::read_to_end(&mut reader, &mut buffer);
+        buffer
+    });
+
+    let mut out = io::stdout();
+    for line in BufReader::new(stdout).lines() {
+        let line = line?;
+        if let Some((percent, label)) = parse_progress(&line) {
+            progress.update(percent, label);
+            continue;
+        }
+        progress.clear();
+        writeln!(out, "{line}")?;
+        out.flush()?;
+        progress.redraw();
+    }
+
+    let status = child.wait()?;
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !stderr_bytes.is_empty() {
+        progress.clear();
+        let _ = io::stderr().write_all(&stderr_bytes);
+        let _ = io::stderr().flush();
+    }
+    if !status.success() {
         return Err(io::Error::other(format!(
             "installing {target} failed; the installer reported the cause above"
         )));
     }
-    println!("Updated ycoding to {target}");
-    Ok(restart(&directory, target, options.force))
+    Ok(())
 }
 
-/// The installer manages exactly `$HOME/.local/bin`; updating any other copy (a development
-/// build, a moved executable) would replace an installation this process does not belong to.
-fn install_directory() -> io::Result<PathBuf> {
+fn parse_progress(line: &str) -> Option<(u8, &'static str)> {
+    let rest = line.strip_prefix(PROGRESS_PREFIX)?;
+    let (percent, stage) = rest.split_once(' ')?;
+    let percent = percent.parse::<u8>().ok()?.min(100);
+    let label = match stage.trim() {
+        "checksums" => "Fetching checksums",
+        "download" => "Downloading release",
+        "verify" => "Verifying archive",
+        "extract" => "Extracting archive",
+        "signatures" => "Verifying signatures",
+        "install" => "Installing files",
+        _ => "Installing release",
+    };
+    Some((percent, label))
+}
+
+struct InstallTarget {
+    directory: PathBuf,
+    migrating: bool,
+}
+
+fn install_directory() -> io::Result<InstallTarget> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
         .ok_or_else(|| io::Error::other("HOME must name an absolute directory"))?;
-    let directory = home.join(".local/bin");
+    let directory = home.join(".ycoding/bin");
     let expected = directory.join("ycoding");
     let executable = std::env::current_exe()?;
-    if !executable
-        .canonicalize()
-        .ok()
-        .is_some_and(|executable| expected.canonicalize().ok() == Some(executable))
-    {
-        return Err(io::Error::other(format!(
-            "self-update is unavailable: {} is not the installer-managed {}; install a release with the shell installer or rebuild a development build from the repository",
-            executable.display(),
-            expected.display()
-        )));
+    let current = executable.canonicalize().ok();
+    if current.is_some() && current == expected.canonicalize().ok() {
+        return Ok(InstallTarget {
+            directory,
+            migrating: false,
+        });
     }
-    Ok(directory)
+    if current.is_some() && current == home.join(".local/bin/ycoding").canonicalize().ok() {
+        return Ok(InstallTarget {
+            directory,
+            migrating: true,
+        });
+    }
+    Err(io::Error::other(format!(
+        "self-update is unavailable: {} is not the installer-managed {}; install a release with the shell installer or rebuild a development build from the repository",
+        executable.display(),
+        expected.display()
+    )))
 }
 
 fn installer(version: Option<&str>, check: bool) -> Command {
@@ -172,6 +280,7 @@ fn installer(version: Option<&str>, check: bool) -> Command {
     };
     command
         .env_remove("YCODING_REPLACE_BUN")
+        .env_remove("YCODING_PROGRESS")
         .stdin(Stdio::null());
     command
 }
@@ -211,16 +320,20 @@ fn sessions(count: usize) -> &'static str {
     if count == 1 { "Session" } else { "Sessions" }
 }
 
-fn restart(directory: &Path, version: &str, force: bool) -> ExitCode {
+fn restart(directory: &Path, version: &str, force: bool, progress: &mut ProgressBar) -> ExitCode {
+    progress.update(92, "Checking server");
     let running = compio::runtime::Runtime::new()
         .and_then(|runtime| runtime.block_on(running_sessions(directory)));
     let interrupted = match running {
-        Ok(None) => {
+        Ok(None) if !force => {
+            progress.finish(format!("Updated to {version}"));
             println!("No background server is running; nothing to restart");
             return ExitCode::SUCCESS;
         }
+        Ok(None) => None,
         Ok(Some(0)) => None,
         Ok(Some(count)) if !force => {
+            progress.finish(format!("Updated to {version}"));
             let verb = if count == 1 { "has" } else { "have" };
             println!(
                 "{count} {} {verb} running work, so the background server was not restarted. Run {RESTART} to apply the update once they finish.",
@@ -232,17 +345,20 @@ fn restart(directory: &Path, version: &str, force: bool) -> ExitCode {
         Err(error) => {
             let error = crate::terminal::safe(&error.to_string());
             if !force {
+                progress.finish(format!("Updated to {version}"));
                 eprintln!(
                     "Could not check the background server for running work ({error}), so it was not restarted. Run {RESTART} to apply the update."
                 );
                 return ExitCode::SUCCESS;
             }
+            progress.clear();
             eprintln!(
                 "Could not check the background server for running work ({error}); restarting it anyway because --force was given."
             );
             None
         }
     };
+    progress.clear();
     match interrupted {
         Some(count) => println!(
             "Interrupting {count} running {} to restart the background server...",
@@ -250,24 +366,40 @@ fn restart(directory: &Path, version: &str, force: bool) -> ExitCode {
         ),
         None => println!("Restarting the background server..."),
     }
-    let failure = match Command::new(directory.join("ycoding"))
+    progress.update(95, "Restarting server");
+    let output = Command::new(directory.join("ycoding"))
         .args(["service", "restart"])
         .stdin(Stdio::null())
-        .status()
-    {
-        Ok(status) if status.success() => {
-            match interrupted {
-                Some(count) => println!(
-                    "Restarted the background server; interrupted {count} running {}",
-                    sessions(count)
-                ),
-                None => println!("Restarted the background server"),
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+    let failure = match output {
+        Ok(output) => {
+            progress.clear();
+            if !output.stdout.is_empty() {
+                let _ = io::stdout().write_all(&output.stdout);
+                let _ = io::stdout().flush();
             }
-            return ExitCode::SUCCESS;
+            if !output.stderr.is_empty() {
+                let _ = io::stderr().write_all(&output.stderr);
+                let _ = io::stderr().flush();
+            }
+            if output.status.success() {
+                progress.finish(format!("Updated to {version}"));
+                match interrupted {
+                    Some(count) => println!(
+                        "Restarted the background server; interrupted {count} running {}",
+                        sessions(count)
+                    ),
+                    None => println!("Restarted the background server"),
+                }
+                return ExitCode::SUCCESS;
+            }
+            output.status.to_string()
         }
-        Ok(status) => status.to_string(),
         Err(error) => error.to_string(),
     };
+    progress.fail("Server restart failed");
     eprintln!(
         "ycoding {version} is installed, but the background server could not be restarted ({}). Run {RESTART} to apply the update.",
         crate::terminal::safe(&failure)
@@ -298,4 +430,42 @@ async fn running_sessions(directory: &Path) -> io::Result<Option<usize>> {
         .as_array()
         .map(|running| Some(running.len()))
         .ok_or_else(|| io::Error::other("session.outstanding did not list running Sessions"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_progress_maps_known_and_unknown_stages() {
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 20 checksums"),
+            Some((20, "Fetching checksums"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 30 download"),
+            Some((30, "Downloading release"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 65 verify"),
+            Some((65, "Verifying archive"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 75 extract"),
+            Some((75, "Extracting archive"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 82 signatures"),
+            Some((82, "Verifying signatures"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 90 install"),
+            Some((90, "Installing files"))
+        );
+        assert_eq!(
+            parse_progress("YCODING_PROGRESS 150 custom"),
+            Some((100, "Installing release"))
+        );
+        assert_eq!(parse_progress("Installed ycoding 0.15.2"), None);
+    }
 }

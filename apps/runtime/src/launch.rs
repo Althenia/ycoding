@@ -455,17 +455,11 @@ pub fn parse_launch(
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     let mut roots = config::Roots::runtime(&home, &temp, &environment).map_err(message)?;
-    if channel == "beta" {
-        roots.data.set_file_name(BETA_NAMESPACE);
-        roots.cache.set_file_name(BETA_NAMESPACE);
-        if !environment.contains_key("YCODING_CONFIG_DIR") {
-            roots.config.set_file_name(BETA_NAMESPACE);
-        }
-        roots.state.set_file_name(BETA_NAMESPACE);
-        roots.tmp.set_file_name(BETA_NAMESPACE);
-        roots.log = roots.data.join("log");
-        roots.repos = roots.data.join("repos");
-        roots.bin = roots.cache.join("bin");
+    roots.apply_channel(&channel, &environment);
+    if !paths {
+        roots
+            .migrate_legacy(&channel, &environment)
+            .map_err(message)?;
     }
     if let Some((identity, binary)) = plugin_init {
         return Ok(Parsed::HarnessPluginInit {
@@ -1069,19 +1063,35 @@ fn run_bootstrap(
         }
     };
     startup_stage("store_open", open_started);
+    let store_probe = crate::liveness::register_probe("store", {
+        let client = store.client();
+        Arc::new(move |bound| {
+            if client.is_fenced() {
+                Some("store_fenced")
+            } else {
+                client.writer_stalled(bound).then_some("writer_stalled")
+            }
+        })
+    });
     let attached = diagnostics
         .attach_events(ycoding_core::event_feed::Feed::attach(&store.client()))
         .map_err(message);
     let (body, cleanup) = match attached {
         Ok(()) => {
             let joined = crate::ProductionOwner::scope_with_parent(runtime, parent, |owner| {
-                runtime.block_on(run_hosted(
+                let body = runtime.block_on(run_hosted(
                     &owner,
                     config,
                     store.client(),
                     managed.as_mut(),
                     started,
-                ))
+                ));
+                // The owner scope joins its thread outside `block_on`, where the main
+                // reactor cannot beat; shutdown is already under the deadline.
+                if let Some(managed) = managed.as_mut() {
+                    drop(managed.reactor.take());
+                }
+                body
             });
             let body = joined
                 .body
@@ -1104,6 +1114,7 @@ fn run_bootstrap(
     };
     let memory_result = memory.close().map_err(message);
     let diagnostics_result = diagnostics.close().map_err(message);
+    drop(store_probe);
     let store_result = store.shutdown();
     launch_results([
         body,
@@ -1147,7 +1158,25 @@ async fn run_hosted(
         None => process_identity(config)?,
     };
     let (announce, ready) = see::sync::channel(false);
-    let built = build_services(owner, config, client, identity, Some(ready)).await;
+    let building = build_services(owner, config, client, identity, Some(ready));
+    let built = match managed.as_ref().map(|managed| managed.stopped.clone()) {
+        Some(mut stopped) => {
+            let mut building = std::pin::pin!(building.fuse());
+            let mut halted = std::pin::pin!(stopped.wait_for(|stopped| *stopped).fuse());
+            futures_util::select_biased! {
+                built = building => Some(built),
+                _ = halted => None,
+            }
+        }
+        None => Some(building.await),
+    };
+    let Some(built) = built else {
+        tracing::info!("managed stop requested during service composition");
+        return match managed {
+            Some(managed) => managed.close_http().await,
+            None => Ok(()),
+        };
+    };
     startup_stage("service_composition", composition_started);
     let services = match built {
         Ok(services) => services,
@@ -1222,7 +1251,33 @@ struct ManagedLaunch {
     signals: Option<TaskHandle<io::Result<()>>>,
     watcher: Option<TaskHandle<()>>,
     liveness: Option<crate::liveness::Supervisor>,
+    reactor: Option<(TaskHandle<()>, crate::liveness::ProbeGuard)>,
     _election: std::fs::File,
+}
+
+const REACTOR_HEARTBEAT: Duration = Duration::from_millis(500);
+/// A retiring owner may take its whole shutdown deadline before the OS releases its election
+/// lease, so admission waits past that deadline instead of failing while it still retires.
+const RETIRING_OWNER_WAIT: Duration =
+    Duration::from_secs(crate::liveness::SHUTDOWN_DEADLINE.as_secs() + 15);
+const CONNECTOR_STOP: Duration = Duration::from_secs(10);
+
+/// Beats from the main runtime, which serves health, stop and every connection, so a wedged
+/// main reactor is visible to the liveness supervisor.
+fn reactor_heartbeat() -> (TaskHandle<()>, crate::liveness::ProbeGuard) {
+    let heartbeat = crate::liveness::Heartbeat::new();
+    let beating = heartbeat.clone();
+    let task = ycoding_core::exec::spawn_local(async move {
+        loop {
+            beating.beat();
+            ycoding_core::exec::sleep_local(REACTOR_HEARTBEAT).await;
+        }
+    });
+    let probe = crate::liveness::register_probe(
+        "main_reactor",
+        Arc::new(move |bound| heartbeat.stalled(bound).then_some("reactor_stalled")),
+    );
+    (task, probe)
 }
 
 fn service_lease_path(config: &LaunchConfig) -> PathBuf {
@@ -1243,7 +1298,8 @@ impl ManagedLaunch {
         }
         let election = options.open(service_lease_path(config))?;
         let mut retiring = false;
-        let elected = ycoding_core::exec::timeout(Duration::from_secs(15), async {
+        let retirement = RETIRING_OWNER_WAIT;
+        let elected = ycoding_core::exec::timeout(retirement, async {
             loop {
                 match election.try_lock() {
                     Ok(()) => return Ok(true),
@@ -1270,10 +1326,10 @@ impl ManagedLaunch {
             Ok(Ok(false)) => return Ok(None),
             Ok(Err(error)) => return Err(error),
             Err(_) if retiring => {
-                return Err(LaunchError::Message(
-                    "The previous managed service did not release ownership within 15 seconds"
-                        .into(),
-                ));
+                return Err(LaunchError::Message(format!(
+                    "The previous managed service did not release ownership within {} seconds",
+                    retirement.as_secs()
+                )));
             }
             Err(_) => {
                 return Err(LaunchError::Message(
@@ -1316,6 +1372,29 @@ impl ManagedLaunch {
             config.cors.clone(),
         )
         .await?;
+        let deadline = crate::liveness::Deadline::process();
+        let reactor = reactor_heartbeat();
+        let liveness = {
+            let state = state.clone();
+            let stop = stop.clone();
+            crate::liveness::Supervisor::start(
+                CorePool::global(),
+                crate::liveness::Bounds::production(),
+                deadline.clone(),
+                move || {
+                    let _ = state.stopping();
+                    stop.wake();
+                },
+            )
+        };
+        let liveness = match liveness {
+            Ok(liveness) => liveness,
+            Err(error) => {
+                let stopping = state.stopping().map_err(LaunchError::from);
+                let closed = server.shutdown().await.map_err(LaunchError::from);
+                return launch_results([Err(error.into()), stopping, closed]).map(|()| None);
+            }
+        };
         let registration = (if config.password_generated {
             persist_service_password(config)
         } else {
@@ -1331,23 +1410,6 @@ impl ManagedLaunch {
             }
         };
         let watcher = spawn_registration_watch(registration.clone(), stop.clone());
-        let deadline = crate::liveness::Deadline::process();
-        let liveness = match CorePool::global() {
-            Some(pool) => {
-                let state = state.clone();
-                let stop = stop.clone();
-                Some(crate::liveness::Supervisor::start(
-                    pool,
-                    crate::liveness::Bounds::production(),
-                    deadline.clone(),
-                    move || {
-                        let _ = state.stopping();
-                        stop.wake();
-                    },
-                )?)
-            }
-            None => None,
-        };
         let (halted, stopped) = see::sync::channel(false);
         let signal_state = state.clone();
         let signal_stop = stop.clone();
@@ -1369,7 +1431,8 @@ impl ManagedLaunch {
             stopped,
             signals: Some(signals),
             watcher: Some(watcher),
-            liveness,
+            liveness: Some(liveness),
+            reactor: Some(reactor),
             _election: election,
         }))
     }
@@ -1460,9 +1523,9 @@ impl ManagedLaunch {
             Err(error) => return self.failure(config, error).await,
         };
         let stopped = self.wait().await;
-        let remote = stop_connector(connector).await;
         let local = self.close_http().await;
-        launch_results([stopped, remote, local])
+        let remote = stop_connector(connector).await;
+        launch_results([stopped, local, remote])
     }
 
     async fn close_http(&mut self) -> Result<(), LaunchError> {
@@ -1509,6 +1572,7 @@ impl ManagedLaunch {
         };
         drop(self.control.take());
         drop(self.liveness.take());
+        drop(self.reactor.take());
         let local = self.close_http().await;
         let registration = self.registration.remove_if_owned();
         launch_results([signals, watcher, local, registration])
@@ -1580,6 +1644,7 @@ async fn serve_until_stopped(
         std::pin::pin!(async { start_connector(&services, &url, &config.roots.data) }.fuse());
     let started = futures_util::select_biased! {
         _ = shutdown => {
+            crate::liveness::Deadline::process().arm();
             drop(control);
             return server.shutdown().await.map_err(LaunchError::from);
         }
@@ -1594,6 +1659,7 @@ async fn serve_until_stopped(
     };
 
     shutdown.await;
+    crate::liveness::Deadline::process().arm();
     drop(control);
     let remote = stop_connector(connector).await;
     let local = server.shutdown().await.map_err(LaunchError::from);
@@ -1630,12 +1696,23 @@ fn start_connector(
 }
 
 async fn stop_connector(connector: Option<crate::connector::Connector>) -> Result<(), LaunchError> {
-    match connector {
-        Some(connector) => connector
-            .shutdown()
-            .await
-            .map_err(|_| LaunchError::Message("remote connector shutdown failed".into())),
-        None => Ok(()),
+    let Some(connector) = connector else {
+        return Ok(());
+    };
+    match ycoding_core::exec::timeout(CONNECTOR_STOP, connector.shutdown()).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(LaunchError::Message(
+            "remote connector shutdown failed".into(),
+        )),
+        Err(_) => {
+            tracing::error!(
+                timeout_ms = CONNECTOR_STOP.as_millis() as u64,
+                "remote connector did not stop in time"
+            );
+            Err(LaunchError::Message(
+                "remote connector did not stop in time".into(),
+            ))
+        }
     }
 }
 
@@ -1670,6 +1747,7 @@ fn shutdown_signals() -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
     let handlers =
         ycoding_core::ycoding_crash::signals::install(&[libc::SIGINT, libc::SIGTERM], move || {
+            crate::liveness::Deadline::process().arm();
             let _ = tx.send(());
         })?;
     Ok(Signals {
@@ -1683,6 +1761,7 @@ fn shutdown_signals() -> io::Result<Signals> {
     let (tx, rx) = futures_channel::oneshot::channel();
     let task = ycoding_core::exec::spawn(async move {
         let _ = compio::signal::ctrl_c().await;
+        crate::liveness::Deadline::process().arm();
         let _ = tx.send(());
     });
     Ok(Signals {
@@ -1708,6 +1787,7 @@ async fn wait_for_shutdown(mode: Mode, stop: Arc<WaitQueue>, signals: Signals) {
                     Ok(_) => continue,
                 }
             }
+            crate::liveness::Deadline::process().arm();
             let _ = sender.send(());
         });
         let _ = receiver.await;
@@ -1825,12 +1905,15 @@ fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) ->
         loop {
             ycoding_core::exec::sleep(Duration::from_secs(5)).await;
             let check = registration.clone();
-            let owned = ycoding_core::exec::spawn_blocking(move || check.owns())
-                .await
-                .unwrap_or(false);
-            if !owned {
-                stop.wake();
-                return;
+            match ycoding_core::exec::spawn_blocking(move || check.owns()).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    stop.wake();
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "registration ownership check could not run; retrying");
+                }
             }
         }
     })

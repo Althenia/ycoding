@@ -259,6 +259,7 @@ struct Inner {
     titles: Mutex<BTreeMap<session::Id, TitleTask>>,
     providers: Result<Option<model::ProviderContext>, model::Error>,
     standalone: Option<Arc<super::standalone::State>>,
+    shell_jobs: Option<crate::job::Jobs>,
     advisory: Option<Arc<crate::tools::builtin::conversation_compact::Advisor>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
@@ -277,6 +278,7 @@ struct AcpSlot {
 /// Parked ACP connections are closed after this idle period, oldest first beyond the cap.
 const ACP_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 const ACP_PARKED: usize = 32;
+const MAX_COMPACTION_RESTARTS: usize = 8;
 
 struct HarnessRun {
     id: event::Id,
@@ -707,6 +709,7 @@ impl Local {
             titles: Mutex::new(BTreeMap::new()),
             providers: providers.map(Some),
             standalone: None,
+            shell_jobs: None,
             advisory: None,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
@@ -738,6 +741,7 @@ impl Local {
             titles: Mutex::new(BTreeMap::new()),
             providers: Ok(None),
             standalone: Some(state),
+            shell_jobs: None,
             advisory,
             active: Mutex::new(BTreeMap::new()),
             active_acp: Mutex::new(BTreeMap::new()),
@@ -763,6 +767,13 @@ impl Local {
 
     pub fn with_title(mut self, title: Arc<super::title::Service>) -> Self {
         Arc::get_mut(&mut self.0).expect("unshared runner").title = Some(title);
+        self
+    }
+
+    pub fn with_shell_jobs(mut self, jobs: crate::job::Jobs) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("unshared runner")
+            .shell_jobs = Some(jobs);
         self
     }
 
@@ -1577,8 +1588,10 @@ impl Local {
         let mut recovery_used = false;
         let mut continuation = false;
         let mut overflow = None;
+        let mut reloading_compaction = false;
         let mut auth_refreshed = false;
         let mut restart: Option<Restart> = None;
+        let mut compaction_restarts = 0usize;
         let mut prior_route_usage = AttemptUsage::default();
         let mut tool_recovery_attempts = 0;
         let mut route = Route::default();
@@ -2113,6 +2126,8 @@ impl Local {
                 local
                     .activate_skills(&session, &assembly, request_skills.clone(), None)
                     .await?;
+            }
+            if std::mem::take(&mut reloading_compaction) || !restarting {
                 local
                     .observe_context(
                         &session.id,
@@ -3054,14 +3069,23 @@ impl Local {
                 .await?;
                 match gate {
                     compaction::Gate::Proceed => (),
-                    compaction::Gate::Restart => {
+                    compaction::Gate::Restart if compaction_restarts < MAX_COMPACTION_RESTARTS => {
+                        compaction_restarts += 1;
+                        reloading_compaction = true;
                         if overflow == Some(Overflow::Pending) {
                             overflow = Some(Overflow::Used);
                         }
                         force = true;
                         continue;
                     }
-                    compaction::Gate::Exceeded(failure) => {
+                    compaction::Gate::Restart | compaction::Gate::Exceeded(_) => {
+                        let failure = match gate {
+                            compaction::Gate::Exceeded(failure) => failure,
+                            _ => error(
+                                "context.limit",
+                                "Session context exceeds the model input limit after repeated compaction restarts",
+                            ),
+                        };
                         if route.current.is_some()
                             && let Some(next) = &next
                         {
@@ -3422,6 +3446,22 @@ impl Local {
                     &prepared.messages,
                 );
                 prepared.current_input_ids = current_input_ids.clone();
+            }
+            if uses_antigravity_cli {
+                prepared.history_anchor_id = loaded
+                    .iter()
+                    .find(|message| super::model_history::is_checkpoint(message))
+                    .map(|message| message.id().as_lossless().clone())
+                    .or_else(|| {
+                        loaded.iter().find_map(|message| match message {
+                            session_message::Info::User(user)
+                                if messages::meaningful(&user.text) =>
+                            {
+                                Some(user.id.as_lossless().clone())
+                            }
+                            _ => None,
+                        })
+                    });
             }
             let tracked = Tracked {
                 pending: match resumed.as_ref().and_then(|restart| restart.pending.clone()) {
@@ -3843,6 +3883,7 @@ impl Local {
             }
             self.remove(&session.id);
             prior_route_usage = AttemptUsage::default();
+            compaction_restarts = 0;
             step += 1;
             overflow = None;
             auth_refreshed = false;
@@ -5031,15 +5072,29 @@ impl Local {
         {
             (None, None)
         } else {
-            let state = live_state::load(&services.store.client, id, || {
-                services
-                    .guardrails
-                    .snapshot(id)
-                    .map(|snapshot| live_state::Source {
-                        sequence: snapshot.sequence,
-                        digest: snapshot.digest,
-                    })
-            })
+            let shells = if let Some(jobs) = &self.0.shell_jobs {
+                let sessions = services.store.index_snapshot()?;
+                Some(jobs.shell_observation(|owner| {
+                    owner == id
+                        || sessions.root_id_of(owner.as_lossless()) == Some(id.as_lossless())
+                }))
+            } else {
+                None
+            };
+            let state = live_state::load_with_shell_jobs(
+                &services.store.client,
+                id,
+                || {
+                    services
+                        .guardrails
+                        .snapshot(id)
+                        .map(|snapshot| live_state::Source {
+                            sequence: snapshot.sequence,
+                            digest: snapshot.digest,
+                        })
+                },
+                shells.as_ref(),
+            )
             .map_err(|_| error("session.state", "Session state could not be loaded"))?;
             let text = state.model_text();
             let team = match state.team_view {
@@ -5739,19 +5794,25 @@ fn with_usage(
         &request.model.route.id,
         used.map(|value| value.get() as f64),
     ));
+    let mut provider_cache = cache_diagnostics::provider_cache(
+        &request.model.route.id,
+        provider,
+        settlement.usage.as_ref(),
+    );
+    if !cache_diagnostics::cache_read_within_context(
+        totals.counts[3],
+        used.map(|value| value.get()),
+        limit.map(|value| value.get()),
+    ) && let JsonValue::Object(ref mut map) = provider_cache
+    {
+        map.insert("readReported".into(), JsonValue::Bool(false));
+    }
     totals
         .fields(encoder)
         .optional("contextLimit", &limit)
         .optional("contextUsed", &used)
         .optional("contextBreakdown", &work.context_breakdown.get().cloned())
-        .field(
-            "providerCache",
-            &cache_diagnostics::provider_cache(
-                &request.model.route.id,
-                provider,
-                settlement.usage.as_ref(),
-            ),
-        )
+        .field("providerCache", &provider_cache)
 }
 
 fn text<T: ycoding_schema::DomainEncode>(value: &T) -> ycoding_schema::LosslessString {
@@ -6104,6 +6165,12 @@ fn resolve_provider_current_input_ids(
     }) {
         return vec![id];
     }
+    if let Some(checkpoint) = loaded.iter().rev().find(|message| {
+        super::model_history::is_checkpoint(message)
+            && visible_users.contains(message.id().as_lossless())
+    }) {
+        return vec![checkpoint.id().as_lossless().clone()];
+    }
     if let Some(id) = loaded.iter().rev().find_map(|message| {
         if matches!(message, session_message::Info::Skill(_)) {
             return None;
@@ -6365,7 +6432,7 @@ mod tests {
         let checkpoint_msg = |id: &str| {
             session_message::Info::decode(
                 &parse_json(&format!(
-                    r#"{{"type":"synthetic","id":"{id}","text":"<conversation-checkpoint>summary</conversation-checkpoint>","time":{{"created":1}}}}"#
+                    r#"{{"type":"synthetic","id":"{id}","text":"<conversation-checkpoint>summary</conversation-checkpoint>","metadata":{{"compactionCheckpoint":{{}}}},"time":{{"created":1}}}}"#
                 ))
                 .unwrap(),
             )
@@ -6390,10 +6457,12 @@ mod tests {
         let compacted_loaded = vec![
             checkpoint_msg("msg_compaction_abc"),
             skill_msg("msg_skill_1"),
+            session_message::Info::decode(&parse_json(r#"{"type":"synthetic","id":"msg_observation","text":"Tool shell: completed.","time":{"created":3}}"#).unwrap()).unwrap(),
         ];
         let compacted_messages = vec![
             llm_user("msg_compaction_abc"),
             llm_user("msg_skill_1"),
+            llm_user("msg_observation"),
             llm::Message::new(llm::Role::Tool, vec![]),
         ];
         assert_eq!(

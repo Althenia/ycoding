@@ -85,6 +85,17 @@ use std::{io, process::ExitCode};
 
 fn main() -> ExitCode {
     use launch::{Arguments, Invocation, USAGE, VERSION};
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if matches!(args.as_slice(), [arg] if arg == "--ycoding-clipboard-write-helper") {
+        return match clipboard::write_helper() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("Clipboard write failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     ycoding_crash::install(
         "tui",
         VERSION,
@@ -93,7 +104,6 @@ fn main() -> ExitCode {
             _ => "latest",
         },
     );
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "update") {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         return launch::update::run(&args[1..]);
@@ -253,4 +263,54 @@ fn run(options: launch::Arguments) -> io::Result<()> {
         let closed = target.close().await;
         result.and(closed)
     })
+}
+
+#[cfg(test)]
+pub(crate) mod allocations {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static TALLY: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+
+    fn record(bytes: usize) {
+        let _ = TALLY.try_with(|tally| {
+            let (count, total) = tally.get();
+            tally.set((count + 1, total + bytes as u64));
+        });
+    }
+
+    struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record(layout.size());
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            record(size);
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    /// Allocation count and requested bytes made by the calling thread so far.
+    pub(crate) fn tally() -> (u64, u64) {
+        TALLY.with(Cell::get)
+    }
 }

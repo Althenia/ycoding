@@ -4747,6 +4747,7 @@ fn ui_models(source: ui::ModelSource, models: workspace::Models) -> ui::ModelCat
                 enabled: model.enabled,
                 context_limit: model.context_limit,
                 variants: model.variants,
+                speed: model.speed,
                 profiles: model
                     .profiles
                     .into_iter()

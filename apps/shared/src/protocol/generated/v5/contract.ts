@@ -1,4 +1,4 @@
-export const CONTRACT_DIGEST = "ae6e0c0877876fbd8509f6d4614b9a99e5b2b0c02a87503e5bfc5962149646be"
+export const CONTRACT_DIGEST = "830994bb9e2fa866d01122cf55f28c9c131909f8ea02824305e1b48c70d96f30"
 export const messages = {
   "ycoding.v5.Empty": {
     oneofs: 0,
@@ -930,6 +930,35 @@ export const messages = {
         required: false,
         repeated: true,
         target: "ycoding.v5.EventRecord",
+      },
+    ],
+  },
+  "ycoding.v5.TrackEventFragment": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "total_bytes",
+        type: 13,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 2,
+        name: "offset",
+        type: 13,
+        required: true,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 3,
+        name: "data",
+        type: 12,
+        required: true,
+        repeated: false,
+        target: "",
       },
     ],
   },
@@ -18430,6 +18459,150 @@ export const messages = {
         required: true,
         repeated: false,
         target: "ycoding.v5.LosslessString",
+      },
+    ],
+  },
+  "ycoding.v5.session_log_read_Request_params": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "sessionID",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.LosslessString",
+        constraints: {
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_log_read_Request_query": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "after",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 2,
+        name: "limit",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "1",
+          integerMax: "512",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "recall",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 4,
+        name: "lifecycle",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+      {
+        tag: 5,
+        name: "execution",
+        type: 8,
+        required: false,
+        repeated: false,
+        target: "",
+      },
+    ],
+  },
+  "ycoding.v5.session_log_read_Request": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "params",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_log_read_Request_params",
+      },
+      {
+        tag: 2,
+        name: "query",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_log_read_Request_query",
+      },
+    ],
+  },
+  "ycoding.v5.session_log_read_Result_data": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "items",
+        type: 11,
+        required: false,
+        repeated: true,
+        target: "ycoding.v5.SessionLogItem",
+      },
+      {
+        tag: 2,
+        name: "watermark",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+      {
+        tag: 3,
+        name: "next",
+        type: 4,
+        required: false,
+        repeated: false,
+        target: "",
+        constraints: {
+          integerMin: "0",
+          integerMax: "9007199254740991",
+          domainObligations: ["packages/protocol/src/groups/session.ts#makeSessionGroup"],
+        },
+      },
+    ],
+  },
+  "ycoding.v5.session_log_read_Result": {
+    oneofs: 0,
+    fields: [
+      {
+        tag: 1,
+        name: "data",
+        type: 11,
+        required: true,
+        repeated: false,
+        target: "ycoding.v5.session_log_read_Result_data",
       },
     ],
   },

@@ -275,7 +275,7 @@ describe("quiet workspace", () => {
       await until(page, `document.querySelector('#session-companion-panel') !== null`)
       expect(await page.evaluate(`document.querySelector('#session-companion-panel').getAttribute('aria-label')`)).toBe("Session companion")
       expect(await page.evaluate(`[...document.querySelectorAll('#session-companion-panel button')].some(button => button.textContent.includes('Back to chat'))`)).toBe(true)
-      expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel [aria-label="Close Team"]').length`)).toBe(1)
+      expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel :is(.companion__back, .companion__close)').length`)).toBe(1)
       expect(await page.evaluate(`document.querySelectorAll('#session-companion-panel .team-view__header').length`)).toBe(0)
       expect(await page.evaluate(`[...document.querySelectorAll('#session-companion-panel strong')].filter(e => e.textContent.trim().toLowerCase() === 'session companion' && e.getClientRects().length).length`)).toBe(0)
     } finally { await page.close() }
@@ -334,14 +334,14 @@ describe("quiet workspace", () => {
       expect(new Set(result.pins).size).toBe(1)
     } finally { await page.close() }
   }, 30_000)
-  test("workspace shows the accepted navigation and a docked companion", async () => {
+  test("workspace shows the accepted navigation and an overlay companion", async () => {
     const page = await requireBrowser().openPage()
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two&acceptedPreview=1`)
       await until(page, `document.querySelector('.workspace__rail') !== null`)
       expect(await page.evaluate(`document.querySelector('.workspace__rail').getBoundingClientRect().width`)).toBe(256)
-      expect(await page.evaluate(`document.querySelector('.workspace__rail .session-list__group').textContent.trim()`)).toBe('ycoding')
+      expect(await page.evaluate(`document.querySelector('.workspace__rail .session-list__group').textContent.trim()`)).toContain('/workspace/ycoding')
       expect((await page.evaluate(`document.querySelector('.workspace__rail').innerText`, decodeString)).toLowerCase()).not.toContain('needs action')
       await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
       await until(page, `document.querySelector('#session-companion-panel') !== null`)
@@ -514,17 +514,20 @@ describe("quiet workspace", () => {
       }
     } finally { await page.close() }
   }, 30_000)
-  test("companion overlays below the canonical wide edge and docks at 1280px", async () => {
-    for (const width of [1279, 1280]) {
+  test("desktop companion overlays the transcript below the header without reflow", async () => {
+    for (const width of [768, 1279, 1280, 1440]) {
       const page = await requireBrowser().openPage()
       try {
         await page.setViewport(width, 900)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&team=two`)
         await until(page, `document.querySelector('[aria-label="Open Team"]:not([disabled])') !== null`)
-        await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
-        await until(page, `document.querySelector('.team-control__panel') !== null`)
-        expect(await page.evaluate(`getComputedStyle(document.querySelector('.team-control__panel')).position`)).toBe(width === 1279 ? "fixed" : "static")
-        expect(await page.evaluate(`document.documentElement.scrollWidth <= innerWidth`)).toBe(true)
+        await until(page, `document.querySelector('.composer__input') !== null`)
+        await page.evaluate(`window.companionGeometry = () => ['.workspace__topbar', '.workspace__scroll', '.composer'].map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()); window.beforeCompanion = window.companionGeometry(); document.querySelector('[aria-label="Open Team"]').click()`)
+        await until(page, `document.querySelector('.team-control__panel:not(.team-control--entering)') !== null && document.querySelector('.team-control__panel').getAnimations().length === 0`)
+        const geometry = `(() => { const panel = document.querySelector('.team-control__panel'), box = panel.getBoundingClientRect(), [header, scroll] = window.companionGeometry(); return { stable: JSON.stringify(window.companionGeometry()) === JSON.stringify(window.beforeCompanion), top: box.top === header.bottom, right: box.right === scroll.right, overlap: box.left < scroll.right && box.top < scroll.bottom && panel.contains(document.elementFromPoint(box.left + 8, box.top + 8)), width: box.width, noOverflow: document.documentElement.scrollWidth <= innerWidth }; })()`
+        expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: 380, noOverflow: true })
+        await page.evaluate(`document.querySelector('.companion__tabs [aria-controls="companion-context"]').click()`)
+        expect(await page.evaluate(geometry)).toEqual({ stable: true, top: true, right: true, overlap: true, width: Math.min(width / 2, 448), noOverflow: true })
       } finally { await page.close() }
     }
   }, 30_000)
@@ -543,12 +546,12 @@ describe("quiet workspace", () => {
       expect(summary).toContain("Compact context")
       expect(summary).toContain("Loaded transcript messages")
       expect(await page.evaluate(`document.querySelectorAll('#companion-context .companion__context-actions').length`)).toBe(0)
-      expect(await page.evaluate(`document.querySelector('.companion__header').innerText`)).toContain("Autonomous")
+      expect(await page.evaluate(`document.querySelector('.companion__header button[aria-label^="Approval:"]').getAttribute('aria-label')`)).toMatch(/^Approval: /)
       expect(await page.evaluate(`document.querySelector('.companion__header').innerText`)).toContain("Goal · Active")
       expect(await page.evaluate(`document.querySelector('.team-view__session-summary') === null`)).toBe(true)
-      expect(await page.evaluate(`document.querySelector('.workspace__main').getBoundingClientRect().right <= document.querySelector('.team-control__panel').getBoundingClientRect().left`)).toBe(true)
-      await page.evaluate(`[...document.querySelectorAll('.companion__header button')].find(button => button.textContent.includes('Autonomous')).click()`)
-      await until(page, `document.querySelector('dialog[aria-label="Autonomous"]') !== null`)
+      expect(await page.evaluate(`document.querySelector('.workspace__main').getBoundingClientRect().right > document.querySelector('.team-control__panel').getBoundingClientRect().left`)).toBe(true)
+      await page.evaluate(`document.querySelector('.companion__header button[aria-label^="Approval:"]').click()`)
+      await until(page, `window.remoteMutationReport().some(item => item.operation === 'session.autonomy.set')`)
     } finally { await page.close() }
   }, 30_000)
   for (const [width, height] of [[1440, 900], [390, 844]] as const) for (const theme of ["light", "dark"] as const) {
@@ -617,8 +620,8 @@ describe("quiet workspace", () => {
     try {
       await page.setViewport(1440, 900)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=pending&noSelection=1`)
-      await until(page, `document.querySelector('.status-strip__body') !== null`)
-      expect(await page.evaluate(`document.querySelector('.status-strip__body').textContent`)).toContain("Checking account")
+      await until(page, `document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes('Checking account')`)
+      expect(await page.evaluate(`document.querySelector('.status-strip') === null`)).toBe(true)
       expect(await page.evaluate(`document.querySelectorAll('.workspace__rail-footer').length`)).toBe(0)
     } finally { await page.close() }
   })
@@ -734,16 +737,16 @@ describe("quiet workspace", () => {
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=sessions&workspaces=many&theme=dark`)
       await until(page, `document.querySelectorAll('.sessions-table__name').length > 0`)
       await page.evaluate(`(() => { const toggle = document.querySelector('.app-header button[aria-label="Hide session list"]'); toggle.focus(); toggle.click() })()`)
-      await until(page, `document.querySelector('.app--rail-collapsed') !== null`)
+      await until(page, `document.querySelector('.app--rail-collapsed') !== null && Number(getComputedStyle(document.querySelector('.workspace__rail')).opacity) === 0`)
       expect(await page.evaluate(`(() => {
         const rail=document.querySelector('.workspace__rail');const body=rail.querySelector('.workspace__rail-body');
-        return {width:rail.getBoundingClientRect().width,links:document.querySelectorAll('.activity-bar a').length,focus:document.activeElement?.getAttribute('aria-label') ?? '',expanded:document.activeElement?.getAttribute('aria-expanded'),controls:document.activeElement?.getAttribute('aria-controls'),picker:document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().height>0,bodyHidden:body.inert && body.getClientRects().length===0}
-      })()`)).toEqual({ width: 0, links: 6, focus: "Show session list", expanded: "false", controls: "session-rail", picker: true, bodyHidden: true })
+        return {opacity:Number(getComputedStyle(rail).opacity),links:document.querySelectorAll('.activity-bar a').length,focus:document.activeElement?.getAttribute('aria-label') ?? '',expanded:document.activeElement?.getAttribute('aria-expanded'),controls:document.activeElement?.getAttribute('aria-controls'),picker:document.querySelector('.sessions-page__workspace-select').getBoundingClientRect().height>0,railHidden:rail.getAttribute('aria-hidden')==='true'&&rail.inert&&body.inert}
+      })()`)).toEqual({ opacity: 0, links: 6, focus: "Show session list", expanded: "false", controls: "session-rail", picker: true, railHidden: true })
       expect(await page.evaluate(`[...document.querySelectorAll('.activity-bar a')].every(link => { const box=link.getBoundingClientRect();return box.width>=44&&box.height>=32 })`)).toBe(true)
       await page.evaluate(`document.querySelector('.activity-bar a[href="/remote/settings"]').click()`)
       await until(page, `document.querySelector('.app--settings') !== null`)
       await page.evaluate(`(() => { const toggle = document.querySelector('.app-header button[aria-label="Show session list"]'); toggle.focus(); toggle.click() })()`)
-      await until(page, `document.querySelector('.workspace__rail').getBoundingClientRect().width === 256`)
+      await until(page, `document.querySelector('.workspace__rail').getBoundingClientRect().width === 256 && Number(getComputedStyle(document.querySelector('.workspace__rail')).opacity) === 1`)
       expect(await page.evaluate(`document.activeElement?.getAttribute('aria-label') ?? ''`)).toBe("Hide session list")
     } finally { await page.close() }
   }, 30_000)

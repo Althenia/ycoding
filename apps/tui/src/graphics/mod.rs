@@ -5,6 +5,15 @@ pub(crate) mod kitty;
 pub(crate) mod store;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) static SCOPE: AtomicU64 = AtomicU64::new(0);
+
+/// Marks the visible image set as replaced (Session switch, preview close):
+/// the store deletes every terminal image the following frames do not show.
+pub(crate) fn retire() {
+    SCOPE.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum Picture {

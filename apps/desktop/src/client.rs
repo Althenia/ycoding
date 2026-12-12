@@ -1116,42 +1116,13 @@ impl Client for NativeClient {
         cancellation: Cancellation,
     ) -> ClientFuture<'a, Result<Vec<serde_json::Value>, ClientError>> {
         Box::pin(async move {
-            let payload = ycoding_client::from_json(
-                ycoding_schema::parse_json(
-                    &serde_json::json!({"params":{"sessionID":session},"query":{"follow":false}})
-                        .to_string(),
-                )
-                .map_err(|_| ClientError::Protocol)?,
-            );
             let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
             let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
             let mut output = std::pin::pin!(
                 async {
-                    let mut stream = self
-                        .client
-                        .subscribe("session.log", Scope::Session(session.into()), payload)
+                    ycoding_client::recall::read_history(&self.client, session, true)
                         .await
-                        .map_err(|_| ClientError::Protocol)?;
-                    let mut records = Vec::new();
-                    while let Some(event) =
-                        stream.next().await.map_err(|_| ClientError::Protocol)?
-                    {
-                        let event =
-                            ycoding_client::to_json(event).map_err(|_| ClientError::Protocol)?;
-                        let event = serde_json::from_str::<serde_json::Value>(
-                            &ycoding_schema::stringify_json(&event),
-                        )
-                        .map_err(|_| ClientError::Protocol)?;
-                        let kind = event["type"].as_str().ok_or(ClientError::Protocol)?;
-                        if !transcript_event_kind(kind) {
-                            continue;
-                        }
-                        if records.len() == 20_000 {
-                            return Err(ClientError::Protocol);
-                        }
-                        records.push(event);
-                    }
-                    Ok(records)
+                        .map_err(|_| ClientError::Protocol)
                 }
                 .fuse()
             );

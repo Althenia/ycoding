@@ -11,8 +11,8 @@ tags:
 - embedding-model
 - memory-recall
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:01:42Z'
+  by: agent:ycoding
+  at: '2026-12-10T08:07:45Z'
 verified: []
 sources:
 - id: cue-doc
@@ -94,7 +94,7 @@ A child Session restores the references its parent selected before the child's f
 
 ## Clients Render Receipts
 
-The TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the event feed and from `session.log`, and none of them retrieves, ranks or generates recall text.[^client][^web][^arch-doc]
+The TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the event feed and from the paged `session.log.read` history. They do not fall back to the full log or retrieve, rank, or generate recall text.[^client][^web][^arch-doc][^cue-doc]
 The receipt is the only record of what the engine saw and decided at selection time, so a client that searched again would show a different corpus, calibration or model state than the one behind the request.[^cue-doc]
 
 ## Distinctions

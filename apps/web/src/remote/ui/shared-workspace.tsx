@@ -1,4 +1,4 @@
-import { createMemo, createSignal, createUniqueId, For, onCleanup, Show, useContext, type JSX } from "solid-js"
+import { createMemo, createSignal, createUniqueId, For, onCleanup, onMount, Show, useContext, type JSX } from "solid-js"
 import { parseUnifiedPatch, summarizeFileChanges } from "../file-change-diff"
 import { CustomSelect } from "../../ui/custom-select"
 import { Icon, type IconName } from "../../ui/icon"
@@ -129,10 +129,6 @@ export function SharedComposerCapsule(props: { readonly class?: string; readonly
   return <div ref={props.ref} class={props.class ?? "mini-composer__input-wrap"}>{props.children}</div>
 }
 
-export function SharedEffortControl(props: { readonly variants: readonly { readonly value: string; readonly label: string }[]; readonly current?: string; readonly currentLabel: string; readonly available: boolean; readonly stale: boolean; readonly selected: boolean; readonly disabled?: boolean; readonly onSelect: (variant?: string) => void }): JSX.Element {
-  return <section class="reasoning-effort" aria-label="Reasoning effort"><div class="reasoning-effort__heading"><span>REASONING EFFORT</span><button type="button" disabled={props.disabled || !props.selected} onClick={() => props.onSelect()}>{props.currentLabel} ↻</button></div><Show when={props.available} fallback={<p>Model capabilities have not been reported.</p>}><Show when={!props.stale} fallback={<p>Saved effort is not offered. Reset it before sending.</p>}><Show when={props.variants.length} fallback={<p>No adjustable effort · model settings apply.</p>}><input type="range" aria-label="Reasoning effort" aria-valuetext={props.currentLabel} min="0" max={props.variants.length} step="1" value={props.current === undefined ? 0 : props.variants.findIndex((variant) => variant.value === props.current) + 1} disabled={props.disabled} onInput={(event) => props.onSelect(props.variants[Number(event.currentTarget.value) - 1]?.value)} /><div class="reasoning-effort__labels"><span>Default</span><For each={props.variants}>{(variant) => <span>{variant.label}</span>}</For></div></Show></Show></Show></section>
-}
-
 export const WORKSPACE_DESTINATIONS = [
   { id: "projects", label: "Projects", icon: "team", route: "/remote/projects", desktopRoute: "/projects" },
   { id: "sessions", label: "Sessions", icon: "sessions", route: "/remote/sessions", desktopRoute: "/sessions" },
@@ -141,12 +137,25 @@ export const WORKSPACE_DESTINATIONS = [
   { id: "settings", label: "Settings", icon: "settings", route: "/remote/settings", desktopRoute: "/settings" },
 ] as const
 
-export function SharedWorkspaceFrame(props: { readonly activityBar?: JSX.Element; readonly railClass?: string; readonly railLabel?: string; readonly railHeader: JSX.Element; readonly newChat: JSX.Element; readonly railBody: JSX.Element; readonly railBodyRef?: (element: HTMLDivElement) => void; readonly railBodyInert?: boolean; readonly railNavigation?: JSX.Element; readonly machineName?: JSX.Element; readonly machineMeta?: JSX.Element; readonly machineAction?: JSX.Element; readonly topHeader?: JSX.Element; readonly connectionStrip?: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
-  return <>{props.activityBar}<aside id="session-rail" class={props.railClass ?? "workspace__rail"} aria-label={props.railLabel ?? "Workspace navigation"}>
+export function SharedWorkspaceFrame(props: { readonly activityBar?: JSX.Element; readonly railClass?: string; readonly railLabel?: string; readonly railInert?: boolean; readonly railHeader: JSX.Element; readonly newChat: JSX.Element; readonly railBody: JSX.Element; readonly railBodyRef?: (element: HTMLDivElement) => void; readonly railBodyInert?: boolean; readonly railNavigation?: JSX.Element; readonly machineName?: JSX.Element; readonly machineMeta?: JSX.Element; readonly machineAction?: JSX.Element; readonly topHeader?: JSX.Element; readonly workspaceClass?: string; readonly mainID?: string; readonly mainClass?: string; readonly mainRef?: (element: HTMLElement) => void; readonly workspaceAside?: JSX.Element; readonly companion?: JSX.Element; readonly children: JSX.Element }): JSX.Element {
+  let railEl: HTMLElement | undefined
+  let workspaceEl: HTMLDivElement | undefined
+  onMount(() => {
+    const updateTop = () => {
+      if (!railEl || !workspaceEl) return
+      railEl.style.setProperty("--yc-rail-top", `${Math.max(0, Math.round(workspaceEl.getBoundingClientRect().top))}px`)
+    }
+    updateTop()
+    if (typeof ResizeObserver === "undefined" || !workspaceEl) return
+    const observer = new ResizeObserver(updateTop)
+    observer.observe(workspaceEl)
+    onCleanup(() => observer.disconnect())
+  })
+  return <>{props.activityBar}<aside id="session-rail" ref={railEl} class={props.railClass ?? "workspace__rail"} aria-label={props.railLabel ?? "Workspace navigation"} aria-hidden={props.railInert ? "true" : undefined} inert={props.railInert}>
     <div class="workspace__rail-head">{props.railHeader}{props.newChat}</div>
     <div ref={props.railBodyRef} class="workspace__rail-body" inert={props.railBodyInert}>{props.railBody}</div>
     <Show when={props.railNavigation !== undefined}><div class="workspace__rail-navigation">{props.railNavigation}</div></Show><Show when={props.machineName !== undefined}><div class="workspace__rail-footer"><span class="workspace-select__label">Selected machine</span><strong>{props.machineName}</strong>{props.machineMeta}{props.machineAction}</div></Show>
-  </aside>{props.topHeader}{props.connectionStrip}<div class={props.workspaceClass ?? "workspace"}><main id={props.mainID ?? "remote-main"} tabindex="-1" class={props.mainClass ?? "workspace__main"} ref={props.mainRef}>{props.children}</main>{props.workspaceAside}</div>{props.companion}</>
+  </aside>{props.topHeader}<div ref={workspaceEl} class={props.workspaceClass ?? "workspace"}><main id={props.mainID ?? "remote-main"} tabindex="-1" class={props.mainClass ?? "workspace__main"} ref={props.mainRef}>{props.children}</main>{props.workspaceAside}</div>{props.companion}</>
 }
 
 export type SharedHue = "green" | "mint" | "violet" | "teal" | "sky" | "amber" | "coral"

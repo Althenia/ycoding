@@ -22,7 +22,7 @@ import { createRelay, type RelayConnection, type RelayDeps } from "../../../infr
 import { createNoticeStore, type NoticeStore } from "../../../infra/cloudflare/src/relay/notice-store"
 import { createNoticeStorage } from "../../../infra/cloudflare/test/notice-storage"
 import type { RelayRequestView } from "../src/remote/wire-views"
-import { fixtureResult, waitFor } from "./relay-double"
+import { fixtureResult, logReadResult, waitFor } from "./relay-double"
 import { BinarySocket, fixtureSourceEpoch } from "./wire-peer"
 import type { MoqReceiveResult } from "../../shared/src/protocol/v5/moq"
 
@@ -224,6 +224,10 @@ export async function startRelayCore(options: RelayCoreOptions) {
   const answered = async (request: RelayRequestView, dispatch: Dispatch) => {
     const value = await options.answer(request)
     if (value === "silent" || agent.cancelled.has(dispatch.requestID) || agent.connection.state === "closed") return
+    if (request.operation === "session.log.read") {
+      agent.result(dispatch, logReadResult(value, request.input))
+      return
+    }
     if (request.operation !== "session.log") {
       agent.result(dispatch, fixtureResult(request.operation, value, request.sessionID))
       return

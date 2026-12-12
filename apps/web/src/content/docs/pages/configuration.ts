@@ -60,7 +60,7 @@ export const configurationPages: readonly DocPage[] = [
             kind: "table",
             head: ["Location", "Path", "Notes"],
             rows: [
-              ["Global config directory", "`$XDG_CONFIG_HOME/ycoding`, usually `~/.config/ycoding`", "Holds global `ycoding.json`, `ycoding.jsonc`, `cli.json`, `AGENTS.md`, and the `agents/`, `commands/`, `guardrails/`, and `themes/` directories. `YCODING_CONFIG_DIR` replaces this path."],
+              ["Global config directory", "`$XDG_CONFIG_HOME/ycoding`, usually `~/.ycoding/config`", "Holds global `ycoding.json`, `ycoding.jsonc`, `cli.json`, `AGENTS.md`, and the `agents/`, `commands/`, `guardrails/`, and `themes/` directories. `YCODING_CONFIG_DIR` replaces this path."],
               ["Project file", "`ycoding.json` or `ycoding.jsonc` in the current directory or any ancestor", "Every ancestor is scanned, not only the Git root."],
               ["Project directory", "`.ycoding/` in the current directory or any ancestor", "Holds `ycoding.json`, `ycoding.jsonc`, and the same resource directories as the global config directory."],
               ["Explicit file", "The path in `YCODING_CONFIG`", "Loaded after the global files and before project files."],
@@ -118,7 +118,7 @@ export const configurationPages: readonly DocPage[] = [
           {
             kind: "code",
             language: "jsonc",
-            label: "~/.config/ycoding/ycoding.jsonc",
+            label: "~/.ycoding/config/ycoding.jsonc",
             code: `{
   "$schema": "https://ycoding.althenia.app/ycoding.schema.json",
   "model": "openrouter/anthropic/claude-sonnet-4",
@@ -1307,7 +1307,7 @@ ycoding mcp add docs --global -- bunx @example/docs-mcp`,
         blocks: [
           {
             kind: "paragraph",
-            text: "When YCoding starts, it creates each default rule file in the global `~/.config/ycoding/guardrails/` directory if that file is missing. It never changes an existing file. To turn a default off, set `enabled: false` in its file; a deleted default file is created again on the next start.",
+            text: "When YCoding starts, it creates each default rule file in the global `~/.ycoding/config/guardrails/` directory if that file is missing. It never changes an existing file. To turn a default off, set `enabled: false` in its file; a deleted default file is created again on the next start.",
           },
           {
             kind: "table",
@@ -1330,7 +1330,7 @@ ycoding mcp add docs --global -- bunx @example/docs-mcp`,
         blocks: [
           {
             kind: "paragraph",
-            text: "Each rule is one Markdown file with YAML frontmatter. Files are direct `guardrails/*.md` children of the global config directory (`~/.config/ycoding/guardrails/`) and of each discovered `.ycoding/` directory; nested directories are not scanned. The body is operator-facing and is not sent to the model.",
+            text: "Each rule is one Markdown file with YAML frontmatter. Files are direct `guardrails/*.md` children of the global config directory (`~/.ycoding/config/guardrails/`) and of each discovered `.ycoding/` directory; nested directories are not scanned. The body is operator-facing and is not sent to the model.",
           },
           {
             kind: "table",
@@ -1440,7 +1440,7 @@ Confirm the account, cluster, namespace, and change plan.`,
           {
             kind: "code",
             language: "jsonc",
-            label: "~/.config/ycoding/cli.json",
+            label: "~/.ycoding/config/cli.json",
             code: `{
   "attention": {
     "enabled": true,
@@ -1828,12 +1828,12 @@ Confirm the account, cluster, namespace, and change plan.`,
         blocks: [
           {
             kind: "paragraph",
-            text: "Terminal preferences live in one global file, `cli.json` in the YCoding config directory (usually `~/.config/ycoding/cli.json`). It accepts JSONC and keeps your comments when the TUI updates a setting. There is no project-level `cli.json`.",
+            text: "Terminal preferences live in one global file, `cli.json` in the YCoding config directory (usually `~/.ycoding/config/cli.json`). It accepts JSONC and keeps your comments when the TUI updates a setting. There is no project-level `cli.json`.",
           },
           {
             kind: "code",
             language: "jsonc",
-            label: "~/.config/ycoding/cli.json",
+            label: "~/.ycoding/config/cli.json",
             code: `{
   "theme": { "name": "tokyonight", "mode": "dark" },
   "leader": { "timeout": 2000 },

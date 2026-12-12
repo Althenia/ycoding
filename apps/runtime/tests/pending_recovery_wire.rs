@@ -1,3 +1,4 @@
+mod connector_status_support;
 mod support;
 
 use prost::Message;
@@ -18,7 +19,8 @@ async fn guardrail_retry_republishes_and_cancel_settles_through_the_wire() {
     insert_session("ses_recovery_a", "/loc/recovery", None).await;
     insert_session("ses_recovery_b", "/loc/recovery", None).await;
     let id = session::Id::new("ses_recovery_a").unwrap();
-    let services = world().core.locations.session(&id).unwrap().1;
+    let core = connector_status_support::with_guardrail(&world().core, &world().store);
+    let services = core.locations.session(&id).unwrap().1;
     let admission = services
         .guardrails
         .assert(Input {
@@ -36,7 +38,10 @@ async fn guardrail_retry_republishes_and_cancel_settles_through_the_wire() {
         panic!("request ID must encode as a string")
     };
     let request_id = request_id.to_utf8().unwrap();
-    let (server, mut client) = open().await;
+    let mut server_services = support::services(ycoding_runtime::LocalAuth::disabled(), true);
+    server_services.core = Some(core.clone());
+    let server = start(server_services, ycoding_runtime::standard().unwrap()).await;
+    let mut client = Client::open(server.address(), &[]).await.unwrap();
     let retry = |session_id: &str| v5::SessionGuardrailRequestRetryRequest {
         params: v5::SessionGuardrailRequestRetryRequestParams {
             session_id: text(session_id),

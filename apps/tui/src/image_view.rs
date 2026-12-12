@@ -25,13 +25,7 @@ fn style(fg: Color, bg: Color) -> ContentStyle {
 }
 
 fn fit(text: &str, room: usize) -> String {
-    let text = terminal::safe(text);
-    if terminal::cell_width(&text) <= room {
-        return text;
-    }
-    let mut kept = terminal::trim_cells(&text, room.saturating_sub(1));
-    kept.push('…');
-    kept
+    terminal::trim_cells(&terminal::safe(text), room)
 }
 
 pub(crate) fn draft_images(app: &App) -> Vec<(Image, String)> {
@@ -72,26 +66,6 @@ pub(crate) fn tray(app: &App, width: usize) -> Vec<Line> {
     lines
 }
 
-fn source(app: &App, preview: &Preview) -> Result<(Image, String), String> {
-    match &preview.source {
-        Source::Draft(index) => app
-            .draft
-            .images()
-            .get(*index)
-            .map(|file| (app.pictures.local(file), file.name.clone()))
-            .ok_or_else(|| "Attachment was removed".to_owned()),
-        Source::Picture(picture, name) => match picture {
-            Picture::Ready(image) => Ok((image.clone(), name.clone())),
-            Picture::Missing(reason) => Err(reason.to_string()),
-            Picture::Attachment(digest) => match app.pictures.remote(digest) {
-                Some(Remote::Ready(image)) => Ok((image.clone(), name.clone())),
-                Some(Remote::Failed(error)) => Err(error.clone()),
-                Some(Remote::Loading) | None => Err("Loading image…".to_owned()),
-            },
-        },
-    }
-}
-
 pub(crate) fn preview_frame(
     app: &App,
     preview: &Preview,
@@ -101,14 +75,47 @@ pub(crate) fn preview_frame(
     let blank = || chrome::line(Vec::new(), width, background);
     let mut lines = (0..height).map(|_| blank()).collect::<Vec<_>>();
     if height < 6 || width < 12 {
+        if let Some(header) = lines.first_mut() {
+            let close = if width < 9 { "Esc" } else { "Esc close" };
+            *header = chrome::line(
+                vec![(style(chrome::SUBDUED, chrome::BAND), fit(close, width))],
+                width,
+                chrome::BAND,
+            );
+        }
         return Frame {
             width,
             lines,
             cursor: None,
         };
     }
-    let found = source(app, preview);
-    let name = found.as_ref().map_or("Image", |(_, name)| name.as_str());
+    let (found, name, count) = match &preview.source {
+        Source::Draft(index) => {
+            let files = app.draft.images();
+            let (found, name) = files.get(*index).map_or_else(
+                || (Err("Attachment was removed".to_owned()), "Image"),
+                |file| (Ok(app.pictures.local(file)), file.name.as_str()),
+            );
+            (
+                found,
+                name.to_owned(),
+                format!("  {} of {}", index + 1, files.len()),
+            )
+        }
+        Source::Picture(picture, name) => {
+            let found = match picture {
+                Picture::Ready(image) => Ok(image.clone()),
+                Picture::Missing(reason) => Err(reason.to_string()),
+                Picture::Attachment(digest) => match app.pictures.remote(digest) {
+                    Some(Remote::Ready(image)) => Ok(image.clone()),
+                    Some(Remote::Failed(error)) => Err(error.clone()),
+                    Some(Remote::Deferred) => Err(decode::Refusal::Exhausted.to_string()),
+                    Some(Remote::Loading) | None => Err("Loading image…".to_owned()),
+                },
+            };
+            (found, name.clone(), String::new())
+        }
+    };
     let mode = if preview.original {
         "original".to_owned()
     } else if preview.zoom == 0 {
@@ -116,42 +123,63 @@ pub(crate) fn preview_frame(
     } else {
         format!("{}×", 1_u32 << preview.zoom)
     };
-    let count = match preview.source {
-        Source::Draft(index) => format!("  {} of {}", index + 1, app.draft.images().len()),
-        Source::Picture(..) => String::new(),
-    };
+    let dimensions = found
+        .as_ref()
+        .ok()
+        .and_then(|image| app.pictures.size(image))
+        .map(|(width, height)| format!("  ·  {width}×{height}"))
+        .unwrap_or_default();
+    let inset = if width < 20 { 1 } else { TRAY_LEFT };
+    let close = if width < 20 { "Esc" } else { "Esc close" };
+    let header_room = width - inset * 2 - terminal::cell_width(close) - 1;
+    let title = fit(&name, header_room);
+    let mut metadata = String::new();
+    let available = header_room - terminal::cell_width(&title);
+    for detail in [&format!("  ·  {mode}"), &dimensions, &count] {
+        if terminal::cell_width(&metadata) + terminal::cell_width(detail) <= available {
+            metadata.push_str(detail);
+        }
+    }
+    let padding = available + 1 - terminal::cell_width(&metadata);
     lines[0] = chrome::line(
         vec![
-            (style(chrome::TEXT, background), " ".repeat(TRAY_LEFT)),
-            (
-                style(chrome::TEXT, background),
-                fit(&format!("{name}  ·  {mode}{count}"), width - TRAY_LEFT * 2),
-            ),
+            (style(chrome::TEXT, chrome::BAND), " ".repeat(inset)),
+            (style(chrome::TEXT, chrome::BAND), title),
+            (style(chrome::SUBDUED, chrome::BAND), metadata),
+            (style(chrome::SUBDUED, chrome::BAND), " ".repeat(padding)),
+            (style(chrome::SUBDUED, chrome::BAND), close.to_owned()),
         ],
         width,
-        background,
+        chrome::BAND,
     );
-    let footer = match preview.source {
-        Source::Draft(_) => {
-            "Esc close · = − zoom · 0 fit · 1 original · ←↑↓→ pan · Tab next · Delete remove"
+    let mut groups = vec!["= − zoom", "0 fit", "1 original", "←↑↓→ pan"];
+    if matches!(preview.source, Source::Draft(_)) {
+        groups.extend(["Tab next", "Delete remove"]);
+    }
+    let mut footer = String::new();
+    for group in groups {
+        let separator = if footer.is_empty() { "" } else { "   " };
+        if terminal::cell_width(&footer)
+            + terminal::cell_width(separator)
+            + terminal::cell_width(group)
+            <= width - inset * 2
+        {
+            footer.push_str(separator);
+            footer.push_str(group);
         }
-        Source::Picture(..) => "Esc close · = − zoom · 0 fit · 1 original · ←↑↓→ pan",
-    };
+    }
     lines[height - 1] = chrome::line(
         vec![
-            (style(chrome::SUBDUED, background), " ".repeat(TRAY_LEFT)),
-            (
-                style(chrome::SUBDUED, background),
-                fit(footer, width - TRAY_LEFT * 2),
-            ),
+            (style(chrome::SUBDUED, chrome::BAND), " ".repeat(inset)),
+            (style(chrome::SUBDUED, chrome::BAND), footer),
         ],
         width,
-        background,
+        chrome::BAND,
     );
     let box_cols = width - TRAY_LEFT * 2;
     let box_rows = height - 4;
     match found {
-        Ok((image, name)) => {
+        Ok(image) => {
             let crop = app.pictures.crop(&image, preview, (box_cols, box_rows));
             let size = crop
                 .map(|rect| (rect.width, rect.height))
@@ -161,7 +189,7 @@ pub(crate) fn preview_frame(
                 let (fit_width, fit_height) = decode::fit(
                     size,
                     (box_cols as u32 * cell_width, box_rows as u32 * cell_height),
-                    preview.original || preview.zoom > 0,
+                    !preview.original,
                 );
                 (
                     (fit_width.div_ceil(cell_width) as usize).clamp(1, box_cols),
@@ -171,7 +199,7 @@ pub(crate) fn preview_frame(
             let left = TRAY_LEFT + (box_cols - cols) / 2;
             let top = 2 + (box_rows - rows) / 2;
             for mut slice in Slice::rows(
-                Picture::Ready(image.clone()),
+                Picture::Ready(image),
                 &name,
                 left as u16,
                 cols as u16,
@@ -184,10 +212,12 @@ pub(crate) fn preview_frame(
             }
         }
         Err(message) => {
+            let message = fit(&message, box_cols);
+            let left = (width - terminal::cell_width(&message)) / 2;
             lines[height / 2] = chrome::line(
                 vec![
-                    (style(chrome::SUBDUED, background), " ".repeat(TRAY_LEFT)),
-                    (style(chrome::SUBDUED, background), fit(&message, box_cols)),
+                    (style(chrome::SUBDUED, background), " ".repeat(left)),
+                    (style(chrome::SUBDUED, background), message),
                 ],
                 width,
                 background,
@@ -242,7 +272,10 @@ pub(crate) fn key(app: &mut App, key: &Key) {
         }
     };
     match key {
-        Key::Escape => app.modal = Modal::None,
+        Key::Escape => {
+            app.modal = Modal::None;
+            crate::graphics::retire();
+        }
         Key::Left => preview.center.0 = pan(preview.center.0, false),
         Key::Right => preview.center.0 = pan(preview.center.0, true),
         Key::Up => preview.center.1 = pan(preview.center.1, false),
@@ -282,6 +315,7 @@ pub(crate) fn key(app: &mut App, key: &Key) {
                 app.draft.remove_image(index);
                 let left = app.draft.images().len();
                 app.modal = if left == 0 {
+                    crate::graphics::retire();
                     Modal::None
                 } else {
                     Modal::Image(Preview::new(Source::Draft(index.min(left - 1))))
@@ -321,6 +355,86 @@ mod tests {
         );
         app.pictures.cell_px = (10, 20);
         app
+    }
+
+    #[test]
+    fn preview_design_fit_uses_viewport_and_original_is_one_to_one() {
+        let mut app = app();
+        open_draft(&mut app, 1);
+        let render = |app: &App| match &app.modal {
+            Modal::Image(preview) => preview_frame(app, preview, (60, 20)),
+            _ => panic!("preview closed"),
+        };
+        let fitted = render(&app);
+        let slice = fitted
+            .lines
+            .iter()
+            .find_map(|line| line.images.first())
+            .unwrap();
+        assert_eq!((slice.cols, slice.rows), (54, 14));
+        assert!(fitted.lines[0].text.contains("80×40"));
+        assert!(fitted.lines[0].text.contains("Esc"));
+        key(&mut app, &Key::Char('1'));
+        let original = render(&app);
+        let slice = original
+            .lines
+            .iter()
+            .find_map(|line| line.images.first())
+            .unwrap();
+        assert_eq!((slice.cols, slice.rows), (8, 2));
+    }
+
+    #[test]
+    fn preview_design_narrow_footer_and_loading_keep_complete_labels() {
+        let mut app = app();
+        open_picture(
+            &mut app,
+            Picture::Attachment("synthetic".into()),
+            "photo.png",
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        let frame = preview_frame(&app, preview, (30, 12));
+        assert!(frame.lines[0].text.contains("photo.png"));
+        assert!(frame.lines[0].text.contains("Esc"));
+        assert!(
+            frame
+                .lines
+                .iter()
+                .any(|line| line.text.contains("Loading image…"))
+        );
+        let footer = &frame.lines[11].text;
+        assert!(!footer.contains('…'), "{footer}");
+        let narrow = preview_frame(&app, preview, (12, 6));
+        assert!(narrow.lines[0].text.contains("Esc"));
+        assert!(!narrow.lines[5].text.contains('…'));
+        let tiny = preview_frame(&app, preview, (11, 5));
+        assert!(tiny.lines[0].text.contains("Esc"));
+        assert!(tiny.lines.iter().all(|line| line.images.is_empty()));
+
+        let band = |app: &App| {
+            let frame = crate::view::frame(app, (60, 20));
+            let grid = crate::testing::grid(&frame);
+            assert_eq!(grid[(0, 0)].bg, grid[(0, 19)].bg);
+            assert_ne!(grid[(0, 0)].bg, grid[(0, 10)].bg);
+            grid[(0, 0)].bg
+        };
+        let dark = band(&app);
+        app.system_light = true;
+        assert_ne!(dark, band(&app));
+
+        open_picture(
+            &mut app,
+            Picture::Missing("not found".into()),
+            "missing.png",
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        let failed = preview_frame(&app, preview, (60, 20));
+        assert!(failed.lines[0].text.contains("missing.png"));
+        assert!(failed.lines[10].text.contains("not found"));
     }
 
     #[test]
@@ -408,7 +522,17 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(slices.len(), slices[0].rows as usize);
         assert!(slices.iter().all(|slice| slice.crop.is_none()));
-        assert!(fitted.lines[0].text.contains("fit  1 of 2"));
+        assert_eq!(
+            fitted.lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  ·  80×40  1 of 2   Esc close   "
+        );
+        let Modal::Image(preview) = &app.modal else {
+            panic!("preview closed")
+        };
+        assert_eq!(
+            preview_frame(&app, preview, (49, 20)).lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  1 of 2  Esc close   "
+        );
         key(&mut app, &Key::Char('='));
         key(&mut app, &Key::Right);
         let zoomed = frame(&app);
@@ -420,16 +544,24 @@ mod tests {
             .crop
             .unwrap();
         assert_eq!((crop.x, crop.width, crop.height), (28, 40, 20));
-        assert!(zoomed.lines[0].text.contains("2×"));
+        assert_eq!(
+            zoomed.lines[0].text,
+            "   red\\u{1b}[2J.png  ·  2×  ·  80×40  1 of 2    Esc close   "
+        );
         key(&mut app, &Key::Tab);
-        assert!(
-            frame(&app).lines[0]
-                .text
-                .contains("blue.png  ·  fit  2 of 2")
+        assert_eq!(
+            frame(&app).lines[0].text,
+            format!(
+                "   blue.png  ·  fit  ·  80×40  2 of 2{}Esc close   ",
+                " ".repeat(11)
+            )
         );
         key(&mut app, &Key::Delete);
         assert_eq!(app.draft.images().len(), 1);
-        assert!(frame(&app).lines[0].text.contains("1 of 1"));
+        assert_eq!(
+            frame(&app).lines[0].text,
+            "   red\\u{1b}[2J.png  ·  fit  ·  80×40  1 of 1   Esc close   "
+        );
         key(&mut app, &Key::Delete);
         assert!(matches!(app.modal, Modal::None));
         assert!(app.draft.images().is_empty());

@@ -4,13 +4,17 @@ use futures_util::FutureExt;
 use see::sync as watch;
 use serde_json::{Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     pin::Pin,
     sync::{Arc, Weak},
     time::Duration,
 };
-use ycoding_schema::session;
+use ycoding_schema::{JsonValue, LosslessString, ObjectEncoder, session};
+
+const SHELL_OBSERVATION_LIMIT: usize = 8;
+const SHELL_OBSERVATION_ID_BYTES: usize = 128;
+const SHELL_COMMAND_PREVIEW_BYTES: usize = 160;
 
 pub type Run = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
@@ -90,6 +94,16 @@ struct Active {
     reason: Option<BackgroundReason>,
 }
 
+impl Info {
+    fn shell_session(&self) -> Option<session::Id> {
+        if self.kind != "shell" {
+            return None;
+        }
+        let id = self.metadata.as_ref()?.get("sessionID")?.as_str()?;
+        session::Id::new(id).ok()
+    }
+}
+
 #[derive(Default)]
 struct State {
     jobs: HashMap<String, Active>,
@@ -106,14 +120,10 @@ impl State {
         self.jobs
             .values()
             .filter(|job| {
-                job.info.kind == "shell"
-                    && (job.info.status == Status::Running
-                        || (include_pending_notices && job.notice_pending))
+                job.info.status == Status::Running
+                    || (include_pending_notices && job.notice_pending)
             })
-            .filter_map(|job| {
-                let id = job.info.metadata.as_ref()?.get("sessionID")?.as_str()?;
-                session::Id::new(id).ok()
-            })
+            .filter_map(|job| job.info.shell_session())
             .collect()
     }
 }
@@ -143,6 +153,59 @@ impl Jobs {
 
     pub(crate) fn shell_sessions(&self, include_pending_notices: bool) -> BTreeSet<session::Id> {
         self.0.lock().shell_sessions(include_pending_notices)
+    }
+
+    pub(crate) fn shell_observation(&self, visible: impl Fn(&session::Id) -> bool) -> JsonValue {
+        let state = self.0.lock();
+        let mut count = 0;
+        let mut selected = BTreeMap::new();
+        for job in state.jobs.values() {
+            if job.info.status != Status::Running {
+                continue;
+            }
+            let Some(owner) = job.info.shell_session().filter(&visible) else {
+                continue;
+            };
+            count += 1;
+            if job.info.id.len() > SHELL_OBSERVATION_ID_BYTES
+                || owner
+                    .as_lossless()
+                    .as_str()
+                    .is_none_or(|id| id.len() > SHELL_OBSERVATION_ID_BYTES)
+            {
+                continue;
+            }
+            selected.insert(job.sequence, (job, owner));
+            if selected.len() > SHELL_OBSERVATION_LIMIT {
+                selected.pop_last();
+            }
+        }
+        let jobs = selected
+            .into_values()
+            .map(|(job, owner)| {
+                let preview = job.info.title.as_ref().map(|command| {
+                    let end =
+                        command.floor_char_boundary(SHELL_COMMAND_PREVIEW_BYTES.min(command.len()));
+                    LosslessString::from(&command[..end])
+                });
+                let invocation = job.info.metadata.as_ref().and_then(|metadata| {
+                    let id = metadata.get("invocationID")?.as_str()?;
+                    (id.len() <= SHELL_OBSERVATION_ID_BYTES).then(|| LosslessString::from(id))
+                });
+                ObjectEncoder::new()
+                    .field("sessionID", &owner)
+                    .field("shellID", job.info.id.as_str())
+                    .optional("invocationID", &invocation)
+                    .field("backgrounded", &job.is_backgrounded)
+                    .optional("commandPreview", &preview)
+                    .finish()
+            })
+            .collect::<Vec<_>>();
+        ObjectEncoder::new()
+            .field("count", &(count as f64))
+            .field("omitted", &((count - jobs.len()) as f64))
+            .field("jobs", &jobs)
+            .finish()
     }
 
     /// Publishes live shells as running and shells with an undelivered notice
@@ -346,35 +409,45 @@ impl Jobs {
     }
 
     pub async fn cancel(&self, id: &str) -> Option<Info> {
-        let (info, task) = {
-            let mut state = self.0.lock();
-            let job = state.jobs.get_mut(id)?;
-            if job.info.status != Status::Running {
-                return Some(job.info.clone());
-            }
-            job.blocking.clear();
-            job.info.status = Status::Cancelled;
-            job.info.completed_at = Some(crate::platform::now() as u64);
-            let _ = job.done.send_replace(Some(job.info.clone()));
-            (job.info.clone(), job.task.take())
-        };
+        let (info, task) = self.cancel_active(id)?;
         if let Some(mut task) = task {
             task.abort();
             let _ = task.await;
         }
         Some(info)
     }
-    pub(crate) fn mark_cancelled(&self, id: &str) -> Option<Info> {
+
+    pub(crate) fn mark_cancelled(&self, id: &str) {
+        drop(self.cancel_active(id));
+    }
+
+    fn cancel_active(&self, id: &str) -> Option<(Info, Option<TaskHandle<()>>)> {
         let mut state = self.0.lock();
         let job = state.jobs.get_mut(id)?;
-        if job.info.status == Status::Running {
-            job.blocking.clear();
-            job.info.status = Status::Cancelled;
-            job.info.completed_at = Some(crate::platform::now() as u64);
-            job.task = None;
-            let _ = job.done.send_replace(Some(job.info.clone()));
-        }
-        Some(job.info.clone())
+        let task = (job.info.status == Status::Running)
+            .then(|| job.finish(Status::Cancelled))
+            .flatten();
+        Some((job.info.clone(), task))
+    }
+
+    pub(crate) fn settle_shell_notice(&self, id: &str, cancelled: bool) {
+        let task = {
+            let mut state = self.0.lock();
+            let Some(job) = state.jobs.get_mut(id) else {
+                return;
+            };
+            if job.info.status != Status::Running || job.info.kind != "shell" {
+                return;
+            }
+            let status = if cancelled {
+                Status::Cancelled
+            } else {
+                job.info.output = Some(String::new());
+                Status::Completed
+            };
+            job.finish(status)
+        };
+        drop(task);
     }
 
     pub fn close(&self) {
@@ -463,6 +536,14 @@ impl Drop for Inner {
 }
 
 impl Active {
+    fn finish(&mut self, status: Status) -> Option<TaskHandle<()>> {
+        self.blocking.clear();
+        self.info.status = status;
+        self.info.completed_at = Some(crate::platform::now() as u64);
+        let _ = self.done.send_replace(Some(self.info.clone()));
+        self.task.take()
+    }
+
     fn background(&mut self, reason: BackgroundReason) -> Info {
         self.is_backgrounded = true;
         self.notice_pending = self.info.kind == "shell";

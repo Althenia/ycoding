@@ -177,6 +177,7 @@ pub fn standard() -> Result<Dispatcher, RegistrationError> {
     dispatcher.handle("session.pending.remove", session_pending_remove)?;
     dispatcher.handle("session.pending.steer", session_pending_steer)?;
     dispatcher.handle("session.log", session_log)?;
+    dispatcher.handle("session.log.read", session_log_read)?;
     dispatcher.handle("event.subscribe", event_subscribe::subscribe)?;
     dispatcher.handle("event.unsubscribe", event_unsubscribe)?;
     dispatcher.handle("index.subscribe", crate::index_subscribe::subscribe)?;
@@ -421,7 +422,7 @@ async fn session_snapshot(
                 .sessions
                 .snapshot(&id, limit, before.as_deref(), &core.generation)
                 .map_err(|error| store_failure(error, &id))?;
-            let result = v5::SessionSnapshotResult {
+            let mut result = v5::SessionSnapshotResult {
                 data: v5::SessionProjection {
                     source_epoch: convert::text(&source_epoch),
                     session: convert::session_info(&snapshot.session)
@@ -443,20 +444,97 @@ async fn session_snapshot(
                     before: snapshot.before.as_deref().map(convert::text),
                 },
             };
-            if limit == 1
-                || ycoding_protocol::validate_binary(
-                    &<v5::SessionSnapshotResult as prost::Name>::full_name(),
-                    &prost::Message::encode_to_vec(&result),
-                )
-                .is_ok()
-            {
-                return Ok(result);
+            match snapshot_validation(&result) {
+                Ok(()) => return Ok(result),
+                Err("byte limit" | "field count limit") if limit > 1 => limit /= 2,
+                Err("byte limit" | "field count limit") => {
+                    let Some(original) = snapshot.messages.first() else {
+                        return Err(Failure::Unavailable(
+                            "Session snapshot exceeds the typed message bound".into(),
+                        ));
+                    };
+                    if result.data.messages.items.len() != 1 {
+                        return Err(Failure::Unavailable(
+                            "Session snapshot exceeds the typed message bound".into(),
+                        ));
+                    }
+                    result.data.messages.items.clear();
+                    if snapshot_validation(&result).is_err() {
+                        return Err(Failure::Unavailable(
+                            "Session snapshot is not representable on the wire".into(),
+                        ));
+                    }
+                    result
+                        .data
+                        .messages
+                        .items
+                        .push(preview_oversized_message(original));
+                    return match snapshot_validation(&result) {
+                        Ok(()) => Ok(result),
+                        Err(_) => Err(Failure::Unavailable(
+                            "Session snapshot is not representable on the wire".into(),
+                        )),
+                    };
+                }
+                Err(_) => {
+                    return Err(Failure::Unavailable(
+                        "Session snapshot is not representable on the wire".into(),
+                    ));
+                }
             }
-            limit /= 2;
         }
     })
     .await
     .map_err(|_| Failure::Unavailable("Session snapshot worker failed".into()))?
+}
+
+fn snapshot_validation(result: &v5::SessionSnapshotResult) -> Result<(), &'static str> {
+    ycoding_protocol::validate_binary(
+        &<v5::SessionSnapshotResult as prost::Name>::full_name(),
+        &prost::Message::encode_to_vec(result),
+    )
+    .map_err(|error| error.0)
+}
+
+fn preview_oversized_message(original: &session_message::Info) -> v5::SessionMessageInfo {
+    use session_message::{Compaction, Info};
+    let (kind, created) = match original {
+        Info::AgentSelected(value) => ("agent selection", value.time.created),
+        Info::ModelSelected(value) => ("model selection", value.time.created),
+        Info::User(value) => ("user", value.time.created),
+        Info::Synthetic(value) => ("synthetic", value.time.created),
+        Info::System(value) => ("system", value.time.created),
+        Info::Skill(value) => ("skill", value.time.created),
+        Info::Shell(value) => ("shell", value.time.created),
+        Info::Assistant(value) => ("assistant", value.time.created),
+        Info::Compaction(value) => (
+            "compaction",
+            match value {
+                Compaction::Pending(value) => value.base.time.created,
+                Compaction::RunningV1(value) => value.base.time.created,
+                Compaction::Running(value) => value.base.time.created,
+                Compaction::CompletedV1(value) => value.base.time.created,
+                Compaction::Completed(value) => value.base.time.created,
+                Compaction::FailedV1(value) => value.base.time.created,
+                Compaction::Failed(value) => value.base.time.created,
+            },
+        ),
+    };
+    v5::SessionMessageInfo {
+        kind: Some(v5::session_message_info::Kind::Value5(
+            v5::SessionMessageSystem {
+                id: convert::wire(original.id().as_lossless()),
+                metadata: None,
+                time: v5::SessionMessageSystemTime {
+                    created: created.epoch_millis() as f64,
+                },
+                text: convert::text(&format!(
+                    "[{kind} message omitted from snapshot: exceeds wire limits]"
+                )),
+                r#type: 1,
+            },
+        )),
+    }
 }
 
 async fn session_messages(
@@ -659,6 +737,93 @@ async fn session_log(
             invocation.connection_id,
             ids::subscription_id()
         )),
+    })
+}
+
+const RECALL_TYPES: &[&str] = &["session.cue.detected.1", "session.recall.recorded.1"];
+const LIFECYCLE_TYPES: &[&str] = &[
+    "session.lifecycle.recorded.1",
+    "session.harness.evaluated.1",
+    "session.harness.proposed.1",
+    "session.harness.probed.1",
+    "session.harness.composed.1",
+    "session.harness.adopted.1",
+    "session.harness.rolled-back.1",
+    "session.harness.reflected.1",
+];
+const EXECUTION_TYPES: &[&str] = &[
+    "session.execution.started.1",
+    "session.execution.succeeded.1",
+    "session.execution.failed.1",
+    "session.execution.interrupted.1",
+];
+
+async fn session_log_read(
+    invocation: Invocation,
+    request: v5::SessionLogReadRequest,
+) -> Result<v5::SessionLogReadResult, Failure> {
+    const MAX_SAFE: u64 = 9_007_199_254_740_991;
+    let query = &request.query;
+    let types = [
+        (query.recall, RECALL_TYPES),
+        (query.lifecycle, LIFECYCLE_TYPES),
+        (query.execution, EXECUTION_TYPES),
+    ]
+    .into_iter()
+    .filter(|(selected, _)| *selected == Some(true))
+    .flat_map(|(_, types)| types.iter().copied())
+    .collect::<Vec<_>>();
+    if types.is_empty() {
+        return Err(Failure::Invalid("select at least one log view".into()));
+    }
+    let after = query
+        .after
+        .map(|after| {
+            (after <= MAX_SAFE)
+                .then_some(after as i64)
+                .ok_or_else(|| Failure::Invalid("invalid session log cursor".into()))
+        })
+        .transpose()?;
+    let limit = match query.limit {
+        None => ycoding_core::session::log::MAX_PAGE,
+        Some(limit) if (1..=ycoding_core::session::log::MAX_PAGE as u64).contains(&limit) => {
+            limit as usize
+        }
+        Some(_) => return Err(Failure::Invalid("invalid session log window".into())),
+    };
+    let core = invocation.core()?;
+    let id = invocation.session(&request.params.session_id)?;
+    let source_epoch = ycoding_core::ycoding_schema::LosslessString::from(
+        invocation
+            .environment
+            .services
+            .identity
+            .source_epoch
+            .as_str(),
+    );
+    let sessions = core.sessions.clone();
+    let lookup = id.clone();
+    let selection = ycoding_core::exec::spawn_blocking(move || {
+        sessions.log_selected(&lookup, &types, after, limit)
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Session store unavailable".into()))?
+    .map_err(|error| store_failure(error, &id))?;
+    let items = selection
+        .events
+        .iter()
+        .map(|entry| {
+            crate::log::record(entry, &id, &source_epoch)
+                .map(|record| record.item)
+                .map_err(unrepresentable)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(v5::SessionLogReadResult {
+        data: v5::SessionLogReadResultData {
+            items,
+            watermark: selection.watermark.map(|watermark| watermark as u64),
+            next: selection.next.map(|next| next as u64),
+        },
     })
 }
 

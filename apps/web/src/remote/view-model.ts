@@ -10,7 +10,6 @@
 import type { CreateEnrollmentResponse, ProviderAuthInfo, RemoteDotsComputerTarget, RemoteDotsStatus } from "@ycoding-ai/remote"
 import { toolDisplayName } from "./presentation/tool-display"
 import { approvalModeWord, executionModeWord, type AutonomyMode, type ExecutionMode } from "./autonomy"
-import type { KeepAwakeState } from "./keep-awake"
 import type { ProviderAuthState } from "./provider-auth"
 import type { RemoteRequestOutcome, RemoteTransportStatus } from "./transport"
 import { describeOutcome } from "./outcome"
@@ -114,20 +113,6 @@ export function attachConfirmationValid(input: { readonly status?: RemoteDotsSta
 
 export function detachConfirmationValid(input: { readonly status?: RemoteDotsStatus; readonly online: boolean; readonly error?: string; readonly target?: RemoteDotsComputerTarget }) {
   return confirmationValid("attached", input)
-}
-
-export function keepAwakeIndicator(awake: KeepAwakeState): { readonly label: string; readonly tone: "success" | "danger" | "attention"; readonly detail?: string } | undefined {
-  if (awake.read === "idle" || awake.read === "loading") return
-  if (awake.read !== "ready") return { label: "keep-awake error", tone: "danger", detail: awake.message }
-  const status = awake.status
-  if (status === undefined || status.state === "off") return
-  if (status.state === "error") return { label: "keep-awake error", tone: "danger", detail: status.message }
-  if (status.state === "unsupported") return { label: "keep-awake unsupported", tone: "attention", detail: status.message }
-  return {
-    label: `keep-awake on · lid ${status.lid === "on" || status.lid === "held" ? "held" : status.lid ?? "unreported"}${status.display === undefined ? "" : ` · display ${status.display}`}${status.activity === undefined ? "" : ` · activity ${status.activity}`}${status.deferHold ? " · defer held" : ""}`,
-    tone: [status.lid, status.display, status.activity].includes("error") ? "danger" : [status.lid, status.display, status.activity].includes("unsupported") ? "attention" : "success",
-    detail: status.message,
-  }
 }
 
 export function nextMessagePrediction(view: SessionView | undefined, draft: string, dismissedSource?: string) {
@@ -591,12 +576,10 @@ export function describeUnavailableReason(reason: RemoteUnavailableReason): stri
   return "Remote access is not enabled on this deployment yet, so there is no signed-in account or paired device to show."
 }
 
-export function connectionBanner(state: RemoteConnectionState): {
+export function connectionDetail(state: RemoteConnectionState): {
   readonly title: string
   readonly body: string
   readonly showReconnect: boolean
-  /** Whether the fix for this state is on the settings page. */
-  readonly showSettings: boolean
 } | undefined {
   if (state.kind === "connected" || state.kind === "connecting" || state.kind === "loading") return undefined
   if (state.kind === "unavailable") {
@@ -604,7 +587,6 @@ export function connectionBanner(state: RemoteConnectionState): {
       title: "Remote access is not available yet",
       body: describeUnavailableReason(state.reason),
       showReconnect: false,
-      showSettings: true,
     }
   }
   if (state.kind === "signed-out") {
@@ -612,7 +594,6 @@ export function connectionBanner(state: RemoteConnectionState): {
       title: "Signed out",
       body: "Sign in to list your machines and continue a session from this browser.",
       showReconnect: false,
-      showSettings: false,
     }
   }
   if (state.kind === "no-device-enrolled") {
@@ -620,7 +601,6 @@ export function connectionBanner(state: RemoteConnectionState): {
       title: "No machine enrolled",
       body: "Your account is signed in, but no machine is enrolled to it yet. Create an enrollment code here and enroll the machine running YCoding.",
       showReconnect: false,
-      showSettings: true,
     }
   }
   if (state.kind === "no-device-selected") {
@@ -628,7 +608,6 @@ export function connectionBanner(state: RemoteConnectionState): {
       title: "No machine selected",
       body: "Your account is signed in. Choose one of your enrolled machines to load the sessions it shares.",
       showReconnect: false,
-      showSettings: false,
     }
   }
   if (state.kind === "offline") {
@@ -636,10 +615,9 @@ export function connectionBanner(state: RemoteConnectionState): {
       title: `${state.deviceName} is not reachable`,
       body: "The machine may be asleep or YCoding may not be running there. Reconnect after it is back online.",
       showReconnect: true,
-      showSettings: false,
     }
   }
-  return { title: "Connection error", body: state.message, showReconnect: true, showSettings: false }
+  return { title: "Connection error", body: state.message, showReconnect: true }
 }
 
 /**

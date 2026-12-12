@@ -189,6 +189,8 @@ fn metrics_keep_bytes_sources_basis_and_unavailable_values_explicit() {
         value["rss"]["source"],
         if cfg!(target_os = "linux") {
             "/proc/self/status:VmRSS"
+        } else if cfg!(target_os = "macos") {
+            "proc_pidinfo:pti_resident_size"
         } else {
             "none"
         }

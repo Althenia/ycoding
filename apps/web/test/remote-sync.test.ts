@@ -264,7 +264,7 @@ describe("windowed history", () => {
     const test = await harness({ handler: (request) => {
       if (request.operation === "session.snapshot") return { ok: true, value: page("ses_a", promoted ? [message("msg_9")] : [], undefined, promoted ? 4 : 1) }
       if (request.operation === "session.pending.list") return { ok: true, value: { data: promoted ? [] : [{ id: "msg_8", sessionID: "ses_a", admittedSeq: 2, timeCreated: 2, type: "user", data: { text: "Queued" }, delivery: "queue" }] } }
-      if (request.operation === "session.log") return { ok: true, value: { data: promoted ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: promoted ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
       return "default"
     } })
     try {
@@ -285,7 +285,7 @@ describe("windowed history", () => {
     let snapshots = 0
     let advanced = false
     const test = await harness({ handler: async (request) => {
-      if (request.operation === "session.log") return { ok: true, value: { data: advanced ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: advanced ? [{ type: "session.input.promoted", data: { sessionID: "ses_a", inputID: "msg_9" }, durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] : [] } }
       if (request.operation === "session.snapshot") {
         snapshots += 1
         if (snapshots === 2) await gate.promise
@@ -607,10 +607,7 @@ describe("selection log confirmation", () => {
     { name: "keeps one snapshot when live delivery applies the log entries before the reply", response: log([ended, marker(11)]), snapshots: 1, live: true },
     { name: "repairs from a newer marker even when the filtered log carries no events", response: log([marker(11)]), snapshots: 2, live: false },
     { name: "repairs when the log proves a public event was missed", response: log([ended, marker(11)]), snapshots: 2, live: false },
-    { name: "repairs when the log stream ends before its synchronized marker", response: { wire: (peer, dispatch) => {
-      peer.result(dispatch, { subscription_id: `log-${dispatch.requestID}` })
-      peer.body({ case: "streamEnd", value: { $typeName: "ycoding.v5.StreamEnd", subscriptionId: `log-${dispatch.requestID}` } })
-    } } satisfies RelayHandlerOutcome, snapshots: 2, live: false },
+    { name: "repairs when the log read fails", response: { ok: false, code: "internal_error", message: "boom" } satisfies RelayHandlerOutcome, snapshots: 2, live: false },
     { name: "does not retry an explicitly unsupported log operation", response: { ok: false, code: "unknown_operation", message: "Unknown operation" } satisfies RelayHandlerOutcome, snapshots: 1, live: false },
   ])("$name", async ({ response, snapshots, live }) => {
     const reply = Promise.withResolvers<RelayHandlerOutcome>()
@@ -619,7 +616,7 @@ describe("selection log confirmation", () => {
     const test = await harness({
       onRequestTiming: (timing) => settled.push(timing),
       handler: (request) => {
-        if (request.operation === "session.log") return reply.promise
+        if (request.operation === "session.log.read") return reply.promise
         if (request.operation !== "session.snapshot") return "default"
         snapshotReads += 1
         const first = snapshotReads === 1
@@ -632,7 +629,7 @@ describe("selection log confirmation", () => {
       await test.store.load()
       await test.runUntil(() => test.store.state().sessions.length > 0)
       await test.store.selectSession(sessionID)
-      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log"))
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read"))
       expect(test.store.state().view?.watermark).toBe(10)
       expect(textOf(test.store.state().view)).toEqual(["Initial reply"])
       if (live) {
@@ -641,14 +638,14 @@ describe("selection log confirmation", () => {
         expect(textOf(test.store.state().view)).toEqual(["Final reply"])
       }
       reply.resolve(response)
-      await test.runUntil(() => settled.some((timing) => timing.operation === "session.log"))
+      await test.runUntil(() => settled.some((timing) => timing.operation === "session.log.read"))
       await test.flush()
-      const logRequests = test.relay.requests.filter((request) => request.operation === "session.log")
+      const logRequests = test.relay.requests.filter((request) => request.operation === "session.log.read")
       const snapshotRequests = test.relay.requests.filter((request) => request.operation === "session.snapshot")
       // A repairing snapshot reread also reads the full log once for recall receipts.
       expect(logRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual([
-        { sessionID, input: { after: 10, follow: false } },
-        ...(snapshots > 1 ? [{ sessionID, input: { after: 0, follow: false } }] : []),
+        { sessionID, input: { execution: true, after: 10 } },
+        ...(snapshots > 1 ? [{ sessionID, input: { recall: true, lifecycle: true } }] : []),
       ])
       expect(snapshotRequests.map(({ sessionID, input }) => ({ sessionID, input }))).toEqual(
         Array.from({ length: snapshots }, () => ({ sessionID, input: { limit: 100 } })),
@@ -682,7 +679,7 @@ describe("snapshot synchronization", () => {
       await test.store.selectSession("ses_a")
       expect(test.store.state().view?.generationSpeed?.latest?.tokensPerSecond).toBe(6_000)
       expect(test.store.state().view?.contextWindow).toMatchObject({ used: 74_000, limit: 258_000 })
-      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log"))
+      await test.runUntil(() => test.relay.requests.some((request) => request.operation === "session.log.read"))
       const requestCount = test.relay.requests.length
       const updated = { ...speed, tokens: 15, durationNs: 3_000_000, tokensPerSecond: 5_000 }
       test.relay.pushEvent("ses_a", { type: "session.diagnostics.updated", data: { sessionID: "ses_a", diagnostics: {

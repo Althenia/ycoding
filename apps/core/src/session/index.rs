@@ -1654,7 +1654,7 @@ impl SessionIndex {
             support,
             boot_epoch: next_boot_epoch(),
             current: ArcSwapOption::empty(),
-            needs_recovery: AtomicBool::new(false),
+            needs_recovery: AtomicBool::new(true),
             backlog: Mutex::default(),
             degraded_observers: Mutex::default(),
             state: Mutex::new(()),
@@ -1693,9 +1693,17 @@ impl SessionIndex {
                 },
             );
         }
+        // Starting in recovery sends commits made during the first scan to the
+        // backlog, so the store writer never waits on `state` while it hydrates.
         index.attach_projection_observer(client);
-        if let Err(error) = index.hydrate_locked(&mut guard, client) {
-            index.degrade(&error);
+        if let Err(error) = index
+            .hydrate_locked(&mut guard, client)
+            .and_then(|()| index.catch_up_locked(&mut guard, client))
+        {
+            tracing::warn!(
+                cause = cause(&error),
+                "session index projection degraded; reads report recovering"
+            );
         }
         drop(guard);
         index

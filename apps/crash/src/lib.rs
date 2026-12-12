@@ -51,20 +51,22 @@ pub fn log_directory(
     data_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let data = data_home
+    let beta = channel == "beta";
+    if let Some(data) = data_home
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/share"))
-        })?;
-    let namespace = if channel == "beta" {
-        "ycoding-beta"
+    {
+        return Some(
+            data.join(if beta { "ycoding-beta" } else { "ycoding" })
+                .join("log"),
+        );
+    }
+    let home = home.map(PathBuf::from).filter(|path| path.is_absolute())?;
+    Some(home.join(if beta {
+        ".ycoding/beta/data/log"
     } else {
-        "ycoding"
-    };
-    Some(data.join(namespace).join("log"))
+        ".ycoding/data/log"
+    }))
 }
 
 #[cfg(unix)]

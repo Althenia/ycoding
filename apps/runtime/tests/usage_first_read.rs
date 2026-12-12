@@ -58,7 +58,7 @@ fn stop(mut runtime: Runtime, client: Client) {
 }
 
 #[compio::test]
-async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request() {
+async fn first_usage_read_returns_the_persisted_totals_from_the_proactively_prepared_summary() {
     let directory = Directory::new();
     let (runtime, mut client) = start(&directory).await;
     let location = directory.0.to_str().unwrap();
@@ -146,6 +146,33 @@ async fn first_usage_read_returns_the_persisted_totals_without_a_warmup_request(
             summary.data.tokens.output
         ),
         (1, 5.0, 2.0)
+    );
+    assert_eq!(summary.data.scope, Some(1));
+    let subtree: v5::SessionUsageResult = success(
+        client
+            .call(
+                "session.usage",
+                session_scope(&id),
+                v5::SessionUsageRequest {
+                    params: v5::SessionUsageRequestParams {
+                        session_id: text(&id),
+                    },
+                    query: Some(v5::SessionUsageRequestQuery {
+                        scope: Some(v5::SessionUsageScope::SessionusagescopeSubtree as i32),
+                    }),
+                }
+                .encode_to_vec(),
+            )
+            .await,
+    );
+    assert_eq!(
+        (
+            subtree.data.scope,
+            subtree.data.logical,
+            subtree.data.tokens.input
+        ),
+        (Some(1), 1, 5.0),
+        "a childless Session's subtree read reuses its prepared own summary"
     );
     let report: v5::SessionUsageReportResult = eventually(
         &mut client,

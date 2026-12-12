@@ -23,6 +23,7 @@ pub use service::{
     Asked, Atomic, Blocked, BlockedRequest, Error, Execution, LaunchGate, LaunchInput, Prepared,
     QuestionSnapshot, Service, Settlement, SwitchAuthorize, SwitchModel,
 };
+pub(crate) use view::render_team_observation_with_shells;
 pub use view::{
     Rendered, TEAM_VIEW_BYTES, is_terminal, render_team_observation, render_team_view,
     task_from_row, truncate_utf8,

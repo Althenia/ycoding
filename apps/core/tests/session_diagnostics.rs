@@ -812,3 +812,38 @@ fn antigravity_interactions_estimates_occupancy_without_context_sample() {
     assert_eq!(info.context.limit.map(|limit| limit.get()), Some(1000));
     assert_eq!(info.cache.mechanism.0.as_str(), Some("gemini-prefix-cache"));
 }
+
+#[test]
+fn cache_read_exceeding_context_window_is_marked_unreported() {
+    for (msg_id, cache_read, context_used, context_limit, expected_reported) in [
+        ("msg_over_limit", 2_238_922, 400_000, 1_000_000, false),
+        ("msg_over_used", 600_000, 400_000, 1_000_000, false),
+        ("msg_valid", 350_000, 400_000, 1_000_000, true),
+    ] {
+        let (store, service) = setup();
+        let body = format!(
+            r#","tokens":{{"input":1000,"output":200,"reasoning":0,"cache":{{"read":{cache_read},"write":0}}}},"cost":0,"diagnostics":{{"contextLimit":{context_limit},"contextUsed":{context_used},"providerCache":{{"mechanism":"provider-reported","readReported":true,"writeReported":false}}}}"#
+        );
+        put(
+            &store,
+            msg_id,
+            "assistant",
+            0,
+            &assistant(&body, "antigravity", "gemini-4-neon"),
+        );
+        let info = service
+            .diagnostics(
+                &id("ses_one"),
+                None,
+                &ycoding_core::generation_activity::Service::new(0, 0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.cache.read_reported, expected_reported, "{msg_id}");
+        assert_eq!(
+            info.cache.hit_ratio.is_some(),
+            expected_reported,
+            "{msg_id}"
+        );
+    }
+}

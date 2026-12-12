@@ -74,13 +74,14 @@ def lifecycle(cli, root):
         assert main.registration.read_text() == "{"
     with socket.socket() as refused:
         refused.bind(("127.0.0.1", 0))
-        stale = {"password": PASSWORD, "id": "stale-epoch", "pid": os.getpid(),
-                 "version": "older", "url": f"http://127.0.0.1:{refused.getsockname()[1]}"}
-        main.registration.write_text(json.dumps(stale))
-        main.run("service", "stop", contains="stopped")
-        assert main.info() == stale
-        with ThreadPoolExecutor(max_workers=3) as calls:
-            list(calls.map(lambda _: main.run("service", "start"), range(3)))
+        refused_port = refused.getsockname()[1]
+    stale = {"password": PASSWORD, "id": "stale-epoch", "pid": os.getpid(),
+             "version": "older", "url": f"http://127.0.0.1:{refused_port}"}
+    main.registration.write_text(json.dumps(stale))
+    main.run("service", "stop", contains="stopped")
+    assert main.info() == stale
+    with ThreadPoolExecutor(max_workers=3) as calls:
+        list(calls.map(lambda _: main.run("service", "start"), range(3)))
     try:
         first = main.info()
         main.run("service", "start", contains="already running")

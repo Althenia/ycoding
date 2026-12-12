@@ -73,6 +73,32 @@ pub struct Server {
     task: TaskHandle<io::Result<()>>,
     moq: TaskHandle<()>,
     drained: async_channel::Receiver<()>,
+    _listening: crate::liveness::ProbeGuard,
+}
+
+/// Trips the listener probe when its accept loop ends, returns an error, panics or is dropped
+/// while the server has not been asked to stop.
+struct ListenerGuard {
+    stopped: watch::Receiver<bool>,
+    failed: Arc<crate::liveness::Tripwire>,
+    listener: &'static str,
+}
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        if !*self.stopped.borrow() {
+            tracing::error!(
+                listener = self.listener,
+                "runtime listener exited while serving"
+            );
+            self.failed.trip();
+        }
+    }
+}
+
+async fn supervised<F: std::future::Future>(task: F, guard: ListenerGuard) -> F::Output {
+    let _guard = guard;
+    task.await
 }
 
 struct NoDelayListener(TcpListener);
@@ -155,6 +181,7 @@ impl Managed {
             self.shutdown.clone(),
             drain.clone(),
         )?);
+        drop(stage);
         announce();
         Ok(())
     }
@@ -211,10 +238,18 @@ pub(crate) async fn serve_managed(
         shutdown: shutdown.clone(),
         stage: Mutex::new(Stage::Starting(drain)),
     });
-    let accepting = spawn(accept_native(native, stopped.clone(), {
-        let managed = managed.clone();
-        move || managed.current().ok()
-    }));
+    let listening = crate::liveness::Tripwire::new();
+    let accepting = spawn(supervised(
+        accept_native(native, stopped.clone(), {
+            let managed = managed.clone();
+            move || managed.current().ok()
+        }),
+        ListenerGuard {
+            stopped: stopped.clone(),
+            failed: listening.clone(),
+            listener: "moq",
+        },
+    ));
     let router = Router::new()
         .route(LOCAL_PATH, get(managed_upgrade))
         .route("/api/browser/connect", get(managed_browser))
@@ -230,7 +265,7 @@ pub(crate) async fn serve_managed(
         .with_state(managed.clone());
     Ok((
         start(
-            listener, router, address, shutdown, stopped, accepting, drained,
+            listener, router, address, shutdown, stopped, accepting, drained, listening,
         ),
         managed,
     ))
@@ -252,10 +287,18 @@ pub async fn serve_with(
     let (shutdown, stopped) = watch::channel(false);
     let (drain, drained) = async_channel::bounded(1);
     let shared = shared(services, dispatcher, address, moq, shutdown.clone(), drain)?;
-    let accepting = spawn(accept_native(native, stopped.clone(), {
-        let shared = shared.clone();
-        move || Some(shared.clone())
-    }));
+    let listening = crate::liveness::Tripwire::new();
+    let accepting = spawn(supervised(
+        accept_native(native, stopped.clone(), {
+            let shared = shared.clone();
+            move || Some(shared.clone())
+        }),
+        ListenerGuard {
+            stopped: stopped.clone(),
+            failed: listening.clone(),
+            listener: "moq",
+        },
+    ));
     let router = Router::new()
         .route(LOCAL_PATH, get(upgrade))
         .route("/api/browser/connect", get(crate::browser_stream::upgrade))
@@ -270,7 +313,7 @@ pub async fn serve_with(
         .route("/api/service/stop", post(stop))
         .with_state(shared);
     Ok(start(
-        listener, router, address, shutdown, stopped, accepting, drained,
+        listener, router, address, shutdown, stopped, accepting, drained, listening,
     ))
 }
 
@@ -435,6 +478,7 @@ pub(crate) fn test_shared(services: Services, dispatcher: Dispatcher) -> Arc<Sha
     .unwrap()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start(
     listener: TcpListener,
     router: Router,
@@ -443,20 +487,31 @@ fn start(
     mut stopped: watch::Receiver<bool>,
     moq: TaskHandle<()>,
     drained: async_channel::Receiver<()>,
+    listening: Arc<crate::liveness::Tripwire>,
 ) -> Server {
-    let task = spawn_local(
+    let guard = ListenerGuard {
+        stopped: stopped.clone(),
+        failed: listening.clone(),
+        listener: "http",
+    };
+    let task = spawn_local(supervised(
         cyper_axum::serve(NoDelayListener(listener), MakePeerService(router))
             .with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             })
             .into_future(),
-    );
+        guard,
+    ));
     Server {
         address,
         shutdown,
         task,
         moq,
         drained,
+        _listening: crate::liveness::register_probe(
+            "listener",
+            Arc::new(move |bound| listening.tripped(bound).then_some("listener_failed")),
+        ),
     }
 }
 
@@ -1251,6 +1306,64 @@ mod mcp_tests {
         server.shutdown().await.unwrap();
     }
 
+    #[compio::test]
+    async fn stopping_does_not_wait_for_a_blocked_ready_announcement() {
+        let auth = crate::LocalAuth::with_password("announce-secret");
+        let identity = Identity {
+            version: "announce-test".into(),
+            pid: std::process::id() as u64,
+            source_epoch: "announce-epoch".into(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (server, managed) = serve_managed(listener, identity.clone(), auth.clone(), Vec::new())
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let announcing = std::thread::spawn({
+            let managed = managed.clone();
+            move || {
+                managed
+                    .ready(
+                        Services {
+                            identity,
+                            auth,
+                            cors: Vec::new(),
+                            budgets: Default::default(),
+                            core: None,
+                        },
+                        move || {
+                            let _ = entered_tx.send(());
+                            let _ = release_rx.recv();
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("ready reached its announcement");
+
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let stopping = std::thread::spawn({
+            let managed = managed.clone();
+            move || {
+                let _ = stopped_tx.send(managed.stopping().is_ok());
+            }
+        });
+        let stopped = stopped_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        announcing.join().unwrap();
+        stopping.join().unwrap();
+        assert_eq!(
+            stopped,
+            Ok(true),
+            "stopping must not wait on the announcement"
+        );
+
+        server.shutdown().await.unwrap();
+    }
+
     async fn get_health(address: SocketAddr, auth: &str) -> (u16, String, String) {
         let mut stream = TcpStream::connect(address).await.unwrap();
         let request = format!(
@@ -1325,23 +1438,25 @@ mod mcp_tests {
             )
             .unwrap();
 
+        let liveness = crate::liveness::exclusive();
         assert_eq!(get_health(direct.address(), &header).await.0, 200);
         assert_eq!(get_health(managed_server.address(), &header).await.0, 200);
 
-        {
-            let _stalled = crate::liveness::force_stalled();
-            let (status, head, _) = get_health(direct.address(), &header).await;
-            assert_eq!(status, 503);
-            assert!(head.contains("retry-after: 1"));
+        liveness.force(true);
+        let (status, head, body) = get_health(direct.address(), &header).await;
+        assert_eq!(status, 503);
+        assert!(head.contains("retry-after: 1"));
+        assert!(body.contains("\"healthy\":true"));
 
-            let (managed_status, managed_head, _) =
-                get_health(managed_server.address(), &header).await;
-            assert_eq!(managed_status, 503);
-            assert!(managed_head.contains("retry-after: 1"));
-        }
+        let (managed_status, managed_head, _) = get_health(managed_server.address(), &header).await;
+        assert_eq!(managed_status, 503);
+        assert!(managed_head.contains("retry-after: 1"));
+        liveness.force(false);
 
         assert_eq!(get_health(direct.address(), &header).await.0, 200);
         assert_eq!(get_health(managed_server.address(), &header).await.0, 200);
+
+        drop(liveness);
 
         managed.stopping().unwrap();
         managed_server.shutdown().await.unwrap();

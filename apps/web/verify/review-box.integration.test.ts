@@ -45,7 +45,7 @@ test("pending reviews dock immediately in the conversation and remain available 
     await page.evaluate(`document.querySelector('[data-review-row="rvw_child"]').click()`)
     await wait(page, `document.querySelector('[data-review-item="rvw_child"] textarea')?.getBoundingClientRect().height > 0`)
     expect(await page.evaluate(`document.activeElement?.classList.contains('review-box__back')`)).toBe(true)
-    expect(await page.evaluate(`[...document.querySelectorAll('[data-review-item]')].filter(item => item.getBoundingClientRect().height > 0).length`)).toBe(1)
+    expect(await page.evaluate(`[...document.querySelectorAll('#session-companion-panel [data-review-item]')].filter(item => item.getBoundingClientRect().height > 0).length`)).toBe(1)
     await page.evaluate(`(() => { const field = document.querySelector('[data-review-item="rvw_child"] textarea'); field.value = 'Draft'; field.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
     await page.evaluate(`document.querySelector('.review-box__back').click()`)
     await wait(page, `document.activeElement?.getAttribute('data-review-row') === 'rvw_child'`)
@@ -201,12 +201,16 @@ test("the attribution jumps to the Session that owns the item", async () => {
   } finally { await page.close() }
 }, 30_000)
 
-test("a failed review list is visible and Retry loads the open items", async () => {
+test("a failed review list stays in Team Review and Retry loads the open items", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&review=1&reviewList=error`)
-    await openReview(page)
+    await wait(page, `(window.remoteOperationReport?.().operations['session.review.list'] ?? 0) >= 1 && document.querySelector('[aria-label="Open Team"]:not([disabled])') !== null`)
+    await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
+    await wait(page, `document.querySelector('[role="tab"][data-tab="review"]') !== null`)
+    await page.evaluate(`document.querySelector('[role="tab"][data-tab="review"]').click()`)
     await wait(page, `document.querySelector('${box} [role="alert"]')?.textContent?.includes('could not be loaded') === true`)
+    expect(await page.evaluate(`document.querySelector('.workspace__topbar [aria-label="Open Review"]') === null && !document.querySelector('.workspace__topbar').innerText.includes('Review unavailable')`)).toBe(true)
     expect(await decisions(page)).toEqual([])
     await click(page, `${box} button`, "Retry")
     await wait(page, `document.querySelectorAll('${box} [data-review-item]').length === 5`)
@@ -246,33 +250,21 @@ test("a failed decision keeps the form input and the item visible without automa
   } finally { await page.close() }
 }, 30_000)
 
-test("keep-awake chrome renders on, off, sleep-held, lid-held, error, and unsupported on phone and desktop", async () => {
-  for (const width of [1440, 390]) for (const theme of ["light", "dark"]) {
+test("keep-awake stays in Machine settings instead of the conversation header", async () => {
+  for (const width of [1440, 390]) {
     const page = await browser!.openPage()
     try {
-      for (const [params, label, tone] of [
-        ["", undefined, undefined],
-        ["&keepAwake=on", "keep-awake on · lid held", "success"],
-        ["&deferred=1&lid=held", "keep-awake on · lid held · defer held", "success"],
-        ["&keepAwake=error", "keep-awake error", "danger"],
-        ["&keepAwake=unsupported", "keep-awake unsupported", "attention"],
-      ] as const) {
-        await page.setViewport(width, 900)
-        await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none${params}`)
-        await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
-        await wait(page, `(window.remoteOperationReport?.().operations['machine.keepAwake.get'] ?? 0) >= 1`)
-        const selector = ".workspace__topbar .keep-awake-indicator"
-        if (!label) { expect(await page.evaluate(`document.querySelector('${selector}') === null`)).toBe(true); continue }
-        await wait(page, `document.querySelector('${selector}')?.textContent === ${JSON.stringify(label)}`)
-        expect(await page.evaluate(`document.querySelector('${selector}').dataset.tone`)).toBe(tone)
-        expect(await page.evaluate(`(() => { const element = document.querySelector('${selector}'); const box = element.getBoundingClientRect(); return box.width > 0 && box.right <= innerWidth && box.left >= 0 && document.documentElement.scrollWidth <= innerWidth })()`)).toBe(true)
-        if (params.includes("deferred")) await Bun.write(new URL(`../../../.cache/tmp/keep-awake-${width}-${theme}.png`, import.meta.url), Buffer.from(await page.screenshot(), "base64"))
-      }
+      await page.setViewport(width, 900)
+      await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none&keepAwake=on`)
+      await wait(page, `document.querySelector('.workspace__topbar [aria-label="Open Team"]:not([disabled])') !== null`)
+      expect(await page.evaluate(`!document.querySelector('.workspace__topbar').innerText.includes('keep-awake') && document.querySelector('.keep-awake-indicator') === null`)).toBe(true)
+      await page.evaluate(`document.querySelector('a[href*="/remote/settings"]').click()`)
+      await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
     } finally { await page.close() }
   }
 }, 120_000)
 
-test("keep-awake chrome updates after palette, Settings, and another client's toggle without reloading", async () => {
+test("Machine settings reflect the palette's keep-awake change without reloading", async () => {
   const page = await browser!.openPage()
   try {
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?view=chat&goal=none`)
@@ -283,17 +275,15 @@ test("keep-awake chrome updates after palette, Settings, and another client's to
     await page.evaluate(`(() => { const input = document.querySelector('dialog[aria-label="Command palette"] input'); input.value = 'keep'; input.dispatchEvent(new InputEvent('input', { bubbles: true })) })()`)
     await wait(page, `document.getElementById('command-palette-option-machine.keepAwake') !== null`)
     await page.evaluate(`document.getElementById('command-palette-option-machine.keepAwake').click()`)
-    await wait(page, `document.querySelector('.keep-awake-indicator')?.textContent === 'keep-awake on · lid held'`)
+    await wait(page, `window.remoteMutationReport().some(entry => entry.operation === 'keepAwake.set')`)
     await page.evaluate(`document.querySelector('a[href*="/remote/settings"]')?.click()`)
-    await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]') !== null`)
+    await wait(page, `document.querySelector('input[aria-labelledby="machine-awake-label"]')?.checked === true`)
     await page.evaluate(`document.querySelector('input[aria-labelledby="machine-awake-label"]').click()`)
-    await wait(page, `window.remoteMutationReport().filter(entry => entry.operation === 'machine.keepAwake.set').length === 2`)
+    await wait(page, `window.remoteMutationReport().filter(entry => entry.operation === 'keepAwake.set').length === 2`)
     await page.evaluate(`history.back()`)
     await wait(page, `document.querySelector('.workspace__topbar') !== null && document.querySelector('.keep-awake-indicator') === null`)
-    await page.evaluate(`window.remoteSetKeepAwake({ state: 'on', manual: true, lid: 'held' })`)
-    await wait(page, `document.querySelector('.keep-awake-indicator')?.textContent === 'keep-awake on · lid held'`)
     expect(await page.evaluate(`window.keepAwakePageIdentity === document.querySelector('.app')`)).toBe(true)
-    expect(await page.evaluate(`window.remoteMutationReport().filter(entry => entry.operation === 'machine.keepAwake.set').length`)).toBe(2)
+    expect(await page.evaluate(`window.remoteMutationReport().filter(entry => entry.operation === 'keepAwake.set').length`)).toBe(2)
   } finally { await page.close() }
 }, 30_000)
 

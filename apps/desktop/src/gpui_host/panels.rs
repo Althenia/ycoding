@@ -602,7 +602,6 @@ impl Desktop {
             return;
         };
         self.model_profile_pending = crate::model_picker::needs_profile(item, &choice);
-        self.model_cursor = Some(crate::model_picker::Key::from(&choice.identity));
         self.model = Some(choice.identity);
         self.profile = choice.profile;
         self.variant = choice.variant;
@@ -674,8 +673,13 @@ impl Desktop {
             InputCommand::End => last,
             InputCommand::Enter => {
                 let row = &rows[current.unwrap_or(0)];
-                let choice =
-                    crate::model_picker::choose(row.item, self.model_prior(catalog), row.recent);
+                let choice = crate::model_picker::choose(
+                    &catalog.items,
+                    row.item,
+                    self.model_prior(catalog),
+                    row.recent,
+                );
+                self.model_cursor = Some(row.key());
                 self.select_model(choice);
                 return;
             }
@@ -707,7 +711,14 @@ impl Desktop {
                     &model.provider_id,
                     view::visible(&state.system, revision),
                 )),
-                view::safe_text(&model.id)
+                view::safe_text(
+                    &catalog
+                        .items
+                        .iter()
+                        .find(|item| item.identity == *model)
+                        .map(|item| crate::model_picker::display_name(&catalog.items, item))
+                        .unwrap_or_else(|| model.id.clone())
+                )
             )
         };
         let mut panel = column().child(title("Models"));
@@ -769,18 +780,28 @@ impl Desktop {
                     list = list.child(title(&view::safe_text(display)).flex_none());
                 }
                 let item = row.item;
-                let choice = crate::model_picker::choose(item, prior, row.recent);
-                let context = item
-                    .enabled
-                    .then(|| crate::model_picker::context(item, None))
-                    .filter(|text| text != "Context unavailable");
+                let choice = crate::model_picker::choose(&catalog.items, item, prior, row.recent);
+                let context = crate::model_picker::context(item, choice.profile.as_deref());
+                let context = (context != "Context unavailable").then_some(context);
                 let key = row.key();
                 let cursor = self.model_cursor.as_ref() == Some(&key);
-                let selected = prior.is_some_and(|(model, _, _)| model == &item.identity);
+                let selected = prior.is_some_and(|(model, _, _)| {
+                    row.recent.is_none_or(|recent| {
+                        prior.is_some_and(|(_, profile, _)| profile == recent.profile.as_deref())
+                    }) && catalog
+                        .items
+                        .iter()
+                        .find(|candidate| candidate.identity == *model)
+                        .is_some_and(|candidate| {
+                            candidate.identity.provider_id == item.identity.provider_id
+                                && crate::model_picker::family(candidate)
+                                    == crate::model_picker::family(item)
+                        })
+                });
                 let name = format!(
                     "{} · {}",
-                    view::safe_text(&item.name),
-                    view::safe_text(&item.identity.id)
+                    view::safe_text(&crate::model_picker::display_name(&catalog.items, item)),
+                    view::safe_text(crate::model_picker::family(item))
                 );
                 let name = if row.recent.is_some() {
                     format!(
@@ -793,11 +814,15 @@ impl Desktop {
                 } else {
                     name
                 };
-                let accessible = format!(
-                    "{} · {}",
-                    view::safe_text(&item.name),
-                    identity(&item.identity)
-                );
+                let profile = row.recent.and_then(|recent| recent.profile.as_deref());
+                let name = profile.map_or(name.clone(), |profile| {
+                    format!("{name} · {}", view::safe_text(profile))
+                });
+                let accessible = if row.recent.is_some() {
+                    name.clone()
+                } else {
+                    format!("{} · {name}", view::safe_text(&item.identity.provider_id))
+                };
                 let sender = self.sender.clone();
                 list = list.child(
                     gpui_view::action_button_with_body(
@@ -845,7 +870,28 @@ impl Desktop {
                 )
                 .track_focus(&self.model_stage_focus),
             )
-            .child(title(&view::safe_text(&item.name)));
+            .child(title(&view::safe_text(&crate::model_picker::display_name(
+                &catalog.items,
+                item,
+            ))));
+        let mut speeds = crate::model_picker::speeds(
+            &catalog.items,
+            item,
+            self.profile.as_deref(),
+            self.variant.as_deref(),
+        )
+        .peekable();
+        if speeds.peek().is_some() {
+            panel = panel.child(title("Model speed"));
+            for (label, active, choice) in speeds {
+                panel = panel.child(self.button(
+                    format!("speed-{}", choice.identity.id),
+                    label,
+                    Some(active),
+                    Action::ModelSpeed(choice),
+                ));
+            }
+        }
         if self.model_profile_pending || usize::from(item.enabled) + item.profiles.len() > 1 {
             panel = panel.child(title("Select profile"));
             if let Some(profile) = &self.profile

@@ -488,7 +488,7 @@ pub fn model(info: &model::Info) -> Result<v5::ModelInfo, Failure> {
             input: info.limit.input.map(|value| value.get()),
             output: info.limit.output.get(),
         },
-        speed: None,
+        speed: speed(info),
     })
 }
 

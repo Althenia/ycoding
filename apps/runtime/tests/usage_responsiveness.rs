@@ -219,22 +219,15 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
             "usage.report" => views
                 .refresh_prepared(std::slice::from_ref(&input))
                 .unwrap(),
-            "session.usage" | "session.usageReport" => {
+            "session.usage" => {
                 let id = ycoding_core::ycoding_schema::session::Id::new("ses_get").unwrap();
-                let (read, requested) = if name == "session.usage" {
-                    (world().core.sessions.usage(&id, None).map(|_| ()), None)
-                } else {
-                    (
-                        world()
-                            .core
-                            .sessions
-                            .usage_report(&id, None, &input)
-                            .map(|_| ()),
-                        Some(&input),
-                    )
-                };
+                let summary = world().core.sessions.usage(&id, None).unwrap();
+                assert_eq!(summary.logical.get(), 1);
+            }
+            "session.usageReport" => {
+                let id = ycoding_core::ycoding_schema::session::Id::new("ses_get").unwrap();
                 assert!(matches!(
-                    read,
+                    world().core.sessions.usage_report(&id, None, &input),
                     Err(ycoding_core::ycoding_store::Error::Domain {
                         kind: "Usage.PreparedUnavailable",
                         ..
@@ -243,7 +236,7 @@ async fn held_usage_producers_and_reads_leave_the_executor_and_canonical_store_a
                 world()
                     .core
                     .sessions
-                    .request_usage(Some(&id), None, requested)
+                    .request_usage(Some(&id), None, Some(&input))
                     .unwrap();
             }
             _ => {}

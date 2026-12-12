@@ -193,14 +193,14 @@ for (const theme of ["light", "dark"] as const) {
       } finally { await page.close() }
     }, 30_000)
 
-    test("shows a pending account in the connection strip instead of a machine footer", async () => {
+    test("shows a pending account in the connection status instead of a machine footer", async () => {
       const page = await requireBrowser().openPage()
       try {
         await page.setViewport(1440, 900)
         await page.setColorScheme(theme)
         await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?account=pending&noSelection=1&theme=${theme}`)
-        await until(page, `document.querySelector('.status-strip__body') !== null`)
-        expect(await page.evaluate(`document.querySelector('.status-strip__body').textContent`)).toContain("Checking account")
+        await until(page, `document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes('Checking account')`)
+        expect(await page.evaluate(`document.querySelector('.remote-connection').getAttribute('aria-label')`)).toContain("Checking account")
       } finally { await page.close() }
     }, 30_000)
 

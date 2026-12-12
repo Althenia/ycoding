@@ -10,6 +10,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
@@ -83,29 +84,55 @@ impl<'a> TranscriptLayout<'a> {
 
 #[derive(Default)]
 pub(crate) struct TranscriptCache {
-    context: Option<LayoutContext>,
+    context: Option<LayoutContext<'static>>,
     messages: BTreeMap<String, CachedMessage>,
     #[cfg(test)]
     constructed: usize,
 }
 
+/// Every App input a cached row depends on. Each frame borrows it from the App and clones
+/// only when it differs from the cached context.
 #[derive(PartialEq)]
-struct LayoutContext {
+struct LayoutContext<'a> {
     width: usize,
     root: bool,
-    directory: String,
-    title: Value,
-    models: Vec<Value>,
-    agents: Vec<Value>,
+    directory: Cow<'a, str>,
+    title: Cow<'a, Value>,
+    models: Cow<'a, [Value]>,
+    providers: Cow<'a, [Value]>,
+    agents: Cow<'a, [Value]>,
     shells: Vec<String>,
-    expanded: BTreeSet<Hit>,
-    theme: String,
+    expanded: Cow<'a, BTreeSet<Hit>>,
+    theme: Cow<'a, str>,
     thinking: bool,
     grouping: bool,
     diff_wrap: bool,
     diff_preference: Option<bool>,
     still: bool,
     zone: Option<i64>,
+}
+
+impl LayoutContext<'_> {
+    fn into_owned(self) -> LayoutContext<'static> {
+        LayoutContext {
+            width: self.width,
+            root: self.root,
+            directory: Cow::Owned(self.directory.into_owned()),
+            title: Cow::Owned(self.title.into_owned()),
+            models: Cow::Owned(self.models.into_owned()),
+            providers: Cow::Owned(self.providers.into_owned()),
+            agents: Cow::Owned(self.agents.into_owned()),
+            shells: self.shells,
+            expanded: Cow::Owned(self.expanded.into_owned()),
+            theme: Cow::Owned(self.theme.into_owned()),
+            thinking: self.thinking,
+            grouping: self.grouping,
+            diff_wrap: self.diff_wrap,
+            diff_preference: self.diff_preference,
+            still: self.still,
+            zone: self.zone,
+        }
+    }
 }
 
 struct CachedMessage {
@@ -227,13 +254,14 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let context = LayoutContext {
         width,
         root,
-        directory: app.location.directory.clone(),
-        title: app.transcript.info["title"].clone(),
-        models: app.models.clone(),
-        agents: app.agents.clone(),
+        directory: Cow::Borrowed(&app.location.directory),
+        title: Cow::Borrowed(&app.transcript.info["title"]),
+        models: Cow::Borrowed(&app.models),
+        providers: Cow::Borrowed(&app.providers),
+        agents: Cow::Borrowed(&app.agents),
         shells: app.shells.iter().map(|shell| shell.id.clone()).collect(),
-        expanded: app.expanded_changes.clone(),
-        theme: crate::history::theme(app).into(),
+        expanded: Cow::Borrowed(&app.expanded_changes),
+        theme: Cow::Borrowed(crate::history::theme(app)),
         thinking: app.settings.thinking_hidden(),
         grouping: app.settings.grouping(),
         diff_wrap: app.settings.diff_wrap(),
@@ -244,7 +272,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
     let mut cache = app.transcript_layout.borrow_mut();
     if cache.context.as_ref() != Some(&context) {
         cache.messages.clear();
-        cache.context = Some(context);
+        cache.context = Some(context.into_owned());
     }
     if cache.messages.len() > WINDOW * 2 {
         let present = messages[first..last]
@@ -439,6 +467,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             result.push(
                 id,
                 crate::message::user(
+                    Some(id),
                     text,
                     pending["data"]["files"]
                         .as_array()
@@ -466,6 +495,7 @@ fn transcript(app: &App, width: usize) -> TranscriptLayout<'_> {
             result.push(
                 &submission.id,
                 crate::message::user(
+                    Some(&submission.id),
                     submission.text(),
                     &submission.files(),
                     submission.skills(),
@@ -543,6 +573,7 @@ fn message_lines(
         Some("user") => {
             let still = app.transcript.still || !app.settings.animations();
             crate::message::user(
+                field(message, "id"),
                 message["text"].as_str().unwrap_or_default(),
                 message["files"]
                     .as_array()
@@ -1229,7 +1260,7 @@ pub(crate) fn landing_frame(
             .leader
             .is_some_and(|when| when.elapsed() <= std::time::Duration::from_secs(2)),
     };
-    let status = if app.danger && app.online {
+    let status = if app.danger && app.online && (app.id.is_none() || app.fresh) {
         chrome::Status {
             label: terminal::safe(&app.notice),
             color: chrome::ERROR,
@@ -3550,7 +3581,7 @@ pub(crate) fn session_frame(
 ) -> Frame {
     let (width, height) = size;
     let identity = session_identity(app, version, home);
-    let status = if app.danger && app.online {
+    let status = if app.danger && app.online && (app.id.is_none() || app.fresh) {
         chrome::Status {
             label: terminal::safe(&app.notice),
             color: chrome::ERROR,
@@ -5065,6 +5096,40 @@ mod tests {
     }
 
     #[test]
+    fn cached_rows_follow_provider_catalog_changes() {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_test".into()),
+        );
+        app.transcript.clock = Some(10_000);
+        app.transcript.still = true;
+        let model = json!({"providerID": "acme", "id": "one"});
+        app.models = vec![json!({"providerID": "acme", "id": "one", "name": "One"})];
+        app.transcript.messages = vec![json!({
+            "id": "reply", "type": "assistant", "agent": "build", "model": model,
+            "content": [{"type": "text", "text": "done"}], "finish": "stop",
+            "time": {"created": 1, "completed": 2}
+        })];
+        let text = |app: &App| {
+            frame(app, (110, 40))
+                .lines
+                .iter()
+                .map(|line| line.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(&app).contains("acme/One"));
+        app.providers = vec![json!({"id": "acme", "name": "Acme Cloud"})];
+        let warm = text(&app);
+        assert!(warm.contains("Acme Cloud/One"), "{warm}");
+        *app.transcript_layout.borrow_mut() = TranscriptCache::default();
+        assert_eq!(warm, text(&app));
+    }
+
+    #[test]
     fn transcript_layout_reuses_unchanged_rows_and_invalidates_changed_state() {
         let mut app = App::new(
             ycoding_client::Location {
@@ -5541,5 +5606,246 @@ mod tests {
         app.transcript.info = json!({"id": "ses_child", "parentID": "ses_root", "title": "Child"});
         let child_without_agent = session_identity(&app, "local", None);
         assert!(child_without_agent.agent.is_none());
+    }
+}
+
+#[cfg(test)]
+mod render_budget {
+    use super::*;
+    use serde_json::json;
+    use std::time::Instant;
+
+    const SIZE: (usize, usize) = (160, 50);
+    const MESSAGES: usize = 400;
+
+    fn assistant(session: &str, index: usize, completed: bool) -> Value {
+        let body = format!(
+            "## Step {index}\n\nThe parser keeps `Span` offsets stable while it **rewrites** the \
+             token stream. Each pass:\n\n- reads the [design notes](https://example.test/{index})\n\
+             - updates `apps/core/src/parse_{index}.rs:{index}`\n- reruns the focused tests\n\n\
+             ```rust\nfn rewrite_{index}(tokens: &mut Vec<Token>) -> Result<(), Error> {{\n    \
+             for token in tokens.iter_mut() {{\n        token.span = token.span.shift({index});\n    \
+             }}\n    Ok(())\n}}\n```\n\n| file | change |\n| --- | --- |\n| parse.rs | +{index} |\n"
+        );
+        let mut message = json!({
+            "id": format!("{session}_assistant_{index:04}"),
+            "type": "assistant",
+            "time": {"created": index as u64 * 1_000},
+            "content": [
+                {"type": "reasoning", "text": format!("Checking how pass {index} moves spans.")},
+                {"type": "text", "text": body},
+                {"type": "tool", "id": format!("{session}_call_{index}"), "name": "bash",
+                 "time": {"created": index as u64 * 1_000, "completed": index as u64 * 1_000 + 400},
+                 "state": {"status": "completed", "input": {"command": format!("cargo test parse_{index}")},
+                           "content": [{"type": "text", "text": (0..12).map(|line| format!("test parse_{index}::case_{line} ... ok")).collect::<Vec<_>>().join("\n")}]}}
+            ]
+        });
+        if completed {
+            message["time"]["completed"] = json!(index as u64 * 1_000 + 900);
+        } else {
+            message["content"][1] = json!({"type": "text"});
+        }
+        message
+    }
+
+    fn snapshot(session: &str, parent: Option<&str>, seq: u64) -> Value {
+        let mut messages = Vec::new();
+        for index in 0..MESSAGES / 2 {
+            messages.push(json!({
+                "id": format!("{session}_user_{index:04}"), "type": "user",
+                "text": format!("Please make pass {index} keep spans stable and explain the change."),
+                "time": {"created": index as u64 * 1_000}
+            }));
+            messages.push(assistant(session, index, index + 1 < MESSAGES / 2));
+        }
+        json!({
+            "sourceEpoch": "epoch_a",
+            "session": {"id": session, "title": format!("Synthetic {session}"), "parentID": parent,
+                        "location": {"directory": "/synthetic"}},
+            "watermark": {"aggregateID": session, "seq": seq},
+            "messages": messages,
+        })
+    }
+
+    fn large_app() -> App {
+        let mut app = App::new(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            crate::launch::Selection::Exact("ses_main".into()),
+        );
+        app.bind_connection(
+            ycoding_client::Location {
+                directory: "/synthetic".into(),
+                workspace_id: None,
+            },
+            "epoch_a",
+        );
+        app.online = true;
+        app.fresh = true;
+        app.transcript.running = true;
+        app.transcript.clock = Some(10_000_000);
+        app.transcript
+            .latest("ses_main", "epoch_a", snapshot("ses_main", None, 10))
+            .unwrap();
+        app
+    }
+
+    struct Report {
+        label: &'static str,
+        view: Vec<u64>,
+        total: Vec<u64>,
+        allocations: u64,
+        bytes: u64,
+        written: u64,
+        built: usize,
+    }
+
+    impl Report {
+        fn percentile(samples: &[u64], at: usize) -> f64 {
+            let mut sorted = samples.to_vec();
+            sorted.sort_unstable();
+            let index = (sorted.len() * at).div_ceil(100).saturating_sub(1);
+            sorted[index.min(sorted.len() - 1)] as f64 / 1_000_000.0
+        }
+
+        fn frames(&self) -> u64 {
+            self.total.len() as u64
+        }
+
+        fn print(&self) {
+            eprintln!(
+                "render-budget {:<9} frames={:>3} total p50={:>7.3}ms p95={:>7.3}ms p99={:>7.3}ms | \
+                 view p50={:>7.3}ms p95={:>7.3}ms p99={:>7.3}ms | allocs/frame={:>7} KiB/frame={:>8.1} | \
+                 ansi B/frame={:>6} | layouts built={}",
+                self.label,
+                self.frames(),
+                Self::percentile(&self.total, 50),
+                Self::percentile(&self.total, 95),
+                Self::percentile(&self.total, 99),
+                Self::percentile(&self.view, 50),
+                Self::percentile(&self.view, 95),
+                Self::percentile(&self.view, 99),
+                self.allocations / self.frames(),
+                self.bytes as f64 / self.frames() as f64 / 1024.0,
+                self.written / self.frames(),
+                self.built,
+            );
+        }
+    }
+
+    fn measure(
+        label: &'static str,
+        app: &mut App,
+        frames: usize,
+        mut step: impl FnMut(&mut App, usize) -> (usize, usize),
+    ) -> Report {
+        let mut previous = Some(crate::ui::render(&frame(app, SIZE)));
+        let built = app.transcript_layout.borrow().constructed;
+        let mut report = Report {
+            label,
+            view: Vec::with_capacity(frames),
+            total: Vec::with_capacity(frames),
+            allocations: 0,
+            bytes: 0,
+            written: 0,
+            built: 0,
+        };
+        for index in 0..frames {
+            let (count, bytes) = crate::allocations::tally();
+            let started = Instant::now();
+            let size = step(app, index);
+            let built = frame(app, size);
+            let view = started.elapsed();
+            let canvas = crate::ui::render(&built);
+            let written = crate::ui::diff(previous.as_ref(), &canvas).len();
+            let total = started.elapsed();
+            let (after_count, after_bytes) = crate::allocations::tally();
+            previous = Some(canvas);
+            report.view.push(view.as_nanos() as u64);
+            report.total.push(total.as_nanos() as u64);
+            report.allocations += after_count - count;
+            report.bytes += after_bytes - bytes;
+            report.written += written as u64;
+        }
+        report.built = app.transcript_layout.borrow().constructed - built;
+        report.print();
+        report
+    }
+
+    fn delta(app: &mut App, text: &str) {
+        let event = json!({
+            "type": "session.text.delta", "sourceEpoch": "epoch_a",
+            "data": {"sessionID": "ses_main", "assistantMessageID": format!("ses_main_assistant_{:04}", MESSAGES / 2 - 1),
+                     "ordinal": 0, "delta": text}
+        });
+        app.transcript.event("ses_main", "epoch_a", &event);
+    }
+
+    #[test]
+    fn large_transcript_frames_stay_within_budget() {
+        let mut app = large_app();
+        let idle = measure("idle", &mut app, 120, |_, _| SIZE);
+        assert_eq!(idle.built, 0, "an unchanged transcript rebuilds no rows");
+
+        let mut app = large_app();
+        let scroll = measure("scroll", &mut app, 200, |app, index| {
+            scroll(app, SIZE, index < 100, Some(3));
+            SIZE
+        });
+        assert_eq!(scroll.built, 0, "scrolling inside the window reuses rows");
+
+        let mut app = large_app();
+        delta(
+            &mut app,
+            &assistant("ses_main", 0, true)["content"][1]["text"]
+                .as_str()
+                .unwrap()
+                .repeat(4),
+        );
+        let streaming = measure("streaming", &mut app, 200, |app, index| {
+            delta(app, &format!(" token{index}"));
+            SIZE
+        });
+        assert_eq!(
+            streaming.built, 200,
+            "each delta rebuilds only the streaming message"
+        );
+
+        let mut app = large_app();
+        let sizes = [(160, 50), (120, 40), (100, 30), (80, 24), (200, 60)];
+        measure("resize", &mut app, 60, |_, index| {
+            sizes[(index + 1) % sizes.len()]
+        });
+
+        let mut app = large_app();
+        frame(&app, SIZE);
+        app.switch("ses_child".into());
+        app.transcript
+            .latest(
+                "ses_child",
+                "epoch_a",
+                snapshot("ses_child", Some("ses_main"), 20),
+            )
+            .unwrap();
+        frame(&app, SIZE);
+        let switch = measure("switch", &mut app, 60, |app, index| {
+            app.switch(
+                if index % 2 == 0 {
+                    "ses_main"
+                } else {
+                    "ses_child"
+                }
+                .into(),
+            );
+            assert!(app.transcript.messages.len() >= MESSAGES);
+            SIZE
+        });
+        assert!(
+            switch.built <= 60,
+            "switching back reuses the parked layout instead of rebuilding {} rows",
+            switch.built
+        );
     }
 }

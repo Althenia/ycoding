@@ -14,14 +14,16 @@ pub struct Scalar {
     pub rss_status: &'static str,
     pub peak_rss_bytes: Option<u64>,
     pub peak_rss_status: &'static str,
+    pub footprint_bytes: Option<u64>,
+    pub footprint_status: &'static str,
 }
 
 impl Scalar {
     pub fn sample() -> Self {
-        Self::from_readings(current_rss(), peak_rss())
+        Self::from_readings(current_rss(), peak_rss(), phys_footprint())
     }
 
-    fn from_readings(rss: Reading, peak: Reading) -> Self {
+    fn from_readings(rss: Reading, peak: Reading, footprint: Reading) -> Self {
         let (rss_bytes, rss_status) = match rss {
             Reading::Available(value) => (Some(value), "available"),
             Reading::Unsupported => (None, "unsupported"),
@@ -34,11 +36,19 @@ impl Scalar {
             Reading::Unavailable(_) => (None, "unavailable"),
             Reading::Error(_) => (None, "error"),
         };
+        let (footprint_bytes, footprint_status) = match footprint {
+            Reading::Available(value) => (Some(value), "available"),
+            Reading::Unsupported => (None, "unsupported"),
+            Reading::Unavailable(_) => (None, "unavailable"),
+            Reading::Error(_) => (None, "error"),
+        };
         Self {
             rss_bytes,
             rss_status,
             peak_rss_bytes,
             peak_rss_status,
+            footprint_bytes,
+            footprint_status,
         }
     }
 }
@@ -72,9 +82,13 @@ impl Telemetry {
         sample: RuntimeSample,
     ) {
         let (bound_locations, standalone_locations, full_locations) = locations;
-        let memory = Scalar::from_readings(sample.rss, sample.resources.peak_rss);
+        let footprint = phys_footprint();
+        let memory = Scalar::from_readings(sample.rss, sample.resources.peak_rss, footprint);
         let timestamp_ms = sample.timestamp_ms;
-        let runtime_memory = sample.value();
+        let mut runtime_memory = sample.value();
+        if let Some(metric) = footprint_metric(footprint) {
+            runtime_memory["footprint"] = metric;
+        }
         let info = !self.sampled
             || memory.rss_bytes.is_some_and(|rss| {
                 self.high_water_rss.is_none_or(|high| rss > high)
@@ -92,7 +106,8 @@ impl Telemetry {
         if info {
             tracing::info!(component = "memory", rss_bytes = memory.rss_bytes,
                 rss_status = memory.rss_status, peak_rss_bytes = memory.peak_rss_bytes,
-                peak_rss_status = memory.peak_rss_status, heap_status = "unsupported",
+                peak_rss_status = memory.peak_rss_status, footprint_bytes = memory.footprint_bytes,
+                footprint_status = memory.footprint_status, heap_status = "unsupported",
                 external_status = "unsupported", array_buffers_status = "unsupported",
                 built_services_status = "unsupported", timestamp_ms, active_generations,
                 runtime_memory = %runtime_memory,
@@ -101,7 +116,8 @@ impl Telemetry {
         } else {
             tracing::debug!(component = "memory", rss_bytes = memory.rss_bytes,
                 rss_status = memory.rss_status, peak_rss_bytes = memory.peak_rss_bytes,
-                peak_rss_status = memory.peak_rss_status, heap_status = "unsupported",
+                peak_rss_status = memory.peak_rss_status, footprint_bytes = memory.footprint_bytes,
+                footprint_status = memory.footprint_status, heap_status = "unsupported",
                 external_status = "unsupported", array_buffers_status = "unsupported",
                 built_services_status = "unsupported", timestamp_ms, active_generations,
                 runtime_memory = %runtime_memory,
@@ -280,6 +296,8 @@ impl RuntimeSample {
     fn value(self) -> Value {
         let rss_source = if cfg!(target_os = "linux") {
             "/proc/self/status:VmRSS"
+        } else if cfg!(target_os = "macos") {
+            "proc_pidinfo:pti_resident_size"
         } else {
             "none"
         };
@@ -359,6 +377,38 @@ fn current_rss() -> Reading {
     Reading::Unsupported
 }
 
+#[cfg(target_os = "macos")]
+fn phys_footprint() -> Reading {
+    let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::uninit();
+    let status = unsafe {
+        libc::proc_pid_rusage(
+            std::process::id() as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            info.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return Reading::Error("read-failed");
+    }
+    bytes(unsafe { info.assume_init() }.ri_phys_footprint, 1)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn phys_footprint() -> Reading {
+    Reading::Unsupported
+}
+
+fn footprint_metric(reading: Reading) -> Option<Value> {
+    (!matches!(reading, Reading::Unsupported)).then(|| {
+        metric(
+            reading,
+            "proc_pid_rusage:ri_phys_footprint",
+            "current",
+            "bytes",
+        )
+    })
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn proc_rss(status: &str) -> Reading {
     let Some(line) = status.lines().find_map(|line| line.strip_prefix("VmRSS:")) else {
@@ -424,3 +474,55 @@ fn peak_rss() -> Reading {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+
+    #[test]
+    fn unsupported_footprint_is_omitted() {
+        assert_eq!(footprint_metric(Reading::Unsupported), None);
+        let memory = Scalar::from_readings(
+            Reading::Available(1),
+            Reading::Available(2),
+            Reading::Unsupported,
+        );
+        assert_eq!(memory.footprint_bytes, None);
+        assert_eq!(memory.footprint_status, "unsupported");
+    }
+
+    #[test]
+    fn measured_footprint_keeps_source_basis_and_value() {
+        assert_eq!(
+            footprint_metric(Reading::Available(4096)),
+            Some(json!({
+                "value": 4096, "status": "available", "source": "proc_pid_rusage:ri_phys_footprint",
+                "basis": "current", "unit": "bytes",
+            }))
+        );
+        assert_eq!(
+            footprint_metric(Reading::Error("read-failed")).unwrap()["reason"],
+            "read-failed"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_reports_resident_size_and_physical_footprint() {
+        let memory = Scalar::sample();
+        assert_eq!(memory.rss_status, "available");
+        assert!(memory.rss_bytes.is_some_and(|rss| rss > 0));
+        assert_eq!(memory.footprint_status, "available");
+        assert!(
+            memory
+                .footprint_bytes
+                .is_some_and(|footprint| footprint > 0)
+        );
+        let value = RuntimeSample::read().value();
+        assert_eq!(value["rss"]["source"], "proc_pidinfo:pti_resident_size");
+        assert_eq!(value["rss"]["status"], "available");
+        let footprint = footprint_metric(phys_footprint()).unwrap();
+        assert_eq!(footprint["source"], "proc_pid_rusage:ri_phys_footprint");
+        assert_eq!(footprint["status"], "available");
+    }
+}

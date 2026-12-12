@@ -1101,10 +1101,10 @@ fn runtime_roots_match_xdg_defaults_overrides_and_test_home_does_not_move_data()
     let home = fixture.0.join("home");
     let temp = fixture.0.join("temp");
     let roots = Roots::runtime(&home, &temp, &BTreeMap::new()).unwrap();
-    assert_eq!(roots.data, home.join(".local/share/ycoding"));
-    assert_eq!(roots.config, home.join(".config/ycoding"));
-    assert_eq!(roots.cache, home.join(".cache/ycoding"));
-    assert_eq!(roots.state, home.join(".local/state/ycoding"));
+    assert_eq!(roots.data, home.join(".ycoding/data"));
+    assert_eq!(roots.config, home.join(".ycoding/config"));
+    assert_eq!(roots.cache, home.join(".ycoding/cache"));
+    assert_eq!(roots.state, home.join(".ycoding/state"));
     assert_eq!(roots.tmp, temp.join("ycoding"));
     assert_eq!(roots.bin, roots.cache.join("bin"));
     assert_eq!(roots.log, roots.data.join("log"));
@@ -1133,8 +1133,165 @@ fn runtime_roots_match_xdg_defaults_overrides_and_test_home_does_not_move_data()
     assert_eq!(roots.home, fixture.0.join("test-home"));
     assert_eq!(roots.os_home, home);
     assert_eq!(roots.data, fixture.0.join("xdg-data/ycoding"));
-    assert_eq!(roots.cache, home.join(".cache/ycoding"));
+    assert_eq!(roots.cache, home.join(".ycoding/cache"));
     assert_eq!(roots.config, override_config);
+}
+
+fn legacy_environment(fixture: &Fixture) -> (PathBuf, PathBuf) {
+    (fixture.0.join("home"), fixture.0.join("temp"))
+}
+
+#[test]
+fn beta_roots_use_the_beta_home_tree_unless_xdg_overrides_them() {
+    let fixture = Fixture::new();
+    let (home, temp) = legacy_environment(&fixture);
+    let environment = BTreeMap::new();
+    let mut roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    roots.apply_channel("beta", &environment);
+    assert_eq!(roots.data, home.join(".ycoding/beta/data"));
+    assert_eq!(roots.config, home.join(".ycoding/beta/config"));
+    assert_eq!(roots.cache, home.join(".ycoding/beta/cache"));
+    assert_eq!(roots.state, home.join(".ycoding/beta/state"));
+    assert_eq!(roots.tmp, temp.join("ycoding-beta"));
+    assert_eq!(roots.log, roots.data.join("log"));
+    assert_eq!(roots.bin, roots.cache.join("bin"));
+
+    let xdg = fixture.0.join("xdg");
+    let environment = BTreeMap::from([
+        ("XDG_DATA_HOME".to_owned(), xdg.to_str().unwrap().to_owned()),
+        (
+            "YCODING_CONFIG_DIR".to_owned(),
+            fixture.0.join("explicit").to_str().unwrap().to_owned(),
+        ),
+    ]);
+    let mut roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    roots.apply_channel("beta", &environment);
+    assert_eq!(roots.data, xdg.join("ycoding-beta"));
+    assert_eq!(roots.config, fixture.0.join("explicit"));
+    assert_eq!(roots.cache, home.join(".ycoding/beta/cache"));
+}
+
+#[test]
+fn legacy_directories_move_to_the_ycoding_home_tree() {
+    let fixture = Fixture::new();
+    let (home, temp) = legacy_environment(&fixture);
+    fixture.write("home/.local/share/ycoding/ycoding.redb", "store");
+    fixture.write("home/.local/state/ycoding/service.json", "state");
+    fixture.write(
+        "home/.config/ycoding/ycoding.jsonc",
+        r#"{"username":"kept"}"#,
+    );
+    fixture.write("home/.cache/ycoding/models.json", "cache");
+    fixture.write("home/.local/share/ycoding-beta/beta.redb", "beta");
+    let environment = BTreeMap::new();
+    let roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    roots.migrate_legacy("latest", &environment).unwrap();
+    assert_eq!(
+        fs::read_to_string(roots.data.join("ycoding.redb")).unwrap(),
+        "store"
+    );
+    assert_eq!(
+        fs::read_to_string(roots.state.join("service.json")).unwrap(),
+        "state"
+    );
+    assert_eq!(
+        fs::read_to_string(roots.config.join("ycoding.jsonc")).unwrap(),
+        r#"{"username":"kept"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(roots.cache.join("models.json")).unwrap(),
+        "cache"
+    );
+    assert!(!home.join(".local/share/ycoding").exists());
+    assert!(!home.join(".config/ycoding").exists());
+    assert!(home.join(".local/share/ycoding-beta/beta.redb").is_file());
+
+    let mut beta = Roots::runtime(&home, &temp, &environment).unwrap();
+    beta.apply_channel("beta", &environment);
+    beta.migrate_legacy("beta", &environment).unwrap();
+    assert_eq!(
+        fs::read_to_string(beta.data.join("beta.redb")).unwrap(),
+        "beta"
+    );
+}
+
+#[test]
+fn legacy_migration_merges_into_a_seeded_target() {
+    let fixture = Fixture::new();
+    let (home, temp) = legacy_environment(&fixture);
+    fixture.write(
+        "home/.config/ycoding/ycoding.jsonc",
+        r#"{"username":"legacy"}"#,
+    );
+    fixture.write("home/.config/ycoding/agents/a.md", "legacy agent");
+    fixture.write("home/.config/ycoding/kept.txt", "legacy kept");
+    fixture.write("home/.config/ycoding/same.txt", "same");
+    fixture.write("home/.ycoding/config/ycoding.jsonc", "{}\n");
+    fixture.write("home/.ycoding/config/agents/b.md", "new agent");
+    fixture.write("home/.ycoding/config/kept.txt", "target kept");
+    fixture.write("home/.ycoding/config/same.txt", "same");
+    let environment = BTreeMap::new();
+    let roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    roots.migrate_legacy("latest", &environment).unwrap();
+    assert_eq!(
+        fs::read_to_string(roots.config.join("ycoding.jsonc")).unwrap(),
+        r#"{"username":"legacy"}"#
+    );
+    assert_eq!(
+        fs::read_to_string(roots.config.join("agents/a.md")).unwrap(),
+        "legacy agent"
+    );
+    assert_eq!(
+        fs::read_to_string(roots.config.join("agents/b.md")).unwrap(),
+        "new agent"
+    );
+    assert_eq!(
+        fs::read_to_string(roots.config.join("kept.txt")).unwrap(),
+        "target kept"
+    );
+    assert_eq!(
+        fs::read_to_string(roots.config.join("same.txt")).unwrap(),
+        "same"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".config/ycoding/kept.txt")).unwrap(),
+        "legacy kept"
+    );
+    assert!(!home.join(".config/ycoding/same.txt").exists());
+    assert!(!home.join(".config/ycoding/agents").exists());
+}
+
+#[test]
+fn legacy_migration_respects_xdg_overrides_and_running_runtimes() {
+    let fixture = Fixture::new();
+    let (home, temp) = legacy_environment(&fixture);
+    fixture.write("home/.local/share/ycoding/ycoding.redb", "store");
+    fixture.write("home/.config/ycoding/ycoding.jsonc", "{}");
+    let environment = BTreeMap::from([
+        (
+            "XDG_CONFIG_HOME".to_owned(),
+            fixture.0.join("xdg-config").to_str().unwrap().to_owned(),
+        ),
+        ("XDG_DATA_HOME".to_owned(), "relative-data".to_owned()),
+    ]);
+    let roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    roots.migrate_legacy("latest", &environment).unwrap();
+    assert!(home.join(".config/ycoding/ycoding.jsonc").is_file());
+    assert!(!home.join(".local/share/ycoding").exists());
+    assert!(roots.data.join("ycoding.redb").is_file());
+    assert!(!roots.config.exists());
+
+    let held = fixture.write("home/.local/state/ycoding/service.json.lock", "");
+    let lease = fs::OpenOptions::new().write(true).open(&held).unwrap();
+    lease.lock().unwrap();
+    let environment = BTreeMap::new();
+    let roots = Roots::runtime(&home, &temp, &environment).unwrap();
+    assert!(roots.migrate_legacy("latest", &environment).is_err());
+    assert!(held.is_file());
+    assert!(!roots.state.exists());
+    drop(lease);
+    roots.migrate_legacy("latest", &environment).unwrap();
+    assert!(roots.state.join("service.json.lock").is_file());
 }
 
 #[test]

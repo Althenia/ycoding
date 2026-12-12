@@ -642,9 +642,13 @@ impl AgentAttempt {
                                 None
                             } else {
                                 match native.resume(tail, false).await {
-                                    Ok(observations) => {
+                                    Ok(Some(observations)) => {
                                         native.observations.extend(observations);
                                         Some(native)
+                                    }
+                                    Ok(None) => {
+                                        native.close(true).await;
+                                        None
                                     }
                                     Err(error) => {
                                         native.close(true).await;
@@ -1252,7 +1256,11 @@ impl Native {
         let _ = self.session.close(interrupt).await;
     }
 
-    async fn resume(&mut self, tail: &[Value], has_steer: bool) -> Result<Vec<String>, AiError> {
+    async fn resume(
+        &mut self,
+        tail: &[Value],
+        has_steer: bool,
+    ) -> Result<Option<Vec<String>>, AiError> {
         let Some(turn) = self.turn.as_mut() else {
             return Err(invalid());
         };
@@ -1266,7 +1274,7 @@ impl Turn {
         tail: &[Value],
         has_steer: bool,
         name_map: &NameMap,
-    ) -> Result<Vec<String>, AiError> {
+    ) -> Result<Option<Vec<String>>, AiError> {
         if self.awaiting.is_empty() {
             return Err(invalid());
         }
@@ -1277,22 +1285,23 @@ impl Turn {
                 return Err(error);
             }
         };
-        if let Err(reason) = self
+        match self
             .awaiting
             .deliver_matched(results, |mcp| name_map.logical_from_mcp(mcp))
         {
-            let _ = std::mem::take(&mut self.awaiting);
-            return Err(
-                if reason == "downstream provider closed pending tool call" {
-                    AiError::output("Claude Code closed the admitted tool request")
-                } else {
-                    AiError::invalid(
-                        "Claude Code continuation did not contain the matching YCoding tool result",
-                    )
-                },
-            );
+            Ok(()) => Ok(Some(observations)),
+            Err(downstream::ToolDeliveryError::ReceiverGone) => {
+                self.awaiting
+                    .cancel_all("The Claude Code tool receiver ended");
+                Ok(None)
+            }
+            Err(downstream::ToolDeliveryError::Mismatch(_)) => {
+                let _ = std::mem::take(&mut self.awaiting);
+                Err(AiError::invalid(
+                    "Claude Code continuation did not contain the matching YCoding tool result",
+                ))
+            }
         }
-        Ok(observations)
     }
 }
 

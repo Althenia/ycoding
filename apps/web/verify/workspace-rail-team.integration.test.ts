@@ -185,22 +185,31 @@ for (const query of ["account=signedout", "invite"]) test(`auth composition cent
   } finally { await page.close() }
 }, 15000)
 
-test("Team activity docks below the conversation header and preserves the same companion across tabs", async () => {
+test("Team overlays the workspace below the full header and preserves the same companion across tabs", async () => {
   const page = await fixture("ledger=1&view=chat&presentation=conversation&team=five&childQuestion=1")
   try {
     await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove()`)
     await page.setReducedMotion(true)
+    const geometry = () => page.evaluate(`['.workspace__main','.composer-resident .composer'].map(selector=>{const box=document.querySelector(selector).getBoundingClientRect();return [box.left,box.top,box.width,box.height]})`)
+    const before = await geometry()
     await page.evaluate(`document.querySelector('[aria-label="Open Team"]').click()`)
     for (let attempt = 0; attempt < 80 && !await page.evaluate(`!!document.querySelector('.team-view__task')`); attempt++) await Bun.sleep(25)
-    const bounds = () => page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),box=panel.getBoundingClientRect(),header=panel.querySelector('.companion__header').getBoundingClientRect(),title=panel.querySelector('.rl-pane-kicker'),range=document.createRange();range.selectNodeContents(title);return{width:box.width,top:box.top,headerRight:document.querySelector('.workspace__topbar').getBoundingClientRect().right,actionsFit:[...panel.querySelectorAll('.companion__header button')].every(button=>{const b=button.getBoundingClientRect();return b.left>=header.left&&b.right<=header.right&&b.top>=header.top&&b.bottom<=header.bottom}),titleFits:range.getBoundingClientRect().width<=title.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), top: (decodeNumber)(record["top"]), headerRight: (decodeNumber)(record["headerRight"]), actionsFit: (decodeBoolean)(record["actionsFit"]), titleFits: (decodeBoolean)(record["titleFits"]), overflow: (decodeBoolean)(record["overflow"]) } })
-    expect(await bounds(), await page.evaluate(`JSON.stringify([...document.querySelector('.companion__header').children].map(element => ({ text: element.textContent, width: element.getBoundingClientRect().width, scroll: element.scrollWidth })))`, decodeString)).toEqual({ width: 380, top: 56, headerRight: 1440, actionsFit: true, titleFits: true, overflow: false })
+    const bounds = () => page.evaluate(`(()=>{const panel=document.querySelector('#session-companion-panel'),box=panel.getBoundingClientRect(),header=panel.querySelector('.companion__header').getBoundingClientRect(),title=panel.querySelector('.rl-pane-kicker'),range=document.createRange();range.selectNodeContents(title);return{width:box.width,top:box.top,headerRight:document.querySelector('.workspace__topbar').getBoundingClientRect().right,headerBottom:document.querySelector('.workspace__topbar').getBoundingClientRect().bottom,actionsFit:[...panel.querySelectorAll('.companion__header button')].every(button=>{const b=button.getBoundingClientRect();return b.left>=header.left&&b.right<=header.right&&b.top>=header.top&&b.bottom<=header.bottom}),titleFits:range.getBoundingClientRect().width<=title.getBoundingClientRect().width,overflow:document.documentElement.scrollWidth>innerWidth}})()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, width: (decodeNumber)(record["width"]), top: (decodeNumber)(record["top"]), headerRight: (decodeNumber)(record["headerRight"]), headerBottom: (decodeNumber)(record["headerBottom"]), actionsFit: (decodeBoolean)(record["actionsFit"]), titleFits: (decodeBoolean)(record["titleFits"]), overflow: (decodeBoolean)(record["overflow"]) } })
+    const initial = await bounds()
+    expect(initial).toMatchObject({ actionsFit: true, titleFits: true, overflow: false })
+    expect(initial.width).toBeGreaterThanOrEqual(320)
+    expect(initial.top).toBeCloseTo(initial.headerBottom, 0)
+    expect(initial.headerRight).toBeCloseTo(1440, 0)
+    expect(await geometry()).toEqual(before)
     expect(await page.evaluate(`document.querySelectorAll('.team-view__task').length`)).toBe(6)
     expect(await page.evaluate(`!!document.querySelector('.team-view__usage')`)).toBe(true)
     await page.evaluate(`window.retainedCompanion=document.querySelector('#session-companion-panel');document.querySelector('.companion [role="tab"][aria-controls$="context"]').click()`)
-    expect(await bounds()).toEqual({ width: 448, top: 0, headerRight: 992, actionsFit: true, titleFits: true, overflow: false })
+    expect(await bounds()).toEqual({ ...initial, width: 448 })
+    expect(await geometry()).toEqual(before)
     await page.evaluate(`document.querySelector('.companion [role="tab"][aria-controls$="activity"]').click()`)
     expect(await page.evaluate(`window.retainedCompanion===document.querySelector('#session-companion-panel')`)).toBe(true)
-    expect(await bounds()).toEqual({ width: 380, top: 56, headerRight: 1440, actionsFit: true, titleFits: true, overflow: false })
+    expect(await bounds()).toEqual(initial)
+    expect(await geometry()).toEqual(before)
     await page.evaluate(`document.querySelector('[aria-label="Close Session companion"]').click()`)
     expect(await page.evaluate(`document.activeElement===document.querySelector('[aria-label="Open Team"]')`)).toBe(true)
   } finally { await page.close() }

@@ -4,15 +4,24 @@ pub(crate) const BIDI: &[char] = &[
 ];
 
 pub(crate) fn safe(text: &str) -> String {
-    safe_multiline(text).replace('\n', " ")
+    escape(text, " ")
 }
 
 pub(crate) fn safe_multiline(text: &str) -> String {
+    escape(text, "\n")
+}
+
+/// Whether `safe` or `safe_multiline` would change `text`.
+pub(crate) fn needs_escape(text: &str) -> bool {
+    text.chars().any(|ch| ch.is_control() || BIDI.contains(&ch))
+}
+
+fn escape(text: &str, newline: &str) -> String {
     use std::fmt::Write as _;
     let mut output = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
-            '\n' => output.push(ch),
+            '\n' => output.push_str(newline),
             '\t' => output.push_str("    "),
             ch if ch.is_control() || BIDI.contains(&ch) => {
                 let _ = write!(output, "\\u{{{:x}}}", ch as u32);

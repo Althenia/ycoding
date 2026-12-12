@@ -29,7 +29,7 @@ async function open(query: string, width: number, height: number, theme: (typeof
   await page.setViewport(width, height)
   if (width <= 768) await page.setCoarsePointer(true)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
-  await until(page, `document.body.innerText.includes(${JSON.stringify(ready)})`)
+  await until(page, `(document.body.innerText.includes(${JSON.stringify(ready)}) || document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes(${JSON.stringify(ready)}))`)
   await page.evaluate(`document.documentElement.dataset.theme=${JSON.stringify(theme)}`)
   await page.evaluate(`document.querySelector('.fixture__banner')?.remove();document.querySelector('.fixture__controls')?.remove();document.fonts.ready`)
   await Bun.sleep(250)
@@ -250,24 +250,16 @@ describe("Settings and offline states", () => {
     }
   }, 120_000)
 
-  test("states an unreachable machine once with its Reconnect action", async () => {
+  test("reports an unreachable machine in the connection status without a banner", async () => {
     for (const theme of themes) for (const [width, height] of [[1440, 900], [768, 1024], [390, 844]] as const) {
-      const page = await open("scenario=selected-machine-offline-768", width, height, theme, "Reconnect")
+      const page = await open("scenario=selected-machine-offline-768", width, height, theme, "Studio Mac is not reachable")
       try {
-        const state = await page.evaluate(`({ mentions: [...document.querySelectorAll('.app *')].filter(element => element.children.length === 0 && element.getClientRects().length && !element.closest('[inert]') && /not reachable|offline or YCoding/i.test(element.textContent)).length, reconnect: [...document.querySelectorAll('button')].filter(button => button.getClientRects().length && button.textContent.trim() === 'Reconnect').length })`, decodeRecord)
-        expect(state, JSON.stringify({ theme, width, state })).toEqual({ mentions: 1, reconnect: 1 })
-      } finally { await page.close() }
-    }
-  }, 120_000)
-})
-
-describe("Connection strip", () => {
-  test("shows the whole unreachable message and keeps Reconnect inside the strip", async () => {
-    for (const theme of themes) for (const [width, height] of [[2560, 1440], [1440, 900], [768, 1024], [390, 844]] as const) {
-      const page = await open("scenario=selected-machine-offline-768", width, height, theme, "Reconnect")
-      try {
-        const state = await page.evaluate(`(() => { const strip = document.querySelector('.status-strip'), body = strip.querySelector('.status-strip__body'), button = strip.querySelector('button'), box = strip.getBoundingClientRect(), action = button.getBoundingClientRect(); return { clipped: body.scrollWidth > body.clientWidth + 1 || body.scrollHeight > body.clientHeight + 1, inside: action.top >= box.top - 1 && action.bottom <= box.bottom + 1 && action.right <= box.right + 1 && action.left >= box.left - 1 } })()`, decodeRecord)
-        expect(state, JSON.stringify({ theme, width, state })).toEqual({ clipped: false, inside: true })
+        const state = await page.evaluate(`(() => { const connection=document.querySelector('.remote-connection'), box=connection.getBoundingClientRect(), header=document.querySelector('.app-header').getBoundingClientRect(); return { label:connection.getAttribute('aria-label'), visible:box.width>0 && box.height>0, inside:box.left>=header.left && box.right<=header.right && box.top>=header.top && box.bottom<=header.bottom, banner:!!document.querySelector('.status-strip') } })()`, decodeRecord)
+        expect(state["label"]).toContain("Studio Mac is not reachable")
+        expect(state["label"]).toContain("Reconnect after it is back online.")
+        expect(state["visible"]).toBe(true)
+        expect(state["inside"]).toBe(true)
+        expect(state["banner"]).toBe(false)
       } finally { await page.close() }
     }
   }, 120_000)

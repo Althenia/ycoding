@@ -43,8 +43,11 @@ impl Settings {
             .or_else(|| {
                 present("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
-                    .or_else(|| present("HOME").map(|home| PathBuf::from(home).join(".config")))
+                    .filter(|config| config.is_absolute())
                     .map(|config| config.join("ycoding"))
+                    .or_else(|| {
+                        present("HOME").map(|home| PathBuf::from(home).join(".ycoding/config"))
+                    })
             })?;
         Some(directory.join("cli.json"))
     }
@@ -372,7 +375,7 @@ mod tests {
         };
         assert_eq!(
             path(&[("HOME", "/home/a")]),
-            Some(PathBuf::from("/home/a/.config/ycoding/cli.json"))
+            Some(PathBuf::from("/home/a/.ycoding/config/cli.json"))
         );
         assert_eq!(
             path(&[("HOME", "/home/a"), ("XDG_CONFIG_HOME", "/xdg")]),
@@ -384,7 +387,7 @@ mod tests {
         );
         assert_eq!(
             path(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")]),
-            Some(PathBuf::from("/h/.config/ycoding/cli.json"))
+            Some(PathBuf::from("/h/.ycoding/config/cli.json"))
         );
         assert_eq!(path(&[]), None);
     }

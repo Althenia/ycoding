@@ -131,7 +131,7 @@ export const gettingStartedPages: readonly DocPage[] = [
         blocks: [
           {
             kind: "paragraph",
-            text: "On a new installation, the installer selects the newest stable Rust release and stops if none is available. It verifies the archive checksum and installs `ycoding` in `~/.local/bin`. It adds that directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
+            text: "On a new installation, the installer selects the newest stable Rust release and stops if none is available. It verifies the archive checksum and installs `ycoding` in `~/.ycoding/bin`. The installer and `ycoding update` automatically migrate verified legacy `~/.local/bin` installations when no executable exists at the new location. It adds the new directory to a recognized shell profile only when needed; if your shell is not recognized, add it to PATH yourself.",
           },
           { kind: "code", language: "sh", label: "Apple Silicon", code: "curl -fsSL https://ycoding.althenia.app/install.sh | sh" },
           {
@@ -146,12 +146,12 @@ export const gettingStartedPages: readonly DocPage[] = [
             kind: "code",
             language: "text",
             label: "Expected installer output",
-            code: "Installed ycoding <version> to <home>/.local/bin/ycoding",
+            code: "Installed ycoding <version> to <home>/.ycoding/bin/ycoding",
           },
           { kind: "code", language: "sh", label: "Verify the installed version", code: "ycoding --version" },
           {
             kind: "paragraph",
-            text: "Expected result: the command exits successfully and prints `ycoding` followed by the installed version. If the shell reports that `ycoding` is not found, open a new terminal after the PATH update or add `$HOME/.local/bin` to PATH, then retry.",
+            text: "Expected result: the command exits successfully and prints `ycoding` followed by the installed version. If the shell reports that `ycoding` is not found, open a new terminal after the PATH update or add `$HOME/.ycoding/bin` to PATH, then retry.",
           },
           {
             kind: "callout",

@@ -11,7 +11,7 @@ use ycoding_core::session::{
     compaction_execution,
     compaction_job::AdmitInput,
     compaction_policy::{Info, resolve},
-    compaction_summary::{Generate, SUMMARY_TEMPLATE},
+    compaction_summary::{Generate, SUMMARY_TEMPLATE, bounded_text},
     context_manifest::{Manifest, ProtectedStateEntry, ProtectedStateSource},
     context_pressure::estimate,
     runner::Clock,
@@ -199,8 +199,8 @@ fn memory(through: i64) -> Memory {
     }
 }
 
-fn no_live_state(_: &session::Id) -> Result<LiveState, session_compaction::FailureCode> {
-    Ok(LiveState::default())
+fn no_live_state() -> compaction::LoadLiveState {
+    Arc::new(|_: &session::Id| Ok(LiveState::default()))
 }
 
 async fn build(
@@ -210,7 +210,7 @@ async fn build(
     recorder: &Arc<Recorder>,
     respond: Option<&(dyn Fn(usize, i64) -> Option<String> + Sync)>,
 ) -> Result<Manifest, session_compaction::FailureCode> {
-    build_with(store, job, policy, recorder, respond, &no_live_state).await
+    build_with(store, job, policy, recorder, respond, no_live_state()).await
 }
 
 async fn build_with(
@@ -219,7 +219,7 @@ async fn build_with(
     policy: &ycoding_core::session::compaction_policy::Resolved,
     recorder: &Arc<Recorder>,
     respond: Option<&(dyn Fn(usize, i64) -> Option<String> + Sync)>,
-    live_state: compaction::LoadLiveState<'_>,
+    live_state: compaction::LoadLiveState,
 ) -> Result<Manifest, session_compaction::FailureCode> {
     let record = recorder.clone();
     let generate =
@@ -459,19 +459,24 @@ async fn live_state_is_loaded_once_after_generation_and_retained_and_protected_i
     .await;
     let recorder = recorder();
     let respond = |_: usize, through: i64| Some(summary_toon::encode(&memory(through)));
-    let loads = AtomicUsize::new(0);
+    let loads = Arc::new(AtomicUsize::new(0));
     let entry = ProtectedStateEntry {
         source: ProtectedStateSource::Todos,
         revision: NonNegativeInt::new(3).unwrap(),
         digest: "a".repeat(64).as_str().into(),
     };
-    let live = |_: &session::Id| {
-        loads.fetch_add(1, Ordering::SeqCst);
-        Ok(LiveState {
-            required_texts: vec![
-                "Authoritative current Session state (JSON): {\"todos\":[\"LIVE-TODO-1\"]}".into(),
-            ],
-            protected_state: vec![entry.clone()],
+    let live: compaction::LoadLiveState = {
+        let loads = loads.clone();
+        let entry = entry.clone();
+        Arc::new(move |_: &session::Id| {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok(LiveState {
+                required_texts: vec![
+                    "Authoritative current Session state (JSON): {\"todos\":[\"LIVE-TODO-1\"]}"
+                        .into(),
+                ],
+                protected_state: vec![entry.clone()],
+            })
         })
     };
     let manifest = build_with(
@@ -480,7 +485,7 @@ async fn live_state_is_loaded_once_after_generation_and_retained_and_protected_i
         &policy(0, 8),
         &recorder,
         Some(&respond),
-        &live,
+        live,
     )
     .await
     .unwrap();
@@ -502,8 +507,9 @@ async fn a_failed_live_state_load_fails_the_manifest_with_its_code() {
     )
     .await;
     let recorder = recorder();
-    let live = |_: &session::Id| Err(session_compaction::FailureCode::MigrationFailed);
-    let failure = build_with(&service, &job, &policy(0, 8), &recorder, None, &live)
+    let live: compaction::LoadLiveState =
+        Arc::new(|_: &session::Id| Err(session_compaction::FailureCode::MigrationFailed));
+    let failure = build_with(&service, &job, &policy(0, 8), &recorder, None, live)
         .await
         .unwrap_err();
     assert_eq!(failure, session_compaction::FailureCode::MigrationFailed);
@@ -641,7 +647,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
                 policy,
                 helper_context_window: Some(100_000),
                 generate: Some(generate),
-                live_state: &no_live_state,
+                live_state: no_live_state(),
             })
             .await
         })
@@ -820,4 +826,89 @@ async fn compaction_summary_stays_within_max_manifest_bytes_across_many_messages
         .unwrap();
     assert!(summary_text(&manifest).len() <= 4_096);
     assert!(manifest.retained_tokens < manifest.input_tokens);
+}
+
+#[compio::test]
+async fn a_thousand_rows_with_a_multi_megabyte_payload_build_promptly_within_the_byte_budget() {
+    let mut texts = (0..1_200)
+        .map(|index| format!("Row {index} touched handler_{index} and store_{index}."))
+        .collect::<Vec<_>>();
+    texts[600] = format!(
+        "Large attachment data:image/png;base64,{}! tail marker {}",
+        "QUJD".repeat(1_000_000),
+        "filler sentence. ".repeat(200_000)
+    );
+    texts.push("Compaction boundary".into());
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Mandatory,
+        4_000_000,
+    )
+    .await;
+    let recorder = recorder();
+    let mut policy = policy(0, 8);
+    policy.max_manifest_bytes = 16_384;
+    let manifest = ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(60),
+        build(&service, &job, &policy, &recorder, None),
+    )
+    .await
+    .expect("manifest building did not finish within 60 seconds")
+    .unwrap();
+    assert!(summary_text(&manifest).len() <= 16_384);
+    assert!(manifest.retained_tokens < manifest.input_tokens);
+    assert_eq!(recorder.calls.load(Ordering::SeqCst), 0);
+}
+
+#[compio::test]
+async fn a_zero_manifest_byte_budget_means_unbounded_for_every_checkpoint_stage() {
+    let texts = long("unbounded", 3);
+    let (_store, service) = prepared(&texts);
+    let job = admit(
+        &service,
+        texts.len(),
+        session_compaction::Trigger::Mandatory,
+        4_096,
+    )
+    .await;
+    let recorder = recorder();
+    let mut policy = policy(0, 8);
+    policy.max_manifest_bytes = 0;
+    let manifest = build(&service, &job, &policy, &recorder, None)
+        .await
+        .unwrap();
+    assert_strict_summary(&manifest, texts.len() as i64);
+    assert!(manifest.retained_tokens < manifest.input_tokens);
+}
+
+#[test]
+fn bounded_text_truncates_multibyte_text_on_character_boundaries_in_one_linear_pass() {
+    let truncated = bounded_text(&"é".repeat(10_000), 100);
+    assert_eq!(truncated.chars().count(), 100);
+    assert!(truncated.starts_with('é') && truncated.ends_with('é'));
+    assert_eq!(truncated.matches('…').count(), 1);
+
+    assert_eq!(bounded_text("日本語のテキスト", 3), "日本語");
+    assert_eq!(bounded_text("  a\0b  ", 16), "ab");
+    assert_eq!(bounded_text("abcdef", 0), "");
+    assert_eq!(bounded_text("   ", 16), "");
+}
+
+#[test]
+fn bounded_text_omits_base64_data_urls_without_scanning_quadratically() {
+    let payload = format!(
+        "before data:image/png;base64,{}! after",
+        "A".repeat(5_000_000)
+    );
+    assert_eq!(bounded_text(&payload, 64), "before [binary omitted]! after");
+    assert_eq!(
+        bounded_text("DATA:image/png;BASE64,QUJD", 64),
+        "[binary omitted]"
+    );
+    let plain = "data:text/plain;base32,abc data:;base64,AAAA";
+    assert_eq!(bounded_text(plain, 128), plain);
+    let adversarial = "data:".repeat(200_000);
+    assert_eq!(bounded_text(&adversarial, 32).chars().count(), 32);
 }

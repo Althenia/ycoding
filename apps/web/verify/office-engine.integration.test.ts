@@ -214,12 +214,11 @@ test("Office opens at a readable working scale and Fit shows the entire floor", 
   await page.close()
 }, 60_000)
 
-test("tablet and desktop Office fill the shell below header and status with no page scroll", async () => {
+test("tablet and desktop Office fill the shell below the header with no page scroll", async () => {
   const page = await requireBrowser().openPage()
   for (const [width, height] of [[1440, 900], [1024, 768], [820, 1180]] as const) {
     await page.setViewport(width, height)
     await page.navigate(url("tool", "&shell=1&team=multi&freeCamera=1"))
-    await page.evaluate(`(() => {document.querySelector('.app > div')?.classList.add('status-strip');document.querySelector('.workspace__main').style.gridArea='workspace'})()`)
     await waitFor(page, "window.__officeGame?.scene.getScene('office').latestFrames.length===3")
     const geometry = await page.evaluate(`(() => {const box=(selector)=>document.querySelector(selector).getBoundingClientRect();return {
       scroll:document.documentElement.scrollHeight,viewport:innerHeight,panelBottom:box('.route-panel').bottom,

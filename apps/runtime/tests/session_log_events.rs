@@ -481,6 +481,64 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
     }).await.unwrap();
 }
 
+fn log_read_seq(item: &v5::SessionLogItem) -> u64 {
+    match &item.kind {
+        Some(v5::session_log_item::Kind::Value76(event)) => event.durable.seq,
+        Some(v5::session_log_item::Kind::Value17(event)) => event.durable.seq,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[compio::test]
+async fn log_read_returns_only_selected_views_in_seq_order_with_bulk_pages_and_watermark() {
+    let _serial = SERIAL.lock().await;
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
+        const READ: &str = "ses_log_read";
+        seed(READ).await;
+        let server = start(support::services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let subject = "s".repeat(500);
+        let mut expected = Vec::new();
+        for index in 0..300u64 {
+            append(NewEvent { id: format!("evt_read_cue_{index}").as_str().into(), aggregate_id: READ.into(), created: 5, type_: "session.cue.detected.1".into(), data: parse_json(&format!(r#"{{"sessionID":"{READ}","cueID":"cue_{index}","kind":"path","subject":"{subject}"}}"#)).unwrap() }).await;
+            expected.push(index * 3);
+            append(NewEvent { id: format!("evt_read_usage_{index}").as_str().into(), aggregate_id: READ.into(), created: 5, type_: "session.usage.recorded.1".into(), data: parse_json(&format!(r#"{{"sessionID":"{READ}","source":"title","cost":0,"tokens":{{"input":0,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}}}}"#)).unwrap() }).await;
+            append(NewEvent { id: format!("evt_read_execution_{index}").as_str().into(), aggregate_id: READ.into(), created: 5, type_: "session.execution.started.1".into(), data: parse_json(&format!(r#"{{"sessionID":"{READ}","appServerTurnID":"msg_turn_{index}"}}"#)).unwrap() }).await;
+        }
+        let read = |after: Option<u64>, limit: Option<u64>, recall: bool, execution: bool| {
+            let request = v5::SessionLogReadRequest {
+                params: v5::SessionLogReadRequestParams { session_id: text(READ) },
+                query: v5::SessionLogReadRequestQuery { after, limit, recall: Some(recall), lifecycle: None, execution: Some(execution) },
+            };
+            request.encode_to_vec()
+        };
+        let outcome = client.call("session.log.read", session_scope(READ), read(None, None, true, false)).await;
+        assert!(matches!(outcome, ycoding_protocol::connection::Outcome::BulkSuccess { .. }), "recall history over the inline limit settles as typed bulk");
+        let first: v5::SessionLogReadResult = success(outcome);
+        assert_eq!(first.data.items.len(), 300);
+        assert_eq!(first.data.watermark, Some(899));
+        assert_eq!(first.data.next, None);
+        let seqs = first.data.items.iter().map(log_read_seq).collect::<Vec<_>>();
+        assert_eq!(seqs, expected);
+        let mut collected = Vec::new();
+        let mut after = None;
+        loop {
+            let page: v5::SessionLogReadResult = success(client.call("session.log.read", session_scope(READ), read(after, Some(100), true, true)).await);
+            assert_eq!(page.data.watermark, Some(899));
+            collected.extend(page.data.items.iter().map(log_read_seq));
+            match page.data.next { Some(next) => after = Some(next), None => break }
+        }
+        let expected = (0..300).flat_map(|index| [index * 3, index * 3 + 2]).collect::<Vec<_>>();
+        assert_eq!(collected, expected);
+        let tail: v5::SessionLogReadResult = success(client.call("session.log.read", session_scope(READ), read(Some(896), None, false, true)).await);
+        assert_eq!(tail.data.items.len(), 1);
+        assert_eq!(tail.data.watermark, Some(899));
+        let none = client.call("session.log.read", session_scope(READ), read(None, None, false, false)).await;
+        support::rejected(none);
+        server.shutdown().await.unwrap();
+    }).await.unwrap();
+}
+
 #[compio::test]
 async fn unknown_durable_events_end_only_their_streams_without_advancing_or_closing_the_connection()
 {

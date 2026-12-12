@@ -242,51 +242,41 @@ impl Service {
     }
 
     pub fn register_standard(&self, now: i64) -> Result<(), Error> {
-        *self
-            .last_standard_now
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(now);
-        let environment = std::env::var("TZ").ok().filter(|value| !value.is_empty());
-        let local = std::fs::read_link("/etc/localtime").ok().and_then(|path| {
-            path.to_str().and_then(|path| {
-                path.split_once("zoneinfo/")
-                    .map(|(_, zone)| zone.to_owned())
-            })
-        });
-        let server = environment.or(local).or_else(|| {
-            std::fs::read_to_string("/etc/timezone")
-                .ok()
-                .map(|zone| zone.trim().to_owned())
-                .filter(|zone| !zone.is_empty())
-        });
-        let zones = standard_zones(server.as_deref());
-        let mut active = BTreeSet::new();
-        active.insert(usage_read::register_standard_summary(
-            &self.sessions.client,
-        )?);
-        for time in [now, now.saturating_add(3_600_000)] {
-            for zone in &zones {
-                for input in usage_read::standard(time, zone.clone())? {
-                    active.insert(usage_read::register_standard_report(
-                        &self.sessions.client,
-                        &input,
-                    )?);
-                }
-            }
-        }
-        usage_read::retain_standard_presentations(&self.sessions.client, &active)?;
-        Ok(())
-    }
-
-    fn warm_standard_presentations(&self) {
-        let _ = usage_read::register_standard_summary(&self.sessions.client);
-        let now = *self
+        let mut configured_now = self
             .last_standard_now
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        *configured_now = Some(now);
+        self.warm_standard_presentations(*configured_now)
+    }
+
+    fn warm_standard_presentations(&self, now: Option<i64>) -> Result<(), Error> {
+        let client = &self.sessions.client;
+        let mut active = BTreeSet::from([usage_read::register_standard_summary(client)?]);
         if let Some(now) = now {
-            let _ = self.register_standard(now);
+            let environment = std::env::var("TZ").ok().filter(|value| !value.is_empty());
+            let local = std::fs::read_link("/etc/localtime").ok().and_then(|path| {
+                path.to_str().and_then(|path| {
+                    path.split_once("zoneinfo/")
+                        .map(|(_, zone)| zone.to_owned())
+                })
+            });
+            let server = environment.or(local).or_else(|| {
+                std::fs::read_to_string("/etc/timezone")
+                    .ok()
+                    .map(|zone| zone.trim().to_owned())
+                    .filter(|zone| !zone.is_empty())
+            });
+            let zones = standard_zones(server.as_deref());
+            for time in [now, now.saturating_add(3_600_000)] {
+                for zone in &zones {
+                    for input in usage_read::standard(time, zone.clone())? {
+                        active.insert(usage_read::register_standard_report(client, &input)?);
+                    }
+                }
+            }
         }
+        usage_read::retain_standard_presentations(client, &active)
     }
 
     fn publish_inner(&self) -> Result<bool, Error> {
@@ -360,7 +350,13 @@ impl Service {
             });
         match result {
             Ok(()) => {
-                self.warm_standard_presentations();
+                let now = self
+                    .last_standard_now
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Err(error) = self.warm_standard_presentations(*now) {
+                    tracing::warn!(%error, "Usage standard presentations could not be registered");
+                }
                 Ok(true)
             }
             Err(Error::Domain {
@@ -737,6 +733,7 @@ impl Service {
             }
             after = next;
             let mut page = UsageStagePage::default();
+            let mut totals = BTreeMap::<Vec<u8>, analytics::UsageCorrection>::new();
             for (row, reference) in rows {
                 let key = row.cell.key();
                 if !prices.contains_key(&reference) {
@@ -815,6 +812,20 @@ impl Service {
                 } else {
                     (Decimal::default(), 0)
                 };
+                if row.cell.family.as_str() == Some("session") && row.cell.span == 900_000 {
+                    let total = totals
+                        .entry(row.cell.session_total().key())
+                        .or_insert_with(|| analytics::UsageCorrection {
+                            amount: Decimal::default(),
+                            requests: 0,
+                            price_ref: reference.key(),
+                        });
+                    total.amount = total.amount.checked_add(&amount)?;
+                    total.requests = total
+                        .requests
+                        .checked_add(requests)
+                        .ok_or(Error::Rejected("Usage count overflow"))?;
+                }
                 page.corrections.push((
                     key,
                     analytics::UsageCorrection {
@@ -827,6 +838,25 @@ impl Service {
             handle
                 .append_usage(build, page)
                 .map_err(usage_read::analytics_error)?;
+            let mut totals = totals.into_iter();
+            loop {
+                let corrections = totals
+                    .by_ref()
+                    .take(analytics::BATCH_SIZE)
+                    .collect::<Vec<_>>();
+                if corrections.is_empty() {
+                    break;
+                }
+                handle
+                    .append_usage(
+                        build,
+                        UsageStagePage {
+                            corrections,
+                            ..UsageStagePage::default()
+                        },
+                    )
+                    .map_err(usage_read::analytics_error)?;
+            }
             std::thread::yield_now();
         }
         let _epoch = self
@@ -852,8 +882,8 @@ impl Service {
         build: &analytics::UsageBuild,
     ) -> Result<(), Error> {
         let session = "session".into();
-        let start = tuple_key(&[KeyPart::String(&session)]);
-        let end = usage_read::upper(&start);
+        let start = tuple_key(&[KeyPart::String(&session), KeyPart::I64(1)]);
+        let end = usage_read::upper(&tuple_key(&[KeyPart::String(&session)]));
         let mut after = None;
         loop {
             let (rows, next) = {

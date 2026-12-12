@@ -14,6 +14,8 @@ Manual workflow runs select `target` (default `full`) and an optional `version`.
 
 Native-layout Desktop installations read `releases?per_page=20` and consider stable, non-draft, non-prerelease `v<semver>` and `desktop-v<semver>` releases. They choose the newest version, preferring the combined release on a tie, and download its Desktop zip and matching checksum manifest. They ignore Web and other tags. With an explicit `targetVersion`, Desktop permits prereleases and uses `desktop-v<target>` only when that non-draft release exists and no non-draft `v<target>` release exists; otherwise it downloads `v<target>` and `ycoding-<target>-checksums.txt`. Bun-era Desktop uses `releases/latest`. `script/install.sh` and `ycoding update`, which runs the installer compiled into `ycoding`, consider only `v*` releases.
 
+The CLI installer removes artifacts from `~/.local/bin` only after it verifies the legacy installation and the destination installation in `~/.ycoding/bin`. A cleanup failure leaves the new installation in place and identifies the artifact that could not be removed. The installer warns when a remaining legacy executable takes precedence on `PATH` and prints shell command-cache guidance when it removes the old executable.
+
 ## Workflow invariants
 
 These rules bind every change to `.github/workflows/release.yml`, `.github/workflows/test.yml`, the setup actions and the release scripts under `script/`.

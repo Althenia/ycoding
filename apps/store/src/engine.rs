@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -57,6 +58,50 @@ impl Options {
 }
 
 type Request = Box<dyn FnOnce(&Arc<Database>, &AtomicBool, &Metadata) + Send>;
+
+struct WriterActivity {
+    epoch: Instant,
+    started: AtomicU64,
+    exited: AtomicBool,
+}
+
+impl WriterActivity {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            started: AtomicU64::new(0),
+            exited: AtomicBool::new(false),
+        }
+    }
+
+    fn begin(&self) {
+        let elapsed = u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+        self.started
+            .store(elapsed.saturating_add(1), Ordering::Release);
+    }
+
+    fn end(&self) {
+        self.started.store(0, Ordering::Release);
+    }
+
+    fn running_for(&self) -> Option<Duration> {
+        let started = self.started.load(Ordering::Acquire);
+        (started != 0).then(|| {
+            self.epoch
+                .elapsed()
+                .saturating_sub(Duration::from_nanos(started - 1))
+        })
+    }
+}
+
+struct WriterExit(Arc<WriterActivity>);
+
+impl Drop for WriterExit {
+    fn drop(&mut self) {
+        self.0.end();
+        self.0.exited.store(true, Ordering::Release);
+    }
+}
 const TRANSACTION_WORK: usize = 65_536;
 const COMPACTION_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const PROJECTION_KEY_TABLES: &[&str] = &[
@@ -256,6 +301,7 @@ struct Shared {
     database: Mutex<Option<Arc<Database>>>,
     sender: Mutex<Option<mpsc::SyncSender<Request>>>,
     writer: ThreadId,
+    activity: Arc<WriterActivity>,
     closed: AtomicBool,
     fenced: Arc<AtomicBool>,
     stamp: Arc<Stamp>,
@@ -370,9 +416,12 @@ impl Store {
         ));
         let owned_database = Arc::clone(&database);
         let owned_fence = Arc::clone(&fenced);
+        let activity = Arc::new(WriterActivity::new());
+        let owned_activity = Arc::clone(&activity);
         let writer = thread::Builder::new()
             .name("ycoding-store-writer".to_owned())
             .spawn(move || {
+                let _exit = WriterExit(Arc::clone(&owned_activity));
                 let metadata = match bootstrap(&owned_database, catalog, initial) {
                     Ok(metadata) => {
                         if ready.send(Ok(metadata.clone())).is_err() {
@@ -386,6 +435,7 @@ impl Store {
                     }
                 };
                 while let Ok(request) = receiver.recv() {
+                    owned_activity.begin();
                     if catch_unwind(AssertUnwindSafe(|| {
                         request(&owned_database, &owned_fence, &metadata)
                     }))
@@ -393,6 +443,7 @@ impl Store {
                     {
                         owned_fence.store(true, Ordering::Release);
                     }
+                    owned_activity.end();
                 }
             })?;
         let metadata = match startup.recv() {
@@ -421,6 +472,7 @@ impl Store {
                     database: Mutex::new(Some(database)),
                     sender: Mutex::new(Some(sender)),
                     writer: writer.thread().id(),
+                    activity,
                     closed: AtomicBool::new(false),
                     fenced,
                     stamp: Arc::new(Stamp {
@@ -758,6 +810,18 @@ impl Client {
         self.0.fenced.load(Ordering::Acquire)
     }
 
+    pub fn writer_stalled(&self, bound: Duration) -> bool {
+        if self.0.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.0.activity.exited.load(Ordering::Acquire)
+            || self
+                .0
+                .activity
+                .running_for()
+                .is_some_and(|running| running >= bound)
+    }
+
     pub fn versions_current(&self, versions: &Versions) -> bool {
         if self.0.closed.load(Ordering::Acquire)
             || self.is_fenced()
@@ -1025,6 +1089,39 @@ impl<R> Receipt<R> {
                 .ready
                 .wait(state)
                 .unwrap_or_else(|error| error.into_inner());
+        }
+    }
+
+    /// Waits at most `timeout`. `None` means the outcome is still unknown: the
+    /// receipt is dropped, which cancels only an operation the writer has not
+    /// claimed; a claimed operation still settles durably.
+    pub fn wait_timeout(self, timeout: Duration) -> Option<Result<R, Error>> {
+        if self.writer == thread::current().id() {
+            return Some(Err(Error::Reentrant));
+        }
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self
+            .completion
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(result) = state.result.take() {
+                return Some(result);
+            }
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(Instant::now()),
+                None => timeout,
+            };
+            if remaining.is_zero() {
+                return None;
+            }
+            state = self
+                .completion
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
     }
 }

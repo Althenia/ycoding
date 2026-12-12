@@ -272,7 +272,17 @@ impl Local {
             Err(compaction_job::CompactionError::Store(failure)) => return Err(failure.into()),
             Err(failure) => return Err(error("compaction.admission", &failure.to_string())),
         };
-        let _ = self.settle(&input, &admitted).await?;
+        let settled = self.settle(&input, &admitted).await?;
+        let retryable = match settled.status.as_str() {
+            Some("failed") => matches!(
+                settled.error_code.as_ref().and_then(|code| code.as_str()),
+                Some("context_limit_unresolved" | "invalid_manifest")
+            ),
+            _ => true,
+        };
+        if !retryable {
+            return Ok(Gate::Exceeded(budget_error(pressure, cap)));
+        }
         Ok(Gate::Restart)
     }
 
@@ -751,23 +761,23 @@ impl Local {
             };
         let generate: Generate<'_> = &generate;
         let policy: &Resolved = &services.compaction;
-        let live = |id: &session::Id| {
-            live_state::load(&services.store.client, id, || {
-                services
-                    .guardrails
-                    .snapshot(id)
-                    .map(|snapshot| live_state::Source {
-                        sequence: snapshot.sequence,
-                        digest: snapshot.digest,
-                    })
+        let client = services.store.client.clone();
+        let guardrails = services.guardrails.clone();
+        let live: compaction::LoadLiveState = std::sync::Arc::new(move |id: &session::Id| {
+            live_state::load(&client, id, || {
+                guardrails.snapshot(id).map(|snapshot| live_state::Source {
+                    sequence: snapshot.sequence,
+                    digest: snapshot.digest,
+                })
             })
             .map(|state| LiveState {
                 required_texts: vec![state.model_text()],
                 protected_state: live_state::protected_state(&state.sources),
             })
             .map_err(|_| session_compaction::FailureCode::MigrationFailed)
-        };
+        });
         let builder = |job: Job| -> ManifestFuture<'_> {
+            let live = live.clone();
             Box::pin(async move {
                 compaction::manifest(Input {
                     store: &services.store,
@@ -775,7 +785,7 @@ impl Local {
                     policy,
                     helper_context_window: resolved.map(|(helper, _)| helper.context_window),
                     generate: resolved.map(|_| generate),
-                    live_state: &live,
+                    live_state: live,
                 })
                 .await
             })

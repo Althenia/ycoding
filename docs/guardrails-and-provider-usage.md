@@ -10,8 +10,8 @@ The named built-in agents (`GSD`, `architech`, `god`, `yangi`, `occam`, `omoikan
 
 Agent definition files are discovered from the global or project YCoding config directories:
 
-- `~/.config/ycoding/agent/**/*.md`
-- `~/.config/ycoding/agents/**/*.md`
+- `~/.ycoding/config/agent/**/*.md`
+- `~/.ycoding/config/agents/**/*.md`
 - `.ycoding/agent/**/*.md`
 - `.ycoding/agents/**/*.md`
 
@@ -161,7 +161,7 @@ The Session sidebar displays the custom-rule count, approvals, blocked actions, 
 
 ### Workspace and user configuration
 
-Place a workspace rule in `.ycoding/guardrails/<rule-name>.md` under the project you open in YCoding. Place a user rule in `~/.config/ycoding/guardrails/<rule-name>.md` with the default configuration location, or under `guardrails/` in the configured global YCoding directory. Use one rule per file; nested directories are not scanned. See [configuration discovery](./configuration.md) for global-directory overrides.
+Place a workspace rule in `.ycoding/guardrails/<rule-name>.md` under the project you open in YCoding. Place a user rule in `~/.ycoding/config/guardrails/<rule-name>.md` with the default configuration location, or under `guardrails/` in the configured global YCoding directory. Use one rule per file; nested directories are not scanned. See [configuration discovery](./configuration.md) for global-directory overrides.
 
 Workspace files can be reviewed and versioned with the repository. User files provide personal defaults across projects; they are not an organization-wide enforcement boundary. The source-layer order above means a matching nearer workspace rule takes precedence over a user rule, including a default rule. A high numeric `priority` changes ordering within its source layer, not across layers. Do not put credentials, account tokens, or private resource inventories in rule files.
 

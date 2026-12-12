@@ -13,7 +13,7 @@ export const helpPages: readonly DocPage[] = [
           {
             kind: "list",
             items: [
-              "**Symptom:** macOS or Linux reports `ycoding: command not found` after installation. **Cause:** The installer added `~/.local/bin` to a shell profile, but the current terminal has not loaded it. **Fix:** Open a new terminal. If it still fails, add `$HOME/.local/bin` to PATH and run `ycoding --version` again.",
+              "**Symptom:** macOS or Linux reports `ycoding: command not found` after installation. **Cause:** The installer added `~/.ycoding/bin` to a shell profile, but the current terminal has not loaded it. **Fix:** Open a new terminal. If it still fails, add `$HOME/.ycoding/bin` to PATH and run `ycoding --version` again.",
               "**Symptom:** The installer says the release is available only for Apple Silicon. **Cause:** The selected release requires Apple Silicon. **Fix:** On Intel macOS or Linux x64, set `YCODING_VERSION` to a release with a matching archive, such as `0.13.1`.",
               "**Symptom:** PowerShell cannot find `ycoding.exe`. **Cause:** The release ZIP has not been extracted, or the shell is in another directory. **Fix:** Change to the extracted folder, then run `.\\ycoding.exe --version`; alternatively use the full path to the extracted executable.",
             ],
@@ -75,7 +75,7 @@ export const helpPages: readonly DocPage[] = [
             kind: "list",
             items: [
               "**Symptom:** A permission request is visible in the transcript. **Cause:** The next tool action needs a permission decision. **Fix:** Read the requested action and resource, then choose an available permission response or reject it in the TUI.",
-              "**Symptom:** A guardrail review is visible. **Cause:** An action matched an `ask` rule in your guardrail configuration files, independently of tool permissions. **Fix:** Inspect the action and rule ID, then choose Deny, Allow once, or Allow for this Session. To stop a default rule from asking, set `enabled: false` in its file under `~/.config/ycoding/guardrails/`.",
+              "**Symptom:** A guardrail review is visible. **Cause:** An action matched an `ask` rule in your guardrail configuration files, independently of tool permissions. **Fix:** Inspect the action and rule ID, then choose Deny, Allow once, or Allow for this Session. To stop a default rule from asking, set `enabled: false` in its file under `~/.ycoding/config/guardrails/`.",
               "**Symptom:** The command is still running and output is incomplete. **Cause:** Foreground shell commands that continue beyond 300 seconds move to the background and report their eventual result. **Fix:** Use the terminal's shell status and output controls to inspect it; do not start a duplicate command unless the first has settled or been cancelled.",
               "**Symptom:** A direct run exits unsuccessfully while an approval is pending. **Cause:** Non-interactive runs cannot accept human input and reject or cancel unresolved blockers. **Fix:** Repeat the task with `ycoding` in an interactive terminal and answer the request there.",
             ],

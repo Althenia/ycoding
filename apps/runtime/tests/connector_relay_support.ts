@@ -309,7 +309,7 @@ async function relayBoundaryMatrix() {
       skew.stop()
     }
     const classes = new Set<string>()
-    for (const fixture of fixtures.filter((entry) => !["hello", "ready"].includes(entry.name))) {
+    for (const fixture of fixtures.filter((entry) => !["hello", "ready"].includes(entry.frame.body.case ?? ""))) {
       classes.add(fixture.frame.body.case!)
       for (const epoch of [undefined, "stale-epoch"]) {
         const peer = new MoqPeer(url, headers, role)

@@ -22,6 +22,8 @@ use ycoding_store::{
 
 pub const AUTHORITATIVE_STATE_PREFIX: &str = "Authoritative current Session state (JSON):";
 
+const GUARDRAIL_STABLE_ATTEMPTS: usize = 16;
+
 const INSTRUCTION_EVENTS: &[&str] = &[
     "session.instructions.updated.2",
     "session.compaction.ended.1",
@@ -152,9 +154,18 @@ pub fn capture_in(tx: &mut Write<'_>, id: &session::Id) -> Result<DatabaseCaptur
 pub fn load<E>(
     client: &Client,
     id: &session::Id,
-    mut guardrails: impl FnMut() -> Result<Source, E>,
+    guardrails: impl FnMut() -> Result<Source, E>,
 ) -> Result<LiveState, LoadError<E>> {
-    loop {
+    load_with_shell_jobs(client, id, guardrails, None)
+}
+
+pub(super) fn load_with_shell_jobs<E>(
+    client: &Client,
+    id: &session::Id,
+    mut guardrails: impl FnMut() -> Result<Source, E>,
+    shell_jobs: Option<&JsonValue>,
+) -> Result<LiveState, LoadError<E>> {
+    for _ in 0..GUARDRAIL_STABLE_ATTEMPTS {
         let before = guardrails().map_err(LoadError::Guardrail)?;
         let snapshot = client.snapshot().map_err(LoadError::Store)?;
         let (capture, tasks) =
@@ -172,14 +183,19 @@ pub fn load<E>(
             })
             .collect::<Result<Vec<_>, Error>>()
             .map_err(LoadError::Store)?;
-        return render(capture, &tasks, current).map_err(LoadError::Store);
+        return render(capture, &tasks, current, shell_jobs).map_err(LoadError::Store);
     }
+    Err(LoadError::Store(Error::Domain {
+        kind: "live_state.unstable",
+        message: "Guardrail state kept changing while live state was read",
+    }))
 }
 
 fn render(
     capture: DatabaseCapture,
     tasks: &[session_orchestration::Task],
     guardrails: Source,
+    shell_jobs: Option<&JsonValue>,
 ) -> Result<LiveState, Error> {
     let state = object([
         (
@@ -212,8 +228,9 @@ fn render(
     .flatten()
     .collect::<Vec<_>>()
     .join("\n\n");
-    let team_view =
-        (!tasks.is_empty()).then(|| orchestration::render_team_observation(tasks, TEAM_VIEW_BYTES));
+    let team_view = (!tasks.is_empty() || shell_jobs.is_some()).then(|| {
+        orchestration::render_team_observation_with_shells(tasks, TEAM_VIEW_BYTES, shell_jobs)
+    });
     let mut rendered = Message::system(text.as_str());
     rendered.volatile = true;
     let approve_for_me_notice = capture.autonomy.approve_for_me_notice();

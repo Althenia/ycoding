@@ -113,6 +113,12 @@ pub fn select(snapshot: &Snapshot, id: &session::Id) -> Result<Vec<Entry>, Error
     plan.apply(history::entries_after(snapshot, id, plan.floor())?)
 }
 
+pub(crate) fn is_checkpoint(message: &session_message::Info) -> bool {
+    matches!(message, session_message::Info::Synthetic(checkpoint) if checkpoint.metadata.as_ref().is_some_and(|metadata| {
+        matches!(metadata.get(&"compactionCheckpoint".into()), Some(JsonValue::Object(_)))
+    }))
+}
+
 pub(crate) struct Plan {
     summary: Option<Summary>,
     exclusions: Option<Exclusions>,

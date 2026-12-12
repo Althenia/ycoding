@@ -986,6 +986,19 @@ pub struct ModelItem {
     pub context_limit: u64,
     pub variants: Vec<String>,
     pub profiles: Vec<ModelProfile>,
+    pub speed: Option<ModelSpeed>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ModelSpeed {
+    pub base: String,
+    pub tier: SpeedTier,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SpeedTier {
+    Fast,
+    Ultrafast,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

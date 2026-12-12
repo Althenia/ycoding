@@ -17,7 +17,7 @@ test("a connector that never answers todo.list does not hold Session hydration o
     request: async (operation, request) => {
       if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}` } }
       if (operation === "session.snapshot") return { status: "ok" as const, value: fixtureSnapshot("ses_a") }
-      if (operation === "session.log") return { status: "ok" as const, value: { watermark: 0 } }
+      if (operation === "session.log.read") return { status: "ok" as const, value: { data: { items: [], watermark: 0 } } }
       if (operation === "session.todo.list") return pending.promise
       if (operation === "notice.subscribe") return { status: "ok" as const, value: { notices: [], total: 0, unavailable: false } }
       if (operation === "session.autonomy.get") return { status: "ok" as const, value: { data: { mode: "normal", permissions: "manual", guardrails: "manual", answers: "manual", effective: { permissions: "manual", guardrails: "manual", answers: "manual", inherited: {}, deferred: false, guardrailsEnabled: true } } } }
@@ -108,7 +108,7 @@ test("a superseded same-Session read cannot overwrite reconnect's newer todo lis
         request: async (operation, request) => {
           if (operation === "event.subscribe") return { status: "ok" as const, value: { subscription_id: `sub-${request?.sessionID}-${reads}` } }
           if (operation === "session.snapshot") return { status: "ok" as const, value: fixtureSnapshot("ses_a") }
-          if (operation === "session.log") return { status: "ok" as const, value: { watermark: 0 } }
+          if (operation === "session.log.read") return { status: "ok" as const, value: { data: { items: [], watermark: 0 } } }
           if (operation === "session.todo.list") return ++reads === 1 ? held.promise : { status: "ok" as const, value: { data: [second] } }
           return { status: "ok" as const, value: { data: [] } }
         },

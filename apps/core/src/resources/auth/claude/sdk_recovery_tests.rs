@@ -40,20 +40,23 @@ async fn cancellation_retires_the_slot_and_waits_for_its_active_owner() {
 #[compio::test]
 async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
     let name_map = NameMap::from_logical_names(ProviderKind::ClaudeCode, &["read"]).unwrap();
-    for (id, name, trailing, has_steer, expected) in [
-        ("toolu_same", "read", None, false, true),
+    for (id, name, trailing, has_steer, receiver_gone, expected) in [
+        ("toolu_same", "read", None, false, false, true),
+        ("toolu_same", "read", None, false, true, true),
         (
             "toolu_same",
             "read",
             Some("TeamView observation"),
             false,
+            false,
             true,
         ),
-        ("toolu_same", "read", Some("User steer"), true, false),
+        ("toolu_same", "read", Some("User steer"), true, false, false),
         (
             "toolu_other",
             "read",
             Some("TeamView observation"),
+            false,
             false,
             false,
         ),
@@ -63,9 +66,16 @@ async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
             Some("TeamView observation"),
             false,
             false,
+            false,
         ),
     ] {
         let (reply, received) = oneshot::channel();
+        let received = if receiver_gone {
+            drop(received);
+            None
+        } else {
+            Some(received)
+        };
         let mut awaiting = PendingBatch::default();
         awaiting.push(
             "toolu_same".into(),
@@ -92,11 +102,19 @@ async fn a_tool_result_can_only_settle_its_original_pending_call_once() {
         }
         let result = turn.resume(&tail, has_steer, &name_map);
         assert_eq!(result.is_ok(), expected);
-        if expected {
-            assert_eq!(result.unwrap(), trailing.into_iter().collect::<Vec<_>>());
-            assert_eq!(received.await.unwrap(), ToolResultPayload::text("fixture"));
+        if receiver_gone {
+            assert_eq!(result.unwrap(), None);
+        } else if expected {
+            assert_eq!(
+                result.unwrap(),
+                Some(trailing.into_iter().map(str::to_owned).collect())
+            );
+            assert_eq!(
+                received.unwrap().await.unwrap(),
+                ToolResultPayload::text("fixture")
+            );
         } else {
-            assert!(received.await.is_err());
+            assert!(received.unwrap().await.is_err());
         }
         assert!(turn.resume(&tail, has_steer, &name_map).is_err());
         turn.request.abort();
@@ -955,7 +973,7 @@ async fn claude_parallel_tool_calls_admit_in_one_batch_and_deliver_both_results(
         json!({"role":"tool","results":[{"id":"toolu_b","name":"grep","text":"match-b","error":false}]}),
         json!({"role":"tool","results":[{"id":"toolu_a","name":"read","text":"file-a","error":false}]}),
     ];
-    let observations = turn.resume(&tail, false, &name_map).unwrap();
+    let observations = turn.resume(&tail, false, &name_map).unwrap().unwrap();
     assert!(observations.is_empty());
     assert_eq!(rx_a.await.unwrap(), ToolResultPayload::text("file-a"));
     assert_eq!(rx_b.await.unwrap(), ToolResultPayload::text("match-b"));
@@ -1058,7 +1076,7 @@ async fn claude_protocol_preserves_output_schema_and_multimodal_tool_results() {
         awaiting,
     };
     let tail = lowered["history"].as_array().unwrap()[2..].to_vec();
-    turn.resume(&tail, false, &name_map).unwrap();
+    assert!(turn.resume(&tail, false, &name_map).unwrap().is_some());
     match rx.await.unwrap() {
         ToolResultPayload::Success {
             value,

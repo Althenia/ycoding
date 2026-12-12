@@ -117,7 +117,7 @@ fn antigravity_failure(error: antigravity::Error) -> Failure {
     }
 }
 
-async fn discover_antigravity(
+pub(crate) async fn discover_antigravity(
     source: Option<&antigravity::CatalogSource>,
     catalog: &ycoding_core::resources::catalog::Catalog,
 ) -> Option<std::sync::Arc<antigravity::LinkedCatalog>> {
@@ -275,13 +275,7 @@ async fn model_list(
         data: v5::ModelListResultData {
             items: models
                 .iter()
-                .map(|info| {
-                    let mut item = catalog_convert::model(info)?;
-                    if info.provider_id.0.as_str() == Some("openai") {
-                        item.speed = catalog_convert::speed(info);
-                    }
-                    Ok(item)
-                })
+                .map(catalog_convert::model)
                 .collect::<Result<_, Failure>>()?,
         },
     })

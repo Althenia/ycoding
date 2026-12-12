@@ -113,8 +113,19 @@ fn bootstrap_child() {
     if case == "events" {
         options.events = Some(feed.clone());
     }
+    if case == "rotation" {
+        options.rotation.max_bytes = 180;
+    }
+    if case == "rotation_concurrent" {
+        options.rotation.max_bytes = 2000;
+    }
     let mut guard = observability::install(options).unwrap();
     match case.as_str() {
+        "rotation" => {
+            for index in 0..10 {
+                tracing::info!(index, "rotated entry");
+            }
+        }
         "levels" => {
             tracing::debug!("debug entry");
             tracing::info!("info entry");
@@ -132,7 +143,7 @@ fn bootstrap_child() {
                 "request complete"
             );
         }
-        "concurrent" => {
+        "concurrent" | "rotation_concurrent" => {
             let workers: Vec<_> = (0..4)
                 .map(|worker| {
                     thread::spawn(move || {
@@ -374,6 +385,48 @@ fn concurrent_processes_append_complete_records_and_distinct_runs() {
     for line in text.lines() {
         assert!(line.starts_with("timestamp=") && line.contains(" level=INFO "));
         assert!(line.contains("worker=") && line.contains("index="));
+        let run = line
+            .split(" run=")
+            .nth(1)
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap();
+        *runs.entry(run).or_insert(0) += 1;
+    }
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.values().copied().collect::<Vec<_>>(), vec![200, 200]);
+}
+
+#[test]
+fn concurrent_processes_preserve_every_record_across_rotations() {
+    use std::io::Read;
+    let dir = Directory::new();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            dir.run("rotation_concurrent", &[]);
+        });
+        scope.spawn(|| {
+            dir.run("rotation_concurrent", &[]);
+        });
+    });
+    let log = dir.file("ycoding.log");
+    let mut content = String::new();
+    let mut archives = 0;
+    for entry in fs::read_dir(log.parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "gz") {
+            archives += 1;
+            flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+                .read_to_string(&mut content)
+                .unwrap();
+        }
+    }
+    content.push_str(&dir.text("ycoding.log"));
+    assert!(archives > 1);
+    let mut runs = BTreeMap::new();
+    for line in content.lines() {
+        assert!(line.starts_with("timestamp=") && line.contains(" level=INFO "));
         let run = line
             .split(" run=")
             .nth(1)
@@ -633,4 +686,27 @@ fn all_or_nothing_resource_decode_and_redaction_cover_every_sink() {
         assert!(!material.contains(secret), "leaked {secret}");
     }
     assert!(material.contains("GET") && material.contains("[REDACTED]"));
+}
+
+#[test]
+fn installation_rotates_readable_gzip_archives() {
+    use std::io::Read;
+    let dir = Directory::new();
+    dir.run("rotation", &[]);
+    let mut content = String::new();
+    let mut count = 0;
+    for entry in fs::read_dir(dir.file("ycoding.log").parent().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|extension| extension == "gz") {
+            count += 1;
+            flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+                .read_to_string(&mut content)
+                .unwrap();
+        }
+    }
+    content.push_str(&dir.text("ycoding.log"));
+    assert!(count > 0);
+    for index in 0..10 {
+        assert!(content.contains(&format!("index={index}")));
+    }
 }

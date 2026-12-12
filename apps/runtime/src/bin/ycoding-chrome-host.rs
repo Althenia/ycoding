@@ -7,7 +7,7 @@ use ycoding_core::resources::config::Roots;
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, parse_json, stringify_json,
 };
-use ycoding_runtime::launch::{BETA_NAMESPACE, CHROME_DISCOVERY_FILENAME, EXIT_FAILURE, EXIT_OK};
+use ycoding_runtime::launch::{CHROME_DISCOVERY_FILENAME, EXIT_FAILURE, EXIT_OK};
 
 const METHOD: &str = "service.address";
 const LIMIT: usize = 64 * 1024;
@@ -101,15 +101,14 @@ fn discovery_file() -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let roots = Roots::runtime(&home, &temp, &std::env::vars().collect::<BTreeMap<_, _>>()).ok()?;
+    let env = std::env::vars().collect::<BTreeMap<_, _>>();
+    let mut roots = Roots::runtime(&home, &temp, &env).ok()?;
     let published = roots.state.join(CHROME_DISCOVERY_FILENAME);
     if published.is_file() {
         return Some(published);
     }
-    let beta = roots
-        .state
-        .with_file_name(BETA_NAMESPACE)
-        .join(CHROME_DISCOVERY_FILENAME);
+    roots.apply_channel("beta", &env);
+    let beta = roots.state.join(CHROME_DISCOVERY_FILENAME);
     beta.is_file().then_some(beta)
 }
 

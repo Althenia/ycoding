@@ -15,13 +15,18 @@ pub(crate) struct Preference {
 }
 
 fn path() -> Option<PathBuf> {
-    let state = std::env::var_os("XDG_STATE_HOME")
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
-        })?;
-    Some(state.join("ycoding").join("model.json"))
+        .filter(|path| path.is_absolute())
+    {
+        return Some(state.join("ycoding").join("model.json"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    Some(home.join(".ycoding").join("state").join("model.json"))
 }
 
 fn models(value: &Value) -> Vec<Value> {
@@ -114,21 +119,25 @@ fn save(preference: &Preference) -> Result<(), String> {
 }
 
 pub(crate) fn toggle_favorite(app: &mut App, model: &Value, profile: Option<&str>) {
+    let Some(family) = crate::model::speed_family(model) else {
+        return;
+    };
     let mut item = json!({"providerID":model["providerID"],"modelID":model["id"]});
     if let Some(profile) = profile {
         item["profile"] = json!(profile);
     }
-    let pref = preference(app);
-    let previous = pref.favorite.clone();
-    if let Some(index) = pref
-        .favorite
-        .iter()
-        .position(|value| key(value) == key(&item))
-    {
-        pref.favorite.remove(index);
-    } else {
-        pref.favorite.insert(0, item);
+    let previous = preference(app).favorite.clone();
+    let mut favorites = previous.clone();
+    favorites.retain(|value| {
+        value["profile"] != item["profile"]
+            || (!same(value, &item)
+                && info(app, value).and_then(crate::model::speed_family) != Some(family))
+    });
+    if favorites.len() == previous.len() {
+        favorites.insert(0, item);
     }
+    let pref = preference(app);
+    pref.favorite = favorites;
     let snapshot = pref.clone();
     if let Err(error) = save(&snapshot) {
         preference(app).favorite = previous;
@@ -631,6 +640,27 @@ mod tests {
             chosen(&fresh),
             json!({"providerID": "other", "id": "c", "profile": "team"})
         );
+    }
+
+    #[test]
+    fn favorite_toggle_removes_existing_speed_routes_in_the_same_family() {
+        let mut app = app(true);
+        let base = app.models[0].clone();
+        app.models.push(model(
+            "test",
+            "accelerated",
+            json!({"speed":{"base":"a","tier":"fast"}}),
+        ));
+        app.actions.models.as_mut().unwrap().favorite = vec![
+            pref("test", "accelerated"),
+            json!({"providerID":"test","modelID":"accelerated","profile":"work"}),
+            pref("other", "a"),
+        ];
+        toggle_favorite(&mut app, &base, None);
+        let favorites = &app.actions.models.as_ref().unwrap().favorite;
+        assert_eq!(favorites.len(), 2);
+        assert_eq!(favorites[0]["profile"], "work");
+        assert_eq!(favorites[1], pref("other", "a"));
     }
 
     #[test]

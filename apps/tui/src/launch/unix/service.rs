@@ -145,21 +145,20 @@ async fn control(action: &str) -> io::Result<String> {
 async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
     let state = discover(managed).await?;
     if action == "compact" {
-        let was_running = match state {
-            State::Stopped(_) => false,
+        let stopped = match state {
+            State::Stopped(_) => None,
             State::Running(owner) => {
                 owner
                     .endpoint
                     .stop_service(&owner.identity.epoch)
                     .await
                     .map_err(client_error)?;
-                wait_stopped(managed, &owner.identity, &owner.lease).await?;
-                true
+                Some(wait_stopped(managed, &owner.identity, &owner.lease).await?)
             }
         };
         let compact_result = run_compact(&managed.bundle).await;
-        if was_running {
-            let restart = managed.start(None).await;
+        if let Some(stale) = stopped {
+            let restart = managed.start(stale.as_ref()).await;
             return match (compact_result, restart) {
                 (Ok(summary), Ok(client)) => {
                     let pid = client.pid();
@@ -195,7 +194,9 @@ async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
                 let client = managed.authenticate(&owner.identity).await?;
                 client.shutdown().await.map_err(client_error)?;
             } else if owner.health != 200 {
-                return Err(io::Error::other("managed runtime is starting or stopping"));
+                return Err(io::Error::other(
+                    "managed runtime is not ready (starting, stopping, or stalled); retry or use service restart",
+                ));
             }
             return Ok(format!(
                 "Managed runtime already running at {} (PID {})",
@@ -209,11 +210,11 @@ async fn apply(managed: &Managed, action: &str) -> io::Result<String> {
                 .stop_service(&owner.identity.epoch)
                 .await
                 .map_err(client_error)?;
-            wait_stopped(managed, &owner.identity, &owner.lease).await?;
+            let stale = wait_stopped(managed, &owner.identity, &owner.lease).await?;
             if action == "stop" {
                 return Ok("Managed runtime stopped".into());
             }
-            (None, "restarted")
+            (stale, "restarted")
         }
     };
     let client = managed.start(previous.as_ref()).await?;
@@ -322,13 +323,20 @@ async fn owns_lease(pid: u64, path: &Path, _: &File) -> io::Result<bool> {
             .any(|line| line == format!("p{pid}").as_bytes()))
 }
 
-async fn wait_stopped(managed: &Managed, expected: &Identity, lease: &File) -> io::Result<()> {
+/// Waits until the owner releases its election lease. The lease, not the registration file,
+/// proves the owner retired: a forced or abnormal exit releases it but leaves the registration
+/// behind, so this returns that stale registration for the next start to replace.
+async fn wait_stopped(
+    managed: &Managed,
+    expected: &Identity,
+    lease: &File,
+) -> io::Result<Option<Identity>> {
     timeout(Duration::from_secs(120), async {
         loop {
             match registration(&managed.registration).await? {
                 Some(next) if &next != expected => return Err(io::Error::other(
                     "another runtime now owns the registration; retry to select it")),
-                None if !held(lease)? => return Ok(()),
+                current if !held(lease)? => return Ok(current),
                 _ => sleep(Duration::from_millis(100)).await,
             }
         }
@@ -343,6 +351,61 @@ mod tests {
         BufResult,
         io::{AsyncRead, AsyncWriteExt},
     };
+
+    #[compio::test]
+    async fn stop_finishes_on_lease_release_despite_a_stale_registration() {
+        let root = std::env::temp_dir().join(format!("ycoding-stopped-{}", random_hex().unwrap()));
+        std::fs::create_dir(&root).unwrap();
+        let managed = Managed {
+            registration: root.join("service.json"),
+            bundle: Bundle {
+                runtime: root.join("runtime"),
+                frontend: root.join("frontend"),
+            },
+            initial: true,
+        };
+        std::fs::write(
+            &managed.registration,
+            serde_json::json!({
+                "id": "owner-a", "pid": 101, "version": "fixture", "password": "synthetic",
+                "url": "http://127.0.0.1:9"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let lease_path = root.join("service.json.lock");
+        let owner = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lease_path)
+            .unwrap();
+        owner.lock().unwrap();
+        let expected = registration(&managed.registration).await.unwrap().unwrap();
+        let lease = open_lease(&lease_path).unwrap().unwrap();
+
+        let exited = async {
+            sleep(Duration::from_millis(300)).await;
+            drop(owner);
+        };
+        let (stale, ()) = timeout(Duration::from_secs(5), async {
+            futures_util::join!(wait_stopped(&managed, &expected, &lease), exited)
+        })
+        .await
+        .expect("a released lease proves the owner retired");
+        assert!(stale.unwrap().as_ref() == Some(&expected));
+
+        std::fs::remove_file(&managed.registration).unwrap();
+        let withdrawn = timeout(
+            Duration::from_secs(5),
+            wait_stopped(&managed, &expected, &lease),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(withdrawn.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[compio::test]
     async fn discovery_retries_a_replaced_registration_but_preserves_stable_auth_failures() {

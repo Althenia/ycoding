@@ -83,12 +83,12 @@ fn native_usage_is_ready_before_the_sql_mirror_and_respects_privacy_changes() {
     )
     .unwrap();
     let client = store.client();
-    let _reports = report_support::start(client.clone());
     client
         .submit(|tx| UsageAnalyticsRequestTable::insert(tx, &fact(1, None, Some(0.25), None)))
         .unwrap()
         .wait()
         .unwrap();
+    let _reports = report_support::start(client.clone());
     let delivery = || {
         client
             .snapshot()
@@ -147,7 +147,6 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
     )
     .unwrap();
     let client = store.client();
-    let _reports = report_support::start(client.clone());
     client
         .submit(|tx| {
             for index in 1..=64 {
@@ -167,6 +166,7 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
         .unwrap()
         .wait()
         .unwrap();
+    let _reports = report_support::start(client.clone());
 
     let statement = client.read_statement(88);
     let views =
@@ -177,14 +177,25 @@ fn native_usage_publishes_backend_facts_with_a_bounded_source_read() {
         &parse_json(r#"{"group":"model","from":900000,"to":58500000}"#).unwrap(),
     )
     .unwrap();
-    demand_support::prepare(&client, None, &[]).unwrap();
+    let handle = client.analytics().unwrap();
+    handle
+        .retain_standard_presentations(&Default::default())
+        .unwrap();
+    let unmetered_views =
+        ycoding_core::usage_view::Service::new(Service::new(client.clone()), None);
+    assert!(unmetered_views.publish().unwrap());
+    handle.prepare_presentations().unwrap();
     let report_statement = client.read_statement(80);
-    demand_support::prepare(
+    let prepared = demand_support::prepare(
         report_statement.client(),
         None,
         std::slice::from_ref(&input),
-    )
-    .unwrap();
+    );
+    assert!(
+        prepared.is_ok(),
+        "{prepared:?}; {:?}",
+        report_statement.usage()
+    );
     let report = Service::new(client)
         .usage_report_all(&input)
         .unwrap()
@@ -728,12 +739,12 @@ fn a_location_boot_keeps_the_published_usage_unless_its_pricing_changed() {
     )
     .unwrap();
     let client = store.client();
-    let _reports = report_support::start(client.clone());
     client
         .submit(|tx| UsageAnalyticsRequestTable::insert(tx, &fact(1, None, None, None)))
         .unwrap()
         .wait()
         .unwrap();
+    let _reports = report_support::start(client.clone());
     let pricing = Arc::new(Mutex::new(Some(Pricing {
         provider: Vec::new(),
         router: Vec::new(),

@@ -182,7 +182,7 @@ describe("selected Session recovery", () => {
             : snapshot("ses_a", [userMessage("msg_1", "before"), userMessage("msg_2", "while away")], 3, "source-1"))
           return true
         }
-        if (request.operation === "session.log" && request.sessionID === "ses_a") {
+        if (request.operation === "session.log.read" && request.sessionID === "ses_a") {
           logs.push({ socket: index, after: request.input?.after })
           return false
         }

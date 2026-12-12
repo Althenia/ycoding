@@ -226,6 +226,7 @@ pub struct ModelItem {
     pub output_limit: u64,
     pub variants: Vec<String>,
     pub profiles: Vec<ModelProfile>,
+    pub speed: Option<crate::ui::ModelSpeed>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2828,7 +2829,43 @@ fn model_item(value: &Value) -> Result<ModelItem, WorkspaceError> {
         output_limit: integer(limits, "output")?,
         variants,
         profiles,
+        speed: value
+            .get("speed")
+            .filter(|value| !value.is_null())
+            .map(|speed| {
+                let tier = match text(speed, "tier")? {
+                    "fast" => crate::ui::SpeedTier::Fast,
+                    "ultrafast" => crate::ui::SpeedTier::Ultrafast,
+                    _ => return Err(INVALID_DATA),
+                };
+                Ok(crate::ui::ModelSpeed {
+                    base: bounded(text(speed, "base")?, 1024)?,
+                    tier,
+                })
+            })
+            .transpose()?,
     })
+}
+
+#[cfg(test)]
+mod model_speed_tests {
+    use super::*;
+
+    #[test]
+    fn parses_only_declared_speed_metadata() {
+        let mut model = json!({"id":"route", "providerID":"provider", "name":"Route Fast", "status":"active", "enabled":true, "limit":{"context":100,"output":10}, "variants":[]});
+        assert_eq!(model_item(&model).unwrap().speed, None);
+        model["speed"] = json!({"base":"base", "tier":"fast"});
+        assert_eq!(
+            model_item(&model).unwrap().speed,
+            Some(crate::ui::ModelSpeed {
+                base: "base".into(),
+                tier: crate::ui::SpeedTier::Fast
+            })
+        );
+        model["speed"]["tier"] = json!("unknown");
+        assert!(model_item(&model).is_err());
+    }
 }
 
 pub(crate) fn shell_owner(shell: &Value) -> Option<&str> {

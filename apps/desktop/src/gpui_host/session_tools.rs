@@ -71,6 +71,7 @@ pub(super) enum Event {
     UseIdeSelection,
     ExternalEditor,
     Model(Option<ui::ModelIdentity>),
+    Speed(ui::ModelChoice),
     Profile(Option<String>),
     Variant(Option<String>),
     CommitRevert(String),
@@ -799,6 +800,7 @@ impl Desktop {
                     variant: None,
                 });
             }
+            Event::Speed(choice) => editor.model = Some(choice),
             Event::Profile(profile) => {
                 if let Some(model) = &mut editor.model {
                     model.profile = profile;
@@ -923,7 +925,16 @@ impl Desktop {
                                 format!(
                                     "Use {} / {}{}{}.",
                                     choice.identity.provider_id,
-                                    choice.identity.id,
+                                    side_catalog(&self.state, editor)
+                                        .and_then(|catalog| catalog
+                                            .items
+                                            .iter()
+                                            .find(|item| item.identity == choice.identity)
+                                            .map(|item| crate::model_picker::display_name(
+                                                &catalog.items,
+                                                item
+                                            )))
+                                        .unwrap_or_else(|| choice.identity.id.clone()),
                                     choice
                                         .profile
                                         .as_ref()
@@ -1468,16 +1479,30 @@ impl Desktop {
         };
         let enabled = !editor.busy();
         let mut models = div().flex().flex_wrap().gap_1();
-        for item in catalog
-            .items
-            .iter()
-            .filter(|item| item.enabled || !item.profiles.is_empty())
-        {
+        for row in crate::model_picker::rows(&catalog.items, &[], "") {
+            let item = row.item;
+            if !item.enabled && item.profiles.is_empty() {
+                continue;
+            }
             let selected = editor
                 .model
                 .as_ref()
-                .is_some_and(|choice| choice.identity == item.identity);
-            let label = view::safe_text(&format!("{} · {}", item.name, item.identity.provider_id));
+                .and_then(|choice| {
+                    catalog
+                        .items
+                        .iter()
+                        .find(|candidate| candidate.identity == choice.identity)
+                })
+                .is_some_and(|candidate| {
+                    candidate.identity.provider_id == item.identity.provider_id
+                        && crate::model_picker::family(candidate)
+                            == crate::model_picker::family(item)
+                });
+            let label = view::safe_text(&format!(
+                "{} · {}",
+                crate::model_picker::display_name(&catalog.items, item),
+                item.identity.provider_id
+            ));
             models = models.child(self.tool_choice(
                 &label,
                 selected,
@@ -1492,6 +1517,21 @@ impl Desktop {
                 .iter()
                 .find(|item| item.identity == choice.identity)
         {
+            let mut speeds = crate::model_picker::speeds(
+                &catalog.items,
+                item,
+                choice.profile.as_deref(),
+                choice.variant.as_deref(),
+            )
+            .peekable();
+            if speeds.peek().is_some() {
+                let mut options = div().flex().flex_wrap().gap_1();
+                for (label, active, next) in speeds {
+                    options =
+                        options.child(self.tool_choice(label, active, enabled, Event::Speed(next)));
+                }
+                panel = panel.child("Model speed").child(options);
+            }
             let mut profiles = div().flex().flex_wrap().gap_1();
             if item.enabled {
                 profiles = profiles.child(self.tool_choice(

@@ -13,6 +13,7 @@ use crate::session::{
     review::{self, FingerprintInput, GrantKind},
 };
 use futures_channel::oneshot;
+use futures_util::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Bound,
@@ -932,7 +933,9 @@ impl Permissions {
         request: permission::Request,
         agent: Option<LosslessString>,
     ) -> Result<Admission, Error> {
-        self.admit(request, agent, true, false)
+        self.admit(request, agent, true, false, true)
+            .now_or_never()
+            .expect("blocking admission settles its store writes without suspending")
     }
 
     fn rule_effect(
@@ -960,17 +963,20 @@ impl Permissions {
         ))
     }
 
-    fn admit(
+    /// `blocking` settles store writes with `Receipt::wait` for the synchronous
+    /// `ask` entry; async callers pass `false` and never block a compio worker.
+    async fn admit(
         &self,
         request: permission::Request,
         agent: Option<LosslessString>,
         consume_review: bool,
         deferred: bool,
+        blocking: bool,
     ) -> Result<Admission, Error> {
         let authority = self.configured(&request, agent.as_ref())?;
         let effect = self.rule_effect(&request, &authority)?;
         let effect = if effect == Effect::Ask && authority.autonomy.can_auto_permission() {
-            self.assessed(
+            self.record_assessment(
                 &request,
                 Assessment {
                     outcome: "allow",
@@ -979,30 +985,40 @@ impl Permissions {
                     escalation: None,
                     coordination: None,
                 },
-            )?;
+                blocking,
+            )
+            .await?;
             Effect::Allow
         } else {
             effect
         };
         let reviews = self.0.reviews.get().cloned();
-        let effect = match &reviews {
-            Some((reviews, workdir))
-                if effect == Effect::Ask
-                    && consume_review
-                    && reviews
+        let consumed = match &reviews {
+            Some((reviews, workdir)) if effect == Effect::Ask && consume_review => {
+                let fingerprint = admission_fingerprint(&request, workdir, deferred);
+                if blocking {
+                    reviews.service.consume_now(
+                        &request.session_id,
+                        GrantKind::Permission,
+                        &fingerprint,
+                        now(),
+                    )
+                } else {
+                    reviews
                         .service
-                        .consume_now(
+                        .consume(
                             &request.session_id,
                             GrantKind::Permission,
-                            &admission_fingerprint(&request, workdir, deferred),
+                            &fingerprint,
                             now(),
                         )
-                        .map_err(Error::Review)? =>
-            {
-                Effect::Allow
+                        .await
+                }
+                .map_err(Error::Review)?
             }
-            _ => effect,
+            _ => false,
         };
+        let effect = if consumed { Effect::Allow } else { effect };
         let id = request.id.clone();
         if effect == Effect::Ask && deferred {
             let (reviews, workdir) = reviews.ok_or(Error::ReviewUnavailable)?;
@@ -1215,7 +1231,7 @@ impl Permissions {
             else {
                 unreachable!()
             };
-            self.assessed(
+            self.record_assessment(
                 &request,
                 Assessment {
                     outcome: "escalate",
@@ -1224,7 +1240,9 @@ impl Permissions {
                     escalation: Some(&escalation),
                     coordination: None,
                 },
-            )?;
+                blocking,
+            )
+            .await?;
             request.escalation = Some(escalation);
             reviewed = true;
         }
@@ -1325,7 +1343,15 @@ impl Permissions {
         let resources = request.resources.clone();
         let configured = self.configured(&request, agent.as_ref())?.configured;
         let coordinator = self.coordinator_denied(&request)?;
-        let admission = self.admit(request.clone(), agent.clone(), consume_review, deferred)?;
+        let admission = self
+            .admit(
+                request.clone(),
+                agent.clone(),
+                consume_review,
+                deferred,
+                false,
+            )
+            .await?;
         if admission.effect == Effect::Deny {
             return Err(Error::Blocked {
                 rules: configured
@@ -1433,6 +1459,19 @@ impl Permissions {
             .submit(move |tx| crate::session::projector::append(tx, &event).map(|_| ()))?;
         receipt.await?;
         Ok(())
+    }
+
+    async fn record_assessment(
+        &self,
+        request: &permission::Request,
+        assessment: Assessment<'_>,
+        blocking: bool,
+    ) -> Result<(), Error> {
+        if blocking {
+            return self.assessed(request, assessment);
+        }
+        self.append_assessed_event(Self::assessed_event(request, assessment)?)
+            .await
     }
 
     fn assessed(

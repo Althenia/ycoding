@@ -1259,7 +1259,7 @@ async fn release(
             .shutdown()
             .await
             .map_err(|_| unavailable("Usage dashboard worker")),
-        globals.composition.stop_reports(),
+        globals.composition.stop_reports().await,
         locations.map_or(Ok(()), Locations::close),
         close_parent(parent).await,
         globals.close().await,
@@ -2393,6 +2393,10 @@ impl Factory {
                 permissions: services.permissions.clone(),
             })
             .with_title(title);
+            let runner = match execution::Execution::global() {
+                Some(execution) => runner.with_shell_jobs(execution.jobs().clone()),
+                None => runner,
+            };
             let runner = match refresh {
                 Some(refresh) => runner.with_refresh(refresh),
                 None => runner,

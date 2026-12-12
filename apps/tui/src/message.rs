@@ -7,7 +7,7 @@ use crate::{
     wire::field,
 };
 use serde_json::Value;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -121,14 +121,14 @@ const REMOVED_ROW: Color = rgb(43, 34, 40);
 const REMOVED_GUTTER: Color = rgb(45, 31, 38);
 
 struct Canvas {
-    cells: Vec<(String, Color, Color, bool)>,
+    cells: Vec<(Cow<'static, str>, Color, Color, bool)>,
     links: Vec<terminal::LinkSpan>,
 }
 
 impl Canvas {
     fn new(width: usize) -> Self {
         Self {
-            cells: vec![(" ".into(), TEXT, BACKGROUND, false); width],
+            cells: vec![(Cow::Borrowed(" "), TEXT, BACKGROUND, false); width],
             links: Vec::new(),
         }
     }
@@ -162,9 +162,9 @@ impl Canvas {
                 break;
             }
             let bg = self.cells[x].2;
-            self.cells[x] = (text.clone(), *fg, bg, *bold);
+            self.cells[x] = (Cow::Owned(text.clone()), *fg, bg, *bold);
             for offset in 1..cells {
-                self.cells[x + offset].0 = String::new();
+                self.cells[x + offset].0 = Cow::Borrowed("");
             }
             x += cells;
         }
@@ -200,7 +200,10 @@ impl Canvas {
             match spans.last_mut() {
                 Some((_, current)) if last == Some(key) => current.push_str(&text),
                 _ => {
-                    spans.push((crate::theme::semantic_style(style(fg, bg, bold)), text));
+                    spans.push((
+                        crate::theme::semantic_style(style(fg, bg, bold)),
+                        text.into_owned(),
+                    ));
                     last = Some(key);
                 }
             }
@@ -269,25 +272,31 @@ fn wrap(glyphs: &[Glyph], width: usize) -> Vec<Vec<Glyph>> {
     if !word.is_empty() {
         words.push((gap, word));
     }
+    let mut used = 0;
     for (gap, word) in words {
-        let used = glyph_width(&current);
         let size = glyph_width(&word);
         if !current.is_empty() && used + gap + size <= width {
             let space = (" ".to_owned(), word[0].1, false);
             current.extend(std::iter::repeat_n(space, gap));
             current.extend(word);
+            used += gap + size;
             continue;
         }
         if !current.is_empty() {
             lines.push(std::mem::take(&mut current));
+            used = 0;
         } else if lines.is_empty() && gap + size <= width {
             current.extend(std::iter::repeat_n((" ".to_owned(), word[0].1, false), gap));
+            used += gap;
         }
         for glyph in word {
-            if glyph_width(&current) + glyph.0.width() > width {
+            let cells = glyph.0.width();
+            if used + cells > width {
                 lines.push(std::mem::take(&mut current));
+                used = 0;
             }
             current.push(glyph);
+            used += cells;
         }
     }
     if !current.is_empty() || lines.is_empty() {
@@ -345,13 +354,14 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
     if !word.is_empty() {
         words.push((gap, word));
     }
+    let mut used = 0;
     for (gap, word) in words {
-        let used: usize = current.iter().map(|(g, _)| g.0.width()).sum();
         let size: usize = word.iter().map(|(g, _)| g.0.width()).sum();
         if !current.is_empty() && used + gap + size <= width {
             let space = ((" ".to_owned(), word[0].0.1, false), None);
             current.extend(std::iter::repeat_n(space, gap));
             current.extend(word);
+            used += gap + size;
             continue;
         }
         if !current.is_empty() {
@@ -360,22 +370,26 @@ fn wrap_linked(glyphs: &[LinkedGlyph], width: usize) -> Vec<MarkdownRow> {
                 std::mem::take(&mut current),
                 std::mem::replace(&mut meta, next),
             ));
+            used = 0;
         } else if lines.is_empty() && gap + size <= width {
             current.extend(std::iter::repeat_n(
                 ((" ".to_owned(), word[0].0.1, false), None),
                 gap,
             ));
+            used += gap;
         }
         for item in word {
-            let used: usize = current.iter().map(|(g, _)| g.0.width()).sum();
-            if used + item.0.0.width() > width {
+            let cells = item.0.0.width();
+            if used + cells > width {
                 let next = terminal::CopyMeta::SoftWrap { space: false };
                 lines.push((
                     std::mem::take(&mut current),
                     std::mem::replace(&mut meta, next),
                 ));
+                used = 0;
             }
             current.push(item);
+            used += cells;
         }
     }
     if !current.is_empty() || lines.is_empty() {
@@ -2135,6 +2149,7 @@ pub(crate) fn dot_activity(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn user(
+    message_id: Option<&str>,
     text: &str,
     files: &[Value],
     skills: &[Value],
@@ -2442,16 +2457,22 @@ pub(crate) fn user(
     let action = if receipt.retry { " · Retry send" } else { "" };
     let action_start = (right + 1).saturating_sub(terminal::cell_width(action));
     let label = terminal::trim_cells(&terminal::safe(&receipt.label), action_start);
-    status.put(
-        action_start.saturating_sub(terminal::cell_width(&label)),
-        &label,
-        receipt.color,
-        false,
-    );
+    let label_start = action_start.saturating_sub(terminal::cell_width(&label));
+    let copy_col = message_id
+        .filter(|_| !text.trim().is_empty())
+        .and_then(|_| label_start.checked_sub(2).map(|max| left.min(max)));
+    if let Some(col) = copy_col {
+        status.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
+    }
+    status.put(label_start, &label, receipt.color, false);
     if receipt.retry {
         status.put(action_start, action, INFO, false);
     }
     let mut status = status.line();
+    status.hit = copy_col.map(|col| Hit::CopyMessage {
+        message: message_id.unwrap_or_default().to_owned(),
+        col: col + ORIGIN,
+    });
     status.selectable = terminal::SelectionArea::None;
     frame.lines.push(status);
     if root {
@@ -2914,6 +2935,80 @@ fn structured_patches(part: &Value) -> Vec<Patch> {
         .collect()
 }
 
+const WORKTREE_MARKER: &str = "/worktrees/repo_";
+
+fn worktree_name(after_marker: &str) -> Option<&str> {
+    let (key, tail) = after_marker.split_once('/')?;
+    if key.len() != 64
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let end = tail
+        .bytes()
+        .take_while(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        .count();
+    (matches!(end, 1..=63) && tail.as_bytes().first() != Some(&b'-')).then(|| &tail[..end])
+}
+
+fn worktree_summary(text: &str) -> String {
+    let mut result = String::new();
+    let mut cursor = 0;
+    let boundary = |ch: char| {
+        ch.is_whitespace()
+            || matches!(
+                ch,
+                '\'' | '"' | '=' | '(' | ')' | '[' | ']' | ',' | ';' | '&' | '|' | '<' | '>'
+            )
+    };
+    while let Some(relative) = text[cursor..].find(WORKTREE_MARKER) {
+        let marker = cursor + relative;
+        let after = marker + WORKTREE_MARKER.len();
+        let before = &text[cursor..marker];
+        let quote = before
+            .char_indices()
+            .fold(None, |open, (index, ch)| match (open, ch) {
+                (None, '\'' | '"') => Some((index, ch)),
+                (Some((_, quote)), ch) if ch == quote => None,
+                _ => open,
+            });
+        let start = cursor
+            + quote
+                .map(|(index, _)| index + 1)
+                .filter(|&index| before[index..].starts_with('/'))
+                .unwrap_or_else(|| {
+                    before
+                        .char_indices()
+                        .rev()
+                        .find(|(_, ch)| boundary(*ch))
+                        .map_or(0, |(index, ch)| index + ch.len_utf8())
+                });
+        let prefix = &text[start..marker];
+        if (prefix.is_empty() || prefix.starts_with('/'))
+            && let Some(name) = worktree_name(&text[after..])
+        {
+            let end = after + 65 + name.len();
+            if text[end..]
+                .chars()
+                .next()
+                .is_none_or(|ch| ch == '/' || boundary(ch))
+            {
+                result.push_str(&text[cursor..start]);
+                result.push_str("worktree ");
+                result.push_str(name);
+                cursor = end;
+                continue;
+            }
+        }
+        result.push_str(&text[cursor..after]);
+        cursor = after;
+    }
+    result.push_str(&text[cursor..]);
+    result
+}
+
 fn format_path(input: &str, base: &str) -> String {
     if input.is_empty() {
         return String::new();
@@ -2938,7 +3033,20 @@ fn format_path(input: &str, base: &str) -> String {
     if absolute == base {
         return ".".into();
     }
-    if let Some(relative) = absolute.strip_prefix(&format!("{base}/")) {
+    let relative = absolute.strip_prefix(&format!("{base}/"));
+    if let Some(relative) = relative
+        && !relative.contains("worktrees/repo_")
+    {
+        return relative.to_owned();
+    }
+    if let Some((_, tail)) = absolute.split_once(WORKTREE_MARKER)
+        && let Some((_, path)) = tail.split_once('/')
+        && worktree_name(tail)
+            .is_some_and(|name| path == name || path[name.len()..].starts_with('/'))
+    {
+        return format!("worktree {path}");
+    }
+    if let Some(relative) = relative {
         return relative.to_owned();
     }
     if let Ok(home) = std::env::var("HOME")
@@ -3094,6 +3202,7 @@ fn activity_tool(frame: &mut Frame, part: &Value) {
     } else {
         format!("{tool} {detail}")
     };
+    let text = worktree_summary(&text);
     let summary = if background {
         Some("background".to_owned())
     } else if kind == "skill" && status == "completed" {
@@ -4138,7 +4247,7 @@ fn execute(frame: &mut Frame, part: &Value) {
             "error" => "failed",
             _ => continue,
         };
-        let args = primitive_summary(&call["input"]);
+        let args = worktree_summary(&primitive_summary(&call["input"]));
         let args = if args.is_empty() {
             args
         } else {
@@ -4662,6 +4771,7 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
         complete(&mut rows);
     }
     let base = context.app.location.directory.as_str();
+    let mut headed = false;
     for (row_index, row) in rows.into_iter().enumerate() {
         match row {
             Row::Text(part, index) => {
@@ -4672,7 +4782,8 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                         found.message == frame.message && found.part == format!("text:{index}")
                     })
                     .map(|_| crate::find::ACTIVE);
-                if index == 0 {
+                if !headed {
+                    headed = true;
                     let (label, color) = if context.root {
                         ("YCODING".to_owned(), SUCCESS)
                     } else {
@@ -4686,7 +4797,22 @@ pub(crate) fn assistant(context: &mut Assistant, message: &Value, width: usize) 
                             INFO,
                         )
                     };
-                    frame.row(0, &glyphs(&label, color, true));
+                    let mut heading = frame.canvas();
+                    heading.put(0, &label, color, true);
+                    let copy_col =
+                        Some(terminal::cell_width(&label) + 1).filter(|col| *col < frame.span());
+                    if let Some(col) = copy_col {
+                        heading.put(col, crate::message_menu::COPY_ICON, SUBDUED, false);
+                    }
+                    let mut line = heading.line();
+                    if let Some(col) = copy_col {
+                        line.hit = Some(Hit::CopyMessage {
+                            message: frame.message.to_owned(),
+                            col: col + ORIGIN,
+                        });
+                        line.selectable = terminal::SelectionArea::Text(ORIGIN..col + ORIGIN);
+                    }
+                    frame.lines.push(line);
                     frame.blank();
                 }
                 for row in context.markdown_cache.rows(
@@ -5172,7 +5298,10 @@ pub(crate) fn other(context: &Assistant, message: &Value, width: usize) -> Vec<L
             frame.activity(
                 (lifecycle.marker(), lifecycle.color),
                 &glyphs(
-                    &format!("$ {}", field(message, "command").unwrap_or_default()),
+                    &worktree_summary(&format!(
+                        "$ {}",
+                        field(message, "command").unwrap_or_default()
+                    )),
                     TEXT,
                     false,
                 ),
@@ -5252,7 +5381,18 @@ mod tests {
             retry: false,
         };
         let skills = [json!({"id":"review","name":"Review"})];
-        let rows = super::user(text, &[], &skills, &receipt, true, 100, "ycoding", 0, true);
+        let rows = super::user(
+            Some("user"),
+            text,
+            &[],
+            &skills,
+            &receipt,
+            true,
+            100,
+            "ycoding",
+            0,
+            true,
+        );
         let (row, line) = rows
             .iter()
             .enumerate()
@@ -5278,7 +5418,18 @@ mod tests {
         let mut selected = crate::text_selection::Selection::new(frame, row, col, false);
         selected.update(row, col + 6);
         assert_eq!(selected.text(), "$review");
-        let plain = super::user(text, &[], &[], &receipt, true, 100, "ycoding", 0, true);
+        let plain = super::user(
+            Some("user"),
+            text,
+            &[],
+            &[],
+            &receipt,
+            true,
+            100,
+            "ycoding",
+            0,
+            true,
+        );
         assert!(plain.iter().all(|line| line.skill_dollars.is_empty()));
     }
 
@@ -5297,6 +5448,7 @@ mod tests {
                 retry: false,
             };
             let rows = super::user(
+                Some("user"),
                 "Long wrapped message before the skill $daedalus and more text",
                 &[],
                 &[json!({"id":"daedalus", "name":"daedalus"})],
@@ -5419,7 +5571,18 @@ mod tests {
             color: super::INFO,
             retry: false,
         };
-        let rows = super::user(text, &files, &[], &receipt, true, 100, "ycoding", 0, true);
+        let rows = super::user(
+            Some("user"),
+            text,
+            &files,
+            &[],
+            &receipt,
+            true,
+            100,
+            "ycoding",
+            0,
+            true,
+        );
         let line = rows.iter().find(|line| line.text.contains("bold")).unwrap();
         assert!(!line.text.contains("**"));
         let highlights = line
@@ -5468,7 +5631,18 @@ mod tests {
                 color: super::INFO,
                 retry: false,
             };
-            let rows = super::user(text, &files, &[], &receipt, true, 50, "ycoding", 0, true);
+            let rows = super::user(
+                Some("user"),
+                text,
+                &files,
+                &[],
+                &receipt,
+                true,
+                50,
+                "ycoding",
+                0,
+                true,
+            );
             let highlighted = rows
                 .iter()
                 .flat_map(|line| super::terminal::cells(line, 80))
@@ -5478,6 +5652,209 @@ mod tests {
             assert!(highlighted.contains("[Image 1]"), "{highlighted:?}");
             assert!(rows.iter().any(|line| line.text.contains("clipboard.png")));
         }
+    }
+
+    #[test]
+    fn copy_icons_use_message_identity_and_exclude_selection() {
+        let receipt = super::Receipt {
+            label: "✓".into(),
+            color: super::INFO,
+            retry: false,
+        };
+        let render = |id, text, width| {
+            super::user(
+                id,
+                text,
+                &[],
+                &[],
+                &receipt,
+                true,
+                width,
+                "ycoding",
+                0,
+                true,
+            )
+        };
+        let rows = render(Some("user-id"), "hello", 80);
+        let row = rows
+            .iter()
+            .find(|line| matches!(line.hit, Some(super::Hit::CopyMessage { .. })))
+            .unwrap();
+        let Some(super::Hit::CopyMessage { message, col }) = &row.hit else {
+            unreachable!()
+        };
+        assert_eq!(message, "user-id");
+        assert_eq!(
+            super::terminal::cells(row, row.text.chars().count())[*col].1,
+            crate::message_menu::COPY_ICON
+        );
+        assert_eq!(row.selectable, super::terminal::SelectionArea::None);
+        assert!(
+            render(None, "hello", 80)
+                .iter()
+                .all(|line| line.hit.is_none())
+        );
+        assert!(
+            render(Some("user-id"), "", 80)
+                .iter()
+                .all(|line| line.hit.is_none())
+        );
+        let _ = render(Some("user-id"), "hello", 1);
+
+        let app = app(
+            json!([{"id":"assistant-id", "type":"assistant", "content":[{"type":"text", "text":""}, {"type":"text", "text":"answer"}]}]),
+        );
+        let mut cache = super::MarkdownCache::default();
+        let mut context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 0,
+            still: true,
+        };
+        let rows = super::assistant(&mut context, &app.transcript.messages[0], 80);
+        let row = rows
+            .iter()
+            .find(|line| line.text.contains("YCODING"))
+            .unwrap();
+        let Some(super::Hit::CopyMessage { message, col }) = &row.hit else {
+            panic!("missing assistant copy icon")
+        };
+        assert_eq!(message, "assistant-id");
+        assert_eq!(
+            super::terminal::cells(row, 84)[*col].1,
+            crate::message_menu::COPY_ICON
+        );
+        assert_eq!(
+            row.selectable,
+            super::terminal::SelectionArea::Text(super::ORIGIN..*col)
+        );
+    }
+
+    #[test]
+    fn worktree_summary_tool_rows_keep_commands_and_details() {
+        let root = format!(
+            "/srv/data/ycoding/worktrees/repo_{}/feature-a",
+            "a".repeat(64)
+        );
+        let command = format!("cd '{root}/src' && cargo check");
+        let url = format!("https://example.test{root}/result");
+        for status in ["streaming", "running", "completed", "error"] {
+            let part = json!({"id":"call", "name":"shell", "state":{
+                "status":status, "input":{"command":command},
+                "error":{"message":format!("result {url}")},
+                "content":[{"type":"text", "text":format!("result {url}")}]
+            }});
+            let mut toggled = std::collections::BTreeSet::new();
+            toggled.insert(super::Hit::Toggle {
+                message: "msg".into(),
+                part: "call".into(),
+                target: "tool-detail".into(),
+            });
+            let mut frame = super::Frame {
+                width: 180,
+                lines: vec![],
+                now: 10,
+                still: true,
+                badge: None,
+                message: "msg",
+                toggled: &toggled,
+                shells: &[],
+                fill: None,
+                clipped: false,
+                diff_preference: None,
+            };
+            super::tool(&mut frame, &part, "");
+            super::tool_details(&mut frame, &part, 0);
+            let text = frame
+                .lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>();
+            assert!(
+                text.contains("cd 'worktree feature-a/src' && cargo check"),
+                "{text}"
+            );
+            assert_eq!(part["state"]["input"]["command"], command);
+            if status != "streaming" {
+                assert!(
+                    frame
+                        .lines
+                        .iter()
+                        .flat_map(|line| &line.links)
+                        .any(|link| link.url == url)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_summary_grouped_and_file_paths_preserve_scope() {
+        let root = format!(
+            "/srv/data/ycoding/worktrees/repo_{}/branch-one",
+            "b".repeat(64)
+        );
+        let path = format!("{root}/src/lib.rs");
+        let plain = "/srv/other/worktrees/repo_not-managed/branch-one/src/lib.rs";
+        let read = json!({"id":"read", "name":"read", "state":{"status":"completed", "input":{"path":path}}});
+        let execute = json!({"id":"execute", "name":"execute", "state":{"status":"completed", "input":{}, "structured":{"toolCalls":[{"tool":"read", "status":"completed", "input":{"path":path}}]}}});
+        let mut toggled = std::collections::BTreeSet::new();
+        toggled.insert(super::Hit::Toggle {
+            message: "msg".into(),
+            part: "read".into(),
+            target: "explore".into(),
+        });
+        let mut frame = super::Frame {
+            width: 180,
+            lines: vec![],
+            now: 10,
+            still: true,
+            badge: None,
+            message: "msg",
+            toggled: &toggled,
+            shells: &[],
+            fill: None,
+            clipped: false,
+            diff_preference: None,
+        };
+        super::explored(&mut frame, &[&read], false, None);
+        super::tool(&mut frame, &execute, "");
+        let text = frame
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<String>();
+        assert!(
+            text.matches("worktree branch-one/src/lib.rs").count() >= 2,
+            "{text}"
+        );
+        assert_eq!(super::worktree_summary(plain), plain);
+        assert_eq!(super::format_path(&path, &root), "src/lib.rs");
+        let invalid = format!(
+            "/srv/data/ycoding/worktrees/repo_{}/branch_name/file",
+            "b".repeat(64)
+        );
+        assert_eq!(super::worktree_summary(&invalid), invalid);
+        let url = format!("https://example.test{path}");
+        assert_eq!(super::worktree_summary(&url), url);
+        let custom = format!(
+            "/srv/custom data/worktrees/repo_{}/branch-one/src/lib.rs",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            super::format_path(&custom, ""),
+            "worktree branch-one/src/lib.rs"
+        );
+        assert_eq!(
+            super::worktree_summary(&format!(
+                "cat '/srv/my data/ycoding/worktrees/repo_{}/branch-one/src'",
+                "b".repeat(64)
+            )),
+            "cat 'worktree branch-one/src'"
+        );
     }
 
     #[test]
@@ -6873,6 +7250,27 @@ width boundary|t14
                 ],
                 "time": {"created": started}},
         ])
+    }
+
+    #[test]
+    fn snapshot_omission_notice_is_visible_in_the_transcript() {
+        let text = "[assistant message omitted from snapshot: exceeds wire limits]";
+        let app = app(json!([{
+            "id": "msg_oversized", "type": "system", "text": text, "time": {"created": 42},
+        }]));
+        let mut cache = super::MarkdownCache::default();
+        let context = super::Assistant {
+            app: &app,
+            active_find: None,
+            markdown_cache: &mut cache,
+            root: true,
+            latest_todo: None,
+            closing: false,
+            now: 100,
+            still: true,
+        };
+        let lines = super::other(&context, &app.transcript.messages[0], 100);
+        assert!(lines.iter().any(|line| line.text.contains(text)));
     }
 
     fn notices() -> Value {

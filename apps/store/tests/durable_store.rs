@@ -1094,6 +1094,39 @@ fn domain_reject_latches_and_preserves_error_even_when_closure_returns_ok() {
 }
 
 #[test]
+fn writer_stall_reports_only_an_operation_running_past_its_bound() {
+    let bound = Duration::from_millis(50);
+    let store = Store::disposable(options(), CATALOG, metadata()).unwrap();
+    let client = store.client();
+    assert!(!client.writer_stalled(bound));
+    let (reached, started) = mpsc::channel();
+    let (release, barrier) = mpsc::channel::<()>();
+    let receipt = store
+        .submit(move |tx| {
+            tx.put::<Ledger>(&1)?;
+            reached.send(()).unwrap();
+            barrier.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(3)
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(!client.writer_stalled(Duration::from_secs(60)));
+    std::thread::sleep(bound * 2);
+    assert!(client.writer_stalled(bound));
+    let queued = store.submit(|tx| tx.put::<Ledger>(&2)).unwrap();
+    assert!(queued.wait_timeout(Duration::from_millis(10)).is_none());
+    release.send(()).unwrap();
+    assert_eq!(receipt.wait().unwrap(), 3);
+    assert!(!client.writer_stalled(bound));
+    let snapshot = store.snapshot().unwrap();
+    assert_eq!(snapshot.get::<Ledger>(&key(1)).unwrap(), Some(1));
+    assert_eq!(snapshot.get::<Ledger>(&key(2)).unwrap(), None);
+    drop(snapshot);
+    store.shutdown().unwrap();
+    assert!(!client.writer_stalled(Duration::ZERO));
+}
+
+#[test]
 fn committed_snapshot_precedes_next_queued_mutation() {
     let store = Store::disposable(options(), CATALOG, metadata()).unwrap();
     let (reached, started) = mpsc::channel();

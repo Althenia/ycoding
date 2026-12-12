@@ -237,10 +237,20 @@ async fn admit(service: &Service) {
 }
 
 async fn admit_input(service: &Service, name: &str, text: &str, delivery: &str) {
+    admit_session_input(service, "ses_one", name, text, delivery).await;
+}
+
+async fn admit_session_input(
+    service: &Service,
+    owner: &str,
+    name: &str,
+    text: &str,
+    delivery: &str,
+) {
     service
         .admit(ycoding_core::session::pending::Request {
             id: session_message::Id::new(format!("msg_{name}")).unwrap(),
-            session_id: session::Id::new("ses_one").unwrap(),
+            session_id: session::Id::new(owner).unwrap(),
             input: session_pending::Message::decode(
                 &parse_json(&format!(
                     r#"{{"type":"user","data":{{"text":"{text}"}},"delivery":"{delivery}"}}"#
@@ -387,12 +397,16 @@ async fn responses_stored_continuation_sends_only_tool_result_delta() {
 }
 
 fn initial_context(store: &ycoding_store::Store) {
+    initial_context_for(store, "ses_one");
+}
+
+fn initial_context_for(store: &ycoding_store::Store, session: &'static str) {
     store
-        .submit(|tx| {
+        .submit(move |tx| {
             ycoding_store::session::RevisionTable::insert(
                 tx,
                 &ycoding_store::session::Revision {
-                    session_id: "ses_one".into(),
+                    session_id: session.into(),
                     revision: 0,
                     parent_revision: None,
                     manifest_digest: None,
@@ -406,7 +420,7 @@ fn initial_context(store: &ycoding_store::Store) {
             ycoding_store::session::ContextStateTable::insert(
                 tx,
                 &ycoding_store::session::ContextState {
-                    session_id: "ses_one".into(),
+                    session_id: session.into(),
                     status: "active".into(),
                     revision: 0,
                     manifest_digest: None,
@@ -723,6 +737,162 @@ async fn responses_team_view_change_appends_after_prior_input() {
 }
 
 #[compio::test]
+async fn responses_observe_live_shells_from_terminal_descendants_after_compaction() {
+    use ycoding_core::{
+        job,
+        tools::builtin::shell::{Job, JobShells, Jobs},
+    };
+    use ycoding_store::session::SessionTable;
+
+    let store = support::store();
+    initial_context(&store);
+    store
+        .submit(|tx| {
+            let mut child = support::record("ses_two");
+            child.parent_id = Some("ses_one".into());
+            child.directory = "/other-location".into();
+            SessionTable::put(tx, &child)?;
+            let mut viewer = support::record("ses_viewer");
+            viewer.parent_id = Some("ses_one".into());
+            SessionTable::insert(tx, &viewer)?;
+            SessionTable::insert(tx, &support::record("ses_unrelated"))?;
+            ycoding_store::session::TaskTable::insert(tx, &child_task("completed", 1))
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    initial_context_for(&store, "ses_viewer");
+    let service = Service::new(store.client());
+    let id = session::Id::new("ses_one").unwrap();
+    let jobs = job::Jobs::new();
+    let shells = JobShells::new(jobs.clone(), Arc::new(|_, _| Box::pin(async { Ok(()) })));
+    let background = |owner: &str, shell_id: &str, invocation: &str, command: &str| {
+        shells.background(&Job {
+            session_id: session::Id::new(owner).unwrap(),
+            shell_id: shell_id.into(),
+            call_id: invocation.into(),
+            command: command.into(),
+        })
+    };
+    let unrelated = background(
+        "ses_unrelated",
+        "shl_unrelated",
+        "call_check",
+        "echo unrelated-command",
+    );
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT; 6]).await;
+    let coordinator = Coordinator::new(Arc::new(
+        responses_local_with_registry(&store, &endpoint, registry()).with_shell_jobs(jobs.clone()),
+    ));
+    let prompt = async |name: &str, text: &str| {
+        admit_input(&service, name, text, "steer").await;
+        coordinator.run(&id).await.unwrap();
+        requests.recv().await.unwrap()
+    };
+    let inventory = |request: &ycoding_schema::JsonValue| {
+        to_serde(request)["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(responses_item_text)
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text.lines().last()?).ok())
+            .filter_map(|view| view.get("activeShellJobs").cloned())
+            .collect::<Vec<_>>()
+    };
+
+    let first = prompt("shell_before", "Start the investigation").await;
+    assert_eq!(inventory(&first)[0]["count"], 0);
+
+    let own = background(
+        "ses_one",
+        "shl_root",
+        "call_check",
+        "cargo test --test root_check",
+    );
+    let child = background(
+        "ses_two",
+        "shl_child",
+        "call_check",
+        "cargo test --test child_check",
+    );
+    let active = prompt("shell_started", &"Continue investigating. ".repeat(400)).await;
+    assert_prefix(&first, &active, "shell starts after the previous request");
+    let snapshots = inventory(&active);
+    assert_eq!(snapshots.len(), 2);
+    let current = snapshots.last().unwrap();
+    assert_eq!(current["count"], 2);
+    assert_eq!(current["jobs"][0]["sessionID"], "ses_one");
+    assert_eq!(current["jobs"][1]["sessionID"], "ses_two");
+    assert_eq!(current["jobs"][1]["shellID"], "shl_child");
+    assert_eq!(current["jobs"][1]["invocationID"], "call_check");
+    assert_eq!(
+        current["jobs"][1]["commandPreview"],
+        "cargo test --test child_check"
+    );
+
+    let viewer = background(
+        "ses_viewer",
+        "shl_viewer",
+        "call_check",
+        "echo viewer-command",
+    );
+    admit_session_input(
+        &service,
+        "ses_viewer",
+        "viewer",
+        "Observe local work",
+        "steer",
+    )
+    .await;
+    coordinator
+        .run(&session::Id::new("ses_viewer").unwrap())
+        .await
+        .unwrap();
+    let child_request = requests.recv().await.unwrap();
+    let child_inventory = inventory(&child_request);
+    assert_eq!(child_inventory.len(), 1);
+    assert_eq!(child_inventory[0]["count"], 1);
+    assert_eq!(child_inventory[0]["jobs"][0]["shellID"], "shl_viewer");
+    drop(viewer);
+    jobs.wait("shl_viewer", None).await;
+
+    let unchanged = prompt("shell_unchanged", "Keep going").await;
+    assert_prefix(&active, &unchanged, "unchanged shell inventory");
+    assert_eq!(inventory(&unchanged), snapshots);
+    compact_through_latest(&service, &id).await;
+
+    let reloaded = prompt("shell_reload", "Continue after compaction").await;
+    assert_eq!(inventory(&reloaded), vec![current.clone()]);
+
+    drop((own, child));
+    for id in ["shl_root", "shl_child"] {
+        assert_eq!(
+            jobs.wait(id, None).await.info.unwrap().status,
+            job::Status::Completed
+        );
+    }
+    assert_eq!(
+        jobs.get("shl_unrelated").unwrap().status,
+        job::Status::Running
+    );
+    let settled = prompt("shell_done", "Finish the investigation").await;
+    assert_prefix(
+        &reloaded,
+        &settled,
+        "shells finish after the previous request",
+    );
+    let updates = inventory(&settled);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[1]["count"], 0);
+    assert_eq!(updates[1]["jobs"], serde_json::json!([]));
+    assert!(!ycoding_schema::stringify_json(&settled).contains("unrelated-command"));
+    drop(unrelated);
+    server.await.unwrap();
+    coordinator.shutdown().await.unwrap();
+    jobs.shutdown().await.unwrap();
+}
+
+#[compio::test]
 async fn responses_replayed_reasoning_stays_at_its_original_position() {
     let store = support::store();
     initial_context(&store);
@@ -945,7 +1115,7 @@ async fn responses_compaction_starts_a_new_prefix_epoch() {
                 policy,
                 helper_context_window: None,
                 generate: None,
-                live_state: &|_| Ok(compaction::LiveState::default()),
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
             .await
         })
@@ -2820,7 +2990,7 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
                         policy,
                         helper_context_window: None,
                         generate: None,
-                        live_state: &|_| Ok(compaction::LiveState::default()),
+                        live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
                     })
                     .await
                 })
@@ -3337,7 +3507,7 @@ async fn compact_through_latest(service: &Service, id: &session::Id) {
                 policy,
                 helper_context_window: None,
                 generate: None,
-                live_state: &|_| Ok(compaction::LiveState::default()),
+                live_state: std::sync::Arc::new(|_| Ok(compaction::LiveState::default())),
             })
             .await
         })

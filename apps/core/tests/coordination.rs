@@ -485,22 +485,22 @@ async fn coordination_instruction_release_text_matches_every_role_and_revocation
         (
             Role::Master,
             false,
-            "e7cb8484e7952beb6e9b2a20d64ced2dea230ef3121bc71ae4144b38f037fdff",
+            "1d176a55b1da7f40b37cc627c7f67873563f05ff45431faa8e0e43751bc3aec9",
         ),
         (
             Role::Master,
             true,
-            "e7cb8484e7952beb6e9b2a20d64ced2dea230ef3121bc71ae4144b38f037fdff",
+            "1d176a55b1da7f40b37cc627c7f67873563f05ff45431faa8e0e43751bc3aec9",
         ),
         (
             Role::Supervisor,
             false,
-            "d591463b420d04f3e952764315bb59458e9114ae2b6220378dfb56a7aaf4634a",
+            "5b03702922d0348ea87fd08bf0a83c9d08c548a29b925e5c8fec4efe7c5e7bb6",
         ),
         (
             Role::Supervisor,
             true,
-            "d591463b420d04f3e952764315bb59458e9114ae2b6220378dfb56a7aaf4634a",
+            "5b03702922d0348ea87fd08bf0a83c9d08c548a29b925e5c8fec4efe7c5e7bb6",
         ),
         (
             Role::Executor,
@@ -576,7 +576,7 @@ fn coordination_guidance_preserves_owner_routing_native_gates_and_complete_deliv
         for clause in [
             "The supervising owner resolves the target repository's folder, its canonical checkout or a designated managed worktree, before enrollment. Create each repository member with `directory` placement at that folder, never at the Project's folder unless it is the same repository.",
             "verify that its Location is the target repository's folder: its canonical checkout or one of its managed worktrees. Never place a member at the Project's folder unless that folder is the same repository.",
-            "Reserve `~/.local/share/ycoding/tasks/` for scratch files, logs, and evidence; never use it or any subdirectory of it as a Project member Location, in any case.",
+            "Reserve `~/.ycoding/data/tasks/` for scratch files, logs, and evidence; never use it or any subdirectory of it as a Project member Location, in any case.",
             "Pass exactly one placement: `directory` with an absolute or home-relative path for an explicit folder, such as the target repository's canonical checkout, an existing managed worktree or a non-Git Project folder; `projectID` for a repository Project's canonical checkout; or `name` with an explicit `repository` for a new managed worktree.",
             "The Master performs the required native `project create` with the resolved placement and `ownerSessionID`, without a `prompt`.",
             "Settle routine member requests through `project answer` within recorded authority in every autonomy mode, Manual included.",

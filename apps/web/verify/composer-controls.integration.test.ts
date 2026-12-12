@@ -48,32 +48,19 @@ test("the companion lists pending decisions without duplicating their controls",
   } finally { await page.close() }
 })
 
-test("opening the companion keeps Send on the primary row and moves crowded controls into the disclosure", async () => {
+test("opening the companion overlays the workspace without changing composer geometry", async () => {
   const page = await browser!.openPage()
   try {
-    await page.setViewport(1280, 900)
+    await page.setViewport(780, 900)
     await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?ledger=1&view=chat&theme=light`)
     await wait(page, `document.querySelector('.companion-context-trigger') && document.querySelector('.composer__controls .session-status__goal-trigger')`)
+    const geometry = () => page.evaluate(`(() => { const box=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return [r.left,r.top,r.width,r.height]}; const send=document.querySelector('.mini-composer__send'); return {workspace:box('.workspace__main'),composer:box('.composer__row'),send:box('.mini-composer__send'),sendVisible:send.checkVisibility({checkVisibilityCSS:true}),overflow:document.documentElement.scrollWidth>innerWidth} })()`)
+    const before = await geometry()
     await page.evaluate(`document.querySelector('.companion-context-trigger').click()`)
-    await wait(page, `document.querySelector('#companion-context:not([hidden])') && document.querySelector('.composer-toolbar__more:not([hidden])')`)
-    const primary = `(() => {
-      const bar = document.querySelector('.composer-toolbar'), bounds = bar.getBoundingClientRect();
-      const rects = ['.composer__attach', '.composer-toolbar__more', '.mini-composer__send'].map(selector => bar.querySelector(selector).getBoundingClientRect());
-      return rects.every(rect => rect.width >= 24 && rect.height >= 24 && rect.left >= bounds.left && rect.right <= bounds.right) &&
-        Math.max(...rects.map(rect => rect.top)) < Math.min(...rects.map(rect => rect.bottom)) &&
-        rects[0].right <= rects[1].left && rects[1].right <= rects[2].left && Math.abs(rects[2].right - bounds.right) <= 1;
-    })()`
-    expect(await page.evaluate(primary, decodeBoolean)).toBe(true)
-    await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
-    expect(await page.evaluate(`(() => {
-      const trigger = document.querySelector('.composer-toolbar__more'), panel = document.getElementById(trigger.getAttribute('aria-controls'));
-      const box = panel.getBoundingClientRect(), model = panel.querySelector('.model-control__trigger'), modelName = model.querySelector('.model-control__name').textContent.trim();
-      const selectors = ['.mini-picker__trigger', '.model-control__trigger', '.composer__effort', '.composer__context-trigger', '.session-status__autonomous-trigger', '.session-status__goal-trigger'];
-      return trigger.getAttribute('aria-expanded') === 'true' && box.top >= 0 && box.left >= 0 && box.right <= innerWidth &&
-        box.bottom <= trigger.getBoundingClientRect().top && selectors.every(selector => panel.querySelector(selector)?.checkVisibility({checkVisibilityCSS:true})) &&
-        modelName.length > 0 && model.getAttribute('aria-description')?.includes(modelName);
-    })()`, decodeBoolean)).toBe(true)
-    expect(await page.evaluate(primary, decodeBoolean)).toBe(true)
+    await wait(page, `document.querySelector('#companion-context:not([hidden])') && document.querySelector('#session-companion-panel:not(.team-control--entering)')?.getAnimations().length === 0`)
+    expect(await geometry()).toEqual(before)
+    expect(before).toMatchObject({ sendVisible: true, overflow: false })
+    expect(await page.evaluate(`(() => { const panel=document.querySelector('#session-companion-panel').getBoundingClientRect(), header=document.querySelector('.workspace__topbar').getBoundingClientRect(); return Math.abs(panel.top-header.bottom)<=1 && panel.right<=innerWidth+1 })()`, decodeBoolean)).toBe(true)
   } finally { await page.close() }
 }, 60_000)
 
@@ -854,8 +841,16 @@ test("model effort supports keyboard and pointer choices and a separate clear ac
     await page.evaluate(`document.querySelector('[role="slider"]')?.focus()`)
     await page.pressKey("Home", "Home", 36)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("Low")
-    await page.evaluate(`(() => { const slider = document.querySelector('[role="slider"]'); const rect = slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); })()`)
+    await wait(page, transitionsSettled)
+    const readThumb = `document.querySelector('.model-control__thumb').getBoundingClientRect().left`
+    const low = await page.evaluate(readThumb, decodeNumber)
+    await page.evaluate(`(() => { const slider = document.querySelector('[role="slider"]'); const rect = slider.getBoundingClientRect(); slider.setPointerCapture=()=>{}; slider.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); })()`)
+    expect(await page.evaluate(readThumb, decodeNumber)).toBe(low)
+    await page.evaluate(`(() => { const slider = document.querySelector('[role="slider"]'); const rect = slider.getBoundingClientRect(); slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 1, clientX: rect.right - 1, clientY: rect.top + 4 })); })()`)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
+    expect(await page.evaluate(`(() => { const thumb = document.querySelector('.model-control__thumb'); const fill = document.querySelector('.model-control__fill'); void thumb.getBoundingClientRect(); return [thumb, fill].every(part => part.getAnimations().some(animation => animation instanceof CSSTransition)); })()`)).toBe(true)
+    await wait(page, transitionsSettled)
+    expect(await page.evaluate(readThumb, decodeNumber)).toBeGreaterThan(low)
     await page.evaluate(`document.querySelector('button[aria-label="Clear reasoning effort override"]')?.click()`)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("No effort override")
   } finally { await page.close() }
@@ -864,7 +859,7 @@ test("model effort supports keyboard and pointer choices and a separate clear ac
 test("lightning toggles paired fast models, preserves available effort, and keeps unsupported models selectable", async () => {
   const page = await browser!.openPage()
   try {
-    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
+    await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?model=tiers`)
     await wait(page, `document.querySelector('.mini-composer__mount button[aria-label="Model"]:not([disabled])') !== null`)
     await openComposerModelSettings(page)
     await wait(page, `document.querySelector('button[aria-label="Model speed"]') !== null`)
@@ -873,7 +868,12 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     const boltStyle = `(() => { const button = document.querySelector('button[aria-label="Model speed"]'); const svg = getComputedStyle(button.querySelector('svg')); const style = getComputedStyle(button); return { fill: svg.fill, color: style.color, border: style.borderTopWidth, background: style.backgroundColor } })()`
     const off = await page.evaluate(boltStyle, (value: unknown) => { const record = decodeRecord(value); return { ...record, fill: (decodeString)(record["fill"]), color: (decodeString)(record["color"]), border: (decodeString)(record["border"]), background: (decodeString)(record["background"]) } })
     expect(off).toMatchObject({ fill: "none", border: "0px", background: "rgba(0, 0, 0, 0)" })
-    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.textContent==='Fast').click()`)
+    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click()`)
+    await wait(page, `document.activeElement?.getAttribute('aria-label') === 'Standard'`)
+    expect(await page.evaluate(`(() => { const list = document.querySelector('[aria-label="Model speeds"]'); const rows = [...list.querySelectorAll('[role="option"]')]; return { tiers: rows.map(row => row.querySelector('strong')?.textContent), details: rows.every(row => row.querySelector('small')?.textContent.length > 0), mark: !!rows.find(row => row.getAttribute('aria-selected') === 'true')?.querySelector('svg'), compact: list.getBoundingClientRect().height - rows.reduce((height,row) => height + row.getBoundingClientRect().height, 0) < 48 }; })()`)).toEqual({ tiers: ["Standard", "Fast", "Ultrafast"], details: true, mark: true, compact: true })
+    await Bun.write(join(captures, "composer-speed-menu.png"), Buffer.from(await page.screenshot(), "base64"))
+    await page.pressKey("ArrowDown", "ArrowDown", 40)
+    await page.pressKey("Enter", "Enter", 13, "\r")
     expect(await page.evaluate(`document.querySelector('button[aria-label="Model speed"]')?.getAttribute('aria-pressed')`)).toBe("true")
     await wait(page, `getComputedStyle(document.querySelector('button[aria-label="Model speed"]')).color !== ${JSON.stringify(off.color)}`)
     await Bun.sleep(200)
@@ -887,12 +887,14 @@ test("lightning toggles paired fast models, preserves available effort, and keep
     await type(page, ".mini-composer__mount textarea", "Use fast model")
     await page.evaluate(`document.querySelector('.mini-composer__mount button[aria-label="Send prompt"]')?.click()`)
     expect(await page.evaluate(`window.composerRequests().at(-1)?.input`)).toMatchObject({ model: { id: "gpt-6-sol-fast", variant: "high" } })
-    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.textContent==='Standard').click()`)
+    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.getAttribute('aria-label')==='Standard').click()`)
     expect(await page.evaluate(`document.querySelector('button[aria-label="Model speed"]')?.getAttribute('aria-pressed')`)).toBe("false")
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
-    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.textContent==='Fast').click()`)
+    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.getAttribute('aria-label')==='Fast').click()`)
     await page.evaluate(`document.querySelector('.model-control__switch')?.click()`)
     await wait(page, `document.querySelector('.model-control__model') !== null`)
+    expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].filter(item => item.textContent.includes('GPT-6 Sol')).length`)).toBe(1)
+    expect(await page.evaluate(`document.querySelector('.model-control__provider')?.textContent`)).toBe("Recent")
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].find(item => item.textContent.includes('GPT-6 Sol') && !item.textContent.includes('Fast'))?.getAttribute('aria-selected')`)).toBe("true")
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].map(item => item.textContent.trim())`)).toEqual(expect.arrayContaining(["GLM Fast Latestglm-fast-latest", "Quant FP8 Fastquant-fp8-fast"]))
     expect(await page.evaluate(`[...document.querySelectorAll('.model-control__model')].some(item => item.textContent.includes('gpt-6-sol-fast') || item.textContent.includes('claude-opus-5-5-fast'))`)).toBe(false)
@@ -931,8 +933,10 @@ test("a Session already using a paired fast model displays its base and an activ
     await page.setViewport(390, 844)
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html?model=fast`)
-    await wait(page, `document.querySelector('.composer__mobile-trigger:not([disabled])') !== null`)
+    await page.evaluate(`document.documentElement.dataset.theme = 'dark'`)
+    await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false && document.querySelector('.composer__mobile-trigger')?.disabled === false`)
     expect(await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.textContent`)).toBe("GSD · GPT-6 Sol · High")
+    await page.evaluate(`document.querySelector('.composer-toolbar__more').click()`)
     await page.evaluate(`document.querySelector('.composer__mobile-trigger')?.click()`)
     await wait(page, `document.querySelector('.composer__selection-sheet button[aria-label="Model"]') !== null`)
     await openComposerModelSettings(page, '.composer__selection-sheet button[aria-label="Model"]')
@@ -940,7 +944,12 @@ test("a Session already using a paired fast model displays its base and an activ
     const geometry = await page.evaluate(`(() => { const button=document.querySelector('button[aria-label="Model speed"]'), surface=document.querySelector('.model-control__surface'), control=button.getBoundingClientRect(), box=surface.getBoundingClientRect(); return { target:control.width>=44 && control.height>=44, contained:control.left>=box.left && control.right<=box.right, overflow:document.documentElement.scrollWidth>innerWidth, label:document.querySelector('.model-control__switch span')?.textContent ?? '', pressed:button.getAttribute('aria-pressed') } })()`)
     expect(geometry).toEqual({ target: true, contained: true, overflow: false, label: "GPT-6 Sol", pressed: "true" })
     await Bun.write(join(captures, "composer-fast-phone.png"), Buffer.from(await page.screenshot(), "base64"))
-    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click(); [...document.querySelectorAll('.model-control__choices [role="option"]')].find(option=>option.textContent==='Standard').click()`)
+    await page.evaluate(`document.querySelector('button[aria-label="Model speed"]').click()`)
+    await wait(page, `document.activeElement?.getAttribute('aria-label') === 'Fast'`)
+    await page.evaluate(`Promise.all(document.querySelector('.overlay--model-control .overlay__surface').getAnimations().map(animation => animation.finished.catch(() => {})))`)
+    expect(await page.evaluate(`(() => { const list = document.querySelector('[aria-label="Model speeds"]'); const rect = list.closest('.overlay__surface').getBoundingClientRect(); return rect.height < 280 && rect.left >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight + 1 && [...list.children].every(row => row.getBoundingClientRect().height >= 44); })()`)).toBe(true)
+    await Bun.write(join(captures, "composer-speed-menu-phone.png"), Buffer.from(await page.screenshot(), "base64"))
+    await page.evaluate(`document.querySelector('.model-control__choices [aria-label="Standard"]').click()`)
     expect(await page.evaluate(`document.querySelector('[role="slider"]')?.getAttribute('aria-valuetext')`)).toBe("High")
     expect(await page.evaluate(`document.querySelector('button[aria-label="Model speed"]')?.getAttribute('aria-pressed')`)).toBe("false")
   } finally { await page.close() }
@@ -1003,8 +1012,7 @@ test("effort thumb follows drag before snapping, keeps keyboard semantics and su
     expect(normal.color).not.toBe(mediumColor)
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.model-control__sparkles i')).animationName`)).toBe("composer-twinkle")
     expect(await page.evaluate(`getComputedStyle(document.querySelector('.model-control__sparkles')).animationName`)).toBe("composer-drift")
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.model-control__sparkles')).animationDuration`)).toBe("4s")
-    expect(await page.evaluate(`getComputedStyle(document.querySelector('.model-control__sparkles i')).animationDuration`)).toBe("1.6s")
+    expect(await page.evaluate(`document.querySelector('.model-control__sparkles').getAnimations({ subtree: true }).every(animation => animation.effect.getComputedTiming().endTime <= 5000)`)).toBe(true)
     await page.setReducedMotion(true)
     const reduced = await page.evaluate(`(() => { const surface=document.querySelector('.model-control__surface'), fill=surface.querySelector('.model-control__fill'); return { transition:getComputedStyle(fill).transitionDuration, animation:getComputedStyle(surface.querySelector('.model-control__sparkles')).animationDuration } })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, transition: (decodeString)(record["transition"]), animation: (decodeString)(record["animation"]) } })
     expect(reduced.transition).toBe("0s")
@@ -1187,7 +1195,7 @@ test("composer states and effort surface retain layout at four sizes in both the
       const idle = await page.evaluate(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`, decodeNumber)
       for (const state of ["idle", "running", "waiting", "goal"]) {
       await page.evaluate(`window.composerSetStatus(${JSON.stringify(state)})`)
-      if (state === "waiting") expect(await page.evaluate(`document.querySelector('.transcript .transcript-activity__status--attention') !== null`)).toBe(true)
+      if (state === "waiting") expect(await page.evaluate(`window.composerState().view.requests.length === 1 && !document.querySelector('.transcript .transcript-activity')`)).toBe(true)
       const rowHeight = await page.evaluate(`document.querySelector('.mini-composer__mount .composer__row').getBoundingClientRect().height`)
       if (state !== "idle" && width! < 768) expect(rowHeight).toBeGreaterThanOrEqual(idle)
       else expect(rowHeight).toBe(idle)
@@ -1694,8 +1702,10 @@ test("phone agent and model sheets fit the viewport, contain focus, and Escape c
     await page.setViewport(390, 844)
     await page.setCoarsePointer(true)
     await page.navigate(`http://127.0.0.1:${port}/verify/composer-fixture.html`)
-    await wait(page, `document.querySelector('.composer__mobile-trigger') !== null`)
-    await page.evaluate(`document.querySelector('.composer__mobile-trigger').click()`)
+    await wait(page, `document.querySelector('.composer-toolbar__more')?.hidden === false && document.querySelector('.composer__mobile-trigger')?.disabled === false`)
+    await page.evaluate(`document.querySelector('.composer-toolbar__more').click(); document.querySelector('.composer__mobile-trigger').focus()`)
+    await wait(page, `document.activeElement === document.querySelector('.composer__mobile-trigger')`)
+    await page.pressKey("Enter", "Enter", 13, "\r")
     await wait(page, `document.querySelector('.composer__selection-sheet') !== null`)
     const selection = await frame(page, ".composer__selection-sheet")
     expect(selection).toMatchObject({ left: 0, right: 390, modal: "true" })

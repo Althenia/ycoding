@@ -1336,6 +1336,9 @@ impl Connection {
             )?;
             return Ok(());
         }
+        if is_log {
+            return Err(ProtocolError::UnsupportedVariant);
+        }
         let resync_reserve_bytes = events::resync_reservation_bytes(
             &metadata.scope,
             &metadata.source_epoch,

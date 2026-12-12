@@ -205,7 +205,17 @@ async fn settle(
         }
     })?;
     let summary_messages = match &manifest.summary {
-        Some(summary) => covered_messages(store, job, summary.covered_through.seq.get())?,
+        Some(summary) => {
+            let store = store.clone();
+            let job_clone = job.clone();
+            let seq = summary.covered_through.seq.get();
+            crate::exec::spawn_blocking(move || covered_messages(&store, &job_clone, seq))
+                .await
+                .map_err(|_| CompactionError::Conflict {
+                    id: Some(job.id.clone()),
+                    message: "Compaction coverage scan failed".into(),
+                })??
+        }
         None => 0,
     };
     let counted = |kind: &str| {

@@ -145,16 +145,11 @@ fn snapshot_notices_bound_local_and_inherited_payloads_before_decoding() {
             .collect::<Vec<_>>();
         assert_eq!(
             labels,
-            [
-                "msg_notice_8",
-                "Instructions updated: core/date",
-                "msg_notice_10",
-                "Instructions updated: core/files"
-            ]
+            ["msg_notice_10", "Instructions updated: core/files"]
         );
         assert_eq!(
             ycoding_core::session::history::cursor(&target, page.before.as_ref().unwrap()).unwrap(),
-            8
+            10
         );
         assert!(ycoding_core::session::history::window(&snapshot, &target, 1, Some(8)).is_err());
         drop(snapshot);
@@ -176,12 +171,22 @@ fn snapshot_notices_bound_local_and_inherited_payloads_before_decoding() {
             .wait()
             .unwrap();
         let snapshot = store.snapshot().unwrap();
-        let oldest =
-            ycoding_core::session::history::window(&snapshot, &target, 1, Some(8)).unwrap();
-        assert!(oldest.before.is_none());
-        assert_eq!(oldest.messages.len(), 2);
-        assert!(
-            matches!(&oldest.messages[0], session_message::Info::System(system) if system.text.as_str() == Some("Instructions updated: core/notice-2"))
+        let mut before = None;
+        let mut paged = Vec::new();
+        loop {
+            let page =
+                ycoding_core::session::history::window(&snapshot, &target, 1, before).unwrap();
+            assert_eq!(page.messages.len(), 1);
+            paged.extend(page.messages);
+            let Some(cursor) = page.before else { break };
+            let next = ycoding_core::session::history::cursor(&target, &cursor).unwrap();
+            assert!(before.is_none_or(|previous| next < previous));
+            before = Some(next);
+        }
+        paged.reverse();
+        assert_eq!(
+            paged,
+            ycoding_core::session::history::transcript(&snapshot, &target).unwrap()
         );
         let full = ycoding_core::session::history::transcript(&snapshot, &target).unwrap();
         assert_eq!(full.len(), if forked { 6 } else { 7 });

@@ -24,6 +24,14 @@ export type ModelOption = {
   readonly speed?: { readonly base: string; readonly tier: "fast" | "ultrafast" }
 }
 
+export function modelDisplayName(models: readonly ModelOption[], option: ModelOption): string {
+  const baseID = option.speed?.base
+  if (baseID === undefined) return option.name
+  const base = models.find((item) => item.providerID === option.providerID && item.id === baseID && !item.speed)
+  if (base) return base.name
+  return option.name.replace(/\s*(?:[-–—:]\s*)?\b(?:ultrafast|fast)\s*$/i, "").trim() || option.name
+}
+
 type CommandOption = { readonly name: string; readonly description?: string }
 
 type SkillOption = {
@@ -69,7 +77,7 @@ export function catalogKey(target: CatalogTarget): string {
 export function modelDisplayLabel(model: ModelRefView, catalog?: CatalogView): string {
   const models = catalog?.status === "ready" ? catalog.models : undefined
   const option = models?.find((item) => item.providerID === model.providerID && item.id === model.id)
-  const name = option?.name ?? model.id.replaceAll("-", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
+  const name = option && models ? modelDisplayName(models, option) : model.id.replaceAll("-", " ").replace(/\b\w/g, (letter) => letter.toUpperCase())
   const label = `${model.providerID}/${name}`
   if (model.profile === undefined) return label
   const unavailable = models !== undefined && !option?.profiles?.some((item) => item.name === model.profile)

@@ -671,7 +671,7 @@ impl Worker {
         cancellation.check(deadline)?;
         if captured.applied != captured.order || !intents.is_empty() {
             cancellation.enter(Phase::SynchronizeAcknowledge, None, deadline)?;
-            acknowledge(&self.store, &captured, intents, false)?;
+            acknowledge(&self.store, &captured, intents, false, deadline)?;
         }
         cancellation.enter(Phase::SynchronizeRead, None, deadline)?;
         self.read_state().map(Some)
@@ -773,18 +773,18 @@ impl Worker {
         self.staged.take();
         self.generation = None;
         cancellation.enter(Phase::RebuildInvalidate, None, deadline)?;
-        self.store
-            .submit(move |tx| {
+        settle(
+            self.store.submit(move |tx| {
                 let mut current = state::current(tx)?;
                 current.valid = false;
                 tx.put::<DeliveryTable>(&current)
-            })?
-            .wait()?;
+            })?,
+            deadline,
+        )?;
         loop {
             cancellation.enter(Phase::IntentPrune, None, deadline)?;
-            let removed = self
-                .store
-                .submit(|tx| {
+            let removed = settle(
+                self.store.submit(|tx| {
                     let intents =
                         tx.scan::<IntentTable>(Bound::Unbounded, Bound::Unbounded, BATCH_SIZE)?;
                     for intent in &intents {
@@ -809,8 +809,9 @@ impl Worker {
                         .ok_or(crate::Error::Incompatible("analytics intent accounting"))?;
                     tx.put::<DeliveryTable>(&current)?;
                     Ok(intents.len())
-                })?
-                .wait()?;
+                })?,
+                deadline,
+            )?;
             if removed == 0 {
                 break;
             }
@@ -819,9 +820,8 @@ impl Worker {
         cleanup(&self.root, None)?;
         cleanup_spill(&self.root)?;
         cancellation.enter(Phase::GenerationCapture, None, deadline)?;
-        let captured = self
-            .store
-            .submit(move |tx| {
+        let captured = settle(
+            self.store.submit(move |tx| {
                 let mut current = state::current(tx)?;
                 current.generation = state::increment(current.generation)?;
                 current.applied = 0;
@@ -831,8 +831,9 @@ impl Worker {
                 current.bytes = 0;
                 tx.put::<DeliveryTable>(&current)?;
                 Ok(current)
-            })?
-            .wait()?;
+            })?,
+            deadline,
+        )?;
         cancellation.enter(Phase::ConnectionOpen, None, deadline)?;
         let connection = open(&self.root, &captured, self.storage_bytes)?;
         cancellation.attach(&connection);
@@ -930,7 +931,7 @@ impl Worker {
             tests::arm_checkpoint_crash(false);
             checkpoint?;
             cancellation.enter(Phase::ActivationAcknowledge, None, deadline)?;
-            if acknowledge(&self.store, &current, intents, true)? {
+            if acknowledge(&self.store, &current, intents, true, deadline)? {
                 let progress = self.progress.take().ok_or(Error::Unavailable)?;
                 self.connection = Some(progress.connection);
                 self.generation = Some(generation);
@@ -958,9 +959,8 @@ impl Worker {
         cancellation.enter(Phase::PurgeAcknowledge, None, deadline)?;
         let generation = active.generation;
         let privacy = active.privacy;
-        let cleared = self
-            .store
-            .submit(move |tx| {
+        let cleared = settle(
+            self.store.submit(move |tx| {
                 let mut current = tx
                     .get::<DeliveryTable>(&[])?
                     .ok_or(crate::Error::Incompatible("missing analytics delivery"))?;
@@ -976,8 +976,9 @@ impl Worker {
                 current.purge_all = false;
                 tx.put::<DeliveryTable>(&current)?;
                 Ok(true)
-            })?
-            .wait()?;
+            })?,
+            deadline,
+        )?;
         if !cleared {
             return Err(Error::Invalid);
         }
@@ -1011,10 +1012,11 @@ fn acknowledge(
     captured: &Delivery,
     intents: Vec<Intent>,
     activate: bool,
+    deadline: Instant,
 ) -> Result<bool, Error> {
     let captured = captured.clone();
-    let result = store
-        .submit(move |tx| {
+    let result = settle(
+        store.submit(move |tx| {
             let mut current = tx
                 .get::<DeliveryTable>(&[])?
                 .ok_or(crate::Error::Incompatible("missing analytics delivery"))?;
@@ -1047,9 +1049,17 @@ fn acknowledge(
             }
             tx.put::<DeliveryTable>(&current)?;
             Ok(Some(activated))
-        })?
-        .wait()?;
+        })?,
+        deadline,
+    )?;
     result.ok_or(Error::Invalid)
+}
+
+fn settle<R>(receipt: crate::Receipt<R>, deadline: Instant) -> Result<R, Error> {
+    match receipt.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Some(result) => result.map_err(Error::from),
+        None => Err(Error::Deadline),
+    }
 }
 
 fn apply(

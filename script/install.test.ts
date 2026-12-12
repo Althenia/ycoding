@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from "bun:test"
-import { chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import {
@@ -23,7 +23,7 @@ afterEach(async () => {
 describe("native release installer", () => {
   test("0.14 installer installs an adjacent runtime, binds both digests, and removes the managed runtime on downgrade", async () => {
     const f = await splitInstallFixture()
-    const install = path.join(f.home, ".local/bin")
+    const install = path.join(f.home, ".ycoding/bin")
     const result = await f.run()
     expect(result.exitCode, result.stderr).toBe(0)
     expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe(nativeExecutable)
@@ -48,7 +48,7 @@ describe("native release installer", () => {
 
   macTest("0.15 installer installs the Chrome native host and registers its manifest for an existing browser", async () => {
     const f = await splitInstallFixture("valid", "0.15.0")
-    const install = path.join(f.home, ".local/bin")
+    const install = path.join(f.home, ".ycoding/bin")
     const chrome = path.join(f.home, "Library/Application Support/Google Chrome")
     await mkdir(path.join(chrome, "Default"), { recursive: true })
     const result = await f.run()
@@ -88,7 +88,7 @@ describe("native release installer", () => {
 
   test("0.14 installer restores the prior TUI, runtime, receipt and payload when receipt replacement fails", async () => {
     const f = await splitInstallFixture()
-    const install = path.join(f.home, ".local/bin")
+    const install = path.join(f.home, ".ycoding/bin")
     const first = await f.run()
     expect(first.exitCode, first.stderr).toBe(0)
     const previous = "#!/bin/sh\nexit 21\n"
@@ -119,7 +119,7 @@ describe("native release installer", () => {
       expect(result.exitCode).not.toBe(0)
       expect(result.stderr).toContain("Apple Silicon")
       expect(await releaseRequests(fixture)).toEqual([releaseListURL])
-      expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+      expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
     }
   })
 
@@ -127,7 +127,7 @@ describe("native release installer", () => {
     const fixture = await nativeInstallFixture()
     const result = await runInstaller(fixture, { YCODING_VERSION: "" })
     expect(result.exitCode, result.stderr).toBe(0)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     expect(await Bun.file(path.join(install, "ycoding")).text()).toBe(nativeExecutable)
     expect(await Bun.file(path.join(install, "ycoding-native")).exists()).toBe(false)
     expect(await Bun.file(path.join(install, ".ycoding-native-release")).text()).toBe(nativeReceipt)
@@ -182,7 +182,7 @@ describe("native release installer", () => {
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("no stable Rust release found")
     expect(await releaseRequests(fixture)).toEqual([releaseListURL])
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
   })
 
   test("rejects invalid, ambiguous, oversized or empty release lists before asset downloads", async () => {
@@ -203,13 +203,13 @@ describe("native release installer", () => {
       expect(result.exitCode).not.toBe(0)
       expect(result.stderr).toMatch(/release list/i)
       expect(await releaseRequests(fixture)).toEqual([releaseListURL])
-      expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+      expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
     }
   })
 
   test("refuses an unrecognized binary without executing it or requesting release assets", async () => {
     const fixture = await nativeInstallFixture()
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const existing = '#!/bin/sh\ntouch "$FIXTURE/probed"\nprintf "ycoding v0.13.0\\n"\n'
     await mkdir(install, { recursive: true })
     await writeExecutable(path.join(install, "ycoding"), existing)
@@ -239,7 +239,7 @@ describe("native release installer", () => {
 
   test("allows retained Bun data only when a native store is also present", async () => {
     const fixture = await nativeInstallFixture()
-    const data = path.join(fixture.home, ".local/share/ycoding")
+    const data = path.join(fixture.home, ".ycoding/data")
     await mkdir(data, { recursive: true })
     const entries = ["ycoding.db", "ycoding.db-wal", "ycoding.db-shm", "core.redb"]
     for (const name of entries) await writeFile(path.join(data, name), `${name} bytes`)
@@ -250,7 +250,7 @@ describe("native release installer", () => {
 
   test("recognizes a matching native receipt without running the existing executable", async () => {
     const fixture = await nativeInstallFixture()
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const executable = '#!/bin/sh\ntouch "$FIXTURE/probed"\nexit 99\n'
     await mkdir(install, { recursive: true })
     await writeExecutable(path.join(install, "ycoding"), executable)
@@ -277,8 +277,8 @@ describe("native release installer", () => {
   for (const source of ["flag", "environment"] as const) {
     test(`replaces a Bun executable only with the explicit ${source} and preserves all database files`, async () => {
       const fixture = await nativeInstallFixture()
-      const install = path.join(fixture.home, ".local/bin")
-      const data = path.join(fixture.home, ".local/share/ycoding")
+      const install = path.join(fixture.home, ".ycoding/bin")
+      const data = path.join(fixture.home, ".ycoding/data")
       const entries = ["ycoding.db", "ycoding.db-wal", "ycoding.db-shm", "ycoding.db-journal", "core.redb"]
       await mkdir(install, { recursive: true })
       await mkdir(data, { recursive: true })
@@ -301,13 +301,13 @@ describe("native release installer", () => {
       const result = await runInstaller(fixture)
       expect(result.exitCode).not.toBe(0)
       expect(result.stderr).toContain("unexpected entries")
-      expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+      expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
     }
   })
 
   test("rolls back executable and receipt together when a native install or a Bun pin fails", async () => {
     const fixture = await nativeInstallFixture()
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const oldNative = "#!/bin/sh\nexit 20\n"
     const previousReceipt = `0.13.1 ${new Bun.CryptoHasher("sha256").update(oldNative).digest("hex")}\n`
     await mkdir(install, { recursive: true })
@@ -337,35 +337,35 @@ describe("native release installer", () => {
 })
 
 describe("curl installer", () => {
-  test("installs the verified release in ~/.local/bin and adds zsh PATH once", async () => {
+  test("installs the verified release in ~/.ycoding/bin and adds zsh PATH once", async () => {
     const fixture = await setup()
     const first = await runInstaller(fixture)
 
     expect(first.exitCode).toBe(0)
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding"), "utf8")).toBe(
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding"), "utf8")).toBe(
       `#!/bin/sh\necho ycoding ${fixtureVersion}\n`,
     )
-    expect((await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).stat()).mode & 0o111).not.toBe(0)
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding-computer-helper"), "utf8")).toBe(
+    expect((await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).stat()).mode & 0o111).not.toBe(0)
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper"), "utf8")).toBe(
       "#!/bin/sh\nexit 0\n",
     )
     expect(
-      (await Bun.file(path.join(fixture.home, ".local/bin/ycoding-computer-helper")).stat()).mode & 0o111,
+      (await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper")).stat()).mode & 0o111,
     ).not.toBe(0)
     expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe(
-      '# existing profile\nexport PATH="$HOME/.local/bin:$PATH"\n',
+      '# existing profile\nexport PATH="$HOME/.ycoding/bin:$PATH"\n',
     )
     expect(first.stdout).toContain(`Installed ycoding ${fixtureVersion}`)
     expect(first.stdout).toContain("Restart your shell")
 
     const second = await runInstaller(fixture)
     expect(second.exitCode).toBe(0)
-    expect((await readFile(path.join(fixture.home, ".zshrc"), "utf8")).match(/\.local\/bin/g)?.length).toBe(1)
+    expect((await readFile(path.join(fixture.home, ".zshrc"), "utf8")).match(/\.ycoding\/bin/g)?.length).toBe(1)
   })
 
-  test("does not mutate a profile when ~/.local/bin is already on PATH", async () => {
+  test("does not mutate a profile when ~/.ycoding/bin is already on PATH", async () => {
     const fixture = await setup()
-    const result = await runInstaller(fixture, { PATH: `${path.join(fixture.home, ".local/bin")}:${fixture.path}` })
+    const result = await runInstaller(fixture, { PATH: `${path.join(fixture.home, ".ycoding/bin")}:${fixture.path}` })
 
     expect(result.exitCode).toBe(0)
     expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
@@ -373,30 +373,30 @@ describe("curl installer", () => {
 
   test("recognizes an equivalent $HOME profile PATH entry", async () => {
     const equivalent = await setup()
-    await writeFile(path.join(equivalent.home, ".zshrc"), 'export PATH="$PATH:$HOME/.local/bin"\n')
+    await writeFile(path.join(equivalent.home, ".zshrc"), 'export PATH="$PATH:$HOME/.ycoding/bin"\n')
     const equivalentResult = await runInstaller(equivalent)
     expect(equivalentResult.exitCode).toBe(0)
-    expect(await readFile(path.join(equivalent.home, ".zshrc"), "utf8")).toBe('export PATH="$PATH:$HOME/.local/bin"\n')
+    expect(await readFile(path.join(equivalent.home, ".zshrc"), "utf8")).toBe('export PATH="$PATH:$HOME/.ycoding/bin"\n')
   })
 
   test("recognizes an equivalent absolute profile PATH entry", async () => {
     const absolute = await setup()
-    await writeFile(path.join(absolute.home, ".zshrc"), `export PATH="${absolute.home}/.local/bin:$PATH"\n`)
+    await writeFile(path.join(absolute.home, ".zshrc"), `export PATH="${absolute.home}/.ycoding/bin:$PATH"\n`)
     const absoluteResult = await runInstaller(absolute)
     expect(absoluteResult.exitCode).toBe(0)
     expect(await readFile(path.join(absolute.home, ".zshrc"), "utf8")).toBe(
-      `export PATH="${absolute.home}/.local/bin:$PATH"\n`,
+      `export PATH="${absolute.home}/.ycoding/bin:$PATH"\n`,
     )
   })
 
-  test("does not confuse an unrelated .local/bin mention with a PATH entry", async () => {
+  test("does not confuse an unrelated .ycoding/bin mention with a PATH entry", async () => {
     const fixture = await setup()
-    await writeFile(path.join(fixture.home, ".zshrc"), "alias local-bin='echo $HOME/.local/bin'\n")
+    await writeFile(path.join(fixture.home, ".zshrc"), "alias local-bin='echo $HOME/.ycoding/bin'\n")
     const result = await runInstaller(fixture)
 
     expect(result.exitCode).toBe(0)
     expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe(
-      "alias local-bin='echo $HOME/.local/bin'\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
+      "alias local-bin='echo $HOME/.ycoding/bin'\nexport PATH=\"$HOME/.ycoding/bin:$PATH\"\n",
     )
   })
 
@@ -406,7 +406,7 @@ describe("curl installer", () => {
     await mkdir(profiles)
     const zdotdirResult = await runInstaller(zdotdir, { ZDOTDIR: profiles })
     expect(zdotdirResult.exitCode).toBe(0)
-    expect(await readFile(path.join(profiles, ".zshrc"), "utf8")).toBe('export PATH="$HOME/.local/bin:$PATH"\n')
+    expect(await readFile(path.join(profiles, ".zshrc"), "utf8")).toBe('export PATH="$HOME/.ycoding/bin:$PATH"\n')
     expect(await readFile(path.join(zdotdir.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
   })
 
@@ -415,32 +415,32 @@ describe("curl installer", () => {
     const result = await runInstaller(fixture, { SHELL: "/usr/local/bin/fish" })
 
     expect(result.exitCode).toBe(0)
-    expect(result.stdout).toContain("Add $HOME/.local/bin to PATH in your fish shell configuration")
+    expect(result.stdout).toContain("Add $HOME/.ycoding/bin to PATH in your fish shell configuration")
     expect(await readFile(path.join(fixture.home, ".zshrc"), "utf8")).toBe("# existing profile\n")
 
     const unset = await setup()
     const unsetResult = await runInstaller(unset, { SHELL: "" })
     expect(unsetResult.exitCode).toBe(0)
-    expect(unsetResult.stdout).toContain("Add $HOME/.local/bin to PATH in your shell configuration")
+    expect(unsetResult.stdout).toContain("Add $HOME/.ycoding/bin to PATH in your shell configuration")
   })
 
   test("keeps the installed binary when checksum verification fails and cleans temporary files", async () => {
     const fixture = await setup()
-    await mkdir(path.join(fixture.home, ".local/bin"), { recursive: true })
-    await writeFile(path.join(fixture.home, ".local/bin/ycoding"), "old binary\n")
+    await mkdir(path.join(fixture.home, ".ycoding/bin"), { recursive: true })
+    await writeFile(path.join(fixture.home, ".ycoding/bin/ycoding"), "old binary\n")
     await writeFile(path.join(fixture.fixture, "checksums"), `${"0".repeat(64)}  ${fixture.asset}\n`)
 
     const result = await runInstaller(fixture)
 
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("Checksum verification failed")
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding"), "utf8")).toBe("old binary\n")
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding"), "utf8")).toBe("old binary\n")
     expect(await Array.fromAsync(new Bun.Glob("ycoding-install.*").scan(fixture.tmp))).toEqual([])
   })
 
   test("restores the installed macOS pair when the final executable replacement fails", async () => {
     const fixture = await setup()
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(install, { recursive: true })
     await writeFile(path.join(install, "ycoding"), "old ycoding\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
@@ -449,7 +449,7 @@ describe("curl installer", () => {
       `#!/bin/sh
 destination=
 for argument do destination=$argument; done
-if [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
+if [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
   touch "$FIXTURE/mv-failed"
   exit 70
 fi
@@ -471,16 +471,16 @@ exec /bin/mv "$@"
     await appArchive(fixture)
     const result = await runInstaller(fixture)
     expect(result.exitCode).toBe(0)
-    expect(Bun.spawnSync(["/usr/bin/codesign", "--verify", "--deep", "--strict", path.join(fixture.home, ".local/bin/ycoding-computer-helper.app")]).exitCode).toBe(0)
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding-computer-helper.app/Contents/Resources/YCoding.icns"), "utf8")).toBe("fixture icon\n")
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding-computer-helper.app/Contents/Info.plist"), "utf8")).toContain("<key>CFBundleDisplayName</key><string>YCoding Computer Use</string>")
-    expect(await readFile(path.join(fixture.home, ".local/bin/ycoding-computer-helper"), "utf8")).toBe("#!/bin/sh\nexit 0\n")
+    expect(Bun.spawnSync(["/usr/bin/codesign", "--verify", "--deep", "--strict", path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper.app")]).exitCode).toBe(0)
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper.app/Contents/Resources/YCoding.icns"), "utf8")).toBe("fixture icon\n")
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper.app/Contents/Info.plist"), "utf8")).toContain("<key>CFBundleDisplayName</key><string>YCoding Computer Use</string>")
+    expect(await readFile(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper"), "utf8")).toBe("#!/bin/sh\nexit 0\n")
   })
 
   macTest("rejects a signed app without its icon before replacing the installed pair", async () => {
     const fixture = await setup({ version: "0.7.1" })
     await appArchive(fixture, false, false)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(install, { recursive: true })
     await writeFile(path.join(install, "ycoding"), "old executable\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
@@ -495,7 +495,7 @@ exec /bin/mv "$@"
   macTest("installs releases after v0.7.1 with only YCoding Computer Use.app and removes superseded helpers", async () => {
     const fixture = await setup({ version: "0.7.2" })
     await appArchive(fixture, false, true, true)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const legacy = path.join(install, "ycoding-computer-helper.app/Contents")
     await mkdir(legacy, { recursive: true })
     await writeFile(path.join(legacy, "Info.plist"), "old app\n")
@@ -514,7 +514,7 @@ exec /bin/mv "$@"
   pinnedTest("installs a fresh 0.12.0 Interaction release after verifying its pinned signatures", async () => {
     const fixture = await setup({ version: "0.12.0" })
     await interactionArchive(fixture, pinnedSigner)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     await expectInteractionInstall(fixture, install)
@@ -523,7 +523,7 @@ exec /bin/mv "$@"
   pinnedTest("moves a Computer Use installation to 0.12.0 and retires the Computer Use app", async () => {
     const fixture = await setup({ version: "0.12.0" })
     await interactionArchive(fixture, pinnedSigner)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await computerUseInstall(install)
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
@@ -533,7 +533,7 @@ exec /bin/mv "$@"
   pinnedTest("moves a higher-versioned v0.12.4 Interaction installation to 0.12.0", async () => {
     const fixture = await setup({ version: "0.12.0" })
     await interactionArchive(fixture, pinnedSigner)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(path.join(install, "YCoding Interaction.app/Contents"), { recursive: true })
     await writeFile(path.join(install, "YCoding Interaction.app/Contents/Info.plist"), "v0.12.4 app\n")
     await mkdir(path.join(install, "ycoding-chrome-extension"))
@@ -547,7 +547,7 @@ exec /bin/mv "$@"
   macTest("keeps a Computer Use installation when the 0.12.0 executable lacks the pinned signature", async () => {
     const fixture = await setup({ version: "0.12.0" })
     await interactionArchive(fixture, "-")
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await computerUseInstall(install)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
@@ -561,7 +561,7 @@ exec /bin/mv "$@"
   test("installs the Chrome extension beside a Linux executable from releases after v0.7.1", async () => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.7.2" })
     await linuxExtensionArchive(fixture)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(path.join(install, "ycoding-chrome-extension"), { recursive: true })
     await writeFile(path.join(install, "ycoding-chrome-extension/stale.js"), "old\n")
     const result = await runInstaller(fixture)
@@ -574,7 +574,7 @@ exec /bin/mv "$@"
   test.each(["0.7.14", "0.7.15"])("installs a v%s release that carries LICENSE and NOTICE without copying them into the install directory", async (version) => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version })
     await linuxExtensionArchive(fixture, ["LICENSE", "NOTICE"])
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     expect((await readdir(install)).sort()).toEqual(["ycoding", "ycoding-chrome-extension"])
@@ -583,7 +583,7 @@ exec /bin/mv "$@"
   test("installs a release archive without LICENSE and NOTICE", async () => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.7.16" })
     await linuxExtensionArchive(fixture)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     expect((await readdir(install)).sort()).toEqual(["ycoding", "ycoding-chrome-extension"])
@@ -599,7 +599,7 @@ exec /bin/mv "$@"
     const tar = Bun.spawnSync(["tar", "-C", fixture.fixture, "-czf", path.join(fixture.fixture, fixture.asset), "ycoding", "ycoding-chrome-extension", "LICENSE", "extra", "nested"], { env: { ...process.env, COPYFILE_DISABLE: "1" } })
     expect(tar.exitCode).toBe(0)
     await writeChecksum(fixture.fixture, fixture.asset)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
     expect((await readdir(install)).sort()).toEqual(["ycoding", "ycoding-chrome-extension"])
@@ -623,8 +623,8 @@ exec /bin/mv "$@"
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain(message)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding-escape")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding-escape")).exists()).toBe(false)
   })
 
   test("rejects an archive with more entries than the limit before installing anything", async () => {
@@ -633,7 +633,7 @@ exec /bin/mv "$@"
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("too many entries")
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
   })
 
   test("rejects an entry that declares more than the archive size limit before installing anything", async () => {
@@ -641,17 +641,17 @@ exec /bin/mv "$@"
     await craftedArchive(fixture, [tarEntry("ycoding", { content: "new executable\n" }), tarEntry("extra", { size: 600 * 1024 * 1024 })])
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
   })
 
   test("restores the installed Chrome extension when final executable replacement fails", async () => {
     const fixture = await setup({ system: "Linux", machine: "x86_64", version: "0.7.2" })
     await linuxExtensionArchive(fixture)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(path.join(install, "ycoding-chrome-extension"), { recursive: true })
     await writeFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "old manifest\n")
     await writeFile(path.join(install, "ycoding"), "old executable\n")
-    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
+    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(await readFile(path.join(install, "ycoding-chrome-extension/manifest.json"), "utf8")).toBe("old manifest\n")
@@ -668,7 +668,7 @@ exec /bin/mv "$@"
     await writeChecksum(fixture.fixture, fixture.asset)
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
-    expect((await readdir(path.join(fixture.home, ".local/bin"))).sort()).toEqual(["YCoding Computer Use.app", "ycoding", "ycoding-chrome-extension"])
+    expect((await readdir(path.join(fixture.home, ".ycoding/bin"))).sort()).toEqual(["YCoding Computer Use.app", "ycoding", "ycoding-chrome-extension"])
   })
 
   macTest("rejects v0.7.1 helper names in a later release", async () => {
@@ -684,19 +684,19 @@ exec /bin/mv "$@"
     await appArchive(fixture, false, true, true, ["LICENSE", "NOTICE"])
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
-    expect((await readdir(path.join(fixture.home, ".local/bin"))).sort()).toEqual(["YCoding Computer Use.app", "ycoding", "ycoding-chrome-extension"])
+    expect((await readdir(path.join(fixture.home, ".ycoding/bin"))).sort()).toEqual(["YCoding Computer Use.app", "ycoding", "ycoding-chrome-extension"])
   })
 
   macTest("restores superseded helpers when a renamed release fails its final replacement", async () => {
     const fixture = await setup({ version: "0.7.2" })
     await appArchive(fixture, false, true, true)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const legacy = path.join(install, "ycoding-computer-helper.app/Contents")
     await mkdir(legacy, { recursive: true })
     await writeFile(path.join(legacy, "Info.plist"), "old app\n")
     await writeFile(path.join(install, "ycoding"), "old executable\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
-    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
+    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(await readFile(path.join(legacy, "Info.plist"), "utf8")).toBe("old app\n")
@@ -711,12 +711,12 @@ exec /bin/mv "$@"
     const fixture = await setup({ version: "0.7.1-beta.1" })
     const result = await runInstaller(fixture)
     expect(result.exitCode, result.stderr).toBe(0)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding-computer-helper.app/Contents/Info.plist")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper.app/Contents/Info.plist")).exists()).toBe(false)
   })
 
   test("rejects missing app and app symlinks without modifying installed files", async () => {
     const fixture = await setup({ version: "0.7.1" })
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(install, { recursive: true })
     await writeFile(path.join(install, "ycoding"), "old executable\n")
     expect((await runInstaller(fixture)).stderr).toContain("missing required entries")
@@ -730,13 +730,13 @@ exec /bin/mv "$@"
   macTest("restores an existing app bundle when final executable replacement fails", async () => {
     const fixture = await setup({ version: "0.7.1" })
     await appArchive(fixture)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     const oldApp = path.join(install, "ycoding-computer-helper.app/Contents")
     await mkdir(oldApp, { recursive: true })
     await writeFile(path.join(oldApp, "Info.plist"), "old app\n")
     await writeFile(path.join(install, "ycoding"), "old executable\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
-    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
+    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(await readFile(path.join(oldApp, "Info.plist"), "utf8")).toBe("old app\n")
@@ -747,11 +747,11 @@ exec /bin/mv "$@"
   macTest("removes a newly added app bundle when final executable replacement fails", async () => {
     const fixture = await setup({ version: "0.7.1" })
     await appArchive(fixture)
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(install, { recursive: true })
     await writeFile(path.join(install, "ycoding"), "old executable\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
-    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
+    await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then touch "$FIXTURE/mv-failed"; exit 70; fi\nexec /bin/mv "$@"\n`)
     const result = await runInstaller(fixture)
     expect(result.exitCode).not.toBe(0)
     expect(await readFile(path.join(install, "ycoding"), "utf8")).toBe("old executable\n")
@@ -762,7 +762,7 @@ exec /bin/mv "$@"
 
   test("retains an old helper backup with recovery guidance when rollback also fails", async () => {
     const fixture = await setup()
-    const install = path.join(fixture.home, ".local/bin")
+    const install = path.join(fixture.home, ".ycoding/bin")
     await mkdir(install, { recursive: true })
     await writeFile(path.join(install, "ycoding"), "old ycoding\n")
     await writeFile(path.join(install, "ycoding-computer-helper"), "old helper\n")
@@ -777,12 +777,12 @@ for argument do
     *) source=$destination; destination=$argument ;;
   esac
 done
-if [ "$destination" = "$HOME/.local/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
+if [ "$destination" = "$HOME/.ycoding/bin/ycoding" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
   touch "$FIXTURE/mv-failed"
   exit 70
 fi
 case "$source:$destination" in
-  */.ycoding-computer-helper-backup.*:"$HOME/.local/bin/ycoding-computer-helper") exit 71 ;;
+  */.ycoding-computer-helper-backup.*:"$HOME/.ycoding/bin/ycoding-computer-helper") exit 71 ;;
 esac
 exec /bin/mv "$@"
 `,
@@ -817,8 +817,8 @@ exec /bin/mv "$@"
 
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("missing required entries: ycoding-computer-helper")
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding-computer-helper")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper")).exists()).toBe(false)
   })
 
   test("installs a Linux archive without a macOS helper", async () => {
@@ -826,8 +826,8 @@ exec /bin/mv "$@"
     const result = await runInstaller(fixture)
 
     expect(result.exitCode, result.stderr).toBe(0)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(true)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding-computer-helper")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(true)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding-computer-helper")).exists()).toBe(false)
   })
 
   test("rejects invalid versions and unsupported platforms before downloading", async () => {
@@ -851,7 +851,102 @@ exec /bin/mv "$@"
     expect(result.exitCode).not.toBe(0)
     expect(result.stderr).toContain("Unknown argument: --office")
     expect(await Bun.file(path.join(fixture.fixture, "curl-called")).exists()).toBe(false)
-    expect(await Bun.file(path.join(fixture.home, ".local/bin/ycoding")).exists()).toBe(false)
+    expect(await Bun.file(path.join(fixture.home, ".ycoding/bin/ycoding")).exists()).toBe(false)
+  })
+
+  test("migrates only verified legacy installations after a successful install", async () => {
+    for (const outcome of ["success", "checksum", "unverified"] as const) {
+      const f = await splitInstallFixture()
+      const legacy = path.join(f.home, ".local/bin")
+      const install = path.join(f.home, ".ycoding/bin")
+      await mkdir(legacy, { recursive: true })
+      await writeExecutable(path.join(legacy, "ycoding"), nativeExecutable)
+      await writeExecutable(path.join(legacy, "ycoding-runtime"), runtimeExecutable)
+      await writeFile(path.join(legacy, ".ycoding-native-release"), outcome === "unverified" ? "invalid\n" : splitReceipt)
+      await writeFile(path.join(legacy, "unrelated"), "keep\n")
+      for (const file of ["ycoding-chrome-host", "ycoding-computer-helper"]) await writeFile(path.join(legacy, file), "old\n")
+      for (const dir of ["ycoding-computer-helper.app", "YCoding Computer Use.app", "YCoding Interaction.app", "ycoding-chrome-extension"]) await mkdir(path.join(legacy, dir))
+      const before = (await readdir(legacy)).sort()
+      const check = await runInstaller(f, { YCODING_VERSION: "0.14.0" }, ["--check"])
+      expect(check.exitCode, check.stderr).toBe(0)
+      expect(check.stdout).toBe(outcome === "unverified" ? "- 0.14.0\n" : "0.14.0 0.14.0\n")
+      if (outcome === "checksum") await writeFile(path.join(f.fixture, "checksums"), `${"0".repeat(64)}  ${f.asset}\n`)
+      const result = await f.run()
+      if (outcome === "checksum") {
+        expect(result.exitCode).not.toBe(0)
+        expect((await readdir(legacy)).sort()).toEqual(before)
+        expect(await readFile(path.join(legacy, "ycoding"), "utf8")).toBe(nativeExecutable)
+      } else {
+        expect(result.exitCode, result.stderr).toBe(0)
+        expect(await Bun.file(path.join(install, "ycoding")).exists()).toBe(true)
+        expect((await readdir(legacy)).sort()).toEqual(outcome === "success" ? ["unrelated"] : before)
+      }
+      expect(await readFile(path.join(legacy, "unrelated"), "utf8")).toBe("keep\n")
+    }
+  })
+
+  macTest("a failing legacy cleanup is a warning: the install commits, registers the Chrome host and exits 0", async () => {
+    const f = await splitInstallFixture("valid", "0.15.0")
+    const legacy = path.join(f.home, ".local/bin")
+    const chrome = path.join(f.home, "Library/Application Support/Google Chrome")
+    await mkdir(path.join(chrome, "Default"), { recursive: true })
+    await mkdir(legacy, { recursive: true })
+    await writeExecutable(path.join(legacy, "ycoding"), nativeExecutable)
+    await writeExecutable(path.join(legacy, "ycoding-runtime"), runtimeExecutable)
+    await writeFile(path.join(legacy, ".ycoding-native-release"), splitReceipt)
+    await chmod(legacy, 0o555)
+    try {
+      const result = await f.run()
+      expect(result.exitCode, result.stderr).toBe(0)
+      expect(result.stderr).toContain("failed to remove legacy artifact")
+      expect(result.stdout).not.toContain("was removed")
+      expect(await Bun.file(path.join(f.home, ".ycoding/bin/ycoding")).exists()).toBe(true)
+      expect(await Bun.file(path.join(chrome, "NativeMessagingHosts", `${interactionChromeHostManifest}.json`)).exists()).toBe(true)
+    } finally {
+      await chmod(legacy, 0o755)
+    }
+  })
+
+  test("removes a verified duplicate legacy installation when the new directory is already verified", async () => {
+    const f = await splitInstallFixture()
+    const legacy = path.join(f.home, ".local/bin")
+    expect((await f.run()).exitCode).toBe(0)
+    await mkdir(legacy, { recursive: true })
+    await writeExecutable(path.join(legacy, "ycoding"), nativeExecutable)
+    await writeExecutable(path.join(legacy, "ycoding-runtime"), runtimeExecutable)
+    await writeFile(path.join(legacy, ".ycoding-native-release"), splitReceipt)
+    await writeFile(path.join(legacy, "unrelated"), "keep\n")
+    const result = await f.run()
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await readdir(legacy)).toEqual(["unrelated"])
+    expect(await Bun.file(path.join(f.home, ".ycoding/bin/ycoding")).exists()).toBe(true)
+    expect(result.stdout).toContain(`The previous ${legacy}/ycoding was removed`)
+    expect(result.stdout).toContain("hash -r")
+  })
+
+  test("warns when an unremoved legacy executable shadows the installed one on PATH", async () => {
+    const f = await splitInstallFixture()
+    const legacy = path.join(f.home, ".local/bin")
+    const install = path.join(f.home, ".ycoding/bin")
+    await mkdir(legacy, { recursive: true })
+    await symlink("/bin/sh", path.join(legacy, "ycoding"))
+    const result = await runInstaller(f, { PATH: `${legacy}:${install}:${f.path}` }, [], path.join(f.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(result.stderr).toContain(`${legacy}/ycoding shadows ${install}/ycoding on PATH`)
+    expect((await lstat(path.join(legacy, "ycoding"))).isSymbolicLink()).toBe(true)
+  })
+
+  macTest("a downgrade below the Chrome host layout removes the manifest that points at the installed host", async () => {
+    const chromeHost = await splitInstallFixture("valid", "0.15.0")
+    const chrome = path.join(chromeHost.home, "Library/Application Support/Google Chrome")
+    const manifest = path.join(chrome, "NativeMessagingHosts", `${interactionChromeHostManifest}.json`)
+    await mkdir(path.join(chrome, "Default"), { recursive: true })
+    expect((await chromeHost.run()).exitCode).toBe(0)
+    expect(await Bun.file(manifest).exists()).toBe(true)
+    const older = await splitInstallFixture("valid", "0.14.0")
+    const result = await runInstaller({ ...older, home: chromeHost.home }, { YCODING_VERSION: "0.14.0" }, [], path.join(older.fixture, "install.sh"))
+    expect(result.exitCode, result.stderr).toBe(0)
+    expect(await Bun.file(manifest).exists()).toBe(false)
   })
 
   test("--check prints the verified installed version and the selected release without downloading or installing", async () => {
@@ -863,7 +958,7 @@ exec /bin/mv "$@"
     expect(await readdir(fresh.home)).toEqual([".zshrc"])
 
     const f = await splitInstallFixture()
-    const install = path.join(f.home, ".local/bin")
+    const install = path.join(f.home, ".ycoding/bin")
     expect((await f.run()).exitCode).toBe(0)
     const listing = (await readdir(install)).sort()
     await writeFile(path.join(f.fixture, "requests"), "")
@@ -1070,7 +1165,7 @@ async function failFirstMove(fixture: Awaited<ReturnType<typeof setup>>, name: s
   await writeExecutable(path.join(fixture.path.split(":")[0]!, "mv"), `#!/bin/sh
 destination=
 for argument do destination=$argument; done
-if [ "$destination" = "$HOME/.local/bin/${name}" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
+if [ "$destination" = "$HOME/.ycoding/bin/${name}" ] && [ ! -e "$FIXTURE/mv-failed" ]; then
   touch "$FIXTURE/mv-failed"; exit 70
 fi
 exec /bin/mv "$@"

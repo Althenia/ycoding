@@ -17,10 +17,10 @@ import {
   type PaletteIntent,
   type PaletteModelBinding,
 } from "./command-palette-model"
-import { modelSelectionKey, modelSpeeds, orderedModelOptions, profileForModel, switchModelSpeed, variantsForModel } from "./composer-logic"
+import { modelSelectionKey, orderedModelOptions, pickModelOption } from "./composer-logic"
 import type { AutonomyMode } from "../autonomy"
 import { noticeCenterView } from "./notifications"
-import { connectionStripView, type RemoteView } from "./shell-model"
+import { connectionStatusView, type RemoteView } from "./shell-model"
 import "./command-palette.css"
 
 const sessionLimit = 25
@@ -127,7 +127,7 @@ export function CommandPalette(props: {
       theme: theme.preference(),
       scheme: theme.scheme(),
       unreadNotifications: noticeCenterView(state.noticeSync, state.notifications).unread,
-      canReconnect: connectionStripView({
+      canReconnect: connectionStatusView({
         connection: state.connection,
         transportKind: state.transport.kind,
         activeDeviceID: state.activeDeviceID,
@@ -265,15 +265,9 @@ function PaletteModels(props: { readonly models: readonly ModelOption[]; readonl
   const choose = (item: ModelOption & { readonly recentSelection?: ModelRefView }) => {
     const owner = binding()
     if (!owner) return
-    const current = owner.selected()
-    const profile = item.recentSelection === undefined ? profileForModel(props.models, current, item) : item.recentSelection.profile
-    const variants = variantsForModel(item, profile)
-    const remembered = owner.rememberedVariant(item, profile)
-    const currentVariant = current?.providerID === item.providerID && current.id === item.id && current.profile === profile ? current.variant : undefined
-    const variant = remembered !== undefined && variants.includes(remembered) ? remembered : currentVariant !== undefined && variants.includes(currentVariant) ? currentVariant : undefined
-    const chosen = { providerID: item.providerID, id: item.id, ...(profile === undefined ? {} : { profile }), ...(variant === undefined ? {} : { variant }) }
-    const speed = modelSpeeds(props.models, current)?.active
-    owner.choose(speed && speed !== "standard" ? switchModelSpeed(props.models, chosen, speed) ?? chosen : chosen)
+    const chosen = pickModelOption(props.models, item, owner.selected(), owner.rememberedVariant)
+    if (!chosen) return
+    owner.choose(chosen)
     props.onBack()
   }
   return <div class="command-palette command-palette--models" onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); props.onBack() } }}>
@@ -283,7 +277,7 @@ function PaletteModels(props: { readonly models: readonly ModelOption[]; readonl
       if (next !== undefined) { event.preventDefault(); setActive(Math.max(0, next)); document.getElementById(`palette-model-${next}`)?.scrollIntoView({ block: "nearest" }); return }
       if (event.key === "Enter" && !event.isComposing && models()[active()]) { event.preventDefault(); choose(models()[active()]!) }
     }} /></label>
-    <div id="command-palette-models" class="command-palette__list" role="listbox" aria-label="Models"><For each={models()} fallback={<p class="command-palette__empty">No matching models.</p>}>{(item, index) => <><Show when={index() === 0 || index() === recentCount() || index() > recentCount() && models()[index() - 1]?.providerID !== item.providerID}><div class="command-palette__heading">{item.recentSelection ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`palette-model-${index()}`} type="button" role="option" aria-selected={index() === active()} class="command-palette__option command-palette__model" data-active={index() === active() ? "" : undefined} disabled={!binding()} onPointerMove={() => setActive(index())} onClick={() => choose(item)}><span class="command-palette__title">{item.name}</span><span class="command-palette__description">{item.recentSelection ? `${item.providerName ?? item.providerID} · ` : ""}{item.id}{item.recentSelection?.profile ? ` · Profile ${item.recentSelection.profile}` : ""}</span></button></>}</For></div>
+    <div id="command-palette-models" class="command-palette__list" role="listbox" aria-label="Models"><For each={models()} fallback={<p class="command-palette__empty">No matching models.</p>}>{(item, index) => <><Show when={index() === 0 || index() === recentCount() || index() > recentCount() && models()[index() - 1]?.providerID !== item.providerID}><div class="command-palette__heading">{item.recentSelection ? "Recent" : item.providerName ?? item.providerID}</div></Show><button id={`palette-model-${index()}`} type="button" role="option" aria-selected={index() === active()} class="command-palette__option command-palette__model" data-active={index() === active() ? "" : undefined} disabled={!binding()} onPointerMove={() => setActive(index())} onClick={() => choose(item)}><span class="command-palette__title">{item.name}</span><span class="command-palette__description">{item.recentSelection ? `${item.providerName ?? item.providerID} · ` : ""}{item.speed?.base ?? item.id}{item.recentSelection?.profile ? ` · Profile ${item.recentSelection.profile}` : ""}</span></button></>}</For></div>
   </div>
 }
 

@@ -167,6 +167,7 @@ enum Action {
     CloseAppearance,
     Attention(preferences::Attention),
     Model(ui::ModelChoice),
+    ModelSpeed(ui::ModelChoice),
     ModelKey(InputCommand),
     CloseModels,
     BackToModels,
@@ -1943,6 +1944,11 @@ impl Desktop {
                 if self.model.is_some() {
                     window.focus(&self.model_stage_focus, cx);
                 }
+            }
+            Action::ModelSpeed(choice) => {
+                self.select_model(choice);
+                self.model_profile_pending = false;
+                window.focus(&self.model_stage_focus, cx);
             }
             Action::ModelKey(InputCommand::Escape) | Action::CloseModels => {
                 if self.pane == Pane::Models {

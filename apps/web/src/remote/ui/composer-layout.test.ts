@@ -73,24 +73,25 @@ test("the attachment disclosure stays available to assistive technology without 
   expect(source).not.toMatch(/\stitle=/)
 })
 
-test("wide chip bar reads attach, agent, model and effort as six-pixel mono chips beside a brand send circle", () => {
-  const chips = ".composer .composer__controls :is(.model-control__trigger, .mini-picker__trigger, .composer__effort)"
-  expect(wide(chips)).toMatchObject({ "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)", font: "var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
-  expect(fine(chips)).toMatchObject({ "block-size": "28px", "min-block-size": "28px" })
+test("wide chip bar reads attach, agent and model as six-pixel mono chips beside a brand send circle", () => {
+  const chips = (condition: string) => declarationsWhere(composer, (rule) => rule.header.startsWith(".composer .composer__controls :is(") && rule.header.includes(".model-control__trigger") && rule.header.includes(".mini-picker__trigger") && rule.conditions.includes(condition))
+  const wideChips = chips("@media (min-width: 768px)")
+  expect(wideChips).toMatchObject({ "border-radius": "var(--yc-radius-control)", border: "1px solid var(--yc-line-subtle)", background: "var(--yc-plane-hover)", font: "var(--yc-weight-regular) var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono)" })
+  expect(chips("@media (min-width: 768px) and (pointer: fine)")).toMatchObject({ "block-size": "28px", "min-block-size": "28px" })
   expect(fine(".composer .composer__controls :is(.mini-composer__send, .mini-composer__interrupt)")).toMatchObject({ "inline-size": "28px", "block-size": "28px" })
   expect(fine(".composer .composer__controls :is(.composer__attach, .composer__delivery-toggle, .composer__context-trigger)")).toMatchObject({ "inline-size": "24px", "block-size": "24px" })
   expect(wide(".composer .composer__controls").gap).toBe("6px")
-  expect(wide(chips)["padding-inline"]).toBe("6px")
+  expect(wideChips["padding-inline"]).toBe("6px")
   expect(wide(".composer .composer__controls .mini-picker__trigger > svg:first-child:not(:last-child)").display).toBe("none")
   expect(composer.rules.some((rule) => rule.header === ".composer .composer__row" && Object.keys(rule.declarations).some((property) => property.startsWith("transition")))).toBe(false)
   expect(base(".composer__attach")).toMatchObject({ background: "transparent", color: "var(--yc-green-ink)" })
   expect(base(".mini-composer__send")).toMatchObject({ background: "var(--yc-green-solid)", color: "var(--yc-on-green)" })
   expect(base(".mini-composer__send:disabled").opacity).toBe(".45")
-  expect(base(".composer__effort-panel .reasoning-effort")["max-inline-size"]).toBe("20rem")
   const controls = source.slice(source.indexOf('class="composer__attach"'))
-  const order = ['label="Agent"', "<ModelControl", 'class="composer__effort"', 'class="composer__context"'].map((marker) => controls.indexOf(marker))
+  const order = ['label="Agent"', "<ModelControl", 'class="composer__context"'].map((marker) => controls.indexOf(marker))
   expect(order.every((index) => index >= 0)).toBe(true)
   expect([...order].sort((left, right) => left - right)).toEqual(order)
+  expect(source).not.toContain('class="composer__effort"')
 })
 
 test("at fine-pointer desktop widths the expanded dock takes no row: the transparent hide control rests in the composer's top-end gutter and an empty prediction slot collapses", () => {
@@ -161,10 +162,9 @@ test("the agent and model summary lives inside the phone card and is hidden from
   expect(composer.rules.some((rule) => rule.header.includes("composer__mobile-identity"))).toBe(false)
 })
 
-test("companion clusters retain readable model width before moving into overflow", () => {
+test("the desktop companion does not change composer layout rules", () => {
   expect(base(".composer .composer__controls")["flex-wrap"]).toBeUndefined()
-  const companion = (header: string) => declarationsWhere(composer, (rule) => rule.header === header && rule.conditions.includes("@media (min-width: 1280px) and (pointer: fine)"))
-  expect(companion(".app--team-open .composer__controls .model-control")).toMatchObject({ flex: "1 1 var(--yc-space-16)", "min-inline-size": "var(--yc-space-16)" })
+  expect(composer.rules.some((rule) => rule.header.includes(".app--team-open"))).toBe(false)
   expect(source).toContain("<ComposerStatus onCycleApproval={cycle()} />")
 })
 

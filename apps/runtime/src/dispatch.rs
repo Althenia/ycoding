@@ -1139,6 +1139,7 @@ pub(crate) fn storage_read(operation: &str) -> bool {
             | "session.message"
             | "session.messages"
             | "session.log"
+            | "session.log.read"
             | "session.capturedInputs"
             | "session.review.list"
             | "session.subagent.list"

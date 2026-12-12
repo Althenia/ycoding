@@ -2694,6 +2694,12 @@ export function createRelay(deps: RelayDeps) {
     const trackKey = agentTrackByRequestID.get(trackFrame.requestID)
     const liveTrack = trackKey ? liveTracks.get(trackKey) : undefined
     if (!liveTrack || liveTrack.state !== "active") return
+    if (trackFrame.bytes.byteLength > WireLimit.SERVER_FRAME_BYTES) {
+      if (trackFrame.subgroup === 0) {
+        await receiveTrackEvent(connectionID, { type: "trackFailed", requestID: trackFrame.requestID, track: liveTrack.track })
+      }
+      return
+    }
     if (trackFrame.subgroup === 0) {
       const ordinal = trackFrameDeliveryOrdinal(trackFrame.bytes)
       if (ordinal !== undefined)

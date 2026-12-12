@@ -241,14 +241,13 @@ async fn permission_requests_are_asked_listed_replied_and_never_cross_sessions()
             },
         )
         .await;
-        let entry = saved
-            .data
-            .items
-            .iter()
-            .find(|item| units(&item.action) == "bash_flow")
-            .expect("the always reply saved the permission for the Location's project");
-        assert_eq!(units(&entry.project_id), "prj_one");
-        assert_eq!(units(&entry.resource), "ls");
+        assert!(
+            saved
+                .data
+                .items
+                .iter()
+                .all(|item| units(&item.action) != "bash_flow")
+        );
         let again: v5::SessionPermissionCreateResult = ask(
             &mut client,
             "session.permission.create",
@@ -257,35 +256,6 @@ async fn permission_requests_are_asked_listed_replied_and_never_cross_sessions()
         )
         .await;
         assert_eq!(again.data.effect, v5::PermissionEffect::Allow as i32);
-        let _: v5::PermissionSavedRemoveResult = ask(
-            &mut client,
-            "permission.saved.remove",
-            location_scope("/loc/perm"),
-            v5::PermissionSavedRemoveRequest {
-                params: v5::PermissionSavedRemoveRequestParams {
-                    id: entry.id.clone(),
-                },
-            },
-        )
-        .await;
-        let after: v5::PermissionSavedListResult = ask(
-            &mut client,
-            "permission.saved.list",
-            location_scope("/loc/perm"),
-            v5::PermissionSavedListRequest {
-                query: v5::PermissionSavedListRequestQuery {
-                    project_id: Some(text("prj_one")),
-                },
-            },
-        )
-        .await;
-        assert!(
-            after
-                .data
-                .items
-                .iter()
-                .all(|item| units(&item.action) != "bash_flow")
-        );
 
         for (action, effect) in [
             ("read", v5::PermissionEffect::Allow),
@@ -317,6 +287,14 @@ async fn permission_requests_are_asked_listed_replied_and_never_cross_sessions()
         )
         .await;
         assert_eq!(units(&unknown.session_id), "ses_perm_missing");
+        let other: v5::SessionPermissionCreateResult = ask(
+            &mut client,
+            "session.permission.create",
+            session_scope("ses_perm_b"),
+            create("ses_perm_b", "bash_flow", "ls", false),
+        )
+        .await;
+        assert_eq!(other.data.effect, v5::PermissionEffect::Ask as i32);
         server.shutdown().await.unwrap();
     })
     .await;
@@ -813,16 +791,19 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
 }
 
 #[compio::test]
-async fn guardrail_always_reply_records_a_durable_directory_approval_for_the_root_family() {
+async fn guardrail_always_reply_records_a_durable_rule_approval_for_the_root_family() {
     use ycoding_core::ycoding_store::{
         IndexOrder, IndexQuery, KeyPart, session::EventTable, tuple_key,
     };
     bounded(async {
         insert_session("ses_g_always", "/loc/guard-always", None).await;
         insert_session("ses_g_always_other", "/loc/guard-always", None).await;
-        let (server, mut client) = open().await;
-        let (_, services) = world()
-            .core
+        let core = connector_status_support::with_guardrail(&world().core, &world().store);
+        let mut server_services = services(ycoding_runtime::LocalAuth::disabled(), true);
+        server_services.core = Some(core.clone());
+        let server = start(server_services, ycoding_runtime::standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        let (_, services) = core
             .locations
             .session(&SessionId::new("ses_g_always").unwrap())
             .unwrap();
@@ -874,20 +855,19 @@ async fn guardrail_always_reply_records_a_durable_directory_approval_for_the_roo
             panic!("approval data is an object")
         };
         assert_eq!(
-            data.get(&LosslessString::from("directories")),
-            Some(&JsonValue::Array(vec![
-                JsonValue::String("/loc/guard-always".into()),
-                JsonValue::String("/other/always".into())
-            ]))
+            data.get(&LosslessString::from("ruleIDs")),
+            Some(&JsonValue::Array(vec![JsonValue::String(
+                "test.touch".into()
+            )]))
         );
         let reused = services
             .guardrails
-            .assert(review("ses_g_always", "touch /other/always/nested/next"))
+            .assert(review("ses_g_always", "touch /other/elsewhere"))
             .unwrap();
         assert_eq!(reused.effect, Effect::Allow);
         reused.reservation.unwrap().release();
         for (session, command) in [
-            ("ses_g_always", "touch /other/elsewhere"),
+            ("ses_g_always", "rm -rf /project"),
             ("ses_g_always_other", "touch /other/always/next"),
         ] {
             assert_eq!(

@@ -5,7 +5,7 @@ use ycoding_schema::{
     session, session_compaction, session_event, session_message,
 };
 use ycoding_store::{
-    Error, IndexOrder, IndexQuery, KeyPart, Write,
+    Error, IndexEntry, IndexOrder, IndexQuery, KeyPart, Write,
     session::{
         ContextState, ContextStateTable, Document, Event, Exclusion, ExclusionTable, Job, JobTable,
         ManifestTable, Message, MessageTable, NewEvent, Revision, RevisionTable,
@@ -258,28 +258,35 @@ impl Service {
         &self,
         input: AdmitInput,
     ) -> Result<bool, Error> {
-        self.client
-            .submit(move |tx| {
-                Ok(jobs(tx, "failed")?.into_iter().any(|row| {
-                    row.session_id == *input.session.as_lossless()
-                        && row.trigger.as_str() == Some(input.trigger.as_str())
-                        && matches!(
-                            row.error_code.as_ref().and_then(|code| code.as_str()),
-                            Some("context_limit_unresolved" | "invalid_manifest")
-                        )
-                        && row.requested_through_message_id
-                            == text(&input.requested_through_message)
-                        && row.requested_through_seq == input.requested_through_seq
-                        && row.base_context_revision == input.base_context_revision
-                        && row.target_max_input_tokens == Some(input.target_max_input_tokens)
-                        && row
-                            .config_digest
-                            .as_ref()
-                            .and_then(|digest| digest.as_str())
-                            == Some(input.config_digest.as_str())
-                }))
-            })?
-            .await
+        let client = self.client.clone();
+        crate::exec::spawn_blocking(move || {
+            let snapshot = client.snapshot()?;
+            let failed = jobs_by("failed", |query| {
+                snapshot.index_range::<JobTable>("session_compaction_job_recovery_idx", query)
+            })?;
+            Ok(failed.into_iter().any(|row| {
+                row.session_id == *input.session.as_lossless()
+                    && row.trigger.as_str() == Some(input.trigger.as_str())
+                    && matches!(
+                        row.error_code.as_ref().and_then(|code| code.as_str()),
+                        Some("context_limit_unresolved" | "invalid_manifest")
+                    )
+                    && row.requested_through_message_id == text(&input.requested_through_message)
+                    && row.requested_through_seq == input.requested_through_seq
+                    && row.base_context_revision == input.base_context_revision
+                    && row.target_max_input_tokens == Some(input.target_max_input_tokens)
+                    && row
+                        .config_digest
+                        .as_ref()
+                        .and_then(|digest| digest.as_str())
+                        == Some(input.config_digest.as_str())
+            }))
+        })
+        .await
+        .map_err(|_| Error::Domain {
+            kind: "compaction.read",
+            message: "Compaction failure lookup stopped before completion",
+        })?
     }
 
     pub async fn compaction_claim(&self, target: Target, lease: Lease) -> Settled<Option<Job>> {
@@ -961,21 +968,27 @@ fn activate(
 }
 
 fn jobs(tx: &mut Write<'_>, status: &str) -> Result<Vec<Job>, Error> {
+    jobs_by(status, |query| {
+        tx.index_range::<JobTable>("session_compaction_job_recovery_idx", query)
+    })
+}
+
+fn jobs_by(
+    status: &str,
+    mut range: impl FnMut(IndexQuery<'_>) -> Result<Vec<IndexEntry<Job>>, Error>,
+) -> Result<Vec<Job>, Error> {
     let prefix = tuple_key(&[KeyPart::String(&status.into())]);
     let mut rows = Vec::new();
     let mut after = None;
     loop {
-        let page = tx.index_range::<JobTable>(
-            "session_compaction_job_recovery_idx",
-            IndexQuery {
-                lower: Bound::Unbounded,
-                upper: Bound::Unbounded,
-                prefix: Some(&prefix),
-                order: IndexOrder::Ascending,
-                after: after.as_ref(),
-                limit: 128,
-            },
-        )?;
+        let page = range(IndexQuery {
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
+            prefix: Some(&prefix),
+            order: IndexOrder::Ascending,
+            after: after.as_ref(),
+            limit: 128,
+        })?;
         let Some(last) = page.last() else {
             return Ok(rows);
         };

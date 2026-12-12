@@ -232,7 +232,7 @@ fn call_name(tool: &ToolEntry, style: ProviderStyle) -> String {
 fn render_instructions(count: usize, style: ProviderStyle) -> String {
     let invocation = match style {
         ProviderStyle::Acp => {
-            "Invoke them as `mcp_ycoding_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"` using the exact MCP tool names listed by `tools/list`."
+            "Use the exact advertised direct tool name, or pass the exact YCoding server name from `<mcp_servers>` and the MCP tool name from `tools/list` to `call_mcp_tool`."
         }
         ProviderStyle::Claude => {
             "Invoke them as `mcp__ycoding__<name>` using the exact MCP tool names listed by `tools/list` (semantic names for standard tools and deterministic hashed names for long or non-identifier names)."
@@ -259,7 +259,7 @@ fn render_skill_md(tools: &[&ToolEntry], style: ProviderStyle) -> String {
                 "Use only the tools exposed on the `ycoding` MCP server rather than Antigravity native tools or non-bridged MCP servers. Every call executes inside YCoding's active Session, Location, permissions, guardrails, and durable transcript.\n\n",
             );
             out.push_str(
-                "- Call a YCoding tool directly as `mcp_ycoding_<name>` (or `mcp_ycoding_<hash>_<name>`), or through `call_mcp_tool` with `ServerName: \"ycoding\"` (or `ycoding_<hash>`), `ToolName: \"<name>\"`, and `Arguments: { ... }`.\n",
+                "- Call a YCoding tool by its advertised direct name, or through `call_mcp_tool` using the exact `ServerName` from `<mcp_servers>`, the MCP `ToolName`, and an `Arguments` object.\n",
             );
         }
         ProviderStyle::Claude => {

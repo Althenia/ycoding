@@ -200,15 +200,18 @@ impl Target {
         if matches!(self, Self::Explicit(_, _)) {
             return None;
         }
-        let base = PathBuf::from(
-            std::env::var_os("XDG_CACHE_HOME")
-                .filter(|path| !path.is_empty())
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .map(|home| PathBuf::from(home).join(".cache").into_os_string())
-                })?,
-        );
-        base.is_absolute().then(|| base.join("ycoding/packages"))
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+        {
+            return Some(xdg.join("ycoding/packages"));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())?;
+        Some(home.join(".ycoding/cache/packages"))
     }
 
     pub(crate) async fn prepare(
@@ -385,7 +388,9 @@ mod unix {
         Some(channel) if !channel.is_empty() => channel,
         _ => "latest",
     };
-    const START_TIMEOUT: Duration = Duration::from_secs(40);
+    /// The runtime's managed shutdown deadline: a retiring owner may hold its leases this long.
+    const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(60);
+    const START_TIMEOUT: Duration = Duration::from_secs(SHUTDOWN_DEADLINE.as_secs() + 20);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(8);
     const MANAGED_STARTUP_FAILED: &str =
         "managed runtime startup failed; inspect the runtime log or use service stop";
@@ -532,12 +537,10 @@ mod unix {
             let stale = match registration(&self.registration).await? {
                 Some(current) => match self.authenticate(&current).await {
                     Ok(client) if current.version == VERSION => return Ok(client),
-                    Ok(owner) if self.initial => {
-                        if let Some(client) = self.replace(&current, owner).await? {
-                            return Ok(client);
-                        }
-                        None
-                    }
+                    Ok(owner) if self.initial => match self.replace(&current, owner).await? {
+                        Replaced::Connected(client) => return Ok(client),
+                        Replaced::Retired(stale) => stale,
+                    },
                     Ok(owner) => {
                         let _ = owner.shutdown().await;
                         return Err(io::Error::other(
@@ -558,7 +561,18 @@ mod unix {
                     }
                     Err(error) => return Err(error),
                 },
-                None => None,
+                None => {
+                    // An owner withdraws its registration before it releases the election
+                    // lease, so a held lease without a registration is an owner retiring
+                    // (or one starting); a contender would only fail behind it.
+                    if lease_held(&lease_path(&self.registration))? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "the managed runtime is starting or shutting down",
+                        ));
+                    }
+                    None
+                }
             };
             self.start(stale.as_ref()).await
         }
@@ -639,7 +653,7 @@ mod unix {
             }
         }
 
-        async fn replace(&self, current: &Identity, owner: Client) -> io::Result<Option<Client>> {
+        async fn replace(&self, current: &Identity, owner: Client) -> io::Result<Replaced> {
             if registration(&self.registration).await?.as_ref() != Some(current) {
                 let _ = owner.shutdown().await;
                 return Err(io::Error::new(
@@ -663,15 +677,22 @@ mod unix {
                     "the runtime did not accept managed replacement",
                 ));
             }
+            self.wait_replaced(current).await
+        }
+
+        async fn wait_replaced(&self, current: &Identity) -> io::Result<Replaced> {
             let lease = lease_path(&self.registration);
             timeout(START_TIMEOUT, async {
                 loop {
                     match registration(&self.registration).await? {
-                        None if !lease_held(&lease)? => return Ok(None),
+                        None if !lease_held(&lease)? => return Ok(Replaced::Retired(None)),
+                        Some(next) if &next == current && !lease_held(&lease)? => {
+                            return Ok(Replaced::Retired(Some(next)));
+                        }
                         None => sleep(Duration::from_millis(100)).await,
                         Some(next) if &next == current => sleep(Duration::from_millis(100)).await,
                         Some(next) if next.version == VERSION => {
-                            return self.authenticate(&next).await.map(Some);
+                            return self.authenticate(&next).await.map(Replaced::Connected);
                         }
                         Some(_) => {
                             return Err(io::Error::other(
@@ -986,6 +1007,11 @@ mod unix {
         matches!(error, Error::EndpointStatus(503))
     }
 
+    enum Replaced {
+        Connected(Client),
+        Retired(Option<Identity>),
+    }
+
     #[derive(PartialEq, Eq)]
     struct Identity {
         version: String,
@@ -1103,8 +1129,9 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::{
-            Bundle, Identity, Managed, Private, Target, VERSION, client_error, lease_held,
-            lease_path, private_url, random_hex, registration_path, still_starting,
+            Bundle, Identity, Managed, Private, Replaced, Target, VERSION, client_error,
+            lease_held, lease_path, private_url, random_hex, registration, registration_path,
+            still_starting,
         };
         use std::{fs, io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
         use ycoding_client::{Endpoint, Error};
@@ -1496,6 +1523,111 @@ mod unix {
                 marker.is_file(),
                 "a stale registration did not start a runtime"
             );
+        }
+
+        #[compio::test]
+        async fn a_held_lease_without_registration_waits_for_the_retiring_owner() {
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-tui-unregistered-{}",
+                random_hex().unwrap()
+            ));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let registration = root.join("service.json");
+            let runtime = root.join("ycoding-runtime");
+            let marker = root.join("started");
+            fs::write(
+                &runtime,
+                "#!/bin/sh\n[ \"$1:$2\" = 'serve:--service' ] || exit 2\n: > \"${0%/*}/started\"\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+            let lease = fs::File::create(lease_path(&registration)).unwrap();
+            lease.lock().unwrap();
+            let managed = Managed {
+                registration: registration.clone(),
+                bundle: Bundle {
+                    runtime,
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            let error = managed.connect_once().await.err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(
+                !marker.exists(),
+                "a retiring owner's lease started a contender"
+            );
+
+            drop(lease);
+            assert!(managed.connect_once().await.is_err());
+            assert!(marker.is_file(), "a released lease did not start a runtime");
+        }
+
+        #[compio::test]
+        async fn replace_finishes_on_lease_release_despite_a_stale_registration() {
+            let root = std::env::temp_dir().join(format!(
+                "ycoding-tui-replace-stale-{}",
+                random_hex().unwrap()
+            ));
+            fs::create_dir(&root).unwrap();
+            struct Cleanup(PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(root.clone());
+            let managed = Managed {
+                registration: root.join("service.json"),
+                bundle: Bundle {
+                    runtime: root.join("ycoding-runtime"),
+                    frontend: root.join("ycoding-tui"),
+                },
+                initial: true,
+            };
+            fs::write(
+                &managed.registration,
+                serde_json::json!({
+                    "id": "owner-old",
+                    "version": "0.1.0",
+                    "pid": 101,
+                    "url": "http://127.0.0.1:9",
+                    "password": "synthetic"
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let lease = fs::File::create(lease_path(&managed.registration)).unwrap();
+            lease.lock().unwrap();
+            let expected = registration(&managed.registration).await.unwrap().unwrap();
+
+            let exited = async {
+                compio::time::sleep(Duration::from_millis(300)).await;
+                drop(lease);
+            };
+            let (replaced, ()) = compio::time::timeout(Duration::from_secs(5), async {
+                futures_util::join!(managed.wait_replaced(&expected), exited)
+            })
+            .await
+            .expect("a released lease proves the retiring owner exited");
+            assert!(
+                matches!(replaced.unwrap(), Replaced::Retired(Some(stale)) if stale == expected)
+            );
+
+            fs::remove_file(&managed.registration).unwrap();
+            let withdrawn =
+                compio::time::timeout(Duration::from_secs(5), managed.wait_replaced(&expected))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(matches!(withdrawn, Replaced::Retired(None)));
         }
 
         #[compio::test]

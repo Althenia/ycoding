@@ -1,10 +1,12 @@
+use crate::liveness::{Heartbeat, ProbeGuard, Tripwire};
 use maitake_sync::WaitQueue;
 use see::sync as watch;
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender},
+        mpsc::{self, RecvTimeoutError, SyncSender, TryRecvError},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -20,19 +22,35 @@ const IDLE: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 
 type Consume = fn(&Client) -> Result<Consumed, Error>;
+type Retired = mpsc::Receiver<Result<Retirement, Error>>;
 
 pub(super) struct ViewConsumers {
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
     wake: SyncSender<()>,
     task: Option<JoinHandle<()>>,
+    _probe: ProbeGuard,
 }
 
 impl ViewConsumers {
-    pub(super) fn start(client: Client, ready: Option<watch::Receiver<bool>>) -> Option<Self> {
+    pub(super) fn start(client: Client, ready: Option<watch::Receiver<bool>>) -> Self {
         let stopped = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(WaitQueue::new());
         let cursor_advanced = Arc::new(AtomicBool::new(false));
+        let heartbeat = Heartbeat::new();
+        let exited = Tripwire::new();
+        heartbeat.idle();
+        let probe = crate::liveness::register_probe("view_consumers", {
+            let heartbeat = heartbeat.clone();
+            let exited = exited.clone();
+            Arc::new(move |bound| {
+                if exited.tripped(bound) {
+                    Some("worker_exited")
+                } else {
+                    heartbeat.stalled(bound).then_some("consumer_stalled")
+                }
+            })
+        });
         let (wake, incoming) = mpsc::sync_channel(1);
         let signal = wake.clone();
         let live = stopped.clone();
@@ -57,35 +75,47 @@ impl ViewConsumers {
             let _ = signal.try_send(());
             !live.load(Ordering::Acquire)
         });
-        let live = stopped.clone();
-        let halt = shutdown.clone();
-        let task = match std::thread::Builder::new()
+        let worker = Worker {
+            client,
+            session_index,
+            stopped: stopped.clone(),
+            shutdown: shutdown.clone(),
+            cursor_advanced,
+            signal: wake.clone(),
+            heartbeat,
+        };
+        let failed = exited.clone();
+        let task = std::thread::Builder::new()
             .name("ycoding-view-consumers".into())
-            .spawn(move || {
-                run(
-                    client,
-                    session_index,
-                    live,
-                    halt,
-                    cursor_advanced,
-                    incoming,
-                    ready,
-                )
-            }) {
-            Ok(task) => task,
+            .spawn(
+                move || match catch_unwind(AssertUnwindSafe(|| worker.run(incoming, ready))) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(reason)) => {
+                        tracing::error!(reason, "view consumers worker stopped");
+                        failed.trip();
+                    }
+                    Err(_) => {
+                        tracing::error!("view consumers worker panicked outside an iteration");
+                        failed.trip();
+                    }
+                },
+            );
+        let task = match task {
+            Ok(task) => Some(task),
             Err(error) => {
-                stopped.store(true, Ordering::Release);
                 tracing::error!("view consumers failed to start ({error})");
-                return None;
+                exited.trip();
+                None
             }
         };
         let _ = wake.try_send(());
-        Some(Self {
+        Self {
             stopped,
             shutdown,
             wake,
-            task: Some(task),
-        })
+            task,
+            _probe: probe,
+        }
     }
 
     pub(super) fn stop(&mut self) {
@@ -104,23 +134,37 @@ impl Drop for ViewConsumers {
     }
 }
 
-fn run(
+struct Worker {
     client: Client,
     session_index: Arc<SessionIndex>,
     stopped: Arc<AtomicBool>,
     shutdown: Arc<WaitQueue>,
     cursor_advanced: Arc<AtomicBool>,
-    incoming: mpsc::Receiver<()>,
-    ready: Option<watch::Receiver<bool>>,
-) {
-    if let Some(mut ready) = ready {
-        let Ok(runtime) = compio::runtime::Runtime::new() else {
-            return;
+    signal: SyncSender<()>,
+    heartbeat: Arc<Heartbeat>,
+}
+
+#[derive(Default)]
+struct Pass {
+    maintenance: Option<Instant>,
+    blocked_until: Option<Instant>,
+    retired_since_log: usize,
+    retire_again: bool,
+    retiring: Option<Retired>,
+}
+
+impl Worker {
+    fn admitted(&self, ready: Option<watch::Receiver<bool>>) -> Result<bool, &'static str> {
+        let Some(mut ready) = ready else {
+            return Ok(true);
         };
-        let admitted = runtime.block_on(async {
-            let mut halted = std::pin::pin!(shutdown.wait());
+        let Ok(runtime) = compio::runtime::Runtime::new() else {
+            return Err("readiness_runtime_unavailable");
+        };
+        Ok(runtime.block_on(async {
+            let mut halted = std::pin::pin!(self.shutdown.wait());
             let _ = halted.as_mut().subscribe();
-            if stopped.load(Ordering::Acquire) {
+            if self.stopped.load(Ordering::Acquire) {
                 return false;
             }
             let waited = {
@@ -132,24 +176,68 @@ fn run(
                 }
             };
             waited.unwrap_or_else(|| *ready.borrow_and_update())
-        });
-        if !admitted {
-            return;
-        }
+        }))
     }
-    let consumers: [(&str, Consume); 2] = [
-        (workspace_view::CONSUMER, workspace_view::consume),
-        (usage_cells::CONSUMER, usage_cells::consume),
-    ];
-    let mut maintenance = Instant::now();
-    let mut blocked_until: Option<Instant> = None;
-    let mut retired_since_log = 0usize;
-    while !stopped.load(Ordering::Acquire) {
+
+    fn run(
+        &self,
+        incoming: mpsc::Receiver<()>,
+        ready: Option<watch::Receiver<bool>>,
+    ) -> Result<(), &'static str> {
+        if !self.admitted(ready)? {
+            return Ok(());
+        }
+        let mut pass = Pass::default();
+        let mut backoff = RETRY;
+        while !self.stopped.load(Ordering::Acquire) {
+            self.heartbeat.beat();
+            let wait = match catch_unwind(AssertUnwindSafe(|| self.step(&mut pass))) {
+                Ok(None) => {
+                    backoff = RETRY;
+                    continue;
+                }
+                Ok(Some(wait)) => {
+                    backoff = RETRY;
+                    wait
+                }
+                Err(_) => {
+                    tracing::error!(
+                        backoff_ms = backoff.as_millis() as u64,
+                        "view consumer iteration panicked; retrying"
+                    );
+                    let wait = backoff;
+                    backoff = (backoff * 2).min(IDLE);
+                    wait
+                }
+            };
+            self.heartbeat.idle();
+            if matches!(
+                incoming.recv_timeout(wait),
+                Err(RecvTimeoutError::Disconnected)
+            ) {
+                break;
+            }
+        }
+        self.heartbeat.idle();
+        if let Some(retiring) = pass.retiring.take()
+            && retiring.recv_timeout(IDLE).is_err()
+        {
+            tracing::warn!("change journal retirement still running at shutdown");
+        }
+        Ok(())
+    }
+
+    /// One consumer pass. Returns `None` to run again at once, or how long to wait for a wake.
+    fn step(&self, pass: &mut Pass) -> Option<Duration> {
+        let consumers: [(&str, Consume); 2] = [
+            (workspace_view::CONSUMER, workspace_view::consume),
+            (usage_cells::CONSUMER, usage_cells::consume),
+        ];
         let mut behind = false;
         let mut advanced = false;
         let mut failed = false;
         for (name, consume) in &consumers {
-            match consume(&client) {
+            match consume(&self.client) {
                 Ok(consumed) => {
                     advanced |= consumed.changed;
                     behind |= consumed.changed || consumed.position.behind() > 0;
@@ -160,8 +248,8 @@ fn run(
                 }
             }
         }
-        if session_index.is_degraded() {
-            match session_index.recover_if_needed(&client) {
+        if self.session_index.is_degraded() {
+            match self.session_index.recover_if_needed(&self.client) {
                 Ok(true) => {
                     tracing::info!("session index projection recovered");
                 }
@@ -172,57 +260,103 @@ fn run(
                 }
             }
         }
-        let now = Instant::now();
-        let cursor_moved = cursor_advanced.swap(false, Ordering::AcqRel);
-        let can_retire = blocked_until.is_none_or(|until| now >= until);
-        if can_retire && (advanced || cursor_moved || now >= maintenance) {
-            blocked_until = None;
-            match facts::retire_batch(
-                &client,
-                crate::ids::now_millis(),
-                ycoding_core::session::history_pruning::free_bytes,
-            ) {
-                Ok(Retirement::Retired(count)) => {
-                    retired_since_log = retired_since_log.saturating_add(count);
-                    continue;
+        if let Some(retiring) = &pass.retiring {
+            match retiring.try_recv() {
+                Ok(result) => {
+                    pass.retiring = None;
+                    settle_retirement(pass, result);
                 }
-                Ok(Retirement::Idle) => {
-                    if retired_since_log > 0 {
-                        tracing::debug!(
-                            retired = retired_since_log,
-                            "change journal facts retired"
-                        );
-                        retired_since_log = 0;
-                    }
-                    maintenance = Instant::now() + IDLE;
-                }
-                Ok(Retirement::Blocked {
-                    notice: Some(reason),
-                }) => {
-                    tracing::warn!(%reason, "change journal retirement paused");
-                    let next = Instant::now() + IDLE;
-                    blocked_until = Some(next);
-                    maintenance = next;
-                }
-                Ok(Retirement::Blocked { notice: None }) => {
-                    let next = Instant::now() + IDLE;
-                    blocked_until = Some(next);
-                    maintenance = next;
-                }
-                Err(error) => {
-                    tracing::error!(%error, "change journal retirement failed");
-                    let next = Instant::now() + RETRY;
-                    blocked_until = Some(next);
-                    maintenance = next;
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    pass.retiring = None;
+                    settle_retirement(
+                        pass,
+                        Err(Error::Rejected(
+                            "change journal retirement ended without a result",
+                        )),
+                    );
                 }
             }
         }
-        if behind && !failed {
-            continue;
+        let now = Instant::now();
+        let cursor_moved = self.cursor_advanced.swap(false, Ordering::AcqRel);
+        let can_retire = pass.blocked_until.is_none_or(|until| now >= until);
+        let due = pass
+            .maintenance
+            .is_none_or(|maintenance| now >= maintenance);
+        if pass.retiring.is_none()
+            && can_retire
+            && (advanced || cursor_moved || due || pass.retire_again)
+        {
+            pass.blocked_until = None;
+            pass.retire_again = false;
+            self.retire(pass);
         }
-        match incoming.recv_timeout(if failed { RETRY } else { IDLE }) {
-            Err(RecvTimeoutError::Disconnected) => return,
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+        if behind && !failed {
+            return None;
+        }
+        Some(if failed { RETRY } else { IDLE })
+    }
+
+    /// Runs one retirement batch on the blocking pool. Retirement may take the one-time pruning
+    /// backup, so it never holds this thread: the projections keep advancing meanwhile and the
+    /// finished batch wakes the next pass.
+    fn retire(&self, pass: &mut Pass) {
+        let (settled, retired) = mpsc::sync_channel(1);
+        let client = self.client.clone();
+        let signal = self.signal.clone();
+        let dispatched = ycoding_core::exec::try_spawn_blocking(move || {
+            let _ = settled.send(facts::retire_batch(
+                &client,
+                crate::ids::now_millis(),
+                ycoding_core::session::history_pruning::free_bytes,
+            ));
+            let _ = signal.try_send(());
+        });
+        match dispatched {
+            Ok(handle) => {
+                handle.detach();
+                pass.retiring = Some(retired);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "change journal retirement could not be dispatched");
+                let next = Instant::now() + RETRY;
+                pass.blocked_until = Some(next);
+                pass.maintenance = Some(next);
+            }
+        }
+    }
+}
+
+fn settle_retirement(pass: &mut Pass, result: Result<Retirement, Error>) {
+    match result {
+        Ok(Retirement::Retired(count)) => {
+            pass.retired_since_log = pass.retired_since_log.saturating_add(count);
+            pass.retire_again = true;
+        }
+        Ok(Retirement::Idle) => {
+            if pass.retired_since_log > 0 {
+                tracing::debug!(
+                    retired = pass.retired_since_log,
+                    "change journal facts retired"
+                );
+                pass.retired_since_log = 0;
+            }
+            pass.maintenance = Some(Instant::now() + IDLE);
+        }
+        Ok(Retirement::Blocked { notice }) => {
+            if let Some(reason) = notice {
+                tracing::warn!(%reason, "change journal retirement paused");
+            }
+            let next = Instant::now() + IDLE;
+            pass.blocked_until = Some(next);
+            pass.maintenance = Some(next);
+        }
+        Err(error) => {
+            tracing::error!(%error, "change journal retirement failed");
+            let next = Instant::now() + RETRY;
+            pass.blocked_until = Some(next);
+            pass.maintenance = Some(next);
         }
     }
 }
@@ -301,7 +435,7 @@ mod tests {
         drop(initial);
 
         let (_tx_unused, rx_unused) = watch::channel(false);
-        let mut gated = ViewConsumers::start(store.client(), Some(rx_unused)).unwrap();
+        let mut gated = ViewConsumers::start(store.client(), Some(rx_unused));
         ycoding_core::exec::sleep(Duration::from_millis(150)).await;
         let snapshot = store.snapshot().unwrap();
         assert_eq!(
@@ -329,7 +463,7 @@ mod tests {
         .unwrap();
 
         let (ready_tx, ready_rx) = watch::channel(false);
-        let mut consumers = ViewConsumers::start(store.client(), Some(ready_rx)).unwrap();
+        let mut consumers = ViewConsumers::start(store.client(), Some(ready_rx));
         ycoding_core::exec::sleep(Duration::from_millis(150)).await;
         let snapshot = store.snapshot().unwrap();
         assert_eq!(

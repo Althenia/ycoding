@@ -33,7 +33,7 @@ use ycoding_schema::{
     session_review, stringify_json,
 };
 use ycoding_store::{
-    IndexOrder, IndexQuery, KeyPart,
+    IndexOrder, IndexQuery, KeyPart, Receipt,
     session::{EventTable, NewEvent},
     tuple_key,
 };
@@ -737,6 +737,28 @@ impl Guardrails {
     }
 
     fn provenance(&self, session: &SessionId, type_: &str, data: JsonValue) -> Result<(), Error> {
+        self.provenance_receipt(session, type_, data)?
+            .wait()
+            .map_err(Error::Store)
+    }
+
+    async fn record_provenance(
+        &self,
+        session: &SessionId,
+        type_: &str,
+        data: JsonValue,
+    ) -> Result<(), Error> {
+        self.provenance_receipt(session, type_, data)?
+            .await
+            .map_err(Error::Store)
+    }
+
+    fn provenance_receipt(
+        &self,
+        session: &SessionId,
+        type_: &str,
+        data: JsonValue,
+    ) -> Result<Receipt<()>, Error> {
         let event = NewEvent {
             id: crate::session::projector::random_event_id()
                 .map_err(Error::Store)?
@@ -751,7 +773,6 @@ impl Guardrails {
             .authority
             .store
             .submit(move |tx| crate::session::projector::append(tx, &event).map(|_| ()))
-            .and_then(|receipt| receipt.wait())
             .map_err(Error::Store)
     }
 
@@ -937,21 +958,24 @@ impl Guardrails {
                             confidence,
                             grades,
                         } if unchanged => {
-                            if let Err(error) = service.provenance(
-                                &root,
-                                "session.guardrail.decided.1",
-                                ObjectEncoder::new()
-                                    .field("sessionID", &root)
-                                    .field("reviewSessionID", &req.session_id)
-                                    .field("requestID", &req.id)
-                                    .field("reply", &guardrail::Reply::Once)
-                                    .field("choice", &guardrail::DecisionChoice::Approve)
-                                    .field("confidence", &confidence)
-                                    .field("grades", &grades)
-                                    .field("ruleIDs", &req.rule_ids)
-                                    .optional("source", &source)
-                                    .finish(),
-                            ) {
+                            if let Err(error) = service
+                                .record_provenance(
+                                    &root,
+                                    "session.guardrail.decided.1",
+                                    ObjectEncoder::new()
+                                        .field("sessionID", &root)
+                                        .field("reviewSessionID", &req.session_id)
+                                        .field("requestID", &req.id)
+                                        .field("reply", &guardrail::Reply::Once)
+                                        .field("choice", &guardrail::DecisionChoice::Approve)
+                                        .field("confidence", &confidence)
+                                        .field("grades", &grades)
+                                        .field("ruleIDs", &req.rule_ids)
+                                        .optional("source", &source)
+                                        .finish(),
+                                )
+                                .await
+                            {
                                 let _ = sender.send(Err(error));
                                 return;
                             }
@@ -1255,6 +1279,17 @@ impl Guardrails {
             .map_err(Error::Review)
     }
 
+    async fn record_incident(
+        &self,
+        request: &guardrail::Request,
+        source: Option<&guardrail::Source>,
+        decided_by: &str,
+    ) -> Result<(), Error> {
+        self.incident_receipt(request, source, Some(decided_by))?
+            .await
+            .map_err(Error::Store)
+    }
+
     fn reject_incident(&self, item: &Pending) -> Result<(), Error> {
         self.incident(&item.request, item.source.as_ref(), Some("client"))
     }
@@ -1265,6 +1300,17 @@ impl Guardrails {
         source: Option<&guardrail::Source>,
         decided_by: Option<&str>,
     ) -> Result<(), Error> {
+        self.incident_receipt(request, source, decided_by)?
+            .wait()
+            .map_err(Error::Store)
+    }
+
+    fn incident_receipt(
+        &self,
+        request: &guardrail::Request,
+        source: Option<&guardrail::Source>,
+        decided_by: Option<&str>,
+    ) -> Result<Receipt<()>, Error> {
         let input = GuardrailInput {
             session_id: request.session_id.clone(),
             request_id: request.id.clone(),
@@ -1284,7 +1330,6 @@ impl Guardrails {
                 Some(decided_by) => incidents::rejection(tx, &id, &input, &decided_by).map(|_| ()),
                 None => incidents::escalation(tx, &id, &input).map(|_| ()),
             })
-            .and_then(|receipt| receipt.wait())
             .map_err(Error::Store)
     }
 
@@ -1391,18 +1436,20 @@ impl Guardrails {
                     if !unchanged {
                         return;
                     }
-                    let mut state = service
-                        .0
-                        .state
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    if !state.pending.contains_key(&id) {
+                    let removed = {
+                        let mut state = service
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner());
+                        remove_pending(&mut state, &id)
+                    };
+                    let Some(item) = removed else {
                         return;
-                    }
-                    let item = remove_pending(&mut state, &id).expect("pending held by lock");
+                    };
                     let source = item.source.clone();
                     if service
-                        .provenance(
+                        .record_provenance(
                             &root,
                             "session.guardrail.decided.1",
                             ObjectEncoder::new()
@@ -1417,11 +1464,17 @@ impl Guardrails {
                                 .optional("source", &source)
                                 .finish(),
                         )
+                        .await
                         .is_err()
                     {
                         let _ = item.sender.send(Err(Error::Declined));
                         return;
                     }
+                    let mut state = service
+                        .0
+                        .state
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
                     let _ = state::emit::<guardrail::Replied>(
                         &service.0.publish,
                         &guardrail::RepliedData {
@@ -1951,120 +2004,130 @@ impl Guardrails {
         if !(input.gate.validate)(candidate.request).await {
             return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
         }
-        let mut state = self
-            .0
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(request) = state
-            .pending
-            .get(id)
-            .filter(|item| {
-                item.order == order
-                    && item.fingerprint.as_lossless() == fingerprint
-                    && &item.request.session_id == session
-            })
-            .map(|item| item.request.clone())
-        else {
-            return Ok(Reconsidered::stale(fingerprint));
-        };
-        if !(input.gate.current)() {
-            return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
-        }
-        let evaluation = self
-            .evaluate(&Self::evaluation_input(&request)?)
-            .map_err(coordination_error)?;
-        let authority = self
-            .0
-            .authority
-            .session(session, None)
-            .map_err(|error| coordination_error(error.into()))?;
-        let (outcome, via, reply, decided, blocked, provenance) =
-            match decide(&request, &evaluation, &authority)? {
-                Verdict::Escalate(reason) => {
-                    return Ok(Reconsidered::escalated(fingerprint, reason));
-                }
-                Verdict::Stale => return Ok(Reconsidered::stale(fingerprint)),
-                Verdict::Settle {
-                    outcome,
-                    via,
-                    reply,
-                    decided,
-                    blocked,
-                    provenance,
-                } => (outcome, via, reply, decided, blocked, provenance),
+        let (outcome, via, rejected) = {
+            let mut state = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let Some(request) = state
+                .pending
+                .get(id)
+                .filter(|item| {
+                    item.order == order
+                        && item.fingerprint.as_lossless() == fingerprint
+                        && &item.request.session_id == session
+                })
+                .map(|item| item.request.clone())
+            else {
+                return Ok(Reconsidered::stale(fingerprint));
             };
-        let root = request.root_session_id.clone();
-        self.provenance(
-            &root,
-            "session.guardrail.decided.1",
-            ObjectEncoder::new()
-                .field("sessionID", &root)
-                .field("reviewSessionID", &request.session_id)
-                .field("requestID", &request.id)
-                .field("reply", &reply)
-                .optional(
-                    "authority",
-                    &provenance.as_ref().and_then(|item| item.authority),
-                )
-                .optional("choice", &provenance.as_ref().and_then(|item| item.choice))
-                .optional(
-                    "confidence",
-                    &provenance.as_ref().and_then(|item| item.confidence),
-                )
-                .optional(
-                    "grades",
-                    &provenance.as_ref().and_then(|item| item.grades.clone()),
-                )
-                .field("ruleIDs", &request.rule_ids)
-                .optional("source", &request.source)
-                .field("actor", "coordinator")
-                .field("coordinatorSessionID", &input.source.coordinator_session_id)
-                .optional("groupID", &input.source.group_id)
-                .field("rationale", &input.source.rationale)
-                .finish(),
-        )
-        .map_err(coordination_error)?;
-        state::emit::<guardrail::Replied>(
-            &self.0.publish,
-            &guardrail::RepliedData {
-                root_session_id: root.clone(),
-                session_id: request.session_id.clone(),
-                request_id: id.clone(),
-                reply,
-                decided_by: provenance
-                    .as_ref()
-                    .map(|_| guardrail::DecidedBy::DecisionModel),
-                authority: provenance.as_ref().and_then(|item| item.authority),
-                choice: provenance.as_ref().and_then(|item| item.choice),
-                confidence: provenance.as_ref().and_then(|item| item.confidence),
-                grades: provenance.as_ref().and_then(|item| item.grades.clone()),
-            },
-        )
-        .map_err(CoordError::refused)?;
-        if let Some(decision) = decided {
-            state::emit::<guardrail::Decided>(
+            if !(input.gate.current)() {
+                return Ok(Reconsidered::escalated(fingerprint, "delegation-invalid"));
+            }
+            let evaluation = self
+                .evaluate(&Self::evaluation_input(&request)?)
+                .map_err(coordination_error)?;
+            let authority = self
+                .0
+                .authority
+                .session(session, None)
+                .map_err(|error| coordination_error(error.into()))?;
+            let (outcome, via, reply, decided, blocked, provenance) =
+                match decide(&request, &evaluation, &authority)? {
+                    Verdict::Escalate(reason) => {
+                        return Ok(Reconsidered::escalated(fingerprint, reason));
+                    }
+                    Verdict::Stale => return Ok(Reconsidered::stale(fingerprint)),
+                    Verdict::Settle {
+                        outcome,
+                        via,
+                        reply,
+                        decided,
+                        blocked,
+                        provenance,
+                    } => (outcome, via, reply, decided, blocked, provenance),
+                };
+            let root = request.root_session_id.clone();
+            self.provenance(
+                &root,
+                "session.guardrail.decided.1",
+                ObjectEncoder::new()
+                    .field("sessionID", &root)
+                    .field("reviewSessionID", &request.session_id)
+                    .field("requestID", &request.id)
+                    .field("reply", &reply)
+                    .optional(
+                        "authority",
+                        &provenance.as_ref().and_then(|item| item.authority),
+                    )
+                    .optional("choice", &provenance.as_ref().and_then(|item| item.choice))
+                    .optional(
+                        "confidence",
+                        &provenance.as_ref().and_then(|item| item.confidence),
+                    )
+                    .optional(
+                        "grades",
+                        &provenance.as_ref().and_then(|item| item.grades.clone()),
+                    )
+                    .field("ruleIDs", &request.rule_ids)
+                    .optional("source", &request.source)
+                    .field("actor", "coordinator")
+                    .field("coordinatorSessionID", &input.source.coordinator_session_id)
+                    .optional("groupID", &input.source.group_id)
+                    .field("rationale", &input.source.rationale)
+                    .finish(),
+            )
+            .map_err(coordination_error)?;
+            state::emit::<guardrail::Replied>(
                 &self.0.publish,
-                &guardrail::DecidedData {
+                &guardrail::RepliedData {
                     root_session_id: root.clone(),
                     session_id: request.session_id.clone(),
-                    action: request.action.clone(),
-                    rule_ids: evaluation.rule_ids.clone(),
-                    decision,
+                    request_id: id.clone(),
+                    reply,
+                    decided_by: provenance
+                        .as_ref()
+                        .map(|_| guardrail::DecidedBy::DecisionModel),
+                    authority: provenance.as_ref().and_then(|item| item.authority),
+                    choice: provenance.as_ref().and_then(|item| item.choice),
+                    confidence: provenance.as_ref().and_then(|item| item.confidence),
+                    grades: provenance.as_ref().and_then(|item| item.grades.clone()),
                 },
             )
             .map_err(CoordError::refused)?;
-        }
-        let item = remove_pending(&mut state, id).expect("pending guardrail held by lock");
-        if blocked {
-            *state.blocked.entry(root.clone()).or_default() += 1;
-            advance(&mut state, &root);
-        }
-        if reply == guardrail::Reply::Reject {
-            let recorded = if provenance.is_some() {
-                self.incident(&item.request, item.source.as_ref(), Some("decision-model"))
+            if let Some(decision) = decided {
+                state::emit::<guardrail::Decided>(
+                    &self.0.publish,
+                    &guardrail::DecidedData {
+                        root_session_id: root.clone(),
+                        session_id: request.session_id.clone(),
+                        action: request.action.clone(),
+                        rule_ids: evaluation.rule_ids.clone(),
+                        decision,
+                    },
+                )
+                .map_err(CoordError::refused)?;
+            }
+            let item = remove_pending(&mut state, id).expect("pending guardrail held by lock");
+            if blocked {
+                *state.blocked.entry(root.clone()).or_default() += 1;
+                advance(&mut state, &root);
+            }
+            if reply == guardrail::Reply::Reject {
+                (outcome, via, Some((item, provenance)))
             } else {
-                Ok(())
+                self.grant(&mut state, &root, id, item);
+                (outcome, via, None)
+            }
+        };
+        if let Some((item, provenance)) = rejected {
+            let recorded = match provenance {
+                Some(_) => {
+                    self.record_incident(&item.request, item.source.as_ref(), "decision-model")
+                        .await
+                }
+                None => Ok(()),
             };
             let error = match (&provenance, via) {
                 (Some(provenance), _) => Error::Corrected(denied_feedback(true, provenance)),
@@ -2075,8 +2138,6 @@ impl Guardrails {
             };
             let _ = item.sender.send(Err(error));
             recorded.map_err(coordination_error)?;
-        } else {
-            self.grant(&mut state, &root, id, item);
         }
         Ok(Reconsidered::settled(fingerprint, outcome, via))
     }

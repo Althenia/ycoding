@@ -2,7 +2,7 @@
 
 YCoding discovers repository-owned resources from `.ycoding` directories while walking upward from the Session's Location directory. Broader ancestor directories load before nearer directories, so nearer resource definitions override or extend earlier definitions according to their domain rules.
 
-The same directory structure is supported globally under the YCoding configuration directory: `$YCODING_CONFIG_DIR`, else `$XDG_CONFIG_HOME/ycoding`, else `~/.config/ycoding`.
+The same directory structure is supported globally under the YCoding configuration directory: `$YCODING_CONFIG_DIR`, else `$XDG_CONFIG_HOME/ycoding`, else `~/.ycoding/config`.
 
 ## Supported resource tree
 

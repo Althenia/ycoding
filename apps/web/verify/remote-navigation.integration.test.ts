@@ -53,7 +53,7 @@ describe("remote navigation", () => {
     } finally { await page.close() }
   }, 30_000)
 
-  test("offers Chat and five global destinations without Activity and shows the connection strip only when it has something to say", async () => {
+  test("offers Chat and five global destinations without Activity and keeps connection details in the header without a banner", async () => {
     const page = await requireBrowser().openPage()
     const links = `(() => ({
       header: [...document.querySelectorAll('.activity-bar a')].map((link) => link.getAttribute('href')),
@@ -82,8 +82,8 @@ describe("remote navigation", () => {
       }
       await page.setViewport(768, 1024)
       await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?scenario=selected-machine-offline-768`)
-      await until(page, `document.querySelector('.status-strip')?.innerText.includes('Studio Mac is not reachable')`)
-      expect(await page.evaluate(`document.querySelector('.status-strip__body')?.textContent ?? ''`)).toContain("Reconnect after it is back online.")
+      await until(page, `document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes('Studio Mac is not reachable')`)
+      expect(await page.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? ''`)).toContain("Reconnect after it is back online.")
     } finally {
       await page.close()
     }

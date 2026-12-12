@@ -20,7 +20,7 @@ The crate is one binary (`src/main.rs`) with no library target. The interactive 
 | `src/view.rs`, `src/message.rs`, `src/rail.rs`, `src/chrome.rs` | Frame composition, transcript rows, sidebar and footer |
 | `src/text_selection.rs`, `src/message_menu.rs` | Content-anchored transcript selection and canonical copy, and the message action menu |
 | `src/terminal.rs`, `src/terminal_text.rs`, `src/style.rs`, `src/theme.rs` | The `Frame` cell model and input decoder, escaping of untrusted text, cell style types, theme resolution |
-| `src/ui/` | The iocraft render loop and the only writer of terminal bytes: raw mode, input, resize, canvas diff (`ansi.rs`), Kitty image flush (`images.rs`), lifecycle and panic restore, and the Windows console backend (`windows.rs`, with the platform-neutral record translation in `console.rs`) ([rendering contract](../../specs/tui-rendering.md)) |
+| `src/ui/` | The iocraft render loop and the only writer of terminal bytes: raw mode, input, resize, canvas diff (`ansi.rs`), Kitty image flush (`images.rs`), CLI update progress bar (`progress.rs`), lifecycle and panic restore, and the Windows console backend (`windows.rs`, with the platform-neutral record translation in `console.rs`) ([rendering contract](../../specs/tui-rendering.md)) |
 | `src/graphics/`, `src/pictures.rs`, `src/image_view.rs` | Bounded image decode, Kitty graphics commands and the placement store; the client image cache; the draft attachment tray and image preview |
 | `src/clipboard.rs` | Native clipboard reads and writes through `arboard` |
 | `src/dialog.rs`, `src/dock.rs`, `src/decision.rs`, `src/review_dialog.rs` | Dialog panels, the decision dock and typed decision settlement |

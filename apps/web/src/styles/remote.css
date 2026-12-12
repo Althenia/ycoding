@@ -16,13 +16,13 @@
    max-content cannot widen the shell past it and push a control off the inline edge. */
 
 .app {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   grid-template-areas: "header" "workspace" "navigation";
   block-size: 100dvh;
   overflow: hidden;
-  --app-strip-h: 0px;
   --remote-column: 720px;
 }
 
@@ -36,12 +36,6 @@
   }
 }
 
-.app:has(> .status-strip) {
-  grid-template-rows: auto auto minmax(0, 1fr) auto auto;
-  grid-template-areas: "header" "connection" "workspace" "navigation";
-  --app-strip-h: var(--yc-status-strip-h);
-}
-
 html:has(.app),
 body:has(.app) {
   overflow: hidden;
@@ -52,7 +46,6 @@ body:has(.app) {
   min-block-size: 0;
 }
 
-.app > .status-strip { grid-area: connection; min-inline-size: 0; }
 .app > .workspace__topbar { grid-area: header; }
 .app > .activity-bar { grid-area: activity; display: none; }
 .workspace__topbar .trace { inset-block: auto calc(var(--yc-border-width) * -1); }
@@ -159,37 +152,6 @@ body:has(.app) {
   font-size: var(--yc-size-2xs);
   letter-spacing: var(--yc-tracking-wide);
   text-transform: uppercase;
-}
-
-.app .status-strip {
-  margin-inline: var(--yc-gutter);
-  padding-inline: var(--yc-space-4);
-  border: 0;
-  border-radius: var(--yc-radius-card);
-  background: var(--yc-green-tonal);
-  font-family: var(--yc-font-sans);
-}
-
-.app .status-strip {
-  flex-wrap: wrap;
-  padding-block: var(--yc-space-2);
-}
-
-.app .status-strip__body {
-  flex: 1 1 12rem;
-  overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
-}
-
-.app .status-strip__spacer { display: none; }
-
-.app .status-strip--attention {
-  background: var(--yc-amber-tonal);
-}
-
-.app .status-strip--offline {
-  background: var(--yc-coral-tonal);
 }
 
 .app .button {
@@ -311,9 +273,7 @@ body:has(.app) {
   border: 0;
 }
 
-/* Below 1024 the header row has no room to show the label, so the dot carries the
-   tone and the label stays readable to assistive technology. A connection that is
-   not healthy adds the connection strip. */
+/* Below 1024 the dot carries the tone and the label stays readable to assistive technology. */
 @media (min-width: 1024px) {
   .remote-connection {
     min-block-size: 32px;
@@ -479,8 +439,6 @@ body:has(.app) {
 .conversation-header__actions .new-session__trigger { display: none; }
 .workspace__topbar .remote-connection { position: relative; }
 .workspace__topbar .remote-connection-label { position: absolute; inset-block-start: 50%; inset-inline-start: 50%; inline-size: 1px; block-size: 1px; margin: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; line-height: 1px; transform: translate(-50%, -50%); }
-.keep-awake-status { flex-basis: 100%; min-inline-size: 0; }
-.keep-awake-indicator { max-inline-size: 100%; padding-block: var(--yc-space-1); font-family: var(--yc-font-mono); line-height: var(--yc-leading-2xs); white-space: normal; overflow-wrap: anywhere; }
 
 .new-session {
   display: grid;
@@ -1440,7 +1398,6 @@ form .request__actions .button--secondary {
 .workspace__topbar .conversation-back { display: none; }
 .conversation-breadcrumb__identity { min-inline-size: 0; display: grid; gap: var(--yc-space-1); }
 @media (min-width: 768px) { .conversation-breadcrumb__identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--yc-space-3); } }
-.app--team-open .conversation-breadcrumb__identity { min-inline-size: 140px; }
 .conversation-breadcrumb__identity h1 { margin: 0; min-inline-size: 0; font: inherit; }
 .conversation-breadcrumb__project { overflow: hidden; color: var(--yc-ink-secondary); font: var(--yc-size-2xs)/var(--yc-leading-2xs) var(--yc-font-mono); text-overflow: ellipsis; white-space: nowrap; }
 
@@ -1707,24 +1664,40 @@ form .request__actions .button--secondary {
 
 @media (min-width: 768px) {
   .app {
-    grid-template-columns: var(--yc-activity-w) var(--yc-rail-w) minmax(0, 1fr);
+    grid-template-columns: var(--yc-activity-w) minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
-    grid-template-areas: "activity rail header" "activity rail workspace";
+    grid-template-areas: "activity header" "activity workspace";
   }
-  .app:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr);
-    grid-template-areas: "activity rail header" "activity rail connection" "activity rail workspace";
+  .workspace__rail {
+    display: flex;
+    position: fixed;
+    inset-block: var(--yc-rail-top, 56px) 0;
+    inset-inline-start: var(--yc-activity-w);
+    z-index: var(--yc-z-nav);
+    inline-size: var(--yc-rail-w);
+    max-inline-size: calc(100vw - var(--yc-activity-w));
+    box-shadow: inset calc(var(--yc-border-width) * -1) 0 0 var(--yc-line-subtle), var(--yc-elevation-float);
+    opacity: 1;
+    translate: 0;
+    transition: opacity var(--yc-motion-effect-dur) var(--yc-motion-ease), translate var(--yc-motion-spatial-dur) var(--yc-motion-ease);
   }
-  .workspace__rail { display: flex; }
-  .app > .activity-bar { display: flex; }
-  .app--rail-collapsed {
-    --rail-collapsed: 0px;
-    grid-template-columns: var(--yc-activity-w) var(--rail-collapsed) minmax(0, 1fr);
+  .app > .activity-bar { display: flex; position: relative; z-index: var(--yc-z-header); }
+  .app--rail-collapsed .workspace__rail {
+    pointer-events: none;
   }
-  .app--rail-collapsed .workspace__rail { display: none; }
   .session-list-toggle { display: inline-grid; }
   .app .app-header__menu,
   .app .app-header__inner > .brand { display: none; }
+}
+@media (min-width: 768px) {
+  :root[data-motion="on"] .app--rail-collapsed .workspace__rail {
+    opacity: 0;
+    translate: calc(-100% * var(--yc-motion-travel, 1)) 0;
+    transition: opacity var(--yc-motion-exit-dur) var(--yc-motion-ease), translate var(--yc-motion-spatial-dur) var(--yc-motion-ease);
+  }
+  :root:not([data-motion="on"]) .app--rail-collapsed .workspace__rail {
+    content-visibility: hidden;
+  }
 }
 
 @media (min-width: 1024px) and (max-width: 1279px) {
@@ -1957,10 +1930,6 @@ form .request__actions .button--secondary {
 @media (max-width: 767px) {
   .app[data-keyboard-open] {
     grid-template-rows: auto minmax(0, 1fr) 0px;
-  }
-
-  .app[data-keyboard-open]:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr) 0px;
   }
 }
 
@@ -2457,15 +2426,6 @@ form .request__actions .button--secondary {
 .companion-context-trigger:focus-visible { outline: 2px solid var(--yc-focus); outline-offset: -2px; }
 .companion-context-trigger svg { flex: none; inline-size: 20px; block-size: 20px; transform: rotate(-90deg); }
 
-@media (min-width: 768px) {
-  .app--team-open .workspace__topbar { flex-wrap: nowrap; gap: var(--yc-space-2); padding-inline: var(--yc-space-3); }
-  .app--team-open .workspace__heading { flex-wrap: nowrap; gap: var(--yc-space-2); min-inline-size: 0; }
-  .app--team-open .conversation-breadcrumb { flex: 1 1 140px; min-inline-size: 120px; overflow: hidden; }
-  .app--team-open .conversation-breadcrumb__identity { min-inline-size: 0; overflow: hidden; }
-  .app--team-open .remote-connection-label { display: none; }
-  .app--team-open .companion-context-trigger span { display: none; }
-  .app--team-open .presentation-switch .filters__option { padding-inline: var(--yc-space-2); }
-}
 .companion .file-change-card { background: var(--yc-plane-hover); }
 .companion .file-change-card__split { display: none; }
 .companion .file-change-card__unified { display: grid; inline-size: max-content; min-inline-size: 100%; }
@@ -2475,23 +2435,19 @@ form .request__actions .button--secondary {
 .file-change-card > .file-change-card__files { flex: 1 0 100%; inline-size: 100%; }
 .app-header__new-chat { display: none; }
 .team-control__panel.team-control--exiting { pointer-events: none; }
-@media (max-width: 1279px) {
-  .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 35%); grid-template-areas: "activity rail header" "activity rail workspace" "activity rail companion"; }
-  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 35%); grid-template-areas: "activity rail header" "activity rail connection" "activity rail workspace" "activity rail companion"; }
-  .team-control__panel { border-inline-start: 0; border-block-start: 1px solid var(--yc-line-subtle); }
-}
-@media (min-width: 1280px) {
-  .app--team-open { grid-template-columns: var(--yc-activity-w) var(--yc-rail-w) minmax(0, 1fr) min(var(--yc-companion-w), 40vw); grid-template-areas: "activity rail header companion" "activity rail workspace companion"; }
-  .app--team-open .conversation-breadcrumb { flex: 1 0 200px; }
-  .app--team-open:has(> .status-strip) { grid-template-areas: "activity rail header companion" "activity rail connection companion" "activity rail workspace companion"; }
-  .app--team-open.app--rail-collapsed { grid-template-columns: var(--yc-activity-w) var(--rail-collapsed) minmax(0, 1fr) min(var(--yc-companion-w), 40vw); }
-  .app--team-open:has(#companion-activity:not([hidden])) { --yc-companion-w: 380px; grid-template-areas: "activity rail header header" "activity rail workspace companion"; }
-  .app--team-open:has(#companion-activity:not([hidden])):has(> .status-strip) { grid-template-areas: "activity rail header header" "activity rail connection connection" "activity rail workspace companion"; }
-}
-@media (min-width: 768px) and (max-width: 1279px) {
-  .app--team-open .workspace__topbar { flex-wrap: wrap; row-gap: 0; }
-  .app--team-open .workspace__heading { flex: 1 1 100%; }
-  .app--team-open .conversation-header__actions { margin-inline-start: auto; }
+@media (min-width: 768px) {
+  .team-control__panel {
+    position: absolute;
+    grid-area: workspace;
+    inset-block: 0;
+    inset-inline-end: 0;
+    z-index: var(--yc-z-nav);
+    inline-size: min(var(--yc-companion-w), 50vw);
+    box-shadow: var(--yc-elevation-float);
+  }
+  .team-control__panel:has(#companion-activity:not([hidden])) { --yc-companion-w: 380px; }
+  .team-control__panel .companion__header { padding-inline: var(--yc-space-3); }
+  .team-control__panel .companion__header .rl-pane-policy { gap: var(--yc-space-1); }
 }
 :root[data-motion="on"] .team-control__panel:is(.team-control--entering, .team-control--exiting) { opacity: 0; translate: var(--yc-space-4) 0; }
 :root:not([data-motion="on"]) .team-control__panel.team-control--exiting { content-visibility: hidden; }
@@ -2507,18 +2463,12 @@ form .request__actions .button--secondary {
     grid-template-areas: "header" "workspace" "navigation";
   }
 
-  .app:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr) auto;
-    grid-template-areas: "header" "connection" "workspace" "navigation";
-  }
-
   .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 62%) auto; grid-template-areas: "header" "workspace" "companion" "navigation"; }
-  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 62%) auto; grid-template-areas: "header" "connection" "workspace" "companion" "navigation"; }
 
   .workspace__rail, .app > .activity-bar, .session-list-toggle { display: none; }
   .new-session__trigger kbd { display: none; }
   .app--team-open .workspace, .app--team-open .workspace__main { overflow: hidden; }
-  .team-control__panel { position: relative; z-index: 3; border-inline-start: 0; border-block-start: 1px solid var(--yc-line-subtle); padding: 0 var(--yc-space-4) var(--yc-space-4); }
+  .team-control__panel { position: relative; grid-area: companion; inset: auto; z-index: 3; inline-size: 100%; border-inline-start: 0; border-block-start: 1px solid var(--yc-line-subtle); padding: 0 var(--yc-space-4) var(--yc-space-4); box-shadow: none; }
   .companion { gap: var(--yc-space-3); }
   .companion__header { margin-inline: calc(-1 * var(--yc-space-4)); padding-inline: var(--yc-space-3); gap: var(--yc-space-2); }
   .companion__header .rl-pane-policy { flex: 1 1 auto; min-inline-size: 0; margin-inline-start: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; }
@@ -2569,9 +2519,7 @@ form .request__actions .button--secondary {
   .sessions-page__workspace-select { display: block; }
 
   .app[data-keyboard-open] { grid-template-rows: auto minmax(0, 1fr) 0px; }
-  .app[data-keyboard-open]:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) 0px; }
   .app--team-open[data-keyboard-open] { grid-template-rows: auto minmax(0, 1fr) minmax(0, 25%) 0px; }
-  .app--team-open[data-keyboard-open]:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 25%) 0px; }
 }
 
 @media (max-width: 359px) {
@@ -2602,13 +2550,7 @@ form .request__actions .button--secondary {
     grid-template-areas: "navigation header" "navigation workspace";
   }
 
-  .app:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr);
-    grid-template-areas: "navigation header" "navigation connection" "navigation workspace";
-  }
-
   .app--team-open { grid-template-rows: auto minmax(0, 1fr) minmax(0, 45%); grid-template-areas: "navigation header" "navigation workspace" "navigation companion"; }
-  .app--team-open:has(> .status-strip) { grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 45%); grid-template-areas: "navigation header" "navigation connection" "navigation workspace" "navigation companion"; }
 
   .app > .app-header { min-block-size: var(--yc-header-session-h); }
   .app .app-header__inner { min-block-size: var(--yc-header-session-h); }
@@ -2645,19 +2587,9 @@ form .request__actions .button--secondary {
     grid-template-areas: "header" "workspace";
   }
 
-  .app[data-keyboard-open]:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr);
-    grid-template-areas: "header" "connection" "workspace";
-  }
-
   .app--team-open[data-keyboard-open] {
     grid-template-rows: auto minmax(0, 1fr) minmax(0, 25%);
     grid-template-areas: "header" "workspace" "companion";
-  }
-
-  .app--team-open[data-keyboard-open]:has(> .status-strip) {
-    grid-template-rows: auto auto minmax(0, 1fr) minmax(0, 25%);
-    grid-template-areas: "header" "connection" "workspace" "companion";
   }
 }
 

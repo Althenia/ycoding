@@ -10,7 +10,7 @@ import {
   accountSectionView,
   capturedChangesVisible,
   cachedSessionsView,
-  connectionBanner,
+  connectionDetail,
   createUnavailableRemoteViewModel,
   describeUnavailableReason,
   deviceAvailabilityView,
@@ -23,7 +23,6 @@ import {
   sessionActivityGroup,
   sessionListRefreshNotice,
   sessionStateChips,
-  keepAwakeIndicator,
   modelEffortNotice,
   providerProfileMethod,
   providerProfileRefreshVisible,
@@ -184,22 +183,6 @@ describe("Dots connection display", () => {
     expect(dotsConnectionView({ ...input, status: { ...status } }).canAttach).toBe(false)
     expect(dotsConnectionView({ ...input, status: undefined }).canAttach).toBe(false)
   })
-})
-
-test("keep-awake chrome is absent until settled or off and distinguishes active, held, unsupported, and failed states", () => {
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "on", display: "on", activity: "error" } })).toMatchObject({ label: "keep-awake on · lid held · display on · activity error", tone: "danger" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "on", activity: "unsupported" } })).toMatchObject({ tone: "attention" })
-  for (const read of ["idle", "loading"] as const) expect(keepAwakeIndicator({ read })).toBeUndefined()
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "off" } })).toBeUndefined()
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", manual: true, lid: "on" } })).toMatchObject({ label: "keep-awake on · lid held", tone: "success" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", manual: false, deferHold: true, lid: "held" } })).toMatchObject({ label: "keep-awake on · lid held · defer held", tone: "success" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "off" } })?.label).toBe("keep-awake on · lid off")
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on" } })?.label).toBe("keep-awake on · lid unreported")
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "error" } })).toMatchObject({ label: "keep-awake on · lid error", tone: "danger" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "on", lid: "unsupported" } })).toMatchObject({ label: "keep-awake on · lid unsupported", tone: "attention" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "error", message: "Inhibitor stopped" } })).toMatchObject({ label: "keep-awake error", tone: "danger", detail: "Inhibitor stopped" })
-  expect(keepAwakeIndicator({ read: "ready", status: { state: "unsupported" } })).toMatchObject({ label: "keep-awake unsupported", tone: "attention" })
-  expect(keepAwakeIndicator({ read: "error", message: "Read failed" })).toMatchObject({ label: "keep-awake error", tone: "danger", detail: "Read failed" })
 })
 
 test("Focus navigation groups Session creation and detail under Sessions", () => {
@@ -517,43 +500,36 @@ describe("an account that has not answered yet", () => {
     expect(summary.tone).toBe("pending")
     // A pending read is not a condition that needs the user's attention, so it shows
     // no banner; the signed-out banner belongs to a read that actually said so.
-    expect(connectionBanner({ kind: "loading" })).toBeUndefined()
+    expect(connectionDetail({ kind: "loading" })).toBeUndefined()
   })
 })
 
-describe("connectionBanner", () => {
-  test("shows a banner with an explanation for every state that needs attention", () => {
+describe("connectionDetail", () => {
+  test("describes every state that needs attention", () => {
     const needingBanner = connectionStates.filter(
       (state) => state.kind !== "connected" && state.kind !== "connecting" && state.kind !== "loading",
     )
     expect(needingBanner.length).toBe(connectionStates.length - 3)
     for (const state of needingBanner) {
-      const banner = connectionBanner(state)
+      const banner = connectionDetail(state)
       expect(banner).toBeDefined()
       expect(banner?.title.length).toBeGreaterThan(0)
       expect(banner?.body.length).toBeGreaterThan(0)
     }
   })
 
-  test("renders no banner while the connection is healthy or still opening", () => {
-    expect(connectionBanner({ kind: "connected", deviceName: "Studio Mac" })).toBeUndefined()
-    expect(connectionBanner({ kind: "connecting" })).toBeUndefined()
-    expect(connectionBanner({ kind: "loading" })).toBeUndefined()
+  test("leaves healthy and pending states to the connection summary", () => {
+    expect(connectionDetail({ kind: "connected", deviceName: "Studio Mac" })).toBeUndefined()
+    expect(connectionDetail({ kind: "connecting" })).toBeUndefined()
+    expect(connectionDetail({ kind: "loading" })).toBeUndefined()
   })
 
   test("offers reconnect only where a retry is meaningful", () => {
-    expect(connectionBanner({ kind: "offline", deviceName: "Studio Mac" })?.showReconnect).toBe(true)
-    expect(connectionBanner({ kind: "error", message: "boom" })?.showReconnect).toBe(true)
-    expect(connectionBanner({ kind: "unavailable", reason: "not-configured" })?.showReconnect).toBe(false)
+    expect(connectionDetail({ kind: "offline", deviceName: "Studio Mac" })?.showReconnect).toBe(true)
+    expect(connectionDetail({ kind: "error", message: "boom" })?.showReconnect).toBe(true)
+    expect(connectionDetail({ kind: "unavailable", reason: "not-configured" })?.showReconnect).toBe(false)
   })
 
-  test("offers the settings entry point only where the fix lives there", () => {
-    expect(connectionBanner({ kind: "unavailable", reason: "not-configured" })?.showSettings).toBe(true)
-    expect(connectionBanner({ kind: "no-device-enrolled" })?.showSettings).toBe(true)
-    expect(connectionBanner({ kind: "signed-out" })?.showSettings).toBe(false)
-    expect(connectionBanner({ kind: "offline", deviceName: "Studio Mac" })?.showSettings).toBe(false)
-    expect(connectionBanner({ kind: "error", message: "boom" })?.showSettings).toBe(false)
-  })
 })
 
 describe("a signed-in account with no usable device", () => {
@@ -562,7 +538,7 @@ describe("a signed-in account with no usable device", () => {
   test("never asks a signed-in user to sign in", () => {
     for (const state of deviceLess) {
       const summary = summarizeConnection(state)
-      const banner = connectionBanner(state)
+      const banner = connectionDetail(state)
       expect(summary.label).toBe("Not connected")
       expect(summary.tone).toBe("offline")
       expect(summary.detail).not.toMatch(/\bsign in\b/i)
@@ -575,13 +551,13 @@ describe("a signed-in account with no usable device", () => {
 
   test("sends an account with no machine to enrollment", () => {
     expect(summarizeConnection({ kind: "no-device-enrolled" }).detail).toMatch(/enroll/i)
-    expect(connectionBanner({ kind: "no-device-enrolled" })?.title).toBe("No machine enrolled")
-    expect(connectionBanner({ kind: "no-device-enrolled" })?.body).toMatch(/enroll/i)
+    expect(connectionDetail({ kind: "no-device-enrolled" })?.title).toBe("No machine enrolled")
+    expect(connectionDetail({ kind: "no-device-enrolled" })?.body).toMatch(/enroll/i)
   })
 
   test("asks for a machine to be chosen when the account already has one", () => {
-    expect(connectionBanner({ kind: "no-device-selected" })?.title).toBe("No machine selected")
-    expect(connectionBanner({ kind: "no-device-selected" })?.body).toMatch(/machine/i)
+    expect(connectionDetail({ kind: "no-device-selected" })?.title).toBe("No machine selected")
+    expect(connectionDetail({ kind: "no-device-selected" })?.body).toMatch(/machine/i)
   })
 })
 

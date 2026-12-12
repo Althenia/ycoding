@@ -222,7 +222,7 @@ describe("structured decision documentation", () => {
 
   test("documents guardrails as configuration rules with the startup defaults and no built-in tiers", () => {
     const guardrails = JSON.stringify(findDocPage("configuration/guardrails")?.sections)
-    for (const rule of ["destructive-git", "force-push", "destructive-sql", "home-root-deletion", "`allow` | `ask` | `deny`", "enabled: false", "~/.config/ycoding/guardrails/", "Allow for this Session", "while deferred", "case-sensitive", "Guardrails Auto"])
+    for (const rule of ["destructive-git", "force-push", "destructive-sql", "home-root-deletion", "`allow` | `ask` | `deny`", "enabled: false", "~/.ycoding/config/guardrails/", "Allow for this Session", "while deferred", "case-sensitive", "Guardrails Auto"])
       expect(guardrails).toContain(rule)
     for (const removed of ["standard.review", "standard.catastrophic", "outside-repo", "outside the repository", "atastrophic", "hard_review", "Hard review", "hard review", "decide_reviews", "decide_hard_reviews", "hard_review_expiry_minutes", "profile", "guardrail-decision", "YOLO", "0.95"])
       expect(guardrails).not.toContain(removed)

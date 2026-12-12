@@ -3,7 +3,8 @@
 set -eu
 
 repository="Althenia/ycoding"
-install_dir="$HOME/.local/bin"
+install_dir="$HOME/.ycoding/bin"
+legacy_install_dir="$HOME/.local/bin"
 receipt="$install_dir/.ycoding-native-release"
 temporary=
 candidate=
@@ -204,6 +205,12 @@ fail() {
   exit 1
 }
 
+report_progress() {
+  if [ "${YCODING_PROGRESS:-}" = 1 ]; then
+    printf 'YCODING_PROGRESS %s %s\n' "$1" "$2"
+  fi
+}
+
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 command -v tar >/dev/null 2>&1 || fail "tar is required"
 
@@ -270,6 +277,31 @@ register_chrome_host_profile() {
   mv -f "$manifest" "$directory/com.ycoding.extension.json" || fail "Failed to register the Chrome host"
 }
 
+unregister_chrome_host() {
+  if [ "$operating_system" = darwin ]; then
+    unregister_chrome_host_profile "$HOME/Library/Application Support/Google Chrome"
+    unregister_chrome_host_profile "$HOME/Library/Application Support/Chromium"
+  else
+    unregister_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/google-chrome"
+    unregister_chrome_host_profile "${XDG_CONFIG_HOME:-$HOME/.config}/chromium"
+  fi
+}
+
+unregister_chrome_host_profile() {
+  host_manifest="$1/NativeMessagingHosts/com.ycoding.extension.json"
+  [ -f "$host_manifest" ] && [ ! -L "$host_manifest" ] && [ -O "$host_manifest" ] || return 0
+  if grep -Fq "\"path\": \"$install_dir/ycoding-chrome-host\"" "$host_manifest" ||
+    grep -Fq "\"path\": \"$legacy_install_dir/ycoding-chrome-host\"" "$host_manifest"; then
+    rm -f "$host_manifest" || printf 'ycoding installer: Warning: failed to remove %s\n' "$host_manifest" >&2
+  fi
+}
+
+same_directory() {
+  [ "$1" = "$2" ] && return 0
+  first_physical=$(cd -P "$1" 2>/dev/null && pwd) && second_physical=$(cd -P "$2" 2>/dev/null && pwd) &&
+    [ "$first_physical" = "$second_physical" ]
+}
+
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then
     digest=$(sha256sum < "$1") || return 1
@@ -281,27 +313,29 @@ sha256() {
   printf '%s\n' "${digest%% *}"
 }
 
-installed_native() {
-  [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] &&
-    [ -f "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && [ -O "$install_dir/ycoding" ] &&
-    [ -f "$receipt" ] && [ ! -L "$receipt" ] && [ -O "$receipt" ] || return 1
-  [ "$(wc -c < "$receipt")" -le 512 ] && [ "$(wc -l < "$receipt")" -eq 1 ] || return 1
-  IFS= read -r record < "$receipt" || return 1
+installed_native_in() {
+  native_dir=$1
+  native_receipt="$native_dir/.ycoding-native-release"
+  [ -d "$native_dir" ] && [ ! -L "$native_dir" ] && [ -O "$native_dir" ] &&
+    [ -f "$native_dir/ycoding" ] && [ ! -L "$native_dir/ycoding" ] && [ -O "$native_dir/ycoding" ] &&
+    [ -f "$native_receipt" ] && [ ! -L "$native_receipt" ] && [ -O "$native_receipt" ] || return 1
+  [ "$(wc -c < "$native_receipt")" -le 512 ] && [ "$(wc -l < "$native_receipt")" -eq 1 ] || return 1
+  IFS= read -r record < "$native_receipt" || return 1
   installed_version=${record%% *}
   digests=${record#* }
   expected_digest=${digests%% *}
   printf '%s\n' "$installed_version" | valid_version && uses_native_layout "$installed_version" &&
     printf '%s\n' "$expected_digest" | grep -Eq '^[a-f0-9]{64}$' &&
-    [ "$(sha256 "$install_dir/ycoding")" = "$expected_digest" ] || return 1
+    [ "$(sha256 "$native_dir/ycoding")" = "$expected_digest" ] || return 1
   if uses_split_layout "$installed_version"; then
     expected_runtime=${digests#* }
     [ "$digests" != "$expected_runtime" ] && printf '%s\n' "$expected_runtime" | grep -Eq '^[a-f0-9]{64}$' &&
-      [ -f "$install_dir/ycoding-runtime" ] && [ ! -L "$install_dir/ycoding-runtime" ] && [ -O "$install_dir/ycoding-runtime" ] && [ -x "$install_dir/ycoding-runtime" ] &&
-      [ "$(sha256 "$install_dir/ycoding-runtime")" = "$expected_runtime" ] &&
-      [ "$(wc -c < "$receipt")" -eq "$((${#installed_version} + 131))" ]
+      [ -f "$native_dir/ycoding-runtime" ] && [ ! -L "$native_dir/ycoding-runtime" ] && [ -O "$native_dir/ycoding-runtime" ] && [ -x "$native_dir/ycoding-runtime" ] &&
+      [ "$(sha256 "$native_dir/ycoding-runtime")" = "$expected_runtime" ] &&
+      [ "$(wc -c < "$native_receipt")" -eq "$((${#installed_version} + 131))" ]
     return
   fi
-  [ "$(wc -c < "$receipt")" -eq "$((${#installed_version} + 66))" ]
+  [ "$(wc -c < "$native_receipt")" -eq "$((${#installed_version} + 66))" ]
 }
 
 stable_rust_version() {
@@ -409,9 +443,18 @@ if uses_split_layout "$version"; then runtime_required=true; fi
 if uses_chrome_host_layout "$version"; then chrome_host_required=true; fi
 recognized_native=false
 managed_runtime=false
-if installed_native; then
+migrating_legacy_install=false
+cleaning_legacy_install=false
+if installed_native_in "$install_dir"; then
   recognized_native=true
   if uses_split_layout "$installed_version"; then managed_runtime=true; fi
+  current_version=$installed_version
+  if ! same_directory "$legacy_install_dir" "$install_dir" && installed_native_in "$legacy_install_dir"; then cleaning_legacy_install=true; fi
+  installed_version=$current_version
+elif [ ! -e "$install_dir/ycoding" ] && [ ! -L "$install_dir/ycoding" ] && installed_native_in "$legacy_install_dir"; then
+  recognized_native=true
+  migrating_legacy_install=true
+  cleaning_legacy_install=true
 fi
 # `ycoding update` runs this embedded installer with --check to compare the verified
 # installed release with the selected one before it installs anything.
@@ -430,7 +473,7 @@ fi
 if uses_native_layout "$version"; then
   binary=ycoding-native
   if [ "$replace_bun" != 1 ] && [ "$replace_bun" != true ]; then
-    data="${XDG_DATA_HOME:-$HOME/.local/share}/ycoding"
+    if [ -n "${XDG_DATA_HOME:-}" ]; then data="$XDG_DATA_HOME/ycoding"; else data="$HOME/.ycoding/data"; fi
     if { { [ -e "$install_dir/ycoding" ] || [ -L "$install_dir/ycoding" ]; } && [ "$recognized_native" = false ]; } ||
       { { [ -e "$data/ycoding.db" ] || [ -L "$data/ycoding.db" ]; } &&
         ! { [ -f "$data/core.redb" ] && [ ! -L "$data/core.redb" ] && [ -s "$data/core.redb" ] && [ -O "$data/core.redb" ]; }; }; then
@@ -476,6 +519,7 @@ fetch_verified() {
   file=$1
   curl --proto '=https' --proto-redir '=https' --max-filesize 536870912 -fsSL -o "$temporary/$file" "$release_url/$file" ||
     fail "Failed to download $file"
+  report_progress 65 verify
   [ "$(wc -c < "$temporary/$file")" -le 536870912 ] || fail "Download is too large: $file"
   expected=$(awk -v wanted="$file" '
     ($2 == wanted || $2 == "*" wanted) {
@@ -491,8 +535,10 @@ fetch_verified() {
   [ "$actual" = "$expected" ] || fail "Checksum verification failed for $file"
 }
 
+report_progress 20 checksums
 curl --proto '=https' --proto-redir '=https' --max-filesize 1048576 -fsSL -o "$temporary/$checksums" "$release_url/$checksums" || fail "Failed to download $checksums"
 [ "$(wc -c < "$temporary/$checksums")" -le 1048576 ] || fail "Checksum file is too large"
+report_progress 30 download
 fetch_verified "$asset"
 
 # The first bundled macOS release is 0.7.1; prereleases of that version
@@ -607,6 +653,7 @@ if [ "$chrome_host_required" = true ]; then
     END { exit !valid }
   ' || fail "Release archive has an invalid ycoding-chrome-host executable mode"
 fi
+report_progress 75 extract
 mkdir "$temporary/extract"
 tar -xzf "$temporary/$asset" -C "$temporary/extract" -T "$temporary/required" || fail "Failed to extract $asset"
 binary_file="$temporary/extract/$binary"
@@ -641,6 +688,7 @@ if [ "$app_required" = true ]; then
   grep -Fq '<key>CFBundleIconFile</key><string>YCoding.icns</string>' "$app/Contents/Info.plist" ||
     fail "Computer helper app has an invalid icon reference"
   if [ "$interaction_layout" = true ]; then
+    report_progress 82 signatures
     signer=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
     /usr/bin/codesign --verify --strict -R "=identifier \"app.ycoding.cli\" and certificate leaf = H\"$signer\"" "$binary_file" ||
       fail "YCoding executable signature verification failed"
@@ -671,6 +719,7 @@ if [ "$extension_required" = true ]; then
   done
 fi
 
+report_progress 90 install
 mkdir -p "$install_dir"
 [ -d "$install_dir" ] && [ ! -L "$install_dir" ] && [ -O "$install_dir" ] || fail "Install directory must be an owned directory"
 for existing_file in "$install_dir/ycoding" "$install_dir/$legacy_helper" "$receipt"; do
@@ -833,6 +882,29 @@ if [ -n "$legacy_app_backup" ]; then rm -rf "$legacy_app_backup"; fi
 if [ -n "$computer_use_backup" ]; then rm -rf "$computer_use_backup"; fi
 if [ -n "$legacy_helper_backup" ]; then rm -f "$legacy_helper_backup"; fi
 if [ -n "$extension_backup" ]; then rm -rf "$extension_backup"; fi
+if [ "$chrome_host_required" = true ]; then
+  register_chrome_host "$install_dir/ycoding-chrome-host"
+else
+  unregister_chrome_host
+fi
+if [ "$cleaning_legacy_install" = true ]; then
+  if installed_native_in "$legacy_install_dir"; then
+    for artifact in ycoding-computer-helper.app 'YCoding Computer Use.app' 'YCoding Interaction.app' ycoding-chrome-extension; do
+      legacy_artifact="$legacy_install_dir/$artifact"
+      if [ -d "$legacy_artifact" ] && [ ! -L "$legacy_artifact" ] && [ -O "$legacy_artifact" ]; then
+        rm -rf "$legacy_artifact" || printf 'ycoding installer: Warning: failed to remove legacy artifact %s\n' "$legacy_artifact" >&2
+      fi
+    done
+    for artifact in ycoding-chrome-host ycoding-computer-helper ycoding-runtime ycoding .ycoding-native-release; do
+      legacy_artifact="$legacy_install_dir/$artifact"
+      if [ -f "$legacy_artifact" ] && [ ! -L "$legacy_artifact" ] && [ -O "$legacy_artifact" ]; then
+        rm -f "$legacy_artifact" || printf 'ycoding installer: Warning: failed to remove legacy artifact %s\n' "$legacy_artifact" >&2
+      fi
+    done
+  else
+    printf 'ycoding installer: Warning: %s no longer matches its release receipt; leaving it in place\n' "$legacy_install_dir" >&2
+  fi
+fi
 chrome_host_backup=
 binary_backup=
 runtime_backup=
@@ -844,17 +916,37 @@ computer_use_backup=
 legacy_helper_backup=
 extension_backup=
 
-if [ "$chrome_host_required" = true ]; then
-  register_chrome_host "$install_dir/ycoding-chrome-host"
-fi
-
 printf 'Installed ycoding %s to %s/ycoding\n' "$version" "$install_dir"
 
+legacy_remains=false
+if ! same_directory "$legacy_install_dir" "$install_dir" && { [ -e "$legacy_install_dir/ycoding" ] || [ -L "$legacy_install_dir/ycoding" ]; }; then
+  legacy_remains=true
+fi
+install_dir_on_path=false
 case ":${PATH:-}:" in
-  *":$install_dir:"*) exit 0 ;;
+  *":$install_dir:"*) install_dir_on_path=true ;;
 esac
 
-path_line='export PATH="$HOME/.local/bin:$PATH"'
+if [ "$legacy_remains" = true ]; then
+  path_all=":${PATH:-}:"
+  path_after_legacy=${path_all#*":$legacy_install_dir:"}
+  if [ "$path_after_legacy" != "$path_all" ]; then
+    case ":$path_after_legacy" in
+      *":$install_dir:"*)
+        printf 'ycoding installer: Warning: %s/ycoding shadows %s/ycoding on PATH; remove it or put %s first\n' "$legacy_install_dir" "$install_dir" "$install_dir" >&2
+        ;;
+      *)
+        printf 'ycoding installer: Warning: %s/ycoding is still present and runs instead of %s/ycoding; remove it or put %s first on PATH\n' "$legacy_install_dir" "$install_dir" "$install_dir" >&2
+        ;;
+    esac
+  fi
+elif [ "$cleaning_legacy_install" = true ]; then
+  printf 'The previous %s/ycoding was removed. Restart your shell or run `hash -r` so it stops resolving the old path.\n' "$legacy_install_dir"
+fi
+
+if [ "$install_dir_on_path" = true ]; then exit 0; fi
+
+path_line='export PATH="$HOME/.ycoding/bin:$PATH"'
 shell_name=${SHELL:-}
 shell_name=${shell_name##*/}
 case "$shell_name" in
@@ -865,10 +957,10 @@ case "$shell_name" in
   sh | dash | ksh) profile="$HOME/.profile" ;;
   *)
     if [ -n "$shell_name" ]; then
-      printf 'Add $HOME/.local/bin to PATH in your %s shell configuration, then restart your shell.\n' "$shell_name"
+      printf 'Add $HOME/.ycoding/bin to PATH in your %s shell configuration, then restart your shell.\n' "$shell_name"
       exit 0
     fi
-    printf 'Add $HOME/.local/bin to PATH in your shell configuration, then restart your shell.\n'
+    printf 'Add $HOME/.ycoding/bin to PATH in your shell configuration, then restart your shell.\n'
     exit 0
     ;;
 esac
@@ -877,7 +969,7 @@ profile_has_install_dir() {
   [ -f "$profile" ] && awk -v home="$HOME" '
     /^[[:space:]]*#/ { next }
     ($0 ~ /(^|[[:space:];])(export[[:space:]]+)?PATH[[:space:]]*=/) &&
-      (index($0, "$HOME/.local/bin") || index($0, "${HOME}/.local/bin") || index($0, home "/.local/bin")) {
+      (index($0, "$HOME/.ycoding/bin") || index($0, "${HOME}/.ycoding/bin") || index($0, home "/.ycoding/bin")) {
       found = 1
     }
     END { exit !found }
@@ -890,8 +982,8 @@ if ! profile_has_install_dir; then
     if [ -n "$last_character" ]; then printf '\n' >>"$profile"; fi
   fi
   printf '%s\n' "$path_line" >>"$profile"
-  printf 'Added $HOME/.local/bin to PATH in %s. Restart your shell to use ycoding.\n' "$profile"
+  printf 'Added $HOME/.ycoding/bin to PATH in %s. Restart your shell to use ycoding.\n' "$profile"
   exit 0
 fi
 
-printf '$HOME/.local/bin is already configured in %s. Restart your shell to use ycoding.\n' "$profile"
+printf '$HOME/.ycoding/bin is already configured in %s. Restart your shell to use ycoding.\n' "$profile"

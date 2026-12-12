@@ -46,8 +46,8 @@ pub fn directory(
     digest.update(location.as_bytes());
     let key = digest.finish();
     Ok(xdg_data_home
-        .map_or_else(|| home.join(".local/share"), Path::to_path_buf)
-        .join("ycoding/meeting")
+        .map_or_else(|| home.join(".ycoding/data"), |data| data.join("ycoding"))
+        .join("meeting")
         .join(&key[..32]))
 }
 

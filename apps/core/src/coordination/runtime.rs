@@ -2116,14 +2116,14 @@ impl Runtime {
                         .scope_of(id)?
                         .filter(|scope| scope.master_session_id == *id)
                 {
-                    self.0.coordination.activate(&scope.group_id)?;
+                    self.0.coordination.activate_async(&scope.group_id).await?;
                 }
                 return Ok(());
             }
             Some("session.execution.interrupted.1") => {
                 let reason: LosslessString = object.field("reason")?;
                 if reason.as_str() == Some("user") {
-                    self.0.coordination.pause_master(id)?;
+                    self.0.coordination.pause_master_async(id).await?;
                 }
                 (
                     Notice::Interrupted,

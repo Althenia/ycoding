@@ -108,7 +108,7 @@ A child Session restores the references its parent selected before the child's f
 
 ### Clients render receipts
 
-TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the live feed and from `session.log`. None of them retrieves, ranks or generates recall text. The receipt is the only record of what the engine saw and decided at selection time: the scores, the method, each rejection reason and the source revision. A client that searched again would show a different corpus, calibration or model state than the one behind the request, and it would add retrieval authority to a surface that holds no canonical state. TUI and Desktop use `Recall` in `apps/client/src/recall.rs`. Web uses `foldRecallEvent` in `apps/web/src/remote/presentation/cue-recall.ts`.
+TUI, Desktop and Web fold `session.cue.detected` and `session.recall.recorded` from the live feed and from the paged `session.log.read` history (`recall` view, plus `lifecycle` for Desktop and Web). None of them retrieves, ranks or generates recall text. The receipt is the only record of what the engine saw and decided at selection time: the scores, the method, each rejection reason and the source revision. A client that searched again would show a different corpus, calibration or model state than the one behind the request, and it would add retrieval authority to a surface that holds no canonical state. TUI and Desktop use `Recall` in `apps/client/src/recall.rs`. Web uses `foldRecallEvent` in `apps/web/src/remote/presentation/cue-recall.ts`.
 
 ## Pipeline
 

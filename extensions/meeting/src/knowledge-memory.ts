@@ -330,7 +330,11 @@ function resolveRepositoryCommon(directory: string): string | undefined {
 }
 
 export function createMeetingMemoryStore(options: { directory: string; dataHome?: string }): MeetingMemoryAdapter {
-  const rawBase = path.join(options.dataHome ?? process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share"), "ycoding", "memory")
+  const dataHome = options.dataHome ?? process.env.XDG_DATA_HOME
+  const rawBase =
+    dataHome === undefined
+      ? path.join(homedir(), ".ycoding", "data", "memory")
+      : path.join(dataHome, "ycoding", "memory")
   let basePromise: Promise<string> | undefined
   const getBase = () => {
     if (!basePromise) basePromise = canonicalPath(rawBase)

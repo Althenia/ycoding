@@ -14,6 +14,7 @@ use crate::{
     tools::code_mode::Cancellation,
 };
 use futures_channel::oneshot;
+use futures_util::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, OnceLock},
@@ -541,10 +542,10 @@ impl Questions {
     }
 
     pub fn reply(&self, id: &question::Id, answers: Vec<question::Answer>) -> Result<(), Error> {
-        self.settle(None, id, Some(answers), false)
+        self.settle_blocking(None, id, Some(answers), false)
     }
     pub fn reject(&self, id: &question::Id) -> Result<(), Error> {
-        self.settle(None, id, None, false)
+        self.settle_blocking(None, id, None, false)
     }
     pub fn settle_for_session(
         &self,
@@ -552,7 +553,7 @@ impl Questions {
         id: &question::Id,
         answers: Option<Vec<question::Answer>>,
     ) -> Result<(), Error> {
-        self.settle(Some(session), id, answers, true)
+        self.settle_blocking(Some(session), id, answers, true)
     }
     pub fn settle_delegated_for_session(
         &self,
@@ -560,25 +561,59 @@ impl Questions {
         id: &question::Id,
         answers: Option<Vec<question::Answer>>,
     ) -> Result<(), Error> {
-        self.settle(Some(session), id, answers, false)
+        self.settle_blocking(Some(session), id, answers, false)
     }
-    fn settle(
+    /// Settles a Session's question from an async caller; `owner_reply` is
+    /// false for a delegated reply. The spending write is awaited, never waited on.
+    pub async fn settle_session(
+        &self,
+        session: &SessionId,
+        id: &question::Id,
+        answers: Option<Vec<question::Answer>>,
+        owner_reply: bool,
+    ) -> Result<(), Error> {
+        self.settle(Some(session), id, answers, owner_reply, false)
+            .await
+    }
+    fn settle_blocking(
         &self,
         session: Option<&SessionId>,
         id: &question::Id,
         answers: Option<Vec<question::Answer>>,
         owner_reply: bool,
     ) -> Result<(), Error> {
-        let mut pending = self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let item = pending
-            .get(id)
-            .filter(|item| session.is_none_or(|id| &item.request.session_id == id))
-            .ok_or(Error::NotFound)?;
-        if let Some(approval) = &item.spending {
+        self.settle(session, id, answers, owner_reply, true)
+            .now_or_never()
+            .expect("blocking settlement completes without suspending")
+    }
+    async fn settle(
+        &self,
+        session: Option<&SessionId>,
+        id: &question::Id,
+        answers: Option<Vec<question::Answer>>,
+        owner_reply: bool,
+        blocking: bool,
+    ) -> Result<(), Error> {
+        let (approval, item) = {
+            let mut pending = self
+                .0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let item = pending
+                .get(id)
+                .filter(|item| session.is_none_or(|id| &item.request.session_id == id))
+                .ok_or(Error::NotFound)?;
+            let Some(approval) = item.spending.clone() else {
+                let published =
+                    emit_settled(&self.0.publish, &item.request, id, answers.as_deref());
+                if let Err(error) = published {
+                    return Err(Error::Publish(error));
+                }
+                let item = pending.remove(id).expect("pending question held by lock");
+                let _ = item.sender.send(answers.ok_or(Error::Rejected));
+                return Ok(());
+            };
             if !owner_reply
                 || answers
                     .as_ref()
@@ -586,43 +621,38 @@ impl Questions {
             {
                 return Err(Error::Rejected);
             }
-            let answered = answers.is_some();
-            if answered {
+            if answers.is_some() {
                 approval.check()?;
             }
-            let approval = approval.clone();
-            let request = item.request.clone();
-            self.0
-                .authority
-                .store
-                .submit(move |tx| approval.settle(tx, &request, answered))
-                .and_then(|receipt| receipt.wait())
-                .map_err(|err| Error::Review(review::Error::Store(err)))?;
-        }
-        let published = match &answers {
-            Some(answers) => state::emit::<question::Replied>(
-                &self.0.publish,
-                &question::RepliedData {
-                    session_id: item.request.session_id.clone(),
-                    request_id: id.clone(),
-                    answers: answers.clone(),
-                },
-            ),
-            None => state::emit::<question::Rejected>(
-                &self.0.publish,
-                &question::RejectedData {
-                    session_id: item.request.session_id.clone(),
-                    request_id: id.clone(),
-                },
-            ),
+            (
+                approval,
+                pending.remove(id).expect("pending question held by lock"),
+            )
         };
-        if let Err(error) = published {
-            if item.spending.is_none() {
-                return Err(Error::Publish(error));
-            }
+        let request = item.request.clone();
+        let answered = answers.is_some();
+        let written = match self
+            .0
+            .authority
+            .store
+            .submit(move |tx| approval.settle(tx, &request, answered))
+        {
+            Ok(receipt) if blocking => receipt.wait(),
+            Ok(receipt) => receipt.await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = written {
+            self.0
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .entry(id.clone())
+                .or_insert(item);
+            return Err(Error::Review(review::Error::Store(error)));
+        }
+        if let Err(error) = emit_settled(&self.0.publish, &item.request, id, answers.as_deref()) {
             tracing::warn!(%error, "Committed payment decision notification failed");
         }
-        let item = pending.remove(id).expect("pending question held by lock");
         let _ = item.sender.send(answers.ok_or(Error::Rejected));
         Ok(())
     }
@@ -1185,4 +1215,29 @@ async fn defer(
     )
     .map_err(Error::Publish)?;
     Err(Error::Deferred { item_id })
+}
+
+fn emit_settled(
+    publish: &Publisher,
+    request: &question::Request,
+    id: &question::Id,
+    answers: Option<&[question::Answer]>,
+) -> Result<(), String> {
+    match answers {
+        Some(answers) => state::emit::<question::Replied>(
+            publish,
+            &question::RepliedData {
+                session_id: request.session_id.clone(),
+                request_id: id.clone(),
+                answers: answers.to_vec(),
+            },
+        ),
+        None => state::emit::<question::Rejected>(
+            publish,
+            &question::RejectedData {
+                session_id: request.session_id.clone(),
+                request_id: id.clone(),
+            },
+        ),
+    }
 }

@@ -9,7 +9,9 @@ export async function meetingDirectory(directory: string) {
     .update(await realpath(directory))
     .digest("hex")
     .slice(0, 32)
-  return path.join(process.env.XDG_DATA_HOME ?? path.join(homedir(), ".local", "share"), "ycoding", "meeting", key)
+  const xdg = process.env.XDG_DATA_HOME
+  if (xdg === undefined) return path.join(homedir(), ".ycoding", "data", "meeting", key)
+  return path.join(xdg, "ycoding", "meeting", key)
 }
 
 export function validateDescriptor(value: unknown) {

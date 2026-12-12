@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 import { createComponent } from "solid-js"
 import { renderToString } from "solid-js/web"
-import { SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedContextRingButton, SharedEffortControl, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedConversationHeader, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
+import { SharedCompactionDivider, SharedCompanionTabs, SharedComposerCapsule, SharedContextBreakdownPanel, SharedContextRingButton, SharedTurnHead, SharedWorkspaceFrame, SharedCompanionSurface, SharedConversationHeader, SharedMessageTurn, SharedComposerSurface, WORKSPACE_DESTINATIONS } from "./shared-workspace"
 import { SharedActivitySurface, SharedChangesSurface, SharedEditedFilesCard, SharedReasoningDisclosure, SharedToolDisclosure } from "./shared-workspace"
 import { SharedPageSurface, SharedProjectsSurface, SharedSessionsSurface, SharedWorkspacesSurface, SharedUsageSurface, SharedSettingsSurface } from "./shared-workspace"
 import { createSharedProjectForm, type SharedProjectDirectoryInput, type SharedProjectCreateInput } from "./shared-workspace"
@@ -161,7 +161,6 @@ test("shared presentation stays independent of remote state and is consumed by t
   const conversation = await Bun.file(new URL("./conversation.tsx", import.meta.url)).text()
   for (const component of ["SharedMessageTurn", "SharedCompactionDivider"]) expect(conversation).toContain(`<${component}`)
   expect(await Bun.file(new URL("./composer.tsx", import.meta.url)).text()).toContain("<SharedComposerSurface")
-  expect(await Bun.file(new URL("./model-control.tsx", import.meta.url)).text()).toContain("<SharedEffortControl")
 })
 
 test("context ring and companion tabs expose labels, selection and panel relationships", () => {
@@ -191,14 +190,9 @@ test("context breakdown renders measured totals, remaining tokens and seven cate
   for (const text of ["rl-context-total", "companion__context-breakdown", "Estimated input breakdown"]) expect(absent).not.toContain(text)
 })
 
-test("turn, composer and effort primitives render their supplied content", () => {
+test("turn and composer primitives render their supplied content", () => {
   expect(renderToString(() => createComponent(SharedTurnHead, { children: "Assistant" }))).toContain('class="transcript-message__mark"')
   expect(renderToString(() => createComponent(SharedComposerCapsule, { children: "Draft" }))).toContain('class="mini-composer__input-wrap"')
-  const effort = renderToString(() => createComponent(SharedEffortControl, { variants: [{ value: "low", label: "low" }, { value: "high", label: "high" }], current: "high", currentLabel: "high", available: true, stale: false, selected: true, onSelect: () => {} }))
-  expect(effort).toContain("REASONING EFFORT")
-  expect(effort).toContain("high")
-  expect(effort).toContain('type="range"')
-  expect(effort).toContain('aria-valuetext="high"')
 })
 
 test("workspace frame and companion render owned landmarks and sections", () => {

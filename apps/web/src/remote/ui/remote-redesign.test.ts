@@ -7,7 +7,7 @@ import { partKey, toolPartExpanded } from "./conversation"
 import { notificationAge } from "./notifications"
 import {
   awaitsApproval,
-  connectionStripView,
+  connectionStatusView,
   filterSessions,
   prioritizePanelSessions,
   sessionChips,
@@ -67,15 +67,15 @@ describe("screen-specific workspace composition", () => {
   })
 })
 
-describe("connection strip", () => {
-  test("is hidden while the connection is healthy, whatever was loaded or dropped before", () => {
+describe("connection status", () => {
+  test("adds no diagnostic detail while the connection is healthy, even after a drop", () => {
     const healthy = { connection: { kind: "connected", deviceName: "Studio Mac" }, transportKind: "open", activeDeviceID: "dev_studio", advertised: 3 } as const
-    expect(connectionStripView(healthy)).toBeUndefined()
-    expect(connectionStripView({ ...healthy, lastRelayDrop: { code: 1012, reason: "Relay restarted" } })).toBeUndefined()
+    expect(connectionStatusView(healthy)).toBeUndefined()
+    expect(connectionStatusView({ ...healthy, lastRelayDrop: { code: 1012, reason: "Relay restarted" } })).toBeUndefined()
   })
 
   test("still states a connected device whose transport is not open", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "connected", deviceName: "Studio Mac" }, transportKind: "reconnecting", activeDeviceID: "dev_studio", advertised: 3,
     })
     expect(strip?.tone).toBe("online")
@@ -84,7 +84,7 @@ describe("connection strip", () => {
   })
 
   test("offers Reconnect for a device that stopped reporting", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "offline", deviceName: "Studio Mac" },
       transportKind: "closed",
       activeDeviceID: "dev_studio",
@@ -96,7 +96,7 @@ describe("connection strip", () => {
   })
 
   test("keeps the shipped retry while a connected device is re-connecting", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "connecting" },
       transportKind: "reconnecting",
       activeDeviceID: "dev_laptop",
@@ -105,19 +105,19 @@ describe("connection strip", () => {
     expect(strip?.showReconnect).toBe(true)
   })
 
-  test("keeps the latest browser relay close code and reason in the existing connection strip", () => {
+  test("keeps the latest browser relay close code and reason in the compact connection status", () => {
     const drop = { code: 1012, reason: "Relay restarted" }
-    const reconnecting = connectionStripView({
+    const reconnecting = connectionStatusView({
       connection: { kind: "connecting" }, transportKind: "reconnecting", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
     expect(reconnecting?.body).toBe("Connecting — Opening the relay connection. · Last browser relay drop (1012): Relay restarted")
     expect(reconnecting?.body).not.toContain("Machine disconnected")
-    const failedRead = connectionStripView({
+    const failedRead = connectionStatusView({
       connection: { kind: "error", message: "Session list: the backend rejected this read" },
       transportKind: "open", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
     expect(failedRead?.body).toBe("Connection error — Session list: the backend rejected this read · Last browser relay drop (1012): Relay restarted")
-    const closed = connectionStripView({
+    const closed = connectionStatusView({
       connection: { kind: "error", message: "Relay restarted" },
       transportKind: "closed", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
@@ -132,18 +132,18 @@ describe("connection strip", () => {
     ["LIMIT:budget-forward", "A relay limit was reached (LIMIT · budget-forward)"],
   ])("states the relay close reason %p with its meaning and the reason received", (reason, text) => {
     const drop = { code: 1012, reason }
-    const reconnecting = connectionStripView({
+    const reconnecting = connectionStatusView({
       connection: { kind: "connecting" }, transportKind: "reconnecting", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
     expect(reconnecting?.body).toBe(`Connecting — Opening the relay connection. · Last browser relay drop (1012): ${text}`)
-    const closed = connectionStripView({
+    const closed = connectionStatusView({
       connection: { kind: "error", message: relayCloseText(reason) }, transportKind: "closed", activeDeviceID: "dev_studio", advertised: 2, lastRelayDrop: drop,
     })
     expect(closed?.body).toBe(`Connection error — ${text} · Last browser relay drop (1012)`)
   })
 
   test("offers nothing to retry before any device has reported", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "connecting" },
       transportKind: "connecting",
       activeDeviceID: "dev_laptop",
@@ -152,35 +152,33 @@ describe("connection strip", () => {
     expect(strip?.showReconnect).toBe(false)
   })
 
-  test("sends a signed-in account with no enrolled machine to settings", () => {
-    const strip = connectionStripView({
+  test("explains that a signed-in account without a machine needs enrollment", () => {
+    const strip = connectionStatusView({
       connection: { kind: "no-device-enrolled" },
       transportKind: "idle",
       advertised: 0,
     })
-    expect(strip?.showSettings).toBe(true)
+    expect(strip?.body).toContain("No machine enrolled")
     expect(strip?.showReconnect).toBe(false)
   })
 
   test("never offers a reconnect without a device to reconnect", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "signed-out" },
       transportKind: "closed",
       advertised: 0,
     })
     expect(strip?.showReconnect).toBe(false)
-    expect(strip?.showSettings).toBe(false)
     expect(strip?.tone).toBe("offline")
   })
 
   test("reports a deployment without remote access as unavailable, not offline", () => {
-    const strip = connectionStripView({
+    const strip = connectionStatusView({
       connection: { kind: "unavailable", reason: "not-configured" },
       transportKind: "idle",
       advertised: 0,
     })
     expect(strip?.tone).toBe("attention")
-    expect(strip?.showSettings).toBe(true)
     expect(strip?.body).toContain("not available yet")
   })
 })
@@ -504,11 +502,11 @@ describe("tonal sidebar and phone navigation", () => {
     expect(declared(css, ".app > .activity-bar")).toMatchObject({ "grid-area": "activity", display: "none" })
     expect(css.rules.some((rule) => rule.header.includes("status-bar"))).toBe(false)
     expect(declarationsWhere(css, (rule) => rule.header === ".app" && rule.conditions.includes(tablet))).toMatchObject({
-      "grid-template-columns": "var(--yc-activity-w) var(--yc-rail-w) minmax(0, 1fr)",
+      "grid-template-columns": "var(--yc-activity-w) minmax(0, 1fr)",
       "grid-template-rows": "auto minmax(0, 1fr)",
-      "grid-template-areas": '"activity rail header" "activity rail workspace"',
+      "grid-template-areas": '"activity header" "activity workspace"',
     })
-    expect(declarationsWhere(css, (rule) => rule.header === ".app > .activity-bar" && rule.conditions.includes(tablet)).display).toBe("flex")
+    expect(declarationsWhere(css, (rule) => rule.header === ".app > .activity-bar" && rule.conditions.includes(tablet))).toMatchObject({ display: "flex", "z-index": "var(--yc-z-header)" })
     expect(declarationsWhere(css, (rule) => rule.header.split(",").map((part) => part.trim()).includes(".app > .activity-bar") && rule.conditions.includes(phone)).display).toBe("none")
     expect(declared(css, ".session-row--active").background).toBe("var(--yc-plane-selected)")
     expect(declared(css, ".workspace__rail-navigation")["border-block-start"]).toBe("1px solid var(--yc-line-subtle)")
@@ -517,8 +515,22 @@ describe("tonal sidebar and phone navigation", () => {
     expect(source).toContain('<SharedActivityBar label="Remote workspace" items={activityItems()}')
     expect(source).not.toContain("SharedStatusBar")
     expect(source).not.toContain("remoteStatusEntries")
-    expect(declarationsWhere(css, (rule) => rule.header === ".app--rail-collapsed" && rule.conditions.includes(tablet))).toMatchObject({ "--rail-collapsed": "0px" })
-    expect(declarationsWhere(css, (rule) => rule.header === ".app--rail-collapsed .workspace__rail" && rule.conditions.includes(tablet)).display).toBe("none")
+    expect(declarationsWhere(css, (rule) => rule.header === ".workspace__rail" && rule.conditions.includes(tablet))).toMatchObject({
+      position: "fixed",
+      "inset-inline-start": "var(--yc-activity-w)",
+      "z-index": "var(--yc-z-nav)",
+      "inline-size": "var(--yc-rail-w)",
+      "box-shadow": "inset calc(var(--yc-border-width) * -1) 0 0 var(--yc-line-subtle), var(--yc-elevation-float)",
+    })
+    expect(declarationsWhere(css, (rule) => rule.header === ".app--rail-collapsed .workspace__rail" && rule.conditions.includes(tablet))).toMatchObject({
+      "pointer-events": "none",
+    })
+    expect(declarationsWhere(css, (rule) => rule.header === ':root[data-motion="on"] .app--rail-collapsed .workspace__rail' && rule.conditions.includes(tablet))).toMatchObject({
+      opacity: "0",
+    })
+    expect(declarationsWhere(css, (rule) => rule.header === ':root:not([data-motion="on"]) .app--rail-collapsed .workspace__rail' && rule.conditions.includes(tablet))).toMatchObject({
+      "content-visibility": "hidden",
+    })
     expect(source).toContain('aria-label={railCollapsed() ? "Show session list" : "Hide session list"}')
     expect(source).toContain('aria-controls="session-rail"')
     expect(source).toContain("aria-expanded={!railCollapsed()}")
@@ -601,15 +613,13 @@ describe("tonal sidebar and phone navigation", () => {
 })
 
 describe("tonal status strips", () => {
-  test("presents connection, notice and consent strips without rules or inline bars", async () => {
+  test("presents notice and consent strips without rules or inline bars", async () => {
     const [css, shared] = await Promise.all([readStylesheet("remote.css"), readStylesheet("base.css")])
-    for (const strip of [declared(css, ".app .status-strip"), declared(css, ".telemetry-consent"), declared(shared, ".notice-strip")]) {
+    for (const strip of [declared(css, ".telemetry-consent"), declared(shared, ".notice-strip")]) {
       expect(strip["border-radius"]).toBe("var(--yc-radius-card)")
       expect(strip["border-inline-start"]).toBeUndefined()
       expect(strip["border-block-end"]).toBeUndefined()
     }
-    expect(declared(css, ".app .status-strip--attention").background).toBe("var(--yc-amber-tonal)")
-    expect(declared(css, ".app .status-strip--offline").background).toBe("var(--yc-coral-tonal)")
     expect(declared(shared, ".notice-strip").background).toBe("var(--yc-plane-raised)")
     expect(declared(shared, ".notice-strip--warning").background).toBe("var(--yc-amber-tonal)")
   })
@@ -837,11 +847,10 @@ describe("Ledger accents and floating request cards", () => {
     expect(declared(css, ".request__badge")).toMatchObject({ border: "0", background: "var(--yc-plane-raised)" })
   })
 
-  test("keeps companion header pills neutral and prose strips and filters in the sans face", async () => {
+  test("keeps companion header pills neutral and filters in the sans face", async () => {
     const css = await readStylesheet("remote.css")
     expect(declared(css, ".companion__pill")).toMatchObject({ background: "var(--yc-plane-hover)", color: "var(--yc-ink-secondary)", "min-block-size": "var(--yc-space-6)", "padding-inline": "var(--yc-space-1)", border: "0" })
     expect(declared(css, ".companion__close")).toMatchObject({ "inline-size": "28px", "block-size": "28px", background: "transparent" })
-    expect(declared(css, ".app .status-strip")["font-family"]).toBe("var(--yc-font-sans)")
     expect(declared(css, ".session-filters__option")["font-family"]).toBe("var(--yc-font-sans)")
     for (const selector of [".settings__head > svg", ".telemetry-consent > svg"]) expect(declared(css, selector).color).toBe("var(--yc-ink-secondary)")
   })

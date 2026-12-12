@@ -22,8 +22,8 @@ sources:
 - id: harness-doc
   resource: repo:///docs/harness.md
 generated:
-  by: ycoding/0.14.0
-  at: '2026-12-05T09:06:45Z'
+  by: agent:ycoding
+  at: '2026-12-10T08:07:45Z'
 verified: []
 ---
 
@@ -45,7 +45,9 @@ YCoding event routing has two scopes, `Global` and one Session, and `event.subsc
 
 ## Snapshots and Logs
 
-A YCoding `session.snapshot` returns the newest 100 projected messages when no limit is given, at most 200, with a `before` cursor that requires a `limit`, a watermark equal to the latest event sequence, and the runtime's `sourceEpoch`.[^arch-doc] YCoding `session.log` reads durable events from the store in pages of 64 locally and 128 through the connector, ends after a `log.synced` record that carries the watermark unless `follow` is set, and the core read ceiling is 512 events per page.[^arch-doc] The YCoding runtime omits `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.permission.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the five `session.compaction.admitted`, `started`, `ended`, `failed` and `replaced` types from `session.log`.[^arch-doc] YCoding allocates event sequences without gaps, and pruning can later delete stored events.[^arch-doc]
+A YCoding `session.snapshot` defaults to up to 100 projected messages and caps at 200. The runtime can shrink the page or substitute an omission notice for an oversized row while preserving paging, the durable watermark, and the runtime's `sourceEpoch`.[^spec-session][^arch-doc] YCoding `session.log` reads durable events from the store in pages of 64 locally and 128 through the connector, ends after a `log.synced` record that carries the watermark unless `follow` is set, and the core read ceiling is 512 events per page.[^arch-doc] The YCoding runtime omits `session.profile.bound`, `session.tool.progress`, `session.guardrail.approved`, `session.permission.approved`, `session.question.settled`, `session.usage.recorded`, `session.provider.request.recorded`, `session.harness.before`, `session.harness.after` and the legacy v1 compaction records from `session.log`; current automatic compaction admission carries the input pressure and safe input budget.[^spec-session][^arch-doc] YCoding allocates event sequences without gaps, and pruning can later delete stored events.[^arch-doc]
+
+`session.log.read` returns only the selected Recall, lifecycle, or execution rows in sequence order, with an exclusive continuation cursor and a watermark from the same snapshot. In tracks mode, a reliable event too large for one frame is transferred as bounded pieces of its complete record; clients reassemble it before exposing the event.[^spec-session][^arch-doc]
 
 ## Gaps and Reconnect
 

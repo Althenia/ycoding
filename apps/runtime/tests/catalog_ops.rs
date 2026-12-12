@@ -386,10 +386,30 @@ fn openai_picker_catalog() -> Catalog {
 }
 
 #[compio::test]
-async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_only() {
+async fn local_model_list_groups_typed_speeds_without_changing_route_ids() {
     bounded(async {
+        let mut catalog = openai_picker_catalog();
+        let provider = provider::Info::decode(
+            &parse_json(r#"{"id":"anthropic","name":"Anthropic","package":"@ai-sdk/anthropic"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        let mut base = catalog.providers[0].models[4].clone();
+        base.provider_id = provider.id.clone();
+        base.package = Some(provider.package.clone());
+        base.id = "claude-code".into();
+        base.model_id = base.id.clone();
+        let mut fast = base.clone();
+        fast.id = "claude-accelerated".into();
+        fast.body =
+            Some(provider::Settings::decode(&parse_json(r#"{"speed":"fast"}"#).unwrap()).unwrap());
+        catalog.providers.push(ProviderRecord {
+            provider,
+            models: vec![base, fast],
+            environment: vec![],
+        });
         let server = start(
-            settings(fixture(openai_picker_catalog(), task(Ok(()))), None),
+            settings(fixture(catalog, task(Ok(()))), None),
             standard().unwrap(),
         )
         .await;
@@ -410,23 +430,49 @@ async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_onl
             .map(|model| units(&model.id))
             .collect::<Vec<_>>();
         ids.sort();
-        assert_eq!(ids, ["sol", "sol-fast", "sol-ultrafast", "terra"]);
-        let speeds = listed
+        assert_eq!(
+            ids,
+            [
+                "claude-accelerated",
+                "claude-code",
+                "sol",
+                "sol-fast",
+                "sol-ultrafast",
+                "terra"
+            ]
+        );
+        let mut speeds = listed
             .data
             .items
             .iter()
             .filter_map(|model| {
-                model
-                    .speed
-                    .as_ref()
-                    .map(|speed| (units(&model.id), units(&speed.base), speed.tier))
+                model.speed.as_ref().map(|speed| {
+                    (
+                        units(&model.id),
+                        units(&model.model_id),
+                        units(&speed.base),
+                        speed.tier,
+                    )
+                })
             })
             .collect::<Vec<_>>();
+        speeds.sort();
         assert_eq!(
             speeds,
             [
-                ("sol-fast".to_owned(), "sol".to_owned(), 1),
-                ("sol-ultrafast".to_owned(), "sol".to_owned(), 2)
+                (
+                    "claude-accelerated".to_owned(),
+                    "claude-code".to_owned(),
+                    "claude-code".to_owned(),
+                    1
+                ),
+                ("sol-fast".to_owned(), "sol".to_owned(), "sol".to_owned(), 1),
+                (
+                    "sol-ultrafast".to_owned(),
+                    "sol".to_owned(),
+                    "sol".to_owned(),
+                    2
+                )
             ]
         );
         let default: v5::ModelDefaultResult = ask(

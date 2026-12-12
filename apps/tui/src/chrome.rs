@@ -100,7 +100,7 @@ pub(crate) fn model_label(model: &Value, catalog: &[Value], providers: &[Value])
         .iter()
         .find(|item| field(item, "providerID") == Some(provider) && field(item, "id") == Some(id));
     let name = entry
-        .and_then(|item| field(item, "name"))
+        .and_then(|item| crate::model::display_name(item, catalog))
         .map(str::to_owned)
         .unwrap_or_else(|| titlecase(&id.replace('-', " ")));
     let entry = providers

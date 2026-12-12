@@ -29,6 +29,17 @@ pub fn provider_cache(route_id: &str, provider_id: &str, usage: Option<&llm::Usa
         .finish()
 }
 
+pub(crate) fn cache_read_within_context(
+    cache_read: f64,
+    used: Option<i64>,
+    limit: Option<i64>,
+) -> bool {
+    limit
+        .filter(|limit| *limit > 0)
+        .is_none_or(|limit| cache_read <= limit as f64)
+        && used.is_none_or(|used| cache_read <= used as f64)
+}
+
 pub(super) fn subscription_context(route_id: &str) -> bool {
     matches!(route_id, "claude-agent" | "antigravity-acp")
 }

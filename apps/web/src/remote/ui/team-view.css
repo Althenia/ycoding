@@ -166,7 +166,7 @@
 .team-conversation__prompt { display:grid; gap:var(--yc-space-2); padding:var(--yc-space-3); border-radius:var(--yc-radius-control); background:var(--yc-green-tonal); }
 .team-conversation__message pre { max-inline-size:100%; overflow:auto; padding:var(--yc-space-3); background:var(--yc-plane-canvas); font-size:var(--yc-size-2xs); white-space:pre-wrap; overflow-wrap:anywhere; }
 @media (min-width:768px) {
-  .overlay--team-overview .overlay__surface { inset-inline-start:var(--rail-collapsed,var(--yc-rail-w)); inline-size:calc(100% - var(--rail-collapsed,var(--yc-rail-w))); }
+  .overlay--team-overview .overlay__surface { inset-inline-start:var(--yc-activity-w); inline-size:calc(100% - var(--yc-activity-w)); }
   .team-overview--inspecting { grid-template-columns:minmax(0,1fr) 320px; grid-template-rows:max-content max-content max-content auto; column-gap:0; grid-template-areas:"master inspector" "children inspector" "blockers inspector" "swarm inspector"; }
   .team-overview__child > button { grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1fr) auto; align-items:center; }
   .team-overview__child > button > .team-view__state { order:4; }

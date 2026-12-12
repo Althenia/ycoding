@@ -236,12 +236,8 @@ fn rule(fixture: &ToolFixture, action: &str, resource: &str, effect: &str) {
 fn completed(notices: &[Notice]) -> Option<(Job, String, &'static str, String)> {
     notices.iter().find_map(|notice| match notice {
         Notice::Completed {
-            job,
-            shell_id,
-            state,
-            text,
-            ..
-        } => Some((job.clone(), shell_id.clone(), *state, text.clone())),
+            job, state, text, ..
+        } => Some((job.clone(), job.shell_id.clone(), *state, text.clone())),
         Notice::Steer { .. } => None,
     })
 }

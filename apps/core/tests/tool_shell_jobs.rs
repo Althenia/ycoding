@@ -121,6 +121,10 @@ impl Harness {
             .contains(&session::Id::new("ses_tool").unwrap())
     }
 
+    fn job(&self) -> Option<job::Info> {
+        self.jobs.list().into_iter().find(|job| job.kind == "shell")
+    }
+
     async fn finish(self) {
         self.shell.shutdown().await.unwrap();
         drop(self.tool);
@@ -197,7 +201,14 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
         .call(serde_json::json!({"command": command, "background": true}))
         .await;
     assert!(stringify_json(&output.structured).contains("shellID"));
-    let info = harness.jobs.get("call_tool").unwrap();
+    let info = harness.job().unwrap();
+    let JsonValue::Object(structured) = output.structured else {
+        panic!("shell output must be structured");
+    };
+    assert_eq!(
+        structured.get(&"shellID".into()),
+        Some(&JsonValue::String(info.id.clone().into()))
+    );
     assert_eq!(
         (info.kind.as_str(), info.title.as_deref(), info.status),
         ("shell", Some(command.as_str()), Status::Running)
@@ -211,14 +222,11 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
     std::fs::write(&release, "").unwrap();
     until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
     assert!(harness.outstanding());
-    assert_eq!(
-        harness.jobs.get("call_tool").unwrap().status,
-        Status::Running
-    );
+    assert_eq!(harness.job().unwrap().status, Status::Completed);
 
     hold.wake();
     until(|| (!harness.outstanding()).then_some(())).await;
-    until(|| (harness.jobs.get("call_tool")?.status == Status::Completed).then_some(())).await;
+    until(|| (harness.job()?.status == Status::Completed).then_some(())).await;
 
     let delivered = harness.delivered.lock().unwrap().clone();
     assert_eq!(delivered.len(), 1);
@@ -227,7 +235,8 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
     assert_eq!(
         text,
         format!(
-            "<shell id=\"call_tool\" state=\"completed\" command=\"{command}\">\ndone\n\n</shell>"
+            "<shell id=\"{}\" state=\"completed\" command=\"{command}\">\ndone\n\n</shell>",
+            info.id
         )
     );
     assert_eq!(description.as_deref(), Some(command.as_str()));
@@ -245,7 +254,7 @@ async fn a_completion_notice_that_fails_to_deliver_keeps_the_session_outstanding
         .call(serde_json::json!({"command": "echo done", "background": true}))
         .await;
     until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
-    until(|| (harness.jobs.get("call_tool")?.status == Status::Completed).then_some(())).await;
+    until(|| (harness.job()?.status == Status::Completed).then_some(())).await;
 
     assert!(harness.outstanding());
     harness.finish().await;
@@ -274,7 +283,7 @@ async fn a_completion_notice_for_a_deleted_session_is_discarded_without_keeping_
         .call(serde_json::json!({"command": "echo done", "background": true}))
         .await;
     until(|| (!harness.delivered.lock().unwrap().is_empty()).then_some(())).await;
-    until(|| (harness.jobs.get("call_tool")?.status == Status::Completed).then_some(())).await;
+    until(|| (harness.job()?.status == Status::Completed).then_some(())).await;
 
     until(|| (!harness.outstanding()).then_some(())).await;
     until(|| (shell_rows(&harness.store) == 0).then_some(())).await;
@@ -291,17 +300,24 @@ async fn removing_a_background_shell_delivers_one_cancelled_notice() {
     let JsonValue::Object(structured) = &output.structured else {
         panic!("background output is structured")
     };
-    let id = ycoding_schema::shell::Id::decode(structured.get(&"shellID".into()).unwrap()).unwrap();
+    let shell_id = structured.get(&"shellID".into()).unwrap();
+    let JsonValue::String(shell_id_text) = shell_id else {
+        panic!("shell ID must be text");
+    };
+    let id = ycoding_schema::shell::Id::decode(shell_id).unwrap();
     harness.shell.remove(&id).await.unwrap();
 
     until(|| (!harness.outstanding()).then_some(())).await;
-    until(|| (harness.jobs.get("call_tool")?.status == Status::Cancelled).then_some(())).await;
+    until(|| (harness.job()?.status == Status::Cancelled).then_some(())).await;
     let delivered = harness.delivered.lock().unwrap().clone();
     assert_eq!(delivered.len(), 1);
     let (text, _, metadata, delivery) = synthetic(&delivered[0].1);
     assert_eq!(
         text,
-        "<shell id=\"call_tool\" state=\"cancelled\" command=\"exec sleep 600\">\nCommand cancelled\n</shell>"
+        format!(
+            "<shell id=\"{}\" state=\"cancelled\" command=\"exec sleep 600\">\nCommand cancelled\n</shell>",
+            shell_id_text.as_str().unwrap()
+        )
     );
     assert_eq!(metadata, r#"{"source":"shell","state":"cancelled"}"#);
     assert_eq!(delivery, Delivery::Steer);
@@ -320,7 +336,7 @@ async fn a_foreground_shell_that_finishes_is_not_outstanding_and_delivers_nothin
             != JsonValue::Null
     );
 
-    until(|| (harness.jobs.get("call_tool")?.status == Status::Completed).then_some(())).await;
+    until(|| (harness.job()?.status == Status::Completed).then_some(())).await;
     assert!(!harness.outstanding());
     assert!(harness.delivered.lock().unwrap().is_empty());
     harness.finish().await;
@@ -339,7 +355,7 @@ async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstan
         async move { tool.settle(input, context).await }
     });
 
-    until(|| harness.jobs.get("call_tool")).await;
+    until(|| harness.job()).await;
     let moved = harness
         .jobs
         .background_all(&session::Id::new("ses_tool").unwrap(), Some("shell"));
@@ -352,10 +368,7 @@ async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstan
         .unwrap();
     assert!(stringify_json(&output.structured).contains("shellID"));
     assert!(harness.outstanding());
-    assert_eq!(
-        harness.jobs.get("call_tool").unwrap().status,
-        Status::Running
-    );
+    assert_eq!(harness.job().unwrap().status, Status::Running);
 
     std::fs::write(&release, "").unwrap();
     until(|| (!harness.outstanding()).then_some(())).await;
@@ -375,10 +388,7 @@ async fn the_foreground_deadline_delivers_a_steer_and_keeps_the_shell_outstandin
         .call(serde_json::json!({"command": command, "timeout": 60000, "background": false}))
         .await;
     assert!(harness.outstanding());
-    assert_eq!(
-        harness.jobs.get("call_tool").unwrap().status,
-        Status::Running
-    );
+    assert_eq!(harness.job().unwrap().status, Status::Running);
     {
         let delivered = harness.delivered.lock().unwrap();
         assert_eq!(delivered.len(), 1);

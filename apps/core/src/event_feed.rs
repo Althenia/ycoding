@@ -295,136 +295,163 @@ impl UsagePublisher {
                 return;
             };
             let feed = Feed(strong);
-            let service = crate::session::store::Service::new(feed.0.client.clone());
-            match work {
-                UsageWork::Session(id) => match service.get(&id) {
-                    Ok(Some(session)) => {
-                        consecutive_errors = 0;
-                        if feed
-                            .emit(
-                                Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                    session_id: id,
-                                    cost: session.cost,
-                                    tokens: session.tokens,
-                                })),
-                                Some(session.location),
-                            )
-                            .is_err()
-                        {
-                            eprintln!("Session usage publication failed");
-                        }
-                    }
-                    Ok(None) => {
-                        consecutive_errors = 0;
-                    }
-                    Err(ycoding_store::Error::Closed) => return,
-                    Err(_) => {
-                        let retries = {
-                            let mut state = lock(&self.state);
-                            if state.stopped {
-                                return;
-                            }
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                            state.dropped_retries = state.dropped_retries.saturating_add(1);
-                            state.retry_after =
-                                Some(Instant::now() + Self::retry_delay(consecutive_errors));
-                            if !state.pending.contains(&id) {
-                                if state.queue.len() < self.capacity {
-                                    state.pending.insert(id.clone());
-                                    state.queue.push_front(id);
-                                } else {
-                                    state.overflow_rescan = true;
-                                }
-                            }
-                            state.dropped_retries
-                        };
-                        tracing::warn!(retries, "Session usage projection unavailable; retrying");
-                    }
-                },
-                UsageWork::Rescan => {
-                    let mut after: Option<Vec<u8>> = None;
-                    let mut rescan_failed = false;
-                    loop {
-                        if lock(&self.state).stopped {
+            let processed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.process(&feed, work, &mut consecutive_errors)
+            }));
+            match processed {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(_) => {
+                    let retries = {
+                        let mut state = lock(&self.state);
+                        if state.stopped {
                             return;
                         }
-                        let rows = match feed.0.client.snapshot().and_then(|snapshot| {
-                            snapshot.scan::<tables::SessionTable>(
-                                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
-                                Bound::Unbounded,
-                                USAGE_RESCAN_PAGE,
-                            )
-                        }) {
-                            Ok(rows) => rows,
-                            Err(ycoding_store::Error::Closed) => return,
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        state.dropped_retries = state.dropped_retries.saturating_add(1);
+                        state.overflow_rescan = true;
+                        state.retry_after =
+                            Some(Instant::now() + Self::retry_delay(consecutive_errors));
+                        state.dropped_retries
+                    };
+                    tracing::error!(retries, "Session usage publication panicked; rescanning");
+                }
+            }
+        }
+    }
+
+    /// Publishes one unit of usage work. Returns `false` when the worker must exit.
+    fn process(&self, feed: &Feed, work: UsageWork, consecutive_errors: &mut u32) -> bool {
+        let service = crate::session::store::Service::new(feed.0.client.clone());
+        match work {
+            UsageWork::Session(id) => match service.get(&id) {
+                Ok(Some(session)) => {
+                    *consecutive_errors = 0;
+                    if feed
+                        .emit(
+                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                session_id: id,
+                                cost: session.cost,
+                                tokens: session.tokens,
+                            })),
+                            Some(session.location),
+                        )
+                        .is_err()
+                    {
+                        eprintln!("Session usage publication failed");
+                    }
+                }
+                Ok(None) => {
+                    *consecutive_errors = 0;
+                }
+                Err(ycoding_store::Error::Closed) => return false,
+                Err(_) => {
+                    let retries = {
+                        let mut state = lock(&self.state);
+                        if state.stopped {
+                            return false;
+                        }
+                        *consecutive_errors = consecutive_errors.saturating_add(1);
+                        state.dropped_retries = state.dropped_retries.saturating_add(1);
+                        state.retry_after =
+                            Some(Instant::now() + Self::retry_delay(*consecutive_errors));
+                        if !state.pending.contains(&id) {
+                            if state.queue.len() < self.capacity {
+                                state.pending.insert(id.clone());
+                                state.queue.push_front(id);
+                            } else {
+                                state.overflow_rescan = true;
+                            }
+                        }
+                        state.dropped_retries
+                    };
+                    tracing::warn!(retries, "Session usage projection unavailable; retrying");
+                }
+            },
+            UsageWork::Rescan => {
+                let mut after: Option<Vec<u8>> = None;
+                let mut rescan_failed = false;
+                loop {
+                    if lock(&self.state).stopped {
+                        return false;
+                    }
+                    let rows = match feed.0.client.snapshot().and_then(|snapshot| {
+                        snapshot.scan::<tables::SessionTable>(
+                            after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                            Bound::Unbounded,
+                            USAGE_RESCAN_PAGE,
+                        )
+                    }) {
+                        Ok(rows) => rows,
+                        Err(ycoding_store::Error::Closed) => return false,
+                        Err(_) => {
+                            rescan_failed = true;
+                            break;
+                        }
+                    };
+                    let count = rows.len();
+                    let Some(last) = rows.last() else {
+                        break;
+                    };
+                    after = Some(tuple_key(&[KeyPart::String(&last.id)]));
+                    for row in rows {
+                        if lock(&self.state).stopped {
+                            return false;
+                        }
+                        let Ok(id) = session::Id::new(row.id) else {
+                            continue;
+                        };
+                        match service.get(&id) {
+                            Ok(Some(session)) => {
+                                *consecutive_errors = 0;
+                                if feed
+                                    .emit(
+                                        Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                            session_id: id,
+                                            cost: session.cost,
+                                            tokens: session.tokens,
+                                        })),
+                                        Some(session.location),
+                                    )
+                                    .is_err()
+                                {
+                                    eprintln!("Session usage publication failed");
+                                }
+                            }
+                            Ok(None) => {
+                                *consecutive_errors = 0;
+                            }
+                            Err(ycoding_store::Error::Closed) => return false,
                             Err(_) => {
                                 rescan_failed = true;
                                 break;
                             }
-                        };
-                        let count = rows.len();
-                        let Some(last) = rows.last() else {
-                            break;
-                        };
-                        after = Some(tuple_key(&[KeyPart::String(&last.id)]));
-                        for row in rows {
-                            if lock(&self.state).stopped {
-                                return;
-                            }
-                            let Ok(id) = session::Id::new(row.id) else {
-                                continue;
-                            };
-                            match service.get(&id) {
-                                Ok(Some(session)) => {
-                                    consecutive_errors = 0;
-                                    if feed
-                                        .emit(
-                                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                                session_id: id,
-                                                cost: session.cost,
-                                                tokens: session.tokens,
-                                            })),
-                                            Some(session.location),
-                                        )
-                                        .is_err()
-                                    {
-                                        eprintln!("Session usage publication failed");
-                                    }
-                                }
-                                Ok(None) => {
-                                    consecutive_errors = 0;
-                                }
-                                Err(ycoding_store::Error::Closed) => return,
-                                Err(_) => {
-                                    rescan_failed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if rescan_failed || count < USAGE_RESCAN_PAGE {
-                            break;
                         }
                     }
-                    if rescan_failed {
-                        let retries = {
-                            let mut state = lock(&self.state);
-                            if state.stopped {
-                                return;
-                            }
-                            state.overflow_rescan = true;
-                            consecutive_errors = consecutive_errors.saturating_add(1);
-                            state.dropped_retries = state.dropped_retries.saturating_add(1);
-                            state.retry_after =
-                                Some(Instant::now() + Self::retry_delay(consecutive_errors));
-                            state.dropped_retries
-                        };
-                        tracing::warn!(retries, "Session usage rescan unavailable; retrying");
-                    } else {
-                        consecutive_errors = 0;
+                    if rescan_failed || count < USAGE_RESCAN_PAGE {
+                        break;
                     }
+                }
+                if rescan_failed {
+                    let retries = {
+                        let mut state = lock(&self.state);
+                        if state.stopped {
+                            return false;
+                        }
+                        state.overflow_rescan = true;
+                        *consecutive_errors = consecutive_errors.saturating_add(1);
+                        state.dropped_retries = state.dropped_retries.saturating_add(1);
+                        state.retry_after =
+                            Some(Instant::now() + Self::retry_delay(*consecutive_errors));
+                        state.dropped_retries
+                    };
+                    tracing::warn!(retries, "Session usage rescan unavailable; retrying");
+                } else {
+                    *consecutive_errors = 0;
                 }
             }
         }
+        true
     }
 }
 

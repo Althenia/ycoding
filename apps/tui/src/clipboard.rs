@@ -6,6 +6,7 @@ use std::{
 };
 
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+const MAX_PASTE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_IMAGE_SIDE: usize = 8192;
 const MAX_IMAGE_RGBA_BYTES: usize = 64 * 1024 * 1024;
 
@@ -26,6 +27,7 @@ pub(crate) enum Content {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
     TooLarge { name: String },
+    TotalTooLarge { count: usize },
     Unreadable { name: String, reason: String },
     Mislabeled { name: String, mime: &'static str },
     ImageDimensions { width: usize, height: usize },
@@ -39,6 +41,11 @@ impl fmt::Display for Refusal {
             Self::TooLarge { name } => {
                 write!(f, "{name} exceeds the {LIMIT} MiB attachment limit")
             }
+            Self::TotalTooLarge { count } => write!(
+                f,
+                "{count} files exceed the {} MiB total attachment limit",
+                MAX_PASTE_BYTES / (1024 * 1024)
+            ),
             Self::Unreadable { name, reason } => write!(f, "{name} could not be read: {reason}"),
             Self::Mislabeled { name, mime } => write!(f, "{name} does not contain {mime} data"),
             Self::ImageDimensions { width, height } => write!(
@@ -121,12 +128,10 @@ pub(crate) fn from_text(text: String) -> io::Result<Content> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(|line| read_path(&resolve(line)?))
+        .map(|line| inspect(&resolve(line)?))
         .collect();
     match entries {
-        Some(entries) if !entries.is_empty() => Ok(Content::Files(
-            entries.into_iter().collect::<Result<_, _>>()?,
-        )),
+        Some(entries) if !entries.is_empty() => Ok(Content::Files(load_all(entries)?)),
         _ if normalized.is_empty() => Ok(Content::Empty),
         _ => Ok(Content::Text(normalized)),
     }
@@ -134,11 +139,9 @@ pub(crate) fn from_text(text: String) -> io::Result<Content> {
 
 fn from_paths(paths: &[PathBuf]) -> io::Result<Content> {
     let paths: Vec<_> = paths.iter().map(|path| native(path)).collect();
-    let entries: Option<Vec<_>> = paths.iter().map(|path| read_path(path)).collect();
+    let entries: Option<Vec<_>> = paths.iter().map(|path| inspect(path)).collect();
     match entries {
-        Some(entries) => Ok(Content::Files(
-            entries.into_iter().collect::<Result<_, _>>()?,
-        )),
+        Some(entries) => Ok(Content::Files(load_all(entries)?)),
         None => Ok(Content::Text(
             paths
                 .iter()
@@ -219,45 +222,92 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn read_path(path: &Path) -> Option<Result<File, Refusal>> {
+struct Pending {
+    path: PathBuf,
+    name: String,
+    declared: &'static str,
+    verified: bool,
+    len: u64,
+}
+
+fn inspect(path: &Path) -> Option<Result<Pending, Refusal>> {
     let (declared, verified) = declared(path)?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let unreadable = |name: String, error: io::Error| Refusal::Unreadable {
-        name,
-        reason: error.to_string(),
-    };
     let info = match std::fs::metadata(path) {
         Ok(info) if info.is_file() => info,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            return Some(Err(unreadable(name, error)));
+            return Some(Err(Refusal::Unreadable {
+                name,
+                reason: error.to_string(),
+            }));
         }
         _ => return None,
     };
     if info.len() > MAX_ATTACHMENT_BYTES as u64 {
         return Some(Err(Refusal::TooLarge { name }));
     }
+    Some(Ok(Pending {
+        path: path.to_path_buf(),
+        name,
+        declared,
+        verified,
+        len: info.len(),
+    }))
+}
+
+fn load_all(entries: Vec<Result<Pending, Refusal>>) -> Result<Vec<File>, Refusal> {
+    let entries = entries.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let count = entries.len();
+    if entries.iter().map(|entry| entry.len).sum::<u64>() > MAX_PASTE_BYTES {
+        return Err(Refusal::TotalTooLarge { count });
+    }
+    let mut total = 0u64;
+    entries
+        .into_iter()
+        .map(|entry| {
+            let file = load(entry)?;
+            total += file.bytes.len() as u64;
+            if total > MAX_PASTE_BYTES {
+                return Err(Refusal::TotalTooLarge { count });
+            }
+            Ok(file)
+        })
+        .collect()
+}
+
+fn load(entry: Pending) -> Result<File, Refusal> {
+    let Pending {
+        path,
+        name,
+        declared,
+        verified,
+        ..
+    } = entry;
     let mut bytes = Vec::new();
-    if let Err(error) = std::fs::File::open(path).and_then(|file| {
+    if let Err(error) = std::fs::File::open(&path).and_then(|file| {
         file.take(MAX_ATTACHMENT_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
     }) {
-        return Some(Err(unreadable(name, error)));
+        return Err(Refusal::Unreadable {
+            name,
+            reason: error.to_string(),
+        });
     }
     if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Some(Err(Refusal::TooLarge { name }));
+        return Err(Refusal::TooLarge { name });
     }
     let mime = match (sniff(&bytes), verified) {
         (Some(found), false) => found,
         (None, false) => declared,
         (Some(found), true) if found == declared => found,
         _ => {
-            return Some(Err(Refusal::Mislabeled {
+            return Err(Refusal::Mislabeled {
                 name,
                 mime: declared,
-            }));
+            });
         }
     };
-    Some(Ok(File { name, mime, bytes }))
+    Ok(File { name, mime, bytes })
 }
 
 fn png(image: &arboard::ImageData<'_>) -> io::Result<File> {
@@ -310,9 +360,41 @@ pub(crate) fn write_with(
     terminal: impl FnOnce(&str) -> io::Result<()>,
     platform: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<()> {
-    write_with_mode(text, is_remote_or_headless_env(), terminal, platform)
+    #[cfg(target_os = "macos")]
+    {
+        write_native_first(text, is_remote_or_headless_env(), terminal, platform)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        write_with_mode(text, is_remote_or_headless_env(), terminal, platform)
+    }
 }
 
+#[cfg(any(test, target_os = "macos"))]
+fn write_native_first(
+    text: &str,
+    osc52_sufficient: bool,
+    terminal: impl FnOnce(&str) -> io::Result<()>,
+    platform: impl FnOnce(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let platform_result = platform(text);
+    match terminal(text) {
+        Ok(()) => match platform_result {
+            Ok(()) => Ok(()),
+            Err(_) if osc52_sufficient => Ok(()),
+            Err(error) => Err(error),
+        },
+        Err(error) => {
+            if osc52_sufficient && platform_result.is_ok() {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 pub(crate) fn write_with_mode(
     text: &str,
     osc52_sufficient: bool,
@@ -360,8 +442,50 @@ pub(crate) fn read_text() -> io::Result<Option<String>> {
     with_clipboard(Source::text)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn write_platform(text: &str) -> io::Result<()> {
     with_clipboard(|clipboard| clipboard.set_text(text).map_err(io::Error::other))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_platform(text: &str) -> io::Result<()> {
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.arg("--ycoding-clipboard-write-helper");
+    write_to_child(command, text)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn write_helper() -> io::Result<()> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    with_clipboard(|clipboard| clipboard.set_text(text).map_err(io::Error::other))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn write_to_child(mut command: std::process::Command, text: &str) -> io::Result<()> {
+    use std::{io::Write as _, process::Stdio};
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let input = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes());
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return Err(io::Error::other(if detail.is_empty() {
+            format!("Clipboard helper failed: {}", output.status)
+        } else {
+            format!("Clipboard helper failed: {detail}")
+        }));
+    }
+    input
 }
 
 pub(crate) async fn upload(
@@ -643,6 +767,51 @@ mod tests {
     }
 
     #[test]
+    fn pasted_files_share_one_aggregate_byte_budget_checked_before_reading() {
+        let scratch = Scratch::new();
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|index| {
+                let path = scratch.0.join(format!("part{index}.pdf"));
+                std::fs::File::create(&path)
+                    .unwrap()
+                    .set_len(MAX_ATTACHMENT_BYTES as u64)
+                    .unwrap();
+                path
+            })
+            .collect();
+        let mut source = Memory {
+            files: Some(paths.clone()),
+            ..Memory::default()
+        };
+        let error = read_from(&mut source).unwrap_err();
+        assert_eq!(refusal(&error), &Refusal::TotalTooLarge { count: 4 });
+        assert_eq!(
+            error.to_string(),
+            "4 files exceed the 64 MiB total attachment limit"
+        );
+        let text = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let error = from_text(text).unwrap_err();
+        assert_eq!(refusal(&error), &Refusal::TotalTooLarge { count: 4 });
+        let mut three = Memory {
+            files: Some(paths[..3].to_vec()),
+            ..Memory::default()
+        };
+        let Content::Files(files) = read_from(&mut three).unwrap() else {
+            panic!("expected files");
+        };
+        assert_eq!(files.len(), 3);
+        assert!(
+            files
+                .iter()
+                .all(|file| file.bytes.len() == MAX_ATTACHMENT_BYTES)
+        );
+    }
+
+    #[test]
     fn oversized_file_is_refused_instead_of_pasted_as_text() {
         let scratch = Scratch::new();
         let small = scratch.file("small.pdf", b"%PDF");
@@ -834,13 +1003,85 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            *calls.borrow(),
+        let expected = if cfg!(target_os = "macos") {
+            vec![
+                ("platform", "selected".to_owned()),
+                ("terminal", "selected".to_owned()),
+            ]
+        } else {
             vec![
                 ("terminal", "selected".to_owned()),
-                ("platform", "selected".to_owned())
+                ("platform", "selected".to_owned()),
             ]
+        };
+        assert_eq!(*calls.borrow(), expected);
+    }
+
+    #[test]
+    fn native_first_copy_preserves_failures_and_remote_fallback() {
+        let calls = RefCell::new(Vec::new());
+        let error = write_native_first(
+            "text",
+            false,
+            |_| {
+                calls.borrow_mut().push("terminal");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("platform");
+                Err(io::Error::other("native failure"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(*calls.borrow(), ["platform", "terminal"]);
+        assert_eq!(error.to_string(), "native failure");
+        assert!(
+            write_native_first(
+                "text",
+                true,
+                |_| Ok(()),
+                |_| Err(io::Error::other("native failure"))
+            )
+            .is_ok()
         );
+        assert!(
+            write_native_first(
+                "text",
+                true,
+                |_| Err(io::Error::other("terminal failure")),
+                |_| Ok(())
+            )
+            .is_ok()
+        );
+        let error = write_native_first(
+            "text",
+            false,
+            |_| Err(io::Error::other("terminal failure")),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "terminal failure");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_helper_transfers_text_and_captures_failure() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("text");
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "cat > \"$1\"", "clipboard-test"]);
+        command.arg(&path);
+        let text = "héllo 世界\n{\\rtf1}\0";
+        write_to_child(command, text).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), text.as_bytes());
+
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "cat >/dev/null; printf '%s' 'native failure' >&2; exit 7",
+        ]);
+        let error = write_to_child(command, text).unwrap_err();
+        assert_eq!(error.to_string(), "Clipboard helper failed: native failure");
     }
 
     #[test]

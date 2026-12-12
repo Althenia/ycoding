@@ -792,6 +792,15 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         Some(hit) => builder.row("Step cache", &format!("{}%", number(hit)), SUCCESS),
         None => builder.row("Step cache", "unreported", SUBDUED),
     }
+    for (label, flag, key) in [
+        ("Step cache read", "readReported", "cacheRead"),
+        ("Step cache write", "writeReported", "cacheWrite"),
+    ] {
+        match diagnostics.and_then(|value| step_cache_count(value, flag, key)) {
+            Some(count) => builder.row(label, &grouped(count), TEXT),
+            None => builder.row(label, "unreported", SUBDUED),
+        }
+    }
     if let Some(value) = diagnostics
         && let Some((label, trend)) =
             speed(&value["generationSpeed"], &app.transcript.info["model"])
@@ -810,12 +819,6 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         builder.blank();
         return;
     };
-    let heading = |name: &str| {
-        usage_scope(usage).map_or_else(
-            || name.to_owned(),
-            |scope| format!("{} {name}", scope.to_uppercase()),
-        )
-    };
     let models = usage["models"].as_array().map_or(&[][..], Vec::as_slice);
     let total = usage["cost"].as_f64();
     let tree = app
@@ -824,7 +827,11 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
         .and_then(|tree| Some((usage_scope(tree)?, tree)));
     if total.is_some() || !models.is_empty() || tree.is_some() {
         builder.blank();
-        builder.subheading(&heading("ESTIMATED COST"));
+        builder.subheading(if usage["scope"] == "session" {
+            "SESSION ESTIMATED COST"
+        } else {
+            "ESTIMATED COST"
+        });
         let mut unpriced = false;
         for entry in models {
             let (value, ink) = match entry["cost"].as_f64() {
@@ -854,25 +861,6 @@ fn context(builder: &mut Builder, app: &App, expanded: bool) {
             }
         }
     }
-    let cache = cache_totals(usage);
-    if cache.hit.is_some() || cache.read.is_some() || cache.write.is_some() {
-        builder.blank();
-        builder.subheading(&heading("CACHE"));
-        if let Some(hit) = cache.hit {
-            builder.row(
-                "Hit",
-                &format!("{}%", number((hit * 100.0).round())),
-                SUCCESS,
-            );
-        }
-        if let Some((read, exact)) = cache.read {
-            let prefix = if exact { "" } else { "≥" };
-            builder.row("Reads", &format!("{prefix}{}", grouped(read)), TEXT);
-        }
-        if let Some(write) = cache.write {
-            builder.row("Writes", &grouped(write), TEXT);
-        }
-    }
     builder.blank();
 }
 
@@ -886,33 +874,10 @@ pub(crate) fn usage_scope(summary: &Value) -> Option<&'static str> {
     }
 }
 
-pub(crate) struct CacheTotals {
-    pub(crate) hit: Option<f64>,
-    pub(crate) read: Option<(f64, bool)>,
-    pub(crate) write: Option<f64>,
-}
-
-pub(crate) fn cache_totals(summary: &Value) -> CacheTotals {
-    let tokens = &summary["tokens"];
-    let count = |value: &Value| {
-        value
-            .as_f64()
-            .filter(|value| value.is_finite() && *value >= 0.0)
-    };
-    let input = count(&tokens["input"]);
-    let read = count(&tokens["cache"]["read"]);
-    let write = count(&tokens["cache"]["write"]);
-    let exact = summary["cacheReadReported"] == true;
-    let eligible = input.unwrap_or(0.0) + read.unwrap_or(0.0) + write.unwrap_or(0.0);
-    CacheTotals {
-        hit: read
-            .filter(|_| exact && eligible > 0.0)
-            .map(|read| read / eligible),
-        read: read
-            .filter(|read| exact || *read > 0.0)
-            .map(|read| (read, exact)),
-        write: write.filter(|write| *write > 0.0),
-    }
+pub(crate) fn step_cache_count(diagnostics: &Value, flag: &str, key: &str) -> Option<f64> {
+    diagnostics["tokens"][key]
+        .as_f64()
+        .filter(|count| diagnostics["cache"][flag] == true && count.is_finite() && *count >= 0.0)
 }
 
 fn todo(builder: &mut Builder, todos: &[Value], expanded: bool) {
@@ -1178,7 +1143,7 @@ fn antigravity_rail_labels_last_reported_context_and_hides_an_incompatible_sampl
 
 #[cfg(test)]
 #[test]
-fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
+fn rail_shows_last_step_cache_without_accumulating_session_or_family() {
     let mut app = App::new(
         ycoding_client::Location {
             directory: "/synthetic".into(),
@@ -1190,7 +1155,7 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
         "model": {"providerID": "anthropic", "id": "claude-synthetic"},
         "context": {"total": 68_000, "limit": 100_000, "percent": 68},
         "cache": {"hitRatio": 1.0, "readReported": true, "writeReported": true},
-        "tokens": {"cacheRead": 400_000, "cacheWrite": 9_000}
+        "tokens": {"cacheRead": 40_000, "cacheWrite": 0}
     }));
     let render_text = |app: &App| {
         render(app, 50, 50.0, 50)
@@ -1207,10 +1172,9 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
     let text = render_text(&app);
     assert!(text.contains("68% · 100% step hit"), "{text}");
     assert!(row(&text, "Step cache", "100%"), "{text}");
-    assert!(
-        !text.contains("Reads") && !text.contains("400,000"),
-        "{text}"
-    );
+    assert!(row(&text, "Step cache read", "40,000"), "{text}");
+    assert!(row(&text, "Step cache write", "0"), "{text}");
+    assert!(!text.contains("SESSION CACHE"), "{text}");
 
     app.usage = Some(serde_json::json!({
         "scope": "family",
@@ -1223,13 +1187,9 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
         "tokens": {"input": 600, "output": 10, "reasoning": 0, "cache": {"read": 32_749_750, "write": 645_724}}
     }));
     let text = render_text(&app);
-    assert!(text.contains("FAMILY ESTIMATED COST"), "{text}");
-    assert!(text.contains("FAMILY CACHE"), "{text}");
-    assert!(row(&text, "helper-synthetic", "<$0.01"), "{text}");
-    assert!(row(&text, "Total", "$12.93"), "{text}");
-    assert!(row(&text, "Hit", "98%"), "{text}");
-    assert!(row(&text, "Reads", "32,749,750"), "{text}");
-    assert!(row(&text, "Writes", "645,724"), "{text}");
+    assert!(!text.contains("FAMILY CACHE"), "{text}");
+    assert!(!text.contains("32,749,750"), "{text}");
+    assert!(!text.contains("645,724"), "{text}");
     assert!(row(&text, "Step cache", "100%"), "{text}");
 
     app.usage = Some(serde_json::json!({
@@ -1244,12 +1204,11 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
     }));
     let text = render_text(&app);
     assert!(text.contains("SESSION ESTIMATED COST"), "{text}");
-    assert!(text.contains("SESSION CACHE"), "{text}");
+    assert!(!text.contains("SESSION CACHE"), "{text}");
     assert!(row(&text, "unpriced-synthetic", "unpriced"), "{text}");
     assert!(row(&text, "Total", "≥$1.25"), "{text}");
-    assert!(row(&text, "Reads", "≥145,000"), "{text}");
-    assert!(!text.lines().any(|line| line.contains("Hit ")), "{text}");
-    assert!(!text.contains("Writes"), "{text}");
+    assert!(!text.contains("145,000"), "{text}");
+    assert!(row(&text, "Step cache read", "40,000"), "{text}");
     assert!(!text.contains("Family total"), "{text}");
 
     app.usage = Some(serde_json::json!({
@@ -1259,7 +1218,7 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
             {"model": {"providerID": "openai", "id": "gpt", "profile": "personal"}, "cost": 2.0},
             {"model": {"providerID": "openai", "id": "gpt", "profile": "work"}, "cost": 1.0}
         ],
-        "tokens": {"input": 20, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        "tokens": {"input": 20, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 74}}
     }));
     app.usage_tree = Some(serde_json::json!({
         "scope": "family",
@@ -1269,7 +1228,7 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
             {"model": {"providerID": "openai", "id": "gpt", "profile": "personal"}, "cost": 2.0},
             {"model": {"providerID": "openai", "id": "gpt"}}
         ],
-        "tokens": {"input": 50, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+        "tokens": {"input": 50, "output": 0, "reasoning": 0, "cache": {"read": 456_789, "write": 987_654}}
     }));
     let text = render_text(&app);
     assert!(text.contains("SESSION ESTIMATED COST"), "{text}");
@@ -1277,6 +1236,16 @@ fn rail_labels_step_cache_and_scoped_usage_totals_separately() {
     assert!(row(&text, "gpt · work", "$1.00"), "{text}");
     assert!(row(&text, "Total", "$3.00"), "{text}");
     assert!(row(&text, "Family total", "≥$15.00"), "{text}");
+    let diagnostics = app.diagnostics.as_mut().unwrap();
+    diagnostics["cache"] = serde_json::json!({"readReported": false, "writeReported": true});
+    diagnostics["tokens"] = serde_json::json!({"cacheRead": 0, "cacheWrite": 8});
+    let text = render_text(&app);
+    assert!(row(&text, "Step cache read", "unreported"), "{text}");
+    assert!(row(&text, "Step cache write", "8"), "{text}");
+    assert!(
+        !text.contains("456,789") && !text.contains("987,654"),
+        "{text}"
+    );
 
     app.usage_tree = Some(serde_json::json!({
         "scope": "subtree",

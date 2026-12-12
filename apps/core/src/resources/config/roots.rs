@@ -7,6 +7,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+const BETA_NAMESPACE: &str = "ycoding-beta";
+
 fn seed(path: &Path, content: &[u8]) -> Result<(), Error> {
     seed_if_missing(path, content).map_err(|cause| io_error(path, cause))
 }
@@ -83,11 +85,11 @@ impl Roots {
         env: &BTreeMap<String, String>,
     ) -> Result<Self, Error> {
         let home = absolute(home)?;
-        let data = xdg(env, "XDG_DATA_HOME", home.join(".local/share")).join("ycoding");
-        let cache = xdg(env, "XDG_CACHE_HOME", home.join(".cache")).join("ycoding");
+        let data = xdg(env, "XDG_DATA_HOME", home.join(".ycoding/data"));
+        let cache = xdg(env, "XDG_CACHE_HOME", home.join(".ycoding/cache"));
         let config = match env.get("YCODING_CONFIG_DIR") {
             Some(config) => PathBuf::from(config),
-            None => xdg(env, "XDG_CONFIG_HOME", home.join(".config")).join("ycoding"),
+            None => xdg(env, "XDG_CONFIG_HOME", home.join(".ycoding/config")),
         };
         Ok(Self {
             os_home: home.clone(),
@@ -101,10 +103,81 @@ impl Roots {
             data,
             cache,
             config,
-            state: xdg(env, "XDG_STATE_HOME", home.join(".local/state")).join("ycoding"),
+            state: xdg(env, "XDG_STATE_HOME", home.join(".ycoding/state")),
             tmp: absolute(temp)?.join("ycoding"),
             development_root: None,
         })
+    }
+
+    pub fn apply_channel(&mut self, channel: &str, env: &BTreeMap<String, String>) {
+        if channel != "beta" {
+            return;
+        }
+        let beta = self.os_home.join(".ycoding/beta");
+        let select = |path: &mut PathBuf, key: &str, kind: &str| {
+            if xdg_override(env, key) {
+                path.set_file_name(BETA_NAMESPACE);
+            } else {
+                *path = beta.join(kind);
+            }
+        };
+        select(&mut self.data, "XDG_DATA_HOME", "data");
+        select(&mut self.cache, "XDG_CACHE_HOME", "cache");
+        select(&mut self.state, "XDG_STATE_HOME", "state");
+        if !env.contains_key("YCODING_CONFIG_DIR") {
+            select(&mut self.config, "XDG_CONFIG_HOME", "config");
+        }
+        self.tmp.set_file_name(BETA_NAMESPACE);
+        self.log = self.data.join("log");
+        self.repos = self.data.join("repos");
+        self.bin = self.cache.join("bin");
+    }
+
+    pub fn migrate_legacy(
+        &self,
+        channel: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        let suffix = if channel == "beta" { "-beta" } else { "" };
+        let config_overridden =
+            env.contains_key("YCODING_CONFIG_DIR") || xdg_override(env, "XDG_CONFIG_HOME");
+        let mut moves = Vec::new();
+        for (relative, target, overridden) in [
+            (
+                ".local/share/ycoding",
+                &self.data,
+                xdg_override(env, "XDG_DATA_HOME"),
+            ),
+            (
+                ".local/state/ycoding",
+                &self.state,
+                xdg_override(env, "XDG_STATE_HOME"),
+            ),
+            (".config/ycoding", &self.config, config_overridden),
+            (
+                ".cache/ycoding",
+                &self.cache,
+                xdg_override(env, "XDG_CACHE_HOME"),
+            ),
+        ] {
+            let legacy = self.os_home.join(format!("{relative}{suffix}"));
+            if !overridden && legacy != *target && owned_directory(&legacy)? {
+                moves.push((legacy, target));
+            }
+        }
+        for (legacy, target) in &moves {
+            if *target == &self.data {
+                ensure_unlocked(legacy, |name| name.ends_with(".lock"))?;
+            } else if *target == &self.state {
+                ensure_unlocked(legacy, |name| {
+                    name.starts_with("service") && name.ends_with(".json.lock")
+                })?;
+            }
+        }
+        for (legacy, target) in moves {
+            migrate_directory(&legacy, target).map_err(|cause| io_error(&legacy, cause))?;
+        }
+        Ok(())
     }
 
     pub fn development(root: &Path) -> Result<Self, Error> {
@@ -716,7 +789,148 @@ fn xdg(env: &BTreeMap<String, String>, key: &str, default: PathBuf) -> PathBuf {
     env.get(key)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .unwrap_or(default)
+        .map_or(default, |path| path.join("ycoding"))
+}
+
+fn xdg_override(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .is_some_and(|path| Path::new(path).is_absolute())
+}
+
+fn owned_directory(path: &Path) -> Result<bool, Error> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(path, error)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no arguments and queries the effective process identity.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return Ok(false);
+        }
+    }
+    Ok(metadata.is_dir())
+}
+
+fn ensure_unlocked(root: &Path, leases: impl Fn(&str) -> bool) -> Result<(), Error> {
+    for entry in fs::read_dir(root).map_err(|cause| io_error(root, cause))? {
+        let entry = entry.map_err(|cause| io_error(root, cause))?;
+        let path = entry.path();
+        if !leases(entry.file_name().to_string_lossy().as_ref())
+            || !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file())
+        {
+            continue;
+        }
+        let lease = fs::File::open(&path).map_err(|cause| io_error(&path, cause))?;
+        match lease.try_lock_shared() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(Error {
+                    path: Some(path.clone()),
+                    virtual_source: None,
+                    message: format!(
+                        "Cannot migrate legacy directory {}: a legacy runtime still holds {}. Stop it and retry.",
+                        root.display(),
+                        path.display()
+                    ),
+                    cause: None,
+                });
+            }
+            Err(fs::TryLockError::Error(cause)) => return Err(io_error(&path, cause)),
+        }
+    }
+    Ok(())
+}
+
+fn migrate_directory(legacy: &Path, target: &Path) -> io::Result<()> {
+    match fs::metadata(target) {
+        Ok(metadata) if metadata.is_dir() => merge_directory(legacy, target),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            move_path(legacy, target)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn move_path(source: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(source, target) {
+        Err(error) if error.kind() == ErrorKind::CrossesDevices => {
+            copy_tree(source, target)?;
+            if fs::symlink_metadata(source)?.is_dir() {
+                fs::remove_dir_all(source)
+            } else {
+                fs::remove_file(source)
+            }
+        }
+        result => result,
+    }
+}
+
+fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(source)?;
+    if metadata.is_symlink() {
+        #[cfg(unix)]
+        {
+            return std::os::unix::fs::symlink(fs::read_link(source)?, target);
+        }
+        #[cfg(not(unix))]
+        {
+            return fs::copy(source, target).map(drop);
+        }
+    }
+    if !metadata.is_dir() {
+        return fs::copy(source, target).map(drop);
+    }
+    fs::create_dir(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+    }
+    fs::set_permissions(target, metadata.permissions())
+}
+
+fn merge_directory(legacy: &Path, target: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(legacy)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let (source, destination) = (entry.path(), target.join(&name));
+        let source_metadata = fs::symlink_metadata(&source)?;
+        let destination_metadata = match fs::symlink_metadata(&destination) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                move_path(&source, &destination)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if source_metadata.is_dir() && destination_metadata.is_dir() {
+            merge_directory(&source, &destination)?;
+        } else if source_metadata.is_file() && destination_metadata.is_file() {
+            let legacy_content = fs::read(&source)?;
+            let target_content = fs::read(&destination)?;
+            if legacy_content == target_content {
+                fs::remove_file(&source)?;
+            } else if seeded(&name.to_string_lossy(), &target_content) {
+                move_path(&source, &destination)?;
+            }
+        }
+    }
+    // A non-empty legacy directory keeps the entries the target retained.
+    let _ = fs::remove_dir(legacy);
+    Ok(())
+}
+
+fn seeded(name: &str, content: &[u8]) -> bool {
+    matches!(
+        name,
+        ".canonical-prompt-layout-v1" | ".canonical-agent-layout-v2" | ".lazy-provider-prompts-v1"
+    ) || (name == "ycoding.jsonc" && content.trim_ascii() == b"{}")
 }
 
 pub(super) fn absolute(path: &Path) -> Result<PathBuf, Error> {

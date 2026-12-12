@@ -1,8 +1,8 @@
 use crate::graphics::{
-    Picture, Slice,
-    decode::{self, CACHE_BYTES, Limits},
+    Picture, SCOPE, Slice,
+    decode::{self, Limits},
     kitty::{self, Passthrough},
-    store::{Capability, Job, Request, Store, Want},
+    store::{Budget, Capability, Job, Request, Store, Want},
 };
 use iocraft::{CanvasTextStyle, Color, prelude::*};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -37,10 +37,15 @@ impl Images {
         async_channel::Receiver<Job>,
         async_channel::Receiver<()>,
     ) {
-        let (jobs, queue) = async_channel::unbounded();
+        let (jobs, queue) = async_channel::bounded(Budget::DEFAULT.jobs);
         let (wake, woken) = async_channel::bounded(1);
         let images = Arc::new(Self {
-            store: Mutex::new(Store::new(Limits::DEFAULT, CACHE_BYTES, FIRST_ID)),
+            store: Mutex::new(Store::new(
+                Limits::DEFAULT,
+                Budget::DEFAULT,
+                FIRST_ID,
+                &SCOPE,
+            )),
             state: Mutex::new(State {
                 cell: decode::DEFAULT_CELL,
                 monochrome,
@@ -79,10 +84,11 @@ impl Images {
     }
 
     pub(crate) fn complete(&self, job: Job) {
-        let done = job.run();
-        if lock(&self.store).complete(done) {
-            let _ = self.wake.try_send(());
+        if lock(&self.store).start(job.ticket()) {
+            let done = job.run();
+            lock(&self.store).complete(done);
         }
+        let _ = self.wake.try_send(());
     }
 
     pub(crate) fn begin_frame(&self) {
@@ -90,14 +96,23 @@ impl Images {
     }
 
     pub(crate) fn dispatch(&self) {
-        for job in lock(&self.store).take_jobs() {
-            let _ = self.jobs.try_send(job);
+        let mut store = lock(&self.store);
+        for job in store.take_jobs() {
+            let ticket = job.ticket();
+            if self.jobs.try_send(job).is_err() {
+                store.abandon(ticket);
+            }
         }
     }
 
     pub(crate) fn flush(&self, out: &mut Vec<u8>) -> bool {
         let pass = lock(&self.state).pass;
-        lock(&self.store).end_frame(out, pass)
+        let mut store = lock(&self.store);
+        let wrote = store.end_frame(out, pass);
+        if store.take_deferred() {
+            let _ = self.wake.try_send(());
+        }
+        wrote
     }
 
     pub(crate) fn reset(&self) {

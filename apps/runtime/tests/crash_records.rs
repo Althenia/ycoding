@@ -91,6 +91,7 @@ fn runtime_diagnostic_run_id_correlates_with_crash_records() {
         local: false,
         environment: BTreeMap::new(),
         events: None,
+        rotation: Default::default(),
     })
     .unwrap();
     let run = diagnostics.run().to_owned();

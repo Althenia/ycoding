@@ -1,6 +1,56 @@
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 
+pub const HISTORY_LIMIT: usize = 20_000;
+
+/// Reads a Session's Recall receipts, and its lifecycle rows when asked, through the paged `session.log.read` operation. Rows keep Session sequence order.
+pub async fn read_history(
+    client: &crate::Client,
+    session: &str,
+    lifecycle: bool,
+) -> Result<Vec<Value>, crate::Error> {
+    let mut rows = Vec::new();
+    let mut after = None::<u64>;
+    loop {
+        let mut query = json!({"recall": true, "lifecycle": lifecycle});
+        if let Some(after) = after {
+            query["after"] = json!(after);
+        }
+        let request = json!({"params": {"sessionID": session}, "query": query});
+        let request = ycoding_schema::parse_json(&request.to_string())
+            .map_err(|_| crate::Error::Domain("invalid Recall history request"))?;
+        let page = client
+            .call(
+                "session.log.read",
+                crate::Scope::Session(session.into()),
+                crate::from_json(request),
+            )
+            .await?;
+        let page =
+            serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&crate::to_json(page)?))
+                .map_err(|_| crate::Error::Domain("invalid Recall history response"))?;
+        let data = &page["data"];
+        let items = data["items"]
+            .as_array()
+            .ok_or(crate::Error::Domain("Recall history response has no items"))?;
+        if rows.len() + items.len() > HISTORY_LIMIT {
+            return Err(crate::Error::Domain(
+                "Recall history exceeds the client limit",
+            ));
+        }
+        rows.extend(items.iter().cloned());
+        let Some(next) = data["next"].as_u64() else {
+            return Ok(rows);
+        };
+        if after.is_some_and(|after| next <= after) {
+            return Err(crate::Error::Domain(
+                "Recall history cursor did not advance",
+            ));
+        }
+        after = Some(next);
+    }
+}
+
 #[derive(Default)]
 pub struct Recall {
     cues: VecDeque<(String, Value)>,

@@ -85,7 +85,7 @@ async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_cove
         let mut before: Option<String> = None;
         let mut cursors = Vec::new();
         let mut paged = Vec::new();
-        for index in (1..=3).rev() {
+        for position in (0..6).rev() {
             let page: v5::SessionSnapshotResult = success(
                 client
                     .call(
@@ -99,38 +99,42 @@ async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_cove
             assert_eq!(units(&page.data.session.id), session);
             assert_eq!(units(&page.data.watermark.aggregate_id), session);
             assert_eq!(page.data.watermark.seq, Some(6));
-            assert_eq!(page.data.messages.items.len(), 2);
-            let Some(v5::session_message_info::Kind::Value4(message)) =
-                &page.data.messages.items[0].kind
-            else {
-                panic!("expected the stored synthetic row")
+            assert_eq!(page.data.messages.items.len(), 1);
+            let index = position / 2 + 1;
+            let id = if position % 2 == 0 {
+                let Some(v5::session_message_info::Kind::Value4(message)) =
+                    &page.data.messages.items[0].kind
+                else {
+                    panic!("expected the stored synthetic row");
+                };
+                assert_eq!(units(&message.id), format!("msg_snapshot_message_{index}"));
+                assert_eq!(units(&message.text), format!("message {index}"));
+                units(&message.id)
+            } else {
+                let Some(v5::session_message_info::Kind::Value5(notice)) =
+                    &page.data.messages.items[0].kind
+                else {
+                    panic!("expected the instruction notice");
+                };
+                assert_eq!(
+                    units(&notice.id),
+                    format!("msg_snapshot_instruction_{index}")
+                );
+                assert_eq!(units(&notice.text), "Instructions updated: api/task");
+                units(&notice.id)
             };
-            assert_eq!(units(&message.id), format!("msg_snapshot_message_{index}"));
-            assert_eq!(units(&message.text), format!("message {index}"));
-            let Some(v5::session_message_info::Kind::Value5(notice)) =
-                &page.data.messages.items[1].kind
-            else {
-                panic!("expected the chronological instruction notice")
-            };
-            assert_eq!(
-                units(&notice.id),
-                format!("msg_snapshot_instruction_{index}")
-            );
-            assert_eq!(units(&notice.text), "Instructions updated: api/task");
-            let mut page_ids = vec![units(&message.id), units(&notice.id)];
-            page_ids.extend(paged);
-            paged = page_ids;
+            paged.insert(0, id);
             before = page.data.before.as_ref().map(units);
-            if index > 1 {
-                let cursor = before.as_ref().expect("an older stored row remains");
+            if position > 0 {
+                let cursor = before.as_ref().expect("an older row remains");
                 assert!(!cursor.is_empty());
                 assert!(!cursors.contains(cursor));
                 cursors.push(cursor.clone());
-                continue;
+            } else {
+                assert!(before.is_none());
             }
-            assert!(before.is_none());
         }
-        assert_eq!(cursors.len(), 2);
+        assert_eq!(cursors.len(), 5);
         assert_eq!(
             paged,
             [
@@ -365,6 +369,8 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
                     .await,
             );
             let mut items = page.data.messages.items;
+            assert!(!items.is_empty());
+            assert!(items.len() <= 3);
             items.extend(paged);
             paged = items;
             match page.data.before {
@@ -492,6 +498,126 @@ async fn snapshot_windows_fit_the_field_bound_and_oversized_reads_fail_alone() {
                 .await,
         );
         assert_eq!(after.data.messages.items.len(), 1);
+        server.shutdown().await.unwrap();
+    })
+    .await;
+}
+
+#[compio::test]
+async fn snapshot_single_oversized_message_preserves_older_page() {
+    bounded(async {
+        let session = "ses_snapshot_large_message";
+        insert_session(session, "/project", None).await;
+        let values = (0..40_000)
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = [
+            message(
+                session,
+                "msg_snapshot_older",
+                "agent-switched",
+                1,
+                r#"{"time":{"created":1},"agent":"build"}"#,
+            ),
+            message(
+                session,
+                "msg_snapshot_large",
+                "agent-switched",
+                2,
+                &format!(
+                    r#"{{"time":{{"created":2}},"agent":"build","metadata":{{"values":[{values}]}}}}"#
+                ),
+            ),
+            message(
+                session,
+                "msg_snapshot_tool",
+                "assistant",
+                3,
+                &format!(
+                    r#"{{"time":{{"created":3}},"agent":"build","model":{{"id":"m1","providerID":"p1"}},"content":[{{"type":"tool","id":"call_1","name":"read","state":{{"status":"completed","input":{{}},"content":[],"structured":{{}},"result":[{values}]}},"time":{{"created":3}}}}]}}"#
+                ),
+            ),
+            message(
+                session,
+                "msg_snapshot_newest",
+                "agent-switched",
+                4,
+                r#"{"time":{"created":4},"agent":"build"}"#,
+            ),
+        ];
+        world()
+            .store
+            .submit(move |tx| {
+                for row in &rows {
+                    ycoding_core::ycoding_store::session::MessageTable::insert(tx, row)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
+        let mut client = Client::open(server.address(), &[]).await.unwrap();
+        for _ in 0..2 {
+            let mut before = None;
+            let mut watermark = None;
+            for index in (0..4).rev() {
+                let page: v5::SessionSnapshotResult = success(
+                    client
+                        .call(
+                            "session.snapshot",
+                            session_scope(session),
+                            snapshot_request(session, Some(5), before.as_deref()),
+                        )
+                        .await,
+                );
+                assert_eq!(page.data.messages.items.len(), 1);
+                if let Some(expected) = &watermark {
+                    assert_eq!(&page.data.watermark, expected);
+                } else {
+                    watermark = Some(page.data.watermark.clone());
+                }
+                let message = &page.data.messages.items[0];
+                match index {
+                    3 => {
+                        assert_eq!(message_id(message), "msg_snapshot_newest");
+                        let Some(v5::session_message_info::Kind::Value1(agent)) = &message.kind else {
+                            panic!("expected agent selection");
+                        };
+                        assert_eq!(units(&agent.agent), "build");
+                    }
+                    2 | 1 => {
+                        let Some(v5::session_message_info::Kind::Value5(notice)) = &message.kind else {
+                            panic!("expected omission notice");
+                        };
+                        let (id, kind, created) = if index == 2 {
+                            ("msg_snapshot_tool", "assistant", 3.0)
+                        } else {
+                            ("msg_snapshot_large", "agent selection", 2.0)
+                        };
+                        assert_eq!(units(&notice.id), id);
+                        assert_eq!(notice.time.created, created);
+                        assert!(units(&notice.text).contains(kind));
+                        assert!(units(&notice.text).contains("omitted from snapshot"));
+                        assert!(notice.metadata.is_none());
+                    }
+                    _ => assert_eq!(message_id(message), "msg_snapshot_older"),
+                }
+                before = page.data.before.as_ref().map(units);
+                assert_eq!(before.is_some(), index > 0);
+            }
+        }
+        let id = session_message::Id::new("msg_snapshot_large").unwrap();
+        let (_, stored) = world().core.sessions.message(&id).unwrap().unwrap();
+        let session_message::Info::AgentSelected(stored) = stored else {
+            panic!("expected persisted agent selection");
+        };
+        let Some(ycoding_core::ycoding_schema::JsonValue::Array(values)) =
+            stored.metadata.as_ref().unwrap().get(&"values".into()) else {
+                panic!("expected original metadata");
+            };
+        assert_eq!(values.len(), 40_000);
         server.shutdown().await.unwrap();
     })
     .await;

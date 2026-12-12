@@ -55,6 +55,10 @@ macro_rules! record {
     };
 }
 pub(crate) const CODEC_V2: u8 = 2;
+pub const SESSION_TOTAL_SPAN: i64 = 0;
+const SESSION_TOTALS: &str = "session_total";
+const BACKFILL_FAMILIES: [&str; 3] = ["session", "backend", SESSION_TOTALS];
+const TOTAL_SOURCE_SPAN: i64 = 900_000;
 pub(crate) const CODEC_V3: u8 = 3;
 
 macro_rules! table {
@@ -114,9 +118,13 @@ record!(Backfill { family: LosslessString, after: Option<LosslessString>, comple
 
 impl Cell {
     fn check(&self) -> Result<(), Error> {
+        let aligned = match self.span {
+            SESSION_TOTAL_SPAN => self.family.as_str() == Some("session") && self.bucket == 0,
+            1 | 60_000 | 900_000 => self.bucket.rem_euclid(self.span) == 0,
+            _ => false,
+        };
         if !matches!(self.family.as_str(), Some("session" | "backend"))
-            || ![1, 60_000, 900_000].contains(&self.span)
-            || self.bucket.rem_euclid(self.span) != 0
+            || !aligned
             || self.counts.len() != COUNTS.len()
             || self.amounts.len() != AMOUNTS.len()
             || self.counts.iter().any(|value| *value < 0)
@@ -129,6 +137,30 @@ impl Cell {
             return Err(Error::Incompatible("invalid prepared Usage cell"));
         }
         Ok(())
+    }
+    pub fn session_total(&self) -> Self {
+        Self {
+            family: self.family.clone(),
+            span: SESSION_TOTAL_SPAN,
+            bucket: 0,
+            dimensions: Dimensions {
+                session_id: self.dimensions.session_id.clone(),
+                project_id: LosslessString::from(""),
+                directory: LosslessString::from(""),
+                workspace_id: None,
+                session_updated: 0,
+                agent: LosslessString::from(""),
+                source: LosslessString::from(""),
+                model: self.dimensions.model.clone(),
+                anchor_session_id: None,
+                anchor_input_id: None,
+                input_key: None,
+                task_path: vec![],
+            },
+            counts: self.counts.clone(),
+            amounts: self.amounts.clone(),
+            generation_rate: self.generation_rate,
+        }
     }
     pub fn key(&self) -> Vec<u8> {
         let mut dimensions = Vec::new();
@@ -287,8 +319,10 @@ impl Unpriced {
 }
 impl Backfill {
     fn check(&self) -> Result<(), Error> {
-        if !matches!(self.family.as_str(), Some("session" | "backend"))
-            || ![0, 1].contains(&self.complete)
+        if !matches!(
+            self.family.as_str(),
+            Some("session" | "backend" | SESSION_TOTALS)
+        ) || ![0, 1].contains(&self.complete)
         {
             return Err(Error::Incompatible("invalid prepared Usage readiness"));
         }
@@ -621,26 +655,25 @@ fn count(left: i64, right: i64, sign: i64) -> Result<i64, Error> {
     }
     Ok(value)
 }
-fn apply(tx: &mut Write<'_>, leaf: &Leaf, sign: i64) -> Result<(), Error> {
-    let key = leaf.contribution.key();
+fn accumulate(tx: &mut Write<'_>, contribution: &Cell, sign: i64) -> Result<(), Error> {
+    let key = contribution.key();
     let mut cell = tx.get::<CellTable>(&key)?.unwrap_or_else(|| Cell {
         counts: vec![0; COUNTS.len()],
         amounts: vec![Decimal::default(); AMOUNTS.len()],
         generation_rate: 0.0,
-        ..leaf.contribution.clone()
+        ..contribution.clone()
     });
     if cell.counts.len() != COUNTS.len()
         || cell.amounts.len() != AMOUNTS.len()
-        || leaf.contribution.counts.len() != COUNTS.len()
-        || leaf.contribution.amounts.len() != AMOUNTS.len()
-        || leaf.samples.len() != 2
+        || contribution.counts.len() != COUNTS.len()
+        || contribution.amounts.len() != AMOUNTS.len()
     {
         return Err(Error::Incompatible("prepared Usage shape"));
     }
-    for (left, right) in cell.counts.iter_mut().zip(&leaf.contribution.counts) {
+    for (left, right) in cell.counts.iter_mut().zip(&contribution.counts) {
         *left = count(*left, *right, sign)?;
     }
-    for (left, right) in cell.amounts.iter_mut().zip(&leaf.contribution.amounts) {
+    for (left, right) in cell.amounts.iter_mut().zip(&contribution.amounts) {
         *left = if sign > 0 {
             left.checked_add(right)?
         } else {
@@ -648,17 +681,29 @@ fn apply(tx: &mut Write<'_>, leaf: &Leaf, sign: i64) -> Result<(), Error> {
         };
     }
     cell.generation_rate = if sign > 0 {
-        cell.generation_rate + leaf.contribution.generation_rate
+        cell.generation_rate + contribution.generation_rate
     } else {
-        (cell.generation_rate - leaf.contribution.generation_rate).max(0.0)
+        (cell.generation_rate - contribution.generation_rate).max(0.0)
     };
     if !cell.generation_rate.is_finite() {
         return Err(Error::Rejected("prepared Usage rate overflow"));
     }
     if cell.counts[0] == 0 {
-        delete::<CellTable>(tx, &key)?;
+        delete::<CellTable>(tx, &key)
     } else {
-        put::<CellTable>(tx, &cell)?;
+        put::<CellTable>(tx, &cell)
+    }
+}
+fn apply(tx: &mut Write<'_>, leaf: &Leaf, sign: i64) -> Result<(), Error> {
+    if leaf.samples.len() != 2 {
+        return Err(Error::Incompatible("prepared Usage shape"));
+    }
+    accumulate(tx, &leaf.contribution, sign)?;
+    if leaf.family.as_str() == Some("session")
+        && leaf.span == TOTAL_SOURCE_SPAN
+        && totals_cover(tx, &LeafTable::primary_key(leaf))?
+    {
+        accumulate(tx, &leaf.contribution.session_total(), sign)?;
     }
     for metric in 0..3 {
         let value = leaf.samples.get(metric).cloned().flatten();
@@ -790,6 +835,7 @@ pub(crate) fn apply_fact(
 }
 pub const CONSUMER: &str = "usage_cells";
 const BATCH: usize = 64;
+const BACKFILL_REQUESTS: usize = 128;
 
 pub fn consume(client: &crate::Client) -> Result<analytics::facts::Consumed, Error> {
     if !client.usage_validation().step(client)? {
@@ -836,6 +882,91 @@ pub fn position(snapshot: &crate::Snapshot) -> Result<analytics::facts::Position
     analytics::facts::position(snapshot, CONSUMER)
 }
 
+fn totals_cover(tx: &mut Write<'_>, leaf: &[u8]) -> Result<bool, Error> {
+    let Some(state) =
+        tx.get::<BackfillTable>(&tuple_key(&[KeyPart::String(&SESSION_TOTALS.into())]))?
+    else {
+        return Ok(false);
+    };
+    if state.complete == 1 {
+        return Ok(true);
+    }
+    Ok(state
+        .after
+        .as_ref()
+        .and_then(decode_lowercase_hex)
+        .is_some_and(|after| leaf <= after.as_slice()))
+}
+
+fn prefix_end(prefix: &[u8]) -> Vec<u8> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < u8::MAX {
+            end.push(last + 1);
+            break;
+        }
+    }
+    end
+}
+
+fn backfill_totals(tx: &mut Write<'_>, state: &mut Backfill) -> Result<(), Error> {
+    const LEAVES: usize = BACKFILL_REQUESTS * 3;
+    let prefix = tuple_key(&[KeyPart::String(&"session".into())]);
+    let end = prefix_end(&prefix);
+    let after = state
+        .after
+        .as_ref()
+        .map(|after| {
+            decode_lowercase_hex(after)
+                .ok_or(Error::Incompatible("invalid prepared Usage readiness"))
+        })
+        .transpose()?;
+    let leaves = tx.scan::<LeafTable>(
+        after
+            .as_deref()
+            .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+        Bound::Excluded(&end),
+        LEAVES,
+    )?;
+    for leaf in leaves.iter().filter(|leaf| leaf.span == TOTAL_SOURCE_SPAN) {
+        accumulate(tx, &leaf.contribution.session_total(), 1)?;
+    }
+    if let Some(last) = leaves.last() {
+        state.after = Some(source_id(&LeafTable::primary_key(last)));
+    }
+    state.complete = i64::from(leaves.len() < LEAVES);
+    Ok(())
+}
+
+pub fn session_totals(
+    snapshot: &crate::Snapshot,
+    session: &LosslessString,
+) -> Result<Vec<Cell>, Error> {
+    let bucket = tuple_key(&[
+        KeyPart::String(&"session".into()),
+        KeyPart::I64(SESSION_TOTAL_SPAN),
+        KeyPart::I64(0),
+    ]);
+    let prefix = analytics::session_cell_prefix(&bucket, session)?;
+    let end = prefix_end(&prefix);
+    let mut cells = Vec::new();
+    loop {
+        let after = cells.last().map(CellTable::primary_key);
+        let page = snapshot.scan::<CellTable>(
+            after
+                .as_deref()
+                .map_or(Bound::Included(prefix.as_slice()), Bound::Excluded),
+            Bound::Excluded(&end),
+            BATCH,
+        )?;
+        let complete = page.len() < BATCH;
+        cells.extend(page);
+        if complete {
+            return Ok(cells);
+        }
+    }
+}
+
 pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
     if !snapshot.usage_validated
         || recovering(snapshot)?
@@ -843,7 +974,7 @@ pub fn ready(snapshot: &crate::Snapshot) -> Result<bool, Error> {
     {
         return Ok(false);
     }
-    for family in ["session", "backend"] {
+    for family in BACKFILL_FAMILIES {
         if !snapshot
             .get::<BackfillTable>(&tuple_key(&[KeyPart::String(&family.into())]))?
             .is_some_and(|row| row.complete == 1)
@@ -869,7 +1000,7 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
             if recovery::clearing(tx)? {
                 return Ok(false);
             }
-            for family in ["session", "backend"] {
+            for family in BACKFILL_FAMILIES {
                 let name = LosslessString::from(family);
                 let key = tuple_key(&[KeyPart::String(&name)]);
                 let mut state = tx.get::<BackfillTable>(&key)?.unwrap_or(Backfill {
@@ -880,21 +1011,34 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
                 if state.complete == 1 {
                     continue;
                 }
+                if family == SESSION_TOTALS {
+                    backfill_totals(tx, &mut state)?;
+                    put::<BackfillTable>(tx, &state)?;
+                    return if state.complete == 1 {
+                        recovery::finish(tx)
+                    } else {
+                        Ok(false)
+                    };
+                }
                 let after = state
                     .after
                     .as_ref()
                     .map(|id| tuple_key(&[KeyPart::String(id)]));
                 let lower = after.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
                 let ids = if family == "session" {
-                    tx.scan::<resources::RequestTable>(lower, Bound::Unbounded, 128)?
+                    tx.scan::<resources::RequestTable>(lower, Bound::Unbounded, BACKFILL_REQUESTS)?
                         .into_iter()
                         .map(|row| row.id)
                         .collect::<Vec<_>>()
                 } else {
-                    tx.scan::<resources::UsageAnalyticsRequestTable>(lower, Bound::Unbounded, 128)?
-                        .into_iter()
-                        .map(|row| row.id)
-                        .collect::<Vec<_>>()
+                    tx.scan::<resources::UsageAnalyticsRequestTable>(
+                        lower,
+                        Bound::Unbounded,
+                        BACKFILL_REQUESTS,
+                    )?
+                    .into_iter()
+                    .map(|row| row.id)
+                    .collect::<Vec<_>>()
                 };
                 for id in &ids {
                     let primary = tuple_key(&[KeyPart::String(id)]);
@@ -908,13 +1052,12 @@ pub fn maintain(client: &crate::Client) -> Result<bool, Error> {
                 if let Some(id) = ids.last() {
                     state.after = Some(id.clone());
                 }
-                state.complete = i64::from(ids.len() < 128);
+                state.complete = i64::from(ids.len() < BACKFILL_REQUESTS);
                 put::<BackfillTable>(tx, &state)?;
-                return if family == "backend" && state.complete == 1 {
-                    recovery::finish(tx)
-                } else {
-                    Ok(false)
-                };
+                if family == "backend" && state.complete == 1 {
+                    continue;
+                }
+                return Ok(false);
             }
             recovery::finish(tx)
         })?

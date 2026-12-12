@@ -144,6 +144,7 @@ async fn ownership(log: bool, input: &str) {
         standard().unwrap(),
     )
     .await;
+    let server_subscribers = world().core.events.subscribers();
     let mut owner = open(server.address()).await;
     let mut peer = open(server.address()).await;
     assert_ne!(owner.epoch, peer.epoch);
@@ -175,7 +176,7 @@ async fn ownership(log: bool, input: &str) {
     assert!(peer.ended.is_empty());
     let _: v5::EventUnsubscribeResult = success(unsubscribe(&mut peer, &peer_sub).await);
     until(&mut peer, |client| client.ended.contains(&peer_sub)).await;
-    subscriber_count(0).await;
+    subscriber_count(server_subscribers).await;
     server.shutdown().await.unwrap();
 }
 
@@ -219,6 +220,7 @@ async fn disconnect_removes_both_stream_entries_and_reconnect_cannot_release_pee
             dispatcher,
         )
         .await;
+        let server_subscribers = world().core.events.subscribers();
         let mut owner = open(server.address()).await;
         let mut peer = open(server.address()).await;
         let old_epoch = owner.epoch.clone();
@@ -228,9 +230,9 @@ async fn disconnect_removes_both_stream_entries_and_reconnect_cannot_release_pee
         assert_ne!(event, log);
         assert_ne!(event, peer_sub);
         assert_ne!(log, peer_sub);
-        subscriber_count(3).await;
+        subscriber_count(server_subscribers + 3).await;
         drop(owner);
-        subscriber_count(1).await;
+        subscriber_count(server_subscribers + 1).await;
         *removed.lock().unwrap() = vec![
             (old_epoch.clone(), event.clone()),
             (old_epoch.clone(), log.clone()),

@@ -1,3 +1,5 @@
+import { enumLabels } from "../client/generated/domain"
+import { Telemetry_RequestSample_operationSchema } from "../protocol/generated/v5/ycoding/v5/platform_pb"
 import { parseProviderAuthInput, providerAuthOperations } from "./provider-auth.ts"
 import { isSessionDirectoryPath } from "./session-directory.ts"
 export { customEndpointChoice, isBuiltInProvider, providerChoices } from "../protocol/provider-choices"
@@ -53,6 +55,7 @@ export const remoteOperations = [
   "session.side-chat.create",
   "session.family.activity",
   "session.log",
+  "session.log.read",
   "session.subscribe",
   "session.unsubscribe",
   "session.prompt",
@@ -155,6 +158,7 @@ export const remoteSessionOperations = [
   "session.side-chat.create",
   "session.family.activity",
   "session.log",
+  "session.log.read",
   "session.subscribe",
   "session.unsubscribe",
   "session.prompt",
@@ -337,6 +341,7 @@ export const remoteOperationAccess: Record<RemoteOperation, "read" | "mutation">
   "session.side-chat.create": "mutation",
   "session.family.activity": "read",
   "session.log": "read",
+  "session.log.read": "read",
   "session.subscribe": "mutation",
   "session.unsubscribe": "mutation",
   "session.prompt": "mutation",
@@ -1225,6 +1230,8 @@ export type RemoteCoordinationParticipant = { readonly sessionID: string; readon
 export type RemoteCoordinationGroupSummary = { readonly id: string; readonly name: string; readonly revision: number; readonly active: boolean; readonly pausedReason?: "interrupted" | "restart"; readonly masterSessionID: string; readonly memberCount: number; readonly settings: RemoteCoordinationGroupSettings; readonly time: { readonly created: number; readonly updated: number } }
 export type RemoteCoordinationGroup = Omit<RemoteCoordinationGroupSummary, "masterSessionID" | "memberCount"> & { readonly master: RemoteCoordinationParticipant; readonly members: readonly RemoteCoordinationParticipant[] }
 
+const telemetryRequestOperations = new Set(Object.values(enumLabels[Telemetry_RequestSample_operationSchema.typeName] ?? {}))
+
 export function isRemoteLatencySample(value: unknown): value is RemoteLatencySample {
   if (!isRecord(value) || typeof value.at !== "string" || value.at.length !== 24 ||
     !Number.isFinite(Date.parse(value.at)) || new Date(value.at).toISOString() !== value.at) return false
@@ -1234,7 +1241,7 @@ export function isRemoteLatencySample(value: unknown): value is RemoteLatencySam
   if (value.kind === "client") return Object.keys(value).every((key) => key === "kind" || key === "at" || key === "surface" || key === "metric" || key === "durationMs") &&
     value.surface === "web" && ["prompt.admit", "stream.delay", "transcript.load"].includes(value.metric as string) && duration(value.durationMs)
   if (value.kind !== "request" || typeof value.operation !== "string" || !isOperation(value.operation) ||
-    value.operation === "mcp.app.view" ||
+    !telemetryRequestOperations.has(value.operation) ||
     value.operation === "machine.latency.append" || value.operation === "machine.latency.list" ||
     value.operation === "machine.telemetry.consent.get" || value.operation === "machine.telemetry.consent.set" ||
     (typeof value.outcome !== "string" || !["ok", "failed", "unknown", "unavailable"].includes(value.outcome)) ||

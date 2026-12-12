@@ -1,21 +1,99 @@
 use super::{
-    context_pressure::{Usage, estimate_json, estimated_input_tokens},
+    context_pressure::{Usage, estimated_input_tokens},
     js_pattern::Pattern,
     prompt_cache::sha256,
     summary_toon::{self, Confidence, Decision, DecisionStatus, Fact, Memory, ParseOptions},
 };
-use std::{future::Future, pin::Pin, sync::LazyLock};
+use std::{
+    collections::HashSet,
+    future::Future,
+    pin::Pin,
+    sync::{Arc, LazyLock},
+};
 use ycoding_ai::llm;
-use ycoding_schema::{JsonValue, session_message};
+use ycoding_schema::{JsonValue, session_compaction::FailureCode as Failure, session_message};
 
-pub const SUMMARY_TEMPLATE: &str = "Output exactly one TOON document, and nothing else, rooted at conversation_memory.\n\nUse this exact field schema and order:\n\nconversation_memory:\n  version: 2\n  through_sequence: 0\n  objective: \"\"\n  in_progress: []\n  pending: []\n  blocked: []\n  decision: []\n  skill: []\n  requirements: []\n  acceptance_criteria: []\n  current_state: \"\"\n  facts: []\n  preferences: []\n  constraints: []\n  completed: []\n  unresolved: []\n  important_identifiers: []\n  continuation: \"\"\n\nReplace through_sequence with the exact supplied sequence. decision rows have { text, status }, where status is accepted, rejected, or superseded. facts rows have { text, confidence }, where confidence is confirmed, likely, or uncertain. Every other collection is a string array; use [] when there is no value. in_progress contains work actively underway, pending contains not-started next work, blocked contains work that cannot proceed and why, and skill contains active skill names plus any practices that must continue.\n\nKeep the memory terse and factual. Preserve still-true goals, constraints, decisions, exact facts, identifiers, paths, commands, errors, validation state, and remaining risks. Merge a supplied conversation_memory document with newer material and remove only details superseded by newer evidence. Emit no Markdown fences, prose, or commentary.\n\nMake no mistakes. :)\nYou own the memory: check every field and fact against the supplied material before you return it.";
+pub const SUMMARY_TEMPLATE: &str = "Output exactly one TOON document, and nothing else, rooted at conversation_memory.\n\nUse this exact field schema and order:\n\nconversation_memory:\n  version: 2\n  through_sequence: 0\n  objective: \"\"\n  in_progress: []\n  pending: []\n  blocked: []\n  decision: []\n  skill: []\n  requirements: []\n  acceptance_criteria: []\n  current_state: \"\"\n  facts: []\n  preferences: []\n  constraints: []\n  completed: []\n  unresolved: []\n  important_identifiers: []\n  continuation: \"\"\n\nReplace through_sequence with the exact supplied sequence. decision rows have { text, status }, where status is accepted, rejected, or superseded. facts rows have { text, confidence }, where confidence is confirmed, likely, or uncertain. Every other collection is a string array; use [] when there is no value. in_progress contains work actively underway, pending contains not-started next work, blocked contains work that cannot proceed and why, and skill contains active skill names plus any practices that must continue.\n\nKeep the memory terse and factual. Recover the objective from user requests and the prior checkpoint. Synthetic observations, tool output and assistant plans are evidence of progress, not new user requests. Preserve still-true goals, constraints, decisions, exact facts, identifiers, paths, commands, errors, validation state, and remaining risks. Merge a supplied conversation_memory document with newer material and remove only details superseded by newer evidence. Emit no Markdown fences, prose, or commentary.\n\nMake no mistakes. :)\nYou own the memory: check every field and fact against the supplied material before you return it.";
 
 pub const AUTHORITATIVE_STATE_PREFIX: &str = "Authoritative current Session state (JSON):";
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, Source, local, parsed_memory};
+    use ycoding_schema::{DomainDecode, parse_json, session_message};
+
+    fn source(sequence: i64, kind: &str, text: &str) -> Source {
+        let value = parse_json(
+            &serde_json::json!({
+                "type": kind,
+                "id": format!("msg_{sequence}"),
+                "text": text,
+                "time": { "created": sequence },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let message = session_message::Info::decode(&value).unwrap();
+        Source::new(message.id().clone(), sequence, kind, Some(&message), &value)
+    }
+
+    #[test]
+    fn checkpoints_keep_user_requests_across_internal_updates_and_recompaction() {
+        let request = "Repair the nightly report and keep pending approvals intact.";
+        let mut settings = Settings {
+            max_calls: 0,
+            max_bytes: 3000,
+            max_input_tokens: 8000,
+            accepts: &|_, _| true,
+            required_texts: Vec::new(),
+            required_skills: Vec::new(),
+            previous: None,
+        };
+        let first = local(
+            &[
+                source(1, "synthetic", "Objective: internal status refresh."),
+                source(2, "user", request),
+                source(3, "synthetic", &"Tool shell: completed.\n".repeat(300)),
+            ],
+            &settings,
+            None,
+        )
+        .unwrap();
+        settings.previous = parsed_memory(&first, 3);
+        let later = local(
+            &[
+                source(4, "user", "Continue."),
+                source(5, "synthetic", &"Tool grep: completed.\n".repeat(300)),
+            ],
+            &settings,
+            settings.previous.as_ref(),
+        )
+        .unwrap();
+        let checkpoint = parsed_memory(&later, 5).unwrap();
+        assert_eq!(checkpoint.objective, request);
+        assert!(
+            checkpoint
+                .facts
+                .iter()
+                .any(|fact| fact.text.contains(request))
+        );
+        assert!(
+            checkpoint
+                .facts
+                .iter()
+                .any(|fact| fact.text.contains("Continue."))
+        );
+        assert!(later.len() <= settings.max_bytes);
+    }
+}
 
 const SOURCE_TEXT_MAX_CHARS: usize = 8_192;
 const SOURCE_CAPSULE_MAX_CHARS: usize = 384;
 const SKILL_TEXT_MAX_CHARS: usize = 2_048;
 const SUMMARY_SCALAR_MAX_CHARS: usize = 2_048;
+const USER_REQUEST_PREFIX: &str = "Recorded user request (historical): ";
+const USER_REQUEST_MAX_CHARS: usize = 768;
+const USER_REQUESTS: usize = 3;
 
 macro_rules! pattern {
     ($name:ident, $source:expr, $flags:expr) => {
@@ -25,7 +103,6 @@ macro_rules! pattern {
 
 pattern!(LINE_SPLIT, r"(?<=[.!?])\s+|\r?\n", "");
 pattern!(SENTENCE_SPLIT, r"(?<=[.!?])\s+", "");
-pattern!(OBJECTIVE_LINE, r"^objective\s*:", "i");
 pattern!(REQUIREMENTS_LABEL, r"^requirements?\s*:", "i");
 pattern!(
     REQUIREMENT_WORDS,
@@ -95,7 +172,6 @@ pattern!(TICKET, r"\b[A-Z][A-Z0-9]+-\d+\b", "g");
 pattern!(PATH, r#"(?:^|\s)(\/(?:[^\s"'`,]+\/?)+)"#, "g");
 pattern!(WHITESPACE, r"\s+", "g");
 pattern!(WORD, r"[a-z0-9_-]+", "g");
-pattern!(DATA_URL, r"data:[^;\s]+;base64,[A-Za-z0-9+/=\s]+", "gi");
 pattern!(DATA_PREFIX, r"^data:[^;]+;base64,", "i");
 pattern!(BASE64_BODY, r"^[A-Za-z0-9+/=\s]+$", "");
 pattern!(
@@ -113,6 +189,7 @@ pub struct Source {
     pub prompt: String,
     pub extract: String,
     pub capsule: String,
+    user_request: bool,
 }
 
 impl Source {
@@ -137,6 +214,7 @@ impl Source {
             prompt,
             extract,
             capsule,
+            user_request: matches!(message, Some(session_message::Info::User(_))),
         }
     }
 }
@@ -153,59 +231,180 @@ pub struct Settings<'a> {
 
 pub type Generate<'a> =
     &'a (dyn Fn(String) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> + Sync);
+pub type Accepts = Arc<dyn Fn(&str, i64) -> bool + Send + Sync>;
 
-pub async fn generate(
-    source: &[Source],
-    settings: &Settings<'_>,
-    attempt: Option<Generate<'_>>,
-) -> Option<String> {
-    let last = source.last()?.terminal_seq;
-    let mut cursor = 0;
-    let mut memory = settings.previous.clone().map(without_skills);
-    let mut summary = memory.as_ref().map(summary_toon::encode);
-    let mut calls = 0;
-    while cursor < source.len() {
-        let prefix = fit_prefix(
-            source,
-            cursor,
-            summary.as_deref(),
-            settings.max_input_tokens,
-        );
-        if prefix.count == 0 {
-            let remaining = extracts(&source[cursor..]);
-            let candidate = fallback_checkpoint(&remaining, last, settings, memory.as_ref());
-            return finalize(source, settings, &candidate);
+pub trait SourceSet: Send + Sync {
+    fn sources(&self) -> &[Source];
+}
+
+pub struct Plan {
+    pub max_calls: i64,
+    pub max_bytes: usize,
+    pub max_input_tokens: i64,
+    pub accepts: Accepts,
+    pub required_skills: Vec<String>,
+    pub previous: Option<Memory>,
+}
+
+impl Plan {
+    pub fn settings(&self, required_texts: Vec<String>) -> Settings<'_> {
+        Settings {
+            max_calls: self.max_calls,
+            max_bytes: self.max_bytes,
+            max_input_tokens: self.max_input_tokens,
+            accepts: &*self.accepts,
+            required_texts,
+            required_skills: self.required_skills.clone(),
+            previous: self.previous.clone(),
         }
-        let batch = extracts(&source[cursor..cursor + prefix.count]);
-        let fallback = fallback_checkpoint(&batch, prefix.through, settings, memory.as_ref());
-        let Some(attempt) = attempt.filter(|_| calls < settings.max_calls) else {
-            memory = parsed_memory(&fallback, prefix.through).or(memory);
-            summary = Some(memory.as_ref().map_or(fallback, summary_toon::encode));
-            cursor += prefix.count;
-            continue;
-        };
-        calls += 1;
-        let Some(generated) = attempt(summary_prompt(
-            summary.as_deref(),
-            &prefix.text,
-            prefix.through,
-        ))
-        .await
-        else {
-            return local(source, settings, memory.as_ref());
-        };
-        let next = parsed_memory(&generated, prefix.through)
-            .or_else(|| parsed_memory(&fallback, prefix.through));
-        memory = match next {
-            Some(next) => Some(merge_memory(memory.as_ref(), next, prefix.through)),
-            None => memory,
-        };
-        summary = Some(memory.as_ref().map_or(fallback, summary_toon::encode));
-        cursor += prefix.count;
     }
-    let candidate = summary
-        .unwrap_or_else(|| fallback_checkpoint(&[], last, settings, settings.previous.as_ref()));
-    finalize(source, settings, &candidate)
+}
+
+struct Pending {
+    fallback: String,
+    through: i64,
+    count: usize,
+}
+
+pub enum Advance {
+    Done(Option<String>),
+    Prompt(String),
+}
+
+pub struct Run {
+    source: Arc<dyn SourceSet>,
+    plan: Arc<Plan>,
+    cursor: usize,
+    memory: Option<Memory>,
+    summary: Option<String>,
+    calls: i64,
+    last: i64,
+    pending: Option<Pending>,
+}
+
+impl Run {
+    pub fn new(source: Arc<dyn SourceSet>, plan: Arc<Plan>) -> Option<Self> {
+        let last = source.sources().last()?.terminal_seq;
+        let memory = plan.previous.clone().map(without_skills);
+        let summary = memory.as_ref().map(summary_toon::encode);
+        Some(Self {
+            source,
+            plan,
+            cursor: 0,
+            memory,
+            summary,
+            calls: 0,
+            last,
+            pending: None,
+        })
+    }
+
+    pub fn advance(&mut self, remote: bool) -> Advance {
+        let source = self.source.clone();
+        let source = source.sources();
+        let plan = self.plan.clone();
+        let settings = plan.settings(Vec::new());
+        while self.cursor < source.len() {
+            let prefix = fit_prefix(
+                source,
+                self.cursor,
+                self.summary.as_deref(),
+                settings.max_input_tokens,
+            );
+            if prefix.count == 0 {
+                let candidate = fallback_checkpoint(
+                    &source[self.cursor..],
+                    self.last,
+                    &settings,
+                    self.memory.as_ref(),
+                );
+                return Advance::Done(finalize(source, &settings, &candidate));
+            }
+            let batch = &source[self.cursor..self.cursor + prefix.count];
+            let fallback =
+                fallback_checkpoint(batch, prefix.through, &settings, self.memory.as_ref());
+            if remote && self.calls < settings.max_calls {
+                self.calls += 1;
+                let prompt = summary_prompt(self.summary.as_deref(), &prefix.text, prefix.through);
+                self.pending = Some(Pending {
+                    fallback,
+                    through: prefix.through,
+                    count: prefix.count,
+                });
+                return Advance::Prompt(prompt);
+            }
+            self.memory = parsed_memory(&fallback, prefix.through).or(self.memory.take());
+            self.summary = Some(self.memory.as_ref().map_or(fallback, summary_toon::encode));
+            self.cursor += prefix.count;
+        }
+        let candidate = self.summary.clone().unwrap_or_else(|| {
+            fallback_checkpoint(&[], self.last, &settings, settings.previous.as_ref())
+        });
+        Advance::Done(finalize(source, &settings, &candidate))
+    }
+
+    pub fn absorb(&mut self, generated: &str) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let next = parsed_memory(generated, pending.through)
+            .or_else(|| parsed_memory(&pending.fallback, pending.through));
+        self.memory = match next {
+            Some(next) => Some(merge_memory(self.memory.as_ref(), next, pending.through)),
+            None => self.memory.take(),
+        };
+        self.summary = Some(
+            self.memory
+                .as_ref()
+                .map_or(pending.fallback, summary_toon::encode),
+        );
+        self.cursor += pending.count;
+    }
+
+    pub fn abandon(self) -> Option<String> {
+        let settings = self.plan.settings(Vec::new());
+        local(self.source.sources(), &settings, self.memory.as_ref())
+    }
+}
+
+pub fn generate_local(mut run: Run) -> Option<String> {
+    match run.advance(false) {
+        Advance::Done(candidate) => candidate,
+        Advance::Prompt(_) => None,
+    }
+}
+
+pub async fn generate(run: Run, attempt: Generate<'_>) -> Result<Option<String>, Failure> {
+    let (mut run, mut step) = offload(move || {
+        let mut run = run;
+        let step = run.advance(true);
+        (run, step)
+    })
+    .await?;
+    loop {
+        let prompt = match step {
+            Advance::Done(candidate) => return Ok(candidate),
+            Advance::Prompt(prompt) => prompt,
+        };
+        let Some(generated) = attempt(prompt).await else {
+            return offload(move || run.abandon()).await;
+        };
+        (run, step) = offload(move || {
+            let mut run = run;
+            run.absorb(&generated);
+            let step = run.advance(true);
+            (run, step)
+        })
+        .await?;
+    }
+}
+
+async fn offload<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Failure> {
+    crate::exec::spawn_blocking(work)
+        .await
+        .map_err(|_| Failure::MigrationFailed)
 }
 
 pub fn local(
@@ -214,7 +413,7 @@ pub fn local(
     memory: Option<&Memory>,
 ) -> Option<String> {
     let last = source.last()?.terminal_seq;
-    let candidate = fallback_checkpoint(&extracts(source), last, settings, memory);
+    let candidate = fallback_checkpoint(source, last, settings, memory);
     finalize(source, settings, &candidate)
 }
 
@@ -281,8 +480,8 @@ pub fn supersedes_authority(existing: &str, incoming: &str) -> bool {
         && incoming.starts_with(AUTHORITATIVE_STATE_PREFIX)
 }
 
-fn extracts(source: &[Source]) -> Vec<String> {
-    source.iter().map(|entry| entry.extract.clone()).collect()
+fn within_budget(len: usize, max_bytes: usize) -> bool {
+    max_bytes == 0 || len <= max_bytes
 }
 
 fn without_skills(memory: Memory) -> Memory {
@@ -308,20 +507,64 @@ fn validate_checkpoint(
     memory: Option<&Memory>,
     through: i64,
 ) -> Option<String> {
+    let mut requests = Vec::new();
+    for text in settings
+        .previous
+        .iter()
+        .flat_map(|memory| memory.facts.iter())
+        .filter(|fact| fact.text.starts_with(USER_REQUEST_PREFIX))
+        .map(|fact| fact.text.clone())
+        .chain(
+            source
+                .iter()
+                .filter(|entry| entry.user_request && !entry.extract.is_empty())
+                .map(|entry| {
+                    format!(
+                        "{USER_REQUEST_PREFIX}{}",
+                        json_string(&bounded_text(&entry.extract, USER_REQUEST_MAX_CHARS))
+                    )
+                }),
+        )
+    {
+        if let Some(index) = requests.iter().position(|request| request == &text) {
+            if index == 0 {
+                continue;
+            }
+            requests.remove(index);
+        } else if requests.len() == USER_REQUESTS {
+            requests.remove(1);
+        }
+        requests.push(text);
+    }
+    let mut requests = requests
+        .into_iter()
+        .map(|text| Fact {
+            text,
+            confidence: Confidence::Confirmed,
+        })
+        .collect::<Vec<_>>();
     let refreshed = memory.map(|memory| {
         summary_toon::retain_required_texts(
-            without_skills(memory.clone()),
+            Memory {
+                facts: memory
+                    .facts
+                    .iter()
+                    .filter(|fact| !fact.text.starts_with(USER_REQUEST_PREFIX))
+                    .cloned()
+                    .collect(),
+                ..without_skills(memory.clone())
+            },
             &settings.required_texts,
             Some(&supersedes_authority),
         )
     });
-    let continuity =
-        retain_local_continuity(&extracts(source), through, settings, refreshed.as_ref());
-    let required = summary_toon::retain_required_texts(
+    let continuity = retain_local_continuity(source, through, settings, refreshed.as_ref());
+    let mut required = summary_toon::retain_required_texts(
         continuity,
         &settings.required_texts,
         Some(&supersedes_authority),
     );
+    required.facts.splice(..0, requests.iter().cloned());
     let coverage = source
         .iter()
         .map(|entry| Fact {
@@ -335,15 +578,19 @@ fn validate_checkpoint(
             skills.push(skill.clone());
         }
     }
+    let covered = coverage
+        .iter()
+        .map(|item| item.text.as_str())
+        .collect::<HashSet<_>>();
     let non_duplicate = required
         .facts
         .iter()
-        .filter(|fact| !coverage.iter().any(|item| item.text == fact.text))
+        .filter(|fact| !covered.contains(fact.text.as_str()))
         .cloned()
         .collect::<Vec<_>>();
     let fit = |candidate: &Memory| -> Option<String> {
         let encoded = summary_toon::encode(candidate);
-        if settings.max_bytes > 0 && encoded.len() > settings.max_bytes {
+        if !within_budget(encoded.len(), settings.max_bytes) {
             return None;
         }
         let parsed = summary_toon::parse(
@@ -354,7 +601,7 @@ fn validate_checkpoint(
         )
         .ok()?;
         let canonical = summary_toon::encode(&parsed);
-        ((settings.max_bytes == 0 || canonical.len() <= settings.max_bytes)
+        (within_budget(canonical.len(), settings.max_bytes)
             && (settings.accepts)(&canonical, through))
         .then_some(canonical)
     };
@@ -363,21 +610,30 @@ fn validate_checkpoint(
         skill: skills.clone(),
         ..required
     };
-    let mut all_facts = non_duplicate.clone();
-    all_facts.extend(coverage.iter().cloned());
-    if let Some(canonical) = fit(&Memory {
-        facts: all_facts,
-        ..base.clone()
-    }) {
-        return Some(canonical);
+    let fact_bytes = |facts: &[Fact]| facts.iter().map(|fact| fact.text.len()).sum::<usize>();
+    let everything_fits = settings.max_bytes == 0
+        || fact_bytes(&non_duplicate) + fact_bytes(&coverage) <= settings.max_bytes;
+    if everything_fits {
+        let mut all_facts = non_duplicate.clone();
+        all_facts.extend(coverage.iter().cloned());
+        if let Some(canonical) = fit(&Memory {
+            facts: all_facts,
+            ..base.clone()
+        }) {
+            return Some(canonical);
+        }
     }
-    if let Some(canonical) = best_fit_with_tail(&base, &non_duplicate, &coverage, &fit) {
+    if let Some(canonical) =
+        best_fit_with_tail(&base, &non_duplicate, &coverage, settings.max_bytes, &fit)
+    {
         return Some(canonical);
     }
     let (pinned, droppable): (Vec<Fact>, Vec<Fact>) = non_duplicate
         .into_iter()
         .partition(|fact| is_required_fact(&fact.text, &settings.required_texts));
-    if let Some(canonical) = best_fit_with_tail(&base, &pinned, &droppable, &fit) {
+    if let Some(canonical) =
+        best_fit_with_tail(&base, &pinned, &droppable, settings.max_bytes, &fit)
+    {
         return Some(canonical);
     }
     let trimmed = summary_toon::retain_required_texts(
@@ -392,7 +648,7 @@ fn validate_checkpoint(
     if let Some(canonical) = fit(&trimmed) {
         return Some(canonical);
     }
-    let minimal = Memory {
+    let baseline = Memory {
         skill: skills,
         ..summary_toon::retain_required_texts(
             empty_checkpoint(through),
@@ -400,11 +656,25 @@ fn validate_checkpoint(
             Some(&supersedes_authority),
         )
     };
-    fit(&minimal)
+    loop {
+        let mut minimal = baseline.clone();
+        minimal.facts.splice(..0, requests.iter().cloned());
+        if let Some(canonical) = fit(&minimal) {
+            return Some(canonical);
+        }
+        match requests.len() {
+            0 => return None,
+            1 => requests.clear(),
+            _ => {
+                requests.remove(1);
+            }
+        }
+    }
 }
 
 fn is_required_fact(text: &str, required_texts: &[String]) -> bool {
     text.starts_with(AUTHORITATIVE_STATE_PREFIX)
+        || text.starts_with(USER_REQUEST_PREFIX)
         || required_texts
             .iter()
             .any(|required| !required.trim().is_empty() && text.contains(required.as_str()))
@@ -414,6 +684,7 @@ fn best_fit_with_tail(
     base: &Memory,
     prefix: &[Fact],
     tail: &[Fact],
+    max_bytes: usize,
     fit: &impl Fn(&Memory) -> Option<String>,
 ) -> Option<String> {
     let build = |keep: usize| {
@@ -427,6 +698,21 @@ fn best_fit_with_tail(
     let mut best = fit(&build(0))?;
     let mut lower = 0usize;
     let mut upper = tail.len();
+    if max_bytes > 0 {
+        let mut remaining =
+            max_bytes.saturating_sub(prefix.iter().map(|fact| fact.text.len()).sum::<usize>());
+        upper = tail
+            .iter()
+            .rev()
+            .take_while(|fact| match remaining.checked_sub(fact.text.len()) {
+                Some(left) => {
+                    remaining = left;
+                    true
+                }
+                None => false,
+            })
+            .count();
+    }
     while lower < upper {
         let middle = (lower + upper).div_ceil(2);
         if let Some(canonical) = fit(&build(middle)) {
@@ -508,19 +794,20 @@ fn summary_input_tokens(previous: Option<&str>, material: &str, through: i64) ->
 }
 
 fn fallback_checkpoint(
-    source: &[String],
+    source: &[Source],
     through: i64,
     settings: &Settings<'_>,
     previous: Option<&Memory>,
 ) -> String {
     let memory = retain_local_continuity(source, through, settings, previous);
     let minimal = summary_toon::encode(&memory);
-    if minimal.len() > settings.max_bytes || !(settings.accepts)(&minimal, through) {
+    if !within_budget(minimal.len(), settings.max_bytes) || !(settings.accepts)(&minimal, through) {
         return minimal;
     }
     let newest = source
         .iter()
         .rev()
+        .map(|entry| &entry.extract)
         .find(|value| !value.trim().is_empty())
         .cloned()
         .unwrap_or_default();
@@ -537,15 +824,19 @@ fn fallback_checkpoint(
             .iter()
             .collect::<String>()
     };
+    let current_len = memory.current_state.chars().count();
+    let separator_len = usize::from(!memory.current_state.is_empty());
+    let max_tail = SUMMARY_SCALAR_MAX_CHARS.saturating_sub(current_len + separator_len);
     let mut lower = 0usize;
-    let mut upper = characters.len();
+    let mut upper = characters.len().min(max_tail);
     while lower < upper {
         let middle = (lower + upper).div_ceil(2);
         let encoded = summary_toon::encode(&Memory {
             current_state: current_state(&tail(middle)),
             ..memory.clone()
         });
-        if encoded.len() <= settings.max_bytes && (settings.accepts)(&encoded, through) {
+        if within_budget(encoded.len(), settings.max_bytes) && (settings.accepts)(&encoded, through)
+        {
             lower = middle;
         } else {
             upper = middle - 1;
@@ -629,24 +920,30 @@ impl Include {
 }
 
 fn retain_local_continuity(
-    source: &[String],
+    source: &[Source],
     through: i64,
     settings: &Settings<'_>,
     previous: Option<&Memory>,
 ) -> Memory {
     let mut lines = Vec::<String>::new();
+    let mut seen_lines = HashSet::<String>::new();
     for line in source
         .iter()
-        .flat_map(|text| LINE_SPLIT.split(text))
+        .flat_map(|entry| LINE_SPLIT.split(&entry.extract))
         .map(|line| line.trim().to_string())
     {
-        if !line.is_empty() && units(&line) <= 512 && !lines.contains(&line) {
+        if !line.is_empty() && units(&line) <= 512 && seen_lines.insert(line.clone()) {
             lines.push(line);
         }
     }
-    let objective = last_matching(&lines, |line| OBJECTIVE_LINE.is_match(line))
-        .or_else(|| lines.first())
-        .cloned();
+    let objective = if previous.is_none_or(|memory| !useful_scalar(&memory.objective)) {
+        source
+            .iter()
+            .find(|entry| entry.user_request && !entry.extract.is_empty())
+            .map(|entry| bounded_text(&entry.extract, USER_REQUEST_MAX_CHARS))
+    } else {
+        None
+    };
     let current_state = last_matching(&lines, |line| line != "…").cloned();
     let requirements = last_n(&lines, 8, |line| {
         REQUIREMENTS_LABEL.is_match(line) || REQUIREMENT_WORDS.is_match(line)
@@ -689,14 +986,15 @@ fn retain_local_continuity(
     let unresolved = last_n(&lines, 8, |line| UNRESOLVED_WORDS.is_match(line));
     let identifiers = {
         let mut found = Vec::<String>::new();
-        for text in source {
+        let mut seen = HashSet::<String>::new();
+        for text in source.iter().map(|entry| &entry.extract) {
             let values = TICKET.find_all(text).into_iter().chain(
                 PATH.find_all(text)
                     .into_iter()
                     .map(|value| value.trim().to_string()),
             );
             for value in values {
-                if !found.contains(&value) {
+                if seen.insert(value.clone()) {
                     found.push(value);
                 }
             }
@@ -726,12 +1024,13 @@ fn retain_local_continuity(
             through_sequence: through,
             ..memory.clone()
         })
-        .filter(|memory| summary_toon::encode(memory).len() <= settings.max_bytes)
+        .filter(|memory| within_budget(summary_toon::encode(memory).len(), settings.max_bytes))
         .unwrap_or_else(|| empty_checkpoint(through));
     candidates.iter().fold(initial, |memory, include| {
         let candidate = include.apply(&memory);
         let encoded = summary_toon::encode(&candidate);
-        if encoded.len() <= settings.max_bytes && (settings.accepts)(&encoded, through) {
+        if within_budget(encoded.len(), settings.max_bytes) && (settings.accepts)(&encoded, through)
+        {
             candidate
         } else {
             memory
@@ -1037,27 +1336,127 @@ fn looks_binary(value: &str) -> bool {
     DATA_PREFIX.is_match(value) || (units(value) > 1_024 && BASE64_BODY.is_match(value))
 }
 
+const BINARY_OMITTED: &str = "[binary omitted]";
+
+fn js_space(value: char) -> bool {
+    matches!(
+        value,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+fn data_url_length(rest: &str) -> Result<usize, usize> {
+    let run = rest[5..]
+        .find(|value: char| value == ';' || js_space(value))
+        .map_or(rest.len(), |offset| offset + 5);
+    let marker = rest
+        .as_bytes()
+        .get(run..run + 8)
+        .is_some_and(|bytes| bytes.eq_ignore_ascii_case(b";base64,"));
+    if run == 5 || !marker {
+        return Err(run);
+    }
+    let body = rest[run + 8..]
+        .find(|value: char| {
+            !(value.is_ascii_alphanumeric() || "+/=".contains(value) || js_space(value))
+        })
+        .unwrap_or(rest.len() - run - 8);
+    if body == 0 {
+        return Err(run);
+    }
+    Ok(run + 8 + body)
+}
+
+struct Sanitized<'a> {
+    rest: &'a str,
+    omitted: usize,
+    dead_zone: Option<usize>,
+}
+
+impl<'a> Sanitized<'a> {
+    fn new(value: &'a str) -> Self {
+        Self {
+            rest: value,
+            omitted: BINARY_OMITTED.len(),
+            dead_zone: None,
+        }
+    }
+}
+
+impl Iterator for Sanitized<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.omitted < BINARY_OMITTED.len() {
+            self.omitted += 1;
+            return Some(char::from(BINARY_OMITTED.as_bytes()[self.omitted - 1]));
+        }
+        loop {
+            let value = self.rest.chars().next()?;
+            let starts_data = (value == 'd' || value == 'D')
+                && self
+                    .rest
+                    .as_bytes()
+                    .get(..5)
+                    .is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"data:"))
+                && self.dead_zone.is_none_or(|stop| self.rest.len() <= stop);
+            if starts_data {
+                match data_url_length(self.rest) {
+                    Ok(length) => {
+                        self.rest = &self.rest[length..];
+                        self.omitted = 0;
+                        return self.next();
+                    }
+                    Err(stop) => self.dead_zone = Some(self.rest.len() - stop),
+                }
+            }
+            self.rest = &self.rest[value.len_utf8()..];
+            if value != '\0' {
+                return Some(value);
+            }
+        }
+    }
+}
+
 pub fn bounded_text(value: &str, max_characters: usize) -> String {
-    let sanitized = DATA_URL
-        .replace_all(value, "[binary omitted]")
-        .replace('\0', "");
-    let sanitized = sanitized.trim();
-    let characters = sanitized.chars().collect::<Vec<_>>();
-    if characters.len() <= max_characters {
-        return sanitized.to_string();
+    let mut first = None;
+    let mut last = 0;
+    for (index, character) in Sanitized::new(value).enumerate() {
+        if !character.is_whitespace() {
+            first.get_or_insert(index);
+            last = index;
+        }
+    }
+    let Some(first) = first else {
+        return String::new();
+    };
+    let window = |from: usize, count: usize| {
+        Sanitized::new(value)
+            .skip(from)
+            .take(count)
+            .collect::<String>()
+    };
+    let length = last - first + 1;
+    if length <= max_characters {
+        return window(first, length);
     }
     if max_characters <= 3 {
-        return characters[..max_characters].iter().collect();
+        return window(first, max_characters);
     }
     let content = max_characters - 3;
     let head = (content as f64 * 0.75).floor() as usize;
     let tail = content - head;
     format!(
         "{}\n…\n{}",
-        characters[..head].iter().collect::<String>(),
-        characters[characters.len() - tail..]
-            .iter()
-            .collect::<String>()
+        window(first, head),
+        window(last + 1 - tail, tail)
     )
 }
 
@@ -1121,11 +1520,4 @@ fn number(value: f64) -> String {
 
 fn json_string(value: &str) -> String {
     ycoding_schema::stringify_json(&JsonValue::String(value.into()))
-}
-
-pub fn input_tokens(messages: &[session_message::Info]) -> i64 {
-    use ycoding_schema::DomainEncode;
-    estimate_json(&JsonValue::Array(
-        messages.iter().map(DomainEncode::encode).collect(),
-    ))
 }

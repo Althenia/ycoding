@@ -75,8 +75,6 @@ describe("responsive contract", () => {
     }
     expect(base(base_, ".card").border).toBeUndefined()
     expect(base(base_, ".card").background).toBe("var(--yc-plane-raised)")
-    expect(base(base_, ".status-strip")["border-block-end"]).toBeUndefined()
-    expect(base(base_, ".status-strip")["border-radius"]).toBe("var(--yc-radius-card)")
     expect(base(base_, ".app-header")["border-block-end"]).toBeUndefined()
     expect(frameless(site, ".feature").background).toBe("transparent")
     expect(frameless(site, ".feature__icon")).toMatchObject({ background: "var(--yc-green-tonal)", color: "var(--yc-green-ink)" })
@@ -224,7 +222,7 @@ describe("responsive contract", () => {
   test("adds the activity bar and one shared workspace rail at 768 and keeps each screen in the remaining column", async () => {
     const remote = await readStylesheet("remote.css")
     expect(columnSteps(remote, ".workspace")).toEqual([])
-    expect(columnSteps(remote, ".app")).toEqual([{ min: 768, tracks: 3 }])
+    expect(columnSteps(remote, ".app")).toEqual([{ min: 768, tracks: 2 }])
     const landscape = declarationsWhere(remote, (rule) => rule.header === ".app" && rule.conditions.includes(COARSE_LANDSCAPE_QUERY))
     expect(landscape["grid-template-columns"]).toBe("var(--yc-activity-w) minmax(0, 1fr)")
     expect(shownFrom(remote, ".workspace__rail", 768)).toBe(true)
@@ -404,7 +402,6 @@ describe("responsive contract", () => {
     expect(base(remote, ".app")["block-size"]).toBe("100dvh")
     expect(declarationsWhere(remote, (rule) => rule.header === ".app[data-keyboard-open] > .bottom-nav" && rule.conditions.length === 0).display).toBe("none")
     expect(declarationsWhere(remote, (rule) => rule.header === ".app[data-keyboard-open]" && rule.conditions.includes(phone))["grid-template-rows"]).toBe("auto minmax(0, 1fr) 0px")
-    expect(declarationsWhere(remote, (rule) => rule.header === ".app[data-keyboard-open]:has(> .status-strip)" && rule.conditions.includes(phone))["grid-template-rows"]).toBe("auto auto minmax(0, 1fr) 0px")
     expect(remote.rules.some((rule) => rule.header === ".app[data-keyboard-open]" && rule.declarations["block-size"] !== undefined)).toBe(false)
   })
 

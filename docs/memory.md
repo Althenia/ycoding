@@ -215,7 +215,7 @@ The conformance suite includes the SPEC Appendix A finance bundle as a fixture u
 
 ## Repository identity and storage
 
-The default base is `<YCoding data directory>/memory`, normally `~/.local/share/ycoding/memory`. The repository layout uses `repository/repo_<sha256>/`, keyed by the canonical Git common directory, not by the opened worktree folder or remote URL.
+The default base is `<YCoding data directory>/memory`, normally `~/.ycoding/data/memory`. The repository layout uses `repository/repo_<sha256>/`, keyed by the canonical Git common directory, not by the opened worktree folder or remote URL.
 
 The main checkout, its subdirectories, symlink aliases, and linked worktrees share repository memories. A linked worktree resolves to the same `repo_<sha256>` because the key hashes the canonical path that `git rev-parse --git-common-dir` reports, and every worktree of one repository reports the same path. The tree below shows the logical layout. After the first-use cutover, the physical root is the published generation, as [Migration on first use](#migration-on-first-use) describes. Separate local Git repositories remain isolated even if their remotes match. Shared concepts live under `knowledge/`; knowledge operations remain available outside Git. Changing the configured base changes where YCoding looks and does not move existing files.
 

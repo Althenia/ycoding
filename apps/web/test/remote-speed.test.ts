@@ -158,16 +158,16 @@ describe("captured changes refresh", () => {
   test("a Session-list invalidation reloads the selected history only when the Session logged events past the applied watermark", async () => {
     let advanced = false
     const test = await harness((request) => {
-      if (request.operation === "session.log") return { ok: true, value: { data: advanced ? [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 5, version: 1 } }] : [] } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: advanced ? [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 5, version: 1 } }] : [] } }
       return "default"
     })
     try {
       await test.connect()
       await test.store.selectSession("ses_a")
-      await test.runUntil(() => test.count("session.log") >= 1)
+      await test.runUntil(() => test.count("session.log.read") >= 1)
       const snapshots = test.count("session.snapshot")
       test.relay.pushSessions(["ses_a"])
-      await test.runUntil(() => test.count("session.log") >= 2)
+      await test.runUntil(() => test.count("session.log.read") >= 2)
       await test.flush()
       expect(test.count("session.snapshot")).toBe(snapshots)
       advanced = true
@@ -223,7 +223,7 @@ describe("watermark confirmation", () => {
   test("reloads once when the log read fails and ignores an unsupported log", async () => {
     let log: "failed" | "unsupported" = "failed"
     const test = await harness((request) => {
-      if (request.operation !== "session.log") return "default"
+      if (request.operation !== "session.log.read") return "default"
       return log === "failed" ? { ok: false, code: "internal_error", message: "boom" } : { ok: false, code: "unknown_operation", message: "unsupported" }
     })
     try {
@@ -232,7 +232,7 @@ describe("watermark confirmation", () => {
       await test.runUntil(() => test.count("session.snapshot") === 2)
       log = "unsupported"
       await test.store.selectSession("ses_b")
-      await test.runUntil(() => test.count("session.log") === 2)
+      await test.runUntil(() => test.count("session.log.read") === 2)
       await test.flush()
       expect(test.count("session.snapshot")).toBe(3)
     } finally { await test.stop() }
@@ -240,14 +240,14 @@ describe("watermark confirmation", () => {
 
   test("a log reply holding only events the view already applied reloads nothing", async () => {
     const test = await harness((request) => {
-      if (request.operation === "session.log") return { ok: true, value: { data: [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 3, version: 1 } }] } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 3, version: 1 } }] } }
       if (request.operation === "session.snapshot") return { ok: true, value: { sourceEpoch: "epoch_1", session: { id: "ses_a", title: "Opened" }, messages: [], watermark: { type: "log.synced", aggregateID: "ses_a", seq: 3 } } }
       return "default"
     })
     try {
       await test.connect()
       await test.store.selectSession("ses_a")
-      await test.runUntil(() => test.count("session.log") === 1)
+      await test.runUntil(() => test.count("session.log.read") === 1)
       await test.flush()
       expect(test.count("session.snapshot")).toBe(1)
     } finally { await test.stop() }
@@ -264,7 +264,7 @@ describe("opening a Session", () => {
   test("sends the subscription first and reads the snapshot and Session state without waiting for it", async () => {
     const subscribed = gate()
     const test = await harness(async (request) => {
-      if (request.operation === "session.subscribe") await subscribed.wait
+      if (request.operation === "event.subscribe") await subscribed.wait
       if (request.operation === "session.snapshot") return snapshot(request.sessionID ?? "ses_a")
       return "default"
     })
@@ -274,7 +274,9 @@ describe("opening a Session", () => {
       await test.runUntil(() => ["session.snapshot", "session.autonomy.get", "session.permission.list", "session.guardrail.request.list", "session.form.list", "session.todo.list"]
         .every((operation) => test.count(operation) >= 1))
       const operations = test.relay.requests.map((request) => request.operation)
-      expect(operations.indexOf("session.subscribe")).toBeLessThan(operations.indexOf("session.snapshot"))
+      const subscribe = operations.indexOf("event.subscribe")
+      expect(subscribe).toBeGreaterThanOrEqual(0)
+      expect(subscribe).toBeLessThan(operations.indexOf("session.snapshot"))
       expect(test.store.state().view?.messages).toEqual([])
       expect(test.store.state().history).toBeUndefined()
 
@@ -286,9 +288,9 @@ describe("opening a Session", () => {
 
   test("discards the snapshot and Session state read alongside a refused subscription", async () => {
     const test = await harness((request) => {
-      if (request.operation === "session.subscribe") return { ok: false, code: "session_not_allowed", message: "refused" }
+      if (request.operation === "event.subscribe") return { ok: false, code: "unauthorized", message: "refused" }
       if (request.operation === "session.snapshot") return snapshot(request.sessionID ?? "ses_a")
-      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: { mode: "normal", permissions: "auto", guardrails: "auto", answers: "manual", goal: { text: "Ship", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 }, effective: { permissions: "auto", guardrails: "auto", answers: "manual", inherited: {}, deferred: false, guardrailsEnabled: true } } } }
+      if (request.operation === "session.autonomy.get") return { ok: true, value: { data: { mode: "normal", permissions: "auto", guardrails: "auto", answers: "manual", goal: { text: "Ship", status: "active", iteration: 0, noProgress: 0, maxNoProgress: 3 }, effective: { permissions: "auto", guardrails: "auto", answers: "manual", inherited: {}, deferred: false, guardrailsEnabled: true, execution: "sandboxed" } } } }
       return "default"
     })
     try {
@@ -296,7 +298,7 @@ describe("opening a Session", () => {
       await test.store.selectSession("ses_a")
       await test.flush()
       expect(test.store.state().live).toEqual({ sessionID: "ses_a", status: "unavailable", verified: false,
-        cause: { stage: "subscribe", code: "session_not_allowed", message: "refused" } })
+        cause: { stage: "subscribe", code: "unauthorized", message: "refused" } })
       expect(test.store.state().view?.messages).toEqual([])
       expect(test.store.state().view?.autonomy?.goal).toBeUndefined()
     } finally { await test.stop() }
@@ -310,14 +312,14 @@ describe("opening a Session", () => {
         return { ok: true, value: { ...snapshot(request.sessionID ?? "ses_a").value, watermark: { type: "log.synced", aggregateID: "ses_a", seq: snapshots === 1 ? 3 : 4 },
           messages: [{ id: snapshots === 1 ? "msg_1" : "msg_2", type: "user", text: "Hello", time: { created: 1 } }] } }
       }
-      if (request.operation === "session.log") return { ok: true, value: { data: [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] } }
+      if (request.operation === "session.log.read") return { ok: true, value: { data: [{ type: "session.step.ended", durable: { aggregateID: "ses_a", seq: 4, version: 1 } }] } }
       return "default"
     })
     try {
       await test.connect()
       await test.store.selectSession("ses_a")
       await test.runUntil(() => test.store.state().view?.messages.some((message) => message.id === "msg_2") === true)
-      expect(test.relay.requests.find((request) => request.operation === "session.log")?.input).toEqual({ after: 3 })
+      expect(test.relay.requests.find((request) => request.operation === "session.log.read")?.input).toEqual({ execution: true, after: 3 })
       expect(snapshots).toBe(2)
     } finally { await test.stop() }
   })

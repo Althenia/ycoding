@@ -121,17 +121,6 @@ describe("primary button contrast", () => {
   })
 })
 
-describe("offline status contrast", () => {
-  for (const theme of THEME_NAMES) {
-    test(`${theme} offline status reaches the text floor on its tonal strip`, async () => {
-      const { base, themes } = await stylesheets()
-      const rule = declarations(base, ".status-strip--offline")
-      const tokens = themeOf(themes, theme)
-      expect(contrastRatio(resolveColor(value(rule, "color"), tokens), resolveColor(value(rule, "background"), tokens))).toBeGreaterThanOrEqual(textFloor(theme))
-    })
-  }
-})
-
 describe("scrollbar thumb contrast", () => {
   const SURFACES = [...PLANES, "--yc-terminal-bg"] as const
   const STATES = [

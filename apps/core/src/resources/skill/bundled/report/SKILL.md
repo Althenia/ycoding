@@ -43,7 +43,7 @@ Collect these values when possible:
   or release if the version output or environment reveals it.
 - Active plugins: inspect YCoding config for configured plugins when possible.
   Check likely config locations such as `ycoding.json`, `ycoding.jsonc`,
-  `.ycoding/ycoding.json`, and `~/.config/ycoding/ycoding.json`. Record
+  `.ycoding/ycoding.json`, and `~/.ycoding/config/ycoding.json`. Record
   configured plugin entries, local plugin files under `.ycoding/plugin/` or
   `.ycoding/plugins/`, and note if plugin status could not be determined.
 

@@ -199,3 +199,102 @@ fn log_rejects_unknown_sessions_and_bad_windows() {
     assert!(service.log(&id, None, 513).is_err());
     assert!(service.log(&id, Some(-1), 64).is_err());
 }
+
+const RECALL: &[&str] = &["session.cue.detected.1", "session.recall.recorded.1"];
+
+async fn append(client: &ycoding_core::ycoding_store::Client, id: &str, type_: &str, data: &str) {
+    let event = tables::NewEvent {
+        id: id.into(),
+        aggregate_id: "ses_log".into(),
+        created: 9,
+        type_: type_.into(),
+        data: ycoding_core::ycoding_schema::parse_json(data).unwrap(),
+    };
+    client
+        .submit(move |tx| tables::append(tx, &event, None))
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+const CUE: &str = r#"{"sessionID":"ses_log","cueID":"cue_a","kind":"path"}"#;
+const RECALL_DATA: &str = r#"{"sessionID":"ses_log","key":"k","trigger":"cue","methods":["cue"],"outcome":"injected","items":[],"elapsedMs":0,"injectedTokens":1}"#;
+
+#[compio::test]
+async fn selected_log_returns_only_requested_types_in_seq_order_with_cursor_and_watermark() {
+    let client = store();
+    let service = Service::new(client.clone());
+    let id = session::Id::new("ses_log").unwrap();
+    append(&client, "evt_usage_1", "session.usage.recorded.1", r#"{"sessionID":"ses_log","source":"title","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#).await;
+    append(&client, "evt_cue_a", "session.cue.detected.1", CUE).await;
+    append(&client, "evt_usage_2", "session.usage.recorded.1", r#"{"sessionID":"ses_log","source":"title","cost":0,"tokens":{"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}}}"#).await;
+    append(
+        &client,
+        "evt_recall_a",
+        "session.recall.recorded.1",
+        RECALL_DATA,
+    )
+    .await;
+    append(
+        &client,
+        "evt_cue_b",
+        "session.cue.detected.1",
+        r#"{"sessionID":"ses_log","cueID":"cue_b","kind":"command"}"#,
+    )
+    .await;
+
+    let first = service.log_selected(&id, RECALL, None, 2).unwrap();
+    assert_eq!(
+        first.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert_eq!(first.next, Some(3));
+    assert_eq!(first.watermark, Some(4));
+
+    let second = service.log_selected(&id, RECALL, first.next, 2).unwrap();
+    assert_eq!(second.events.iter().map(|e| e.seq).collect::<Vec<_>>(), [4]);
+    assert_eq!(second.next, None);
+    assert_eq!(second.watermark, Some(4));
+
+    let exact = service.log_selected(&id, RECALL, None, 3).unwrap();
+    assert_eq!(exact.events.len(), 3);
+    assert_eq!(exact.next, None);
+
+    let only_cues = service
+        .log_selected(&id, &["session.cue.detected.1"], None, 512)
+        .unwrap();
+    assert_eq!(
+        only_cues.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        [1, 4]
+    );
+    assert!(
+        only_cues
+            .events
+            .iter()
+            .all(|e| e.event.0.event_type.as_str() == Some("session.cue.detected"))
+    );
+
+    let none = service.log_selected(&id, RECALL, Some(4), 8).unwrap();
+    assert!(none.events.is_empty());
+    assert_eq!(none.next, None);
+    assert_eq!(none.watermark, Some(4));
+}
+
+#[test]
+fn selected_log_rejects_unknown_sessions_and_bad_windows() {
+    let service = Service::new(store());
+    let id = session::Id::new("ses_log").unwrap();
+    assert!(service.log_selected(&id, RECALL, None, 0).is_err());
+    assert!(service.log_selected(&id, RECALL, None, 513).is_err());
+    assert!(service.log_selected(&id, RECALL, Some(-1), 8).is_err());
+    assert!(service.log_selected(&id, &[], None, 8).is_err());
+    assert!(matches!(
+        service
+            .log_selected(&session::Id::new("ses_absent").unwrap(), RECALL, None, 8)
+            .unwrap_err(),
+        ycoding_core::ycoding_store::Error::Domain {
+            kind: "not_found",
+            ..
+        }
+    ));
+}

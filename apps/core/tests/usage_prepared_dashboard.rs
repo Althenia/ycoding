@@ -153,18 +153,18 @@ fn first_dashboard_read_returns_at_once_and_requested_groups_become_ready_from_s
             started.elapsed() < std::time::Duration::from_secs(1),
             "{group}: the first read must not wait for preparation"
         );
-        let mut response = first;
-        while !matches!(response, domain::Info::Ready(_)) {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(20),
-                "{group}: staged rows never became ready ({})",
-                status(&response)
-            );
-            client.analytics().unwrap().prepare_presentations().unwrap();
-            response = service.read(domain::Quota::Preparing, &query);
-        }
-        let domain::Info::Ready(ready) = response else {
-            unreachable!()
+        assert!(matches!(first, domain::Info::Ready(ready) if ready.breakdown.is_none()));
+        let refresh = domain::Input {
+            refresh: Some(true),
+            ..query.clone()
+        };
+        assert!(matches!(
+            service.read(domain::Quota::Preparing, &refresh),
+            domain::Info::Preparing
+        ));
+        client.analytics().unwrap().prepare_presentations().unwrap();
+        let domain::Info::Ready(ready) = service.read(domain::Quota::Preparing, &query) else {
+            panic!("{group}: requested staged rows did not become ready")
         };
         let report = ready.breakdown.unwrap();
         assert_eq!(report.rows.len(), 1, "{group}");
@@ -306,7 +306,14 @@ async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounti
     );
     assert!(before.elapsed() < Duration::from_millis(100));
     prepared_support::publish(&store.client(), &views);
-    service.read(domain::Quota::Preparing, &request);
+    let refresh = domain::Input {
+        refresh: Some(true),
+        ..request.clone()
+    };
+    assert!(matches!(
+        service.read(domain::Quota::Preparing, &refresh),
+        domain::Info::Preparing
+    ));
     store
         .client()
         .analytics()
@@ -322,6 +329,7 @@ async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounti
         Some(&JsonValue::String("ready".into()))
     );
     assert!(fields.get(&"breakdown".into()).is_none());
+    assert!(fields.get(&"monthly".into()).is_some());
     let daily =
         provider_request::ReportInput::decode(&parse_json(r#"{"group":"day"}"#).unwrap()).unwrap();
     assert_eq!(
@@ -347,7 +355,7 @@ async fn reads_never_wait_on_preparation_or_quota_and_reports_equal_the_accounti
 }
 
 #[compio::test]
-async fn failures_are_data_and_refresh_never_repairs_or_retires_prepared_results() {
+async fn refresh_does_not_repair_failed_publication_or_retire_prepared_results() {
     let store = Store::disposable(
         Options::core(),
         native::catalog(native::DatabaseKind::Core),
@@ -367,33 +375,31 @@ async fn failures_are_data_and_refresh_never_repairs_or_retires_prepared_results
         "preparing"
     );
     store.client().analytics().unwrap().fail_usage().unwrap();
-    assert_eq!(
-        status(&service.read(domain::Quota::Preparing, &request)),
-        "error"
-    );
-    prepared_support::publish(&store.client(), &views);
-    views.invalidate();
-    assert_eq!(
-        status(&service.read(domain::Quota::Preparing, &request)),
-        "preparing"
-    );
     let refresh = input(r#"{"daily":{"group":"day"},"refresh":true}"#);
+    for query in [&request, &refresh] {
+        assert_eq!(
+            status(&service.read(domain::Quota::Preparing, query)),
+            "error"
+        );
+    }
+    prepared_support::publish(&store.client(), &views);
+    let read = service.read(domain::Quota::Preparing, &request);
+    assert!(matches!(read, domain::Info::Ready(ready) if ready.daily.is_none()));
     assert_eq!(
         status(&service.read(domain::Quota::Preparing, &refresh)),
         "preparing"
     );
-    prepared_support::publish(&store.client(), &views);
-    service.read(domain::Quota::Preparing, &request);
     store
         .client()
         .analytics()
         .unwrap()
         .prepare_presentations()
         .unwrap();
-    let before = service.read(domain::Quota::Preparing, &request).encode();
+    let before = service.read(domain::Quota::Preparing, &request);
+    assert!(matches!(&before, domain::Info::Ready(ready) if ready.daily.is_some()));
     assert_eq!(
         service.read(domain::Quota::Preparing, &refresh).encode(),
-        before
+        before.encode()
     );
     service.shutdown().await.unwrap();
 }
@@ -417,13 +423,25 @@ async fn warm_dashboard_reads_have_a_representative_bounded_cost() {
     let request = input(
         r#"{"daily":{"group":"day"},"monthly":{"group":"model"},"breakdown":{"group":"provider-profile-model","limit":25}}"#,
     );
-    service.read(domain::Quota::Preparing, &request);
+    service.read(
+        domain::Quota::Preparing,
+        &domain::Input {
+            refresh: Some(true),
+            ..request.clone()
+        },
+    );
     store
         .client()
         .analytics()
         .unwrap()
         .prepare_presentations()
         .unwrap();
+    let read = service.read(domain::Quota::Preparing, &request);
+    assert!(matches!(
+        read,
+        domain::Info::Ready(ready)
+            if ready.daily.is_some() && ready.monthly.is_some() && ready.breakdown.is_some()
+    ));
     let start = Instant::now();
     for _ in 0..1000 {
         assert_eq!(

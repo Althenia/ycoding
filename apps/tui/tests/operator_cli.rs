@@ -72,6 +72,20 @@ fn help_lists_update_and_a_missing_starting_directory_is_named() {
         assert!(usage.contains(expected), "{usage}");
     }
 
+    let service = cli(&["service", "--help"]);
+    assert!(service.status.success());
+    let service_usage = String::from_utf8_lossy(&service.stdout);
+    for expected in [
+        "Usage: ycoding service <start|stop|restart|status|compact>",
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "compact",
+    ] {
+        assert!(service_usage.contains(expected), "{service_usage}");
+    }
+
     let directory = std::env::temp_dir().join(format!("ycoding-cli-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join("notes.txt"), "file").unwrap();

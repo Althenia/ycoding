@@ -10,6 +10,7 @@ use crate::{
         projector::random_event_id,
     },
 };
+use futures_util::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
@@ -568,7 +569,10 @@ impl Service {
         Ok(())
     }
     pub fn activate(&self, id: &c::GroupId) -> Result<(), Error> {
-        self.live(id, Live::Active)
+        self.live_blocking(id, Live::Active)
+    }
+    pub async fn activate_async(&self, id: &c::GroupId) -> Result<(), Error> {
+        self.live(id, Live::Active, false).await
     }
     pub(crate) fn invalidate(&self, id: &c::GroupId) -> Result<(), Error> {
         let group = self.get(id)?;
@@ -583,7 +587,7 @@ impl Service {
         Ok(())
     }
     pub fn pause(&self, id: &c::GroupId) -> Result<(), Error> {
-        self.live(id, Live::Interrupted)
+        self.live_blocking(id, Live::Interrupted)
     }
     pub fn pause_master(&self, id: &session::Id) -> Result<(), Error> {
         if let Some(scope) = self
@@ -594,30 +598,47 @@ impl Service {
         }
         Ok(())
     }
-    fn live(&self, id: &c::GroupId, value: Live) -> Result<(), Error> {
+    pub async fn pause_master_async(&self, id: &session::Id) -> Result<(), Error> {
+        if let Some(scope) = self
+            .scope_of(id)?
+            .filter(|scope| scope.master_session_id == *id)
+        {
+            self.live(&scope.group_id, Live::Interrupted, false).await?;
+        }
+        Ok(())
+    }
+    fn live_blocking(&self, id: &c::GroupId, value: Live) -> Result<(), Error> {
+        self.live(id, value, true)
+            .now_or_never()
+            .expect("blocking pause write completes without suspending")
+    }
+    async fn live(&self, id: &c::GroupId, value: Live, blocking: bool) -> Result<(), Error> {
         let group = self.get(id)?;
         let key = pause_key(id);
         let name = pause_name(id);
         let paused = value == Live::Interrupted;
-        self.client
-            .submit(move |tx| {
-                if paused {
-                    let time = chrono::Utc::now().timestamp_millis();
-                    KvTable::put(
-                        tx,
-                        &Kv {
-                            key: name,
-                            value: Document::new(ycoding_schema::JsonValue::Bool(true))?,
-                            time_created: time,
-                            time_updated: time,
-                        },
-                    )
-                } else {
-                    tx.delete::<KvTable>(&key)?;
-                    Ok(())
-                }
-            })?
-            .wait()?;
+        let receipt = self.client.submit(move |tx| {
+            if paused {
+                let time = chrono::Utc::now().timestamp_millis();
+                KvTable::put(
+                    tx,
+                    &Kv {
+                        key: name,
+                        value: Document::new(ycoding_schema::JsonValue::Bool(true))?,
+                        time_created: time,
+                        time_updated: time,
+                    },
+                )
+            } else {
+                tx.delete::<KvTable>(&key)?;
+                Ok(())
+            }
+        })?;
+        if blocking {
+            receipt.wait()?;
+        } else {
+            receipt.await?;
+        }
         let event = random_event_id()?;
         {
             let mut live = self

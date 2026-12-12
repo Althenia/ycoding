@@ -38,7 +38,7 @@ The installer ships Apple Silicon builds. It needs `curl`, `tar`, and `shasum` o
 curl -fsSL https://ycoding.althenia.app/install.sh | sh
 ```
 
-It downloads a release, verifies its SHA-256 checksum, and installs `ycoding` and its sibling `ycoding-runtime` in `~/.local/bin`. Follow the PATH instructions it prints, then open a new terminal in your project:
+It downloads a release, verifies its SHA-256 checksum, and installs `ycoding` and its sibling `ycoding-runtime` in `~/.ycoding/bin`. Follow the PATH instructions it prints, then open a new terminal in your project:
 
 ```sh
 ycoding
@@ -140,7 +140,7 @@ The script is idempotent. It installs `sccache` with Homebrew when missing, writ
 
 ### Warm the cache before a release
 
-`sccache` hashes the compile's working directory and every `CARGO_*` variable, so a cache hit across machines needs the same release profile, `CARGO_INCREMENTAL`, `CARGO_HOME` and base directories. The checkout is deliberately not a base directory: the vendored `openssl-src` builder compiles its checkout path into the build, so an entry built in one checkout would point another checkout's OpenSSL build at a missing source tree. Third-party crates are shared across machines; workspace crates are reused only within one checkout path. `bash script/sccache-warm.sh` builds the release runtime, Chrome host and TUI with the settings `release.yml` uses for packaging (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, `CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`, `SCCACHE_BASEDIRS` set to the Cargo registry sources and the rustup home) and prints the hit and miss counts. It writes to the shared Cargo target directory and installs nothing, so it never touches `~/.local/bin` or a running Session. Pass `--desktop` to also build the Desktop launcher. Run it on the commit you are about to tag, then push the tag. Rust hits in the release job's "Report sccache statistics" step confirm the keys match.
+`sccache` hashes the compile's working directory and every `CARGO_*` variable, so a cache hit across machines needs the same release profile, `CARGO_INCREMENTAL`, `CARGO_HOME` and base directories. The checkout is deliberately not a base directory: the vendored `openssl-src` builder compiles its checkout path into the build, so an entry built in one checkout would point another checkout's OpenSSL build at a missing source tree. Third-party crates are shared across machines; workspace crates are reused only within one checkout path. `bash script/sccache-warm.sh` builds the release runtime, Chrome host and TUI with the settings `release.yml` uses for packaging (`CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, `CARGO_PROFILE_RELEASE_LTO=false`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256`, `SCCACHE_BASEDIRS` set to the Cargo registry sources and the rustup home) and prints the hit and miss counts. It writes to the shared Cargo target directory and installs nothing, so it never touches `~/.ycoding/bin` or a running Session. Pass `--desktop` to also build the Desktop launcher. Run it on the commit you are about to tag, then push the tag. Rust hits in the release job's "Report sccache statistics" step confirm the keys match.
 
 ### CI behavior
 

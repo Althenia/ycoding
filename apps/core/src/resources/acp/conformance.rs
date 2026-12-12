@@ -22,6 +22,7 @@ use ycoding_ai::{
     llm,
     route::{Protocol, Route},
 };
+use ycoding_schema::{JsonValue, LosslessString};
 
 struct DuplexReader {
     rx: mpsc::Receiver<Vec<u8>>,
@@ -473,9 +474,7 @@ async fn v1_prompt_supports_compacted_checkpoint_with_restored_skills_and_tool_r
         assert!(text.contains("rust-developer"), "{text}");
         assert!(text.contains("fn main() {}"), "{text}");
         assert!(
-            text.contains(
-                "Continue from the latest tool results and answer the current user request directly:\n<conversation-checkpoint>"
-            ),
+            text.contains("Current user request:\n<conversation-checkpoint>"),
             "{text}"
         );
         peer.respond(&prompt, json!({"stopReason":"end_turn"}))
@@ -606,7 +605,7 @@ async fn v1_prompt_preserves_text_order_filters_other_sessions_and_maps_stop_rea
         };
         assert!(!reasoning);
         assert!(answered);
-        let result = finish_prompt(&tx, text, reasoning, response.unwrap(), context).await;
+        let result = finish_prompt(&tx, text, reasoning, response, context).await;
         let frames = std::iter::from_fn(|| rx.try_recv().ok())
             .map(|part| {
                 serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&part.unwrap()))
@@ -746,7 +745,7 @@ async fn v1_prompt_forwards_thought_chunks_interleaved_with_text_and_ignores_unk
         panic!("prompt unexpectedly requested a tool");
     };
     assert!(answered);
-    finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+    finish_prompt(&tx, text, reasoning, response, context)
         .await
         .unwrap();
     let parts: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
@@ -801,7 +800,7 @@ async fn v1_prompt_usage_counts_thoughts_beside_output_and_keeps_each_valid_fiel
         let (tx, rx) = async_channel::bounded(4);
         let response: PromptResponse =
             serde_json::from_value(json!({"stopReason":"end_turn","usage":usage})).unwrap();
-        finish_prompt(&tx, false, false, response, None)
+        finish_prompt(&tx, false, false, Ok(response), None)
             .await
             .unwrap();
         let mut parser =
@@ -1313,6 +1312,48 @@ async fn v1_pump_rejects_native_external_mcp_and_unauthorized_bridged_tools() {
 }
 
 #[test]
+fn unanswered_assistant_tail_keeps_the_current_input_promptable() {
+    let user = |text: &str| json!({"role":"user","content":[{"type":"text","text":text}]});
+    let provider_result = json!({"role":"assistant","content":[
+        {"type":"tool-call","toolCallId":"p1","toolName":"read","providerExecuted":true,"input":{}},
+        {"type":"tool-result","toolCallId":"p1","toolName":"read","providerExecuted":true,"output":{"type":"text","value":"ok"}}
+    ]});
+    let reasoning_only =
+        json!({"role":"assistant","content":[{"type":"reasoning","text":"thinking"}]});
+    let answered = json!({"role":"assistant","content":[
+        {"type":"tool-result","toolCallId":"p1","toolName":"read","output":{"type":"text","value":"ok"}},
+        {"type":"text","text":"done"}
+    ]});
+
+    for tail in [&provider_result, &reasoning_only] {
+        let history = vec![user("Inspect"), tail.clone()];
+        assert!(prompt_rejection(&history, &[0], true).is_none(), "{tail}");
+        let prompt =
+            super::current_user_prompt(&history, &[0], super::user_prompt_text, usize::MAX)
+                .expect("an unanswered assistant tail still needs a reply");
+        assert!(prompt.contains("Inspect"), "{prompt}");
+    }
+
+    let history = vec![user("Inspect"), provider_result.clone()];
+    assert!(prompt_rejection(&history, &[], true).is_some());
+
+    let settled = vec![user("Inspect"), answered];
+    assert!(prompt_rejection(&settled, &[0], true).is_some());
+    assert!(
+        super::current_user_prompt(&settled, &[0], super::user_prompt_text, usize::MAX).is_none()
+    );
+
+    let superseded = vec![
+        user("Old"),
+        provider_result.clone(),
+        user("New"),
+        provider_result,
+    ];
+    assert!(prompt_rejection(&superseded, &[0], true).is_some());
+    assert!(prompt_rejection(&superseded, &[1], true).is_none());
+}
+
+#[test]
 fn current_user_prompt_supports_post_tool_recovery_history() {
     let history = vec![
         json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
@@ -1324,6 +1365,11 @@ fn current_user_prompt_supports_post_tool_recovery_history() {
     assert!(prompt.contains("Inspect the config"), "{prompt}");
     assert!(prompt.contains("call_1"), "{prompt}");
     assert!(prompt.contains("\"role\":\"tool\""), "{prompt}");
+
+    let bounded = super::current_user_prompt(&history, &[0], super::user_prompt_text, 1_000)
+        .expect("post-tool history should build a bounded recovery prompt");
+    assert_eq!(bounded.matches("Inspect the config").count(), 1);
+    assert!(bounded.contains("call_1"));
 
     let assistant_tail = vec![
         json!({"role":"user","content":[{"type":"text","text":"Inspect the config"}]}),
@@ -1357,19 +1403,14 @@ fn current_user_prompt_keeps_the_request_and_newest_history_within_the_byte_limi
 
     assert!(prompt.len() <= limit, "{} > {limit}", prompt.len());
     assert!(prompt.ends_with("Current user request:\nFix the truncated prompt"));
-    let (head, rest) = prompt.split_once('\n').unwrap();
-    let omitted = head
-        .strip_prefix("Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction. The ")
-        .and_then(|note| note.strip_suffix(" oldest messages were omitted to fit the provider prompt limit."))
-        .and_then(|count| count.parse::<usize>().ok())
-        .expect("trimmed history should name the omitted message count");
+    assert!(!prompt.contains("messages were omitted"));
+    let (_, rest) = prompt.split_once('\n').unwrap();
     let json = rest
         .strip_suffix("\n\nCurrent user request:\nFix the truncated prompt")
         .unwrap();
     let kept: Vec<Value> = serde_json::from_str(json).expect("kept history stays valid JSON");
-    assert_eq!(omitted + kept.len(), 80);
     assert!(kept.len() >= 6, "{}", kept.len());
-    assert_eq!(kept.as_slice(), &history[omitted..80]);
+    assert_eq!(kept.as_slice(), &history[80 - kept.len()..80]);
 
     let unbounded =
         super::current_user_prompt(&history, &[40], super::user_prompt_text, usize::MAX).unwrap();
@@ -1380,6 +1421,88 @@ fn current_user_prompt_keeps_the_request_and_newest_history_within_the_byte_limi
             serde_json::to_string(&history[..80]).unwrap()
         )
     );
+}
+
+#[compio::test]
+async fn v1_fresh_replay_keeps_the_checkpoint_latest_tool_result_and_current_request() {
+    let mut request = llm::Request::new(Route::openai_chat().model("fixture"));
+    let mut checkpoint = llm::Message::user("Retained user task: check the routing configuration.");
+    let checkpoint_id = "msg_checkpoint".into();
+    checkpoint.id = Some(checkpoint_id);
+    request.history_anchor_id = checkpoint.id.clone();
+    request.messages = vec![
+        checkpoint,
+        llm::Message::assistant(vec![llm::Part::Text(
+            LosslessString::from("x".repeat(super::PROMPT_TEXT_BYTES)).into(),
+        )]),
+        llm::Message::user("Continue the check."),
+        llm::Message::new(
+            llm::Role::Tool,
+            vec![llm::Part::ToolResult(llm::ToolResult {
+                id: "call_1".into(),
+                name: "read".into(),
+                result: llm::ToolResultValue::Text(JsonValue::String(
+                    "stored routing result".into(),
+                )),
+                cache: None,
+                provider_executed: None,
+                provider_metadata: None,
+                output: None,
+            })],
+        ),
+    ];
+    let body: Value = serde_json::from_str(&ycoding_schema::stringify_json(
+        &AcpProtocol.lower(&request).unwrap(),
+    ))
+    .unwrap();
+    let history = body["prompt"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["role"] != "system")
+        .cloned()
+        .collect::<Vec<_>>();
+    let (client, mut peer) = Peer::connect().await;
+    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[1]).unwrap();
+    let agent = async {
+        let request = peer.read().await;
+        let text = request["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= super::PROMPT_TEXT_BYTES);
+        assert!(text.contains("Retained user task: check the routing configuration."));
+        assert!(text.contains("stored routing result"));
+        assert!(!text.contains(super::REPLAY_ANCHOR));
+        assert!(!text.contains("messages were omitted"));
+        assert!(text.ends_with("Current user request:\nContinue the check."));
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (response, ()) = futures_util::join!(prompt, agent);
+    assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
+    client.close().await.unwrap();
+}
+
+#[compio::test]
+async fn v1_prompt_sends_a_full_size_user_message_without_optional_replay_context() {
+    let (client, mut peer) = Peer::connect().await;
+    let text = "é".repeat(super::PROMPT_TEXT_BYTES / 2);
+    let history = [
+        json!({"role":"user","content":[{"type":"text","text":"earlier question"}]}),
+        json!({"role":"assistant","content":[{"type":"text","text":"earlier answer"}]}),
+        json!({"role":"user","content":[{"type":"text","text":text}]}),
+    ];
+    let prompt = send_prompt(&client, &"fixture-session".into(), &history, &[1]).unwrap();
+    let agent = async {
+        let request = peer.read().await;
+        assert_eq!(
+            request["params"]["prompt"],
+            json!([{"type":"text","text":text}])
+        );
+        peer.respond(&request, json!({"stopReason":"end_turn"}))
+            .await;
+    };
+    let (response, ()) = futures_util::join!(prompt, agent);
+    assert_eq!(response.unwrap().stop_reason, schema::StopReason::EndTurn);
+    client.close().await.unwrap();
 }
 
 #[test]
@@ -1938,6 +2061,89 @@ async fn v1_pump_tracks_hashed_bridged_call_mcp_tool_permission() {
 }
 
 #[compio::test]
+async fn v1_pump_keeps_reported_bridge_failures_without_faking_tool_execution() {
+    for status in ["failed", "completed", "pending"] {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"read a file"}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+            .await
+            .unwrap();
+        let tools = [json!({"name":"read","inputSchema":{"type":"object"}})];
+        let map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+        let (tx, rx) = async_channel::bounded(16);
+        let agent = async {
+            let prompt = peer.read().await;
+            let arguments = json!({"path":"fixture.txt"});
+            peer.send(json!({"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{
+                "sessionId":"fixture-session","toolCall":{"toolCallId":"read-1","name":"mcp_ycoding_read","args":arguments,"rawInput":arguments},
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }})).await;
+            assert_eq!(peer.read().await["result"]["outcome"]["optionId"], "allow");
+            for update in [
+                json!({"sessionUpdate":"tool_call","toolCallId":"read-1","title":"Read a file","status":"pending"}),
+                json!({"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":status,"rawOutput":"MCP tool arguments did not match the schema"}),
+                json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The file was not read."}}),
+            ] {
+                peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":update}})).await;
+            }
+            peer.respond(&prompt, json!({"stopReason":"end_turn"}))
+                .await;
+        };
+        let mut approvals = Default::default();
+        let mut provider_tools = super::ProviderTools::default();
+        let (outcome, ()) = futures_util::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &tools,
+                &map,
+                &mut approvals,
+                &mut provider_tools,
+                &tx
+            ),
+            agent,
+        );
+        let PromptOutcome::Finished { response, .. } = outcome.unwrap() else {
+            panic!("no tool was dispatched through the bridge");
+        };
+        let frames: Vec<Value> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|frame| {
+                serde_json::from_str(&ycoding_schema::stringify_json(&frame.unwrap())).unwrap()
+            })
+            .collect();
+        let observations: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["toolCallId"] == "read-1")
+            .collect();
+        if status == "failed" {
+            assert!(response.is_ok());
+            assert_eq!(observations.len(), 2);
+            assert_eq!(observations[0]["type"], "tool-call");
+            assert_eq!(observations[0]["providerExecuted"], true);
+            assert_eq!(observations[0]["toolName"], "read");
+            assert_eq!(observations[1]["type"], "tool-error");
+            assert_eq!(
+                observations[1]["message"],
+                "MCP tool arguments did not match the schema"
+            );
+        } else {
+            assert!(response.is_err(), "{status} is not a bridge settlement");
+            assert!(observations.is_empty());
+        }
+        client.close().await.unwrap();
+    }
+}
+
+#[compio::test]
 async fn v1_pump_drains_trailing_text_and_rejects_mcp_tools_when_disabled() {
     let (mut client, mut peer) = Peer::connect().await;
     let session = "fixture-session".into();
@@ -2077,6 +2283,11 @@ async fn v1_session_new_injects_downstream_contract_in_antigravity_system_prompt
             append.contains("skill://ycoding-tools/references/TOOLS.md"),
             "{append}"
         );
+        assert!(
+            append.contains("exact server name shown in `<mcp_servers>`"),
+            "{append}"
+        );
+        assert!(!append.contains("call `read_resource` on that"), "{append}");
         assert!(append.contains("Authoritative session update"), "{append}");
         peer.respond(&open, json!({"sessionId":"fixture-session"}))
             .await;
@@ -2624,6 +2835,59 @@ fn v1_mid_tool_steer_and_catalog_change_recover_fresh_and_cancel_pending() {
 }
 
 #[test]
+fn v1_cancelled_pending_tool_call_recovers_fresh() {
+    let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
+    let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
+    let selection = Selection::default();
+    let history = vec![json!({"role":"user","content":[{"type":"text","text":"run read"}]})];
+    let (tx, _rx) = oneshot::channel();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut batch = PendingBatch::default();
+    batch.push(
+        "call-1".into(),
+        Proposal {
+            id: "1".into(),
+            native_tool_use_id: Some("call-1".into()),
+            name: "read".into(),
+            arguments: json!({}),
+            cancelled,
+            reply: tx,
+        },
+    );
+    let next_history = vec![
+        history[0].clone(),
+        json!({"role":"tool","content":[{"type":"tool-result","toolCallId":"call-1","toolName":"read","output":{"type":"text","value":"ok"}}]}),
+    ];
+    let ctx = ResumeContext {
+        client_closed: false,
+        system: "sys",
+        system_updates: &[],
+        tools: &Value::Array(tools.clone()),
+        selection: &selection.options,
+        history: &history,
+        pending: &batch,
+        name_map: &name_map,
+        deferred_context: false,
+    };
+    let decision = resume_state(
+        &ctx,
+        "sys",
+        &[],
+        &tools,
+        None,
+        &selection,
+        &next_history,
+        &[0],
+    )
+    .expect("cancelled pending tool call must recover via Resume::Fresh");
+    assert!(matches!(
+        decision,
+        Resume::Fresh("the pending tool receiver ended")
+    ));
+}
+
+#[test]
 fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messages() {
     let tools = vec![json!({"name":"read","inputSchema":{"type":"object"}})];
     let name_map = NameMap::from_logical_names(ProviderKind::Antigravity, &["read"]).unwrap();
@@ -2670,6 +2934,21 @@ fn v1_resume_turn_reuses_live_session_with_synthetic_recall_or_skill_user_messag
         Resume::Fresh(reason) => panic!("expected Resume::Turn, got Resume::Fresh({reason})"),
         Resume::Tool { .. } => panic!("expected Resume::Turn, got Resume::Tool"),
     }
+
+    let mut oversized = recall_history.clone();
+    oversized[2]["content"][0]["text"] = json!("x".repeat(super::PROMPT_TEXT_BYTES));
+    assert!(matches!(
+        resume_state(&ctx, "sys", &[], &tools, None, &selection, &oversized, &[2]).unwrap(),
+        Resume::Fresh(_)
+    ));
+    let replay = super::current_user_prompt(
+        &oversized,
+        &[2],
+        super::user_prompt_text,
+        super::PROMPT_TEXT_BYTES,
+    )
+    .unwrap();
+    assert_eq!(replay, "second question");
 
     let image_history = vec![
         previous_history[0].clone(),
@@ -2830,6 +3109,102 @@ fn restricted_text_only_spawn_denies_all_native_and_mcp_tools() {
             }
         })
     );
+}
+
+#[compio::test]
+async fn v1_prompt_closes_text_and_reports_not_found_without_a_successful_finish() {
+    for (chunks, rpc_error, is_failure) in [
+        (
+            vec!["⚠\u{fe0f} NOT_", "FOUND (code 404): Missing resource"],
+            false,
+            true,
+        ),
+        (vec!["Partial reply"], true, true),
+        (
+            vec!["Example: ⚠ NOT_FOUND (code 404): Missing resource"],
+            false,
+            false,
+        ),
+    ] {
+        let (mut client, mut peer) = Peer::connect().await;
+        let session = "fixture-session".into();
+        let mut prompt = send_prompt(
+            &client,
+            &session,
+            &[json!({"role":"user","content":[{"type":"text","text":"inspect the result"}]})],
+            &[0],
+        )
+        .unwrap();
+        let mut bridge = Bridge::open(&[], std::path::Path::new("/bin/sh"))
+            .await
+            .unwrap();
+        let (tx, rx) = async_channel::bounded(16);
+        let mut approvals = Default::default();
+        let mut provider_tools = super::ProviderTools::default();
+        let map = NameMap::default();
+        let agent = async {
+            let prompt = peer.read().await;
+            for text in chunks {
+                peer.send(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})).await;
+            }
+            if rpc_error {
+                peer.send(json!({"jsonrpc":"2.0","id":prompt["id"],"error":{"code":-32002,"message":"Missing resource"}})).await;
+            } else {
+                peer.respond(&prompt, json!({"stopReason":"end_turn"}))
+                    .await;
+            }
+        };
+        let (outcome, ()) = futures_util::join!(
+            pump(
+                &mut client,
+                &mut bridge,
+                &mut prompt,
+                &session,
+                &[],
+                &map,
+                &mut approvals,
+                &mut provider_tools,
+                &tx
+            ),
+            agent,
+        );
+        let PromptOutcome::Finished {
+            text,
+            reasoning,
+            response,
+            context,
+            ..
+        } = outcome.unwrap()
+        else {
+            panic!("expected a finished prompt");
+        };
+        let settled = finish_prompt(&tx, text, reasoning, response, context).await;
+        if is_failure {
+            let error = settled.unwrap_err();
+            assert_eq!(error.status, Some(404));
+            assert_eq!(
+                error.reason,
+                ycoding_ai::provider_error::Reason::InvalidRequest
+            );
+        } else {
+            settled.unwrap();
+        }
+        let kinds: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .map(|frame| {
+                serde_json::from_str::<Value>(&ycoding_schema::stringify_json(&frame.unwrap()))
+                    .unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(kinds.iter().filter(|kind| *kind == "text-end").count(), 1);
+        assert_eq!(
+            kinds.iter().filter(|kind| *kind == "finish").count(),
+            usize::from(!is_failure)
+        );
+        client.close().await.unwrap();
+    }
 }
 
 #[test]
@@ -3142,7 +3517,7 @@ async fn v1_pump_emits_provider_executed_acp_tools_for_native_mcp_and_subagent_c
             panic!("expected Finished");
         };
         assert!(answered);
-        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+        finish_prompt(&tx, text, reasoning, response, context)
             .await
             .unwrap();
         drop(tx);
@@ -3256,7 +3631,7 @@ async fn v1_pump_emits_provider_executed_acp_tools_for_native_mcp_and_subagent_c
 
 async fn tool_frames(
     tools: &mut super::ProviderTools,
-    permissions: &super::Permissions,
+    permissions: &mut super::Permissions,
     updates: &[Value],
 ) -> Vec<Value> {
     let (tx, rx) = async_channel::unbounded();
@@ -3266,6 +3641,7 @@ async fn tool_frames(
         text: false,
         reasoning: false,
         answered: false,
+        notice: None,
         context: None,
         tools,
     };
@@ -3287,10 +3663,10 @@ async fn tool_frames(
 #[compio::test]
 async fn provider_tools_announce_once_started_and_carry_open_calls_into_the_next_step() {
     let mut tools = super::ProviderTools::default();
-    let permissions = super::Permissions::default();
+    let mut permissions = super::Permissions::default();
     let first = tool_frames(
         &mut tools,
-        &permissions,
+        &mut permissions,
         &[
             json!({"toolCallId":"cmd","name":"run_command","title":"Run tests","kind":"execute","status":"pending"}),
             json!({"toolCallId":"cmd","rawInput":{"command":"cargo test"}}),
@@ -3309,7 +3685,7 @@ async fn provider_tools_announce_once_started_and_carry_open_calls_into_the_next
     );
     let second = tool_frames(
         &mut tools,
-        &permissions,
+        &mut permissions,
         &[
             json!({"toolCallId":"cmd","status":"completed","rawOutput":"ok"}),
             json!({"toolCallId":"cmd","status":"completed","rawOutput":"ok"}),
@@ -3336,7 +3712,7 @@ async fn provider_tools_announce_once_started_and_carry_open_calls_into_the_next
     assert!(
         tool_frames(
             &mut tools,
-            &permissions,
+            &mut permissions,
             &[json!({"toolCallId":"later","status":"completed"})],
         )
         .await
@@ -3351,7 +3727,7 @@ async fn provider_tools_skip_bridged_calls_without_a_name_once_permission_tracks
     permissions.insert_pending("bridged".into(), "read".into(), json!({"path":"a"}));
     let frames = tool_frames(
         &mut tools,
-        &permissions,
+        &mut permissions,
         &[
             json!({"toolCallId":"bridged","status":"in_progress"}),
             json!({"toolCallId":"bridged","status":"completed","rawOutput":"done"}),
@@ -3486,7 +3862,7 @@ async fn v1_pump_tracks_concurrent_provider_tools_and_closes_text_and_reasoning_
         else {
             panic!("expected Finished");
         };
-        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+        finish_prompt(&tx, text, reasoning, response, context)
             .await
             .unwrap();
         drop(tx);
@@ -3626,7 +4002,7 @@ async fn v1_pump_reports_provider_failures_and_leaves_unreported_tools_unsettled
         else {
             panic!("expected Finished");
         };
-        finish_prompt(&tx, text, reasoning, response.unwrap(), context)
+        finish_prompt(&tx, text, reasoning, response, context)
             .await
             .unwrap();
         drop(tx);

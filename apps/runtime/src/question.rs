@@ -62,16 +62,11 @@ pub async fn reply(
         .iter()
         .map(|answer| answer.items.iter().map(convert::domain).collect())
         .collect::<Result<_, _>>()?;
-    if invocation.mcp.is_some() {
-        services
-            .questions
-            .settle_delegated_for_session(&session, &id, Some(answers))
-    } else {
-        services
-            .questions
-            .settle_for_session(&session, &id, Some(answers))
-    }
-    .map_err(|error| failure(error, &request.params.request_id))?;
+    services
+        .questions
+        .settle_session(&session, &id, Some(answers), invocation.mcp.is_none())
+        .await
+        .map_err(|error| failure(error, &request.params.request_id))?;
     Ok(v5::SessionQuestionReplyResult { data: v5::Empty {} })
 }
 
@@ -83,14 +78,11 @@ pub async fn reject(
     let (_, services) = invocation.core()?.locations.session_async(&session).await?;
     let services = pending_owner(&invocation, &services, &session, &request.params.request_id)?;
     let id = convert::identifier::<question::Id>(&request.params.request_id)?;
-    if invocation.mcp.is_some() {
-        services
-            .questions
-            .settle_delegated_for_session(&session, &id, None)
-    } else {
-        services.questions.settle_for_session(&session, &id, None)
-    }
-    .map_err(|error| failure(error, &request.params.request_id))?;
+    services
+        .questions
+        .settle_session(&session, &id, None, invocation.mcp.is_none())
+        .await
+        .map_err(|error| failure(error, &request.params.request_id))?;
     Ok(v5::SessionQuestionRejectResult { data: v5::Empty {} })
 }
 

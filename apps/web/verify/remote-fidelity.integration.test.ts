@@ -631,8 +631,8 @@ describe("remote responsive state behavior", () => {
     expect(await signedOut.evaluate(`document.querySelector('.app') === null && document.querySelector('main.sign-in') !== null`)).toBe(true)
     await signedOut.close()
 
-    const offline = await scenario("selected-machine-offline", 768, "Reconnect")
-    expect(await offline.evaluate(`document.querySelector('.status-strip')?.innerText ?? ''`)).toContain("Studio Mac is not reachable")
+    const offline = await scenario("selected-machine-offline", 768, "Studio Mac is not reachable")
+    expect(await offline.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? ''`)).toContain("Studio Mac is not reachable")
     await offline.close()
 
     const devices = await scenario("devices-enrollment", 1440, "Enrollment code (shown once)")
@@ -659,19 +659,19 @@ describe("remote responsive state behavior", () => {
       await page.injectOnNewDocument(`(() => {
         window.accountSamples = [];
         const read = () => ({
-          status: document.querySelector('.status-strip__body')?.textContent?.trim() ?? '',
+          status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
           account: document.querySelector('#account-settings')?.closest('section')?.textContent?.trim() ?? '',
           signIn: document.querySelector('main.sign-in') !== null,
         });
         new MutationObserver(() => {
           const next = read();
           if (JSON.stringify(window.accountSamples.at(-1)) !== JSON.stringify(next)) window.accountSamples.push(next);
-        }).observe(document, { subtree: true, childList: true, characterData: true });
+        }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-label'] });
       })()`)
       await page.navigate(url("/verify/remote.html?view=settings&accountDelay=900"))
-      for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('.status-strip__body')?.textContent?.includes('Checking account') === true`); attempt += 1) await Bun.sleep(20)
+      for (let attempt = 0; attempt < 30 && !await page.evaluate(`document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes('Checking account') === true`); attempt += 1) await Bun.sleep(20)
       const read = () => page.evaluate(`({
-        status: document.querySelector('.status-strip__body')?.textContent?.trim() ?? '',
+        status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
         account: document.querySelector('#account-settings')?.closest('section')?.textContent?.trim() ?? '',
         signIn: document.querySelector('main.sign-in') !== null,
         overflow: document.documentElement.scrollWidth > innerWidth,
@@ -687,7 +687,7 @@ describe("remote responsive state behavior", () => {
       expect((await read()).status).toContain("Checking account")
       for (let attempt = 0; attempt < 40 && !(await read()).account.includes("user_fixture"); attempt++) await Bun.sleep(50)
       const settled = await read()
-      expect(settled.status).toBe("")
+      expect(settled.status).toBe("Connected")
       expect(await page.evaluate(`document.querySelector('.remote-connection-label')?.textContent?.trim() ?? ''`)).toBe("Connected")
       expect(settled.account).toContain("user_fixture")
       expect(settled.screen).toBe(0)
@@ -695,7 +695,7 @@ describe("remote responsive state behavior", () => {
       expect(settled.overflow).toBe(false)
       const samples = await page.evaluate(`window.accountSamples`, decodeArray((value: unknown) => { const record = decodeRecord(value); return { ...record, status: (decodeString)(record["status"]), account: (decodeString)(record["account"]), signIn: (decodeBoolean)(record["signIn"]) } }))
       expect(samples.some((sample) => sample.status.includes("Checking account"))).toBe(true)
-      expect(samples.some((sample) => sample.status === "" && sample.account.includes("user_fixture"))).toBe(true)
+      expect(samples.some((sample) => sample.status === "Connected" && sample.account.includes("user_fixture"))).toBe(true)
       expect(samples.every((sample) => !sample.status.includes("Signed out") && !sample.account.includes("not signed in") && !sample.signIn)).toBe(true)
       expect(await page.evaluate(`window.remoteMutationReport().filter(request => request.operation === 'session.prompt').length`)).toBe(0)
     } finally {
@@ -714,18 +714,18 @@ describe("remote responsive state behavior", () => {
         await page.injectOnNewDocument(`(() => {
           window.accountSamples = [];
           const read = () => ({
-            status: document.querySelector('.status-strip__body')?.textContent?.trim() ?? '',
+            status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
             account: document.querySelector('#account-settings')?.closest('section')?.textContent?.trim() ?? '',
             signIn: document.querySelector('main.sign-in') !== null,
           });
           new MutationObserver(() => {
             const next = read();
             if (JSON.stringify(window.accountSamples.at(-1)) !== JSON.stringify(next)) window.accountSamples.push(next);
-          }).observe(document, { subtree: true, childList: true, characterData: true });
+          }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-label'] });
         })()`)
         await page.navigate(url(`/verify/remote.html?view=settings&account=${mode}&accountDelay=900`))
         const read = () => page.evaluate(`({
-          status: document.querySelector('.status-strip__body')?.textContent?.trim() ?? '',
+          status: document.querySelector('.remote-connection')?.getAttribute('aria-label') ?? '',
           account: document.querySelector('#account-settings')?.closest('section')?.textContent?.trim() ?? '',
           signIn: document.querySelector('main.sign-in') !== null,
           overflow: document.documentElement.scrollWidth > innerWidth,
@@ -883,7 +883,7 @@ async function fixture(query: string, width: number, expected: string, theme?: "
   await page.setViewport(width, height)
   await page.navigate(`http://127.0.0.1:${port}/verify/remote.html?${query}`)
   for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (await page.evaluate(`document.body.innerText.includes(${JSON.stringify(expected)})`)) {
+    if (await page.evaluate(`(document.body.innerText.includes(${JSON.stringify(expected)}) || document.querySelector('.remote-connection')?.getAttribute('aria-label')?.includes(${JSON.stringify(expected)}))`)) {
       if (theme !== undefined) {
         await page.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`)
       }

@@ -1,4 +1,4 @@
-import { catalogKey, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
+import { catalogKey, modelDisplayName, type AgentAttachmentInput, type CatalogTarget, type CatalogView, type FileAttachmentInput, type FileOption, type ModelOption } from "../catalog"
 import type { ModelRefView } from "../projection"
 
 export type Trigger = "/" | "@" | "$" | "#"
@@ -66,17 +66,35 @@ export function modelSelectionKey(target: CatalogTarget | undefined, deviceID: s
   return target === undefined ? undefined : JSON.stringify([catalogKey(target), deviceID ?? null, generation])
 }
 
+export function defaultVariantForModel(model: ModelOption, profile: string | undefined, preferred?: string): string | undefined {
+  const variants = variantsForModel(model, profile)
+  if (preferred !== undefined && variants.includes(preferred)) return preferred
+  if (model.enabled !== false || (model.profiles?.length ?? 0) > 0 || variants.length === 0) return undefined
+  for (const candidate of ["medium", "high", "low"]) {
+    const match = variants.find((variant) => variant.toLowerCase() === candidate)
+    if (match !== undefined) return match
+  }
+  return orderedVariants(variants)[0]
+}
+
 export function modelSelection(models: readonly ModelOption[], selected: ModelRefView | undefined): { readonly model?: ModelRefView; readonly warning?: string; readonly blocked?: boolean } {
   if (!selected) return {}
   const option = models.find((item) => item.providerID === selected.providerID && item.id === selected.id)
   if (!option) return { model: selected, blocked: true, warning: `Model ${selected.id} is not offered by this machine. Choose another model before sending.` }
+  const name = modelDisplayName(models, option)
   const profile = selected.profile === undefined ? undefined : option.profiles?.find((item) => item.name === selected.profile)
   if (selected.profile !== undefined && profile === undefined) return { model: selected, blocked: true,
-    warning: `Profile ${selected.profile} is not offered for ${option.name}. Choose an available profile or use the provider default before sending.` }
-  if (selected.profile === undefined && option.enabled === false) return { model: selected, blocked: true,
-    warning: `${option.name} requires a named profile. Choose an available profile before sending.` }
+    warning: `Profile ${selected.profile} is not offered for ${name}. Choose an available profile or use the provider default before sending.` }
+  if (selected.profile === undefined && option.enabled === false) {
+    if ((option.profiles?.length ?? 0) > 0) return { model: selected, blocked: true,
+      warning: `${name} requires a named profile. Choose an available profile before sending.` }
+    if (option.variants.length === 0) return { model: selected, blocked: true,
+      warning: `Model ${selected.id} is not offered by this machine. Choose another model before sending.` }
+    if (selected.variant === undefined) return { model: selected, blocked: true,
+      warning: `${name} requires an offered effort. Choose an effort before sending.` }
+  }
   if (selected.variant !== undefined && !variantsForModel(option, selected.profile).includes(selected.variant)) return { model: selected, blocked: true,
-    warning: `Saved effort ${selected.variant} is not offered${selected.profile === undefined ? ` for ${option.name}` : ` by profile ${selected.profile} for ${option.name}`}. Clear the reasoning effort override, or select this model again and choose an offered effort before sending.` }
+    warning: `Saved effort ${selected.variant} is not offered${selected.profile === undefined ? ` for ${name}` : ` by profile ${selected.profile} for ${name}`}. Clear the reasoning effort override, or select this model again and choose an offered effort before sending.` }
   return { model: selected }
 }
 
@@ -96,15 +114,20 @@ export function visibleModels(models: readonly ModelOption[]): ModelOption[] {
     if (speed === undefined) return true
     if (byKey.has(modelKey(providerID, speed.base))) return false
     return speed.tier === "fast" || !models.some((item) => item.providerID === providerID && item.speed?.base === speed.base && item.speed.tier === "fast")
-  })
+  }).map((option) => ({ ...option, name: modelDisplayName(models, option) }))
 }
 
 export function orderedModelOptions(models: readonly ModelOption[], recent: readonly ModelRefView[], selected: ModelRefView | undefined): (ModelOption & { readonly recentSelection?: ModelRefView })[] {
   const available = visibleModels(models)
   const byKey = indexModels(available)
+  const all = indexModels(models)
   const seenRecent = new Set<string>()
   const recentOptions = recent.flatMap((model) => {
-    const option = byKey.get(modelKey(model.providerID, model.id))
+    const original = all.get(modelKey(model.providerID, model.id))
+    if (!original) return []
+    const base = original.speed?.base
+    const option = base === undefined ? byKey.get(modelKey(model.providerID, model.id))
+      : byKey.get(modelKey(model.providerID, base)) ?? available.find((item) => item.providerID === model.providerID && item.speed?.base === base)
     const key = option ? JSON.stringify([option.providerID, option.id, model.profile]) : ""
     if (!option || seenRecent.has(key)) return []
     seenRecent.add(key)
@@ -138,7 +161,8 @@ export function modelSpeeds(models: readonly ModelOption[], selected: ModelRefVi
     return model ? [{ speed, label: speed === "standard" ? "Standard" : speed === "fast" ? "Fast" : "Ultrafast", model,
       available: !modelSelection([model], { providerID: model.providerID, id: model.id, ...(selected?.profile === undefined ? {} : { profile: selected.profile }) }).blocked }] : []
   })
-  return { base: options[0]!.model, active: options.find((item) => item.model.id === current.id)!.speed, options }
+  const base = options[0]!.model
+  return { base: { ...base, name: modelDisplayName(models, base) }, active: current.speed?.tier ?? "standard", options } as const
 }
 
 export function switchModelSpeed(models: readonly ModelOption[], selected: ModelRefView | undefined, speed: ModelSpeed): ModelRefView | undefined {
@@ -148,6 +172,19 @@ export function switchModelSpeed(models: readonly ModelOption[], selected: Model
   const profile = selected?.providerID === target.providerID ? selected.profile : undefined
   const variant = selected?.variant && variantsForModel(target, profile).includes(selected.variant) ? selected.variant : undefined
   return { providerID: target.providerID, id: target.id, ...(variant ? { variant } : {}), ...(profile ? { profile } : {}) }
+}
+
+export function pickModelOption(models: readonly ModelOption[], item: ModelOption & { readonly recentSelection?: ModelRefView }, current: ModelRefView | undefined, rememberedVariant?: (model: ModelOption, profile?: string) => string | undefined): ModelRefView | undefined {
+  const recent = item.recentSelection
+  const target = recent ? models.find((model) => model.providerID === recent.providerID && model.id === recent.id) : item
+  if (!target) return undefined
+  const profile = recent ? recent.profile : profileForModel(models, current, target)
+  const speeds = modelSpeeds(models, current)
+  if (!recent && current && speeds?.base.providerID === item.providerID && speeds.base.id === item.id && current.profile === profile && !modelSelection(models, current).blocked) return current
+  const currentVariant = current?.providerID === target.providerID && current.id === target.id && current.profile === profile ? current.variant : undefined
+  const variant = defaultVariantForModel(target, profile, recent?.variant ?? currentVariant ?? rememberedVariant?.(target, profile))
+  const chosen = { providerID: target.providerID, id: target.id, ...(variant === undefined ? {} : { variant }), ...(profile === undefined ? {} : { profile }) }
+  return !recent && speeds && speeds.active !== "standard" ? switchModelSpeed(models, chosen, speeds.active) ?? chosen : chosen
 }
 
 export function profileForModel(models: readonly ModelOption[], current: ModelRefView | undefined, target: ModelOption) {

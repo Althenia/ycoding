@@ -303,6 +303,54 @@ fn server_tool_roundtrip_and_unknown_name() {
 }
 
 #[test]
+fn anthropic_replays_foreign_provider_tools_as_history() {
+    use ycoding_ai::llm::{Message, Part, ToolCall, ToolResult, ToolResultValue};
+
+    let route = Route::anthropic();
+    let mut request = Request::new(route.model("claude-sonnet-4-5"));
+    request
+        .messages
+        .push(Message::user("Create an isolated checkout"));
+    request.messages.push(Message::assistant(vec![
+        Part::ToolCall(ToolCall {
+            id: "foreign_1".into(),
+            name: "worktree".into(),
+            input: parse_json(r#"{"branch":"test-branch"}"#).unwrap(),
+            provider_executed: Some(true),
+            provider_metadata: None,
+        }),
+        Part::ToolResult(ToolResult {
+            id: "foreign_1".into(),
+            name: "worktree".into(),
+            result: ToolResultValue::Text(parse_json(r#""Created test-branch""#).unwrap()),
+            cache: None,
+            provider_executed: Some(true),
+            provider_metadata: None,
+            output: None,
+        }),
+    ]));
+    request
+        .messages
+        .push(Message::user("Continue in that checkout"));
+    let body = route.prepare(&request).unwrap().encoded_body;
+    assert!(
+        body.contains("worktree") && body.contains("Created test-branch"),
+        "{body}"
+    );
+    assert!(
+        !body.contains("tool_use") && !body.contains("tool_result"),
+        "{body}"
+    );
+
+    let Part::ToolResult(result) = &mut request.messages[1].content[1] else {
+        unreachable!();
+    };
+    result.provider_metadata =
+        Some(parse_json(r#"{"anthropic":{"blockType":"unknown_tool_result"}}"#).unwrap());
+    assert!(route.prepare(&request).is_err());
+}
+
+#[test]
 fn lossless_provider_strings_and_js_key_order() {
     let route = Route::anthropic();
     let mut request = Request::new(route.model("claude-sonnet-4-5"));

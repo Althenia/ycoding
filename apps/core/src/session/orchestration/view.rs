@@ -9,6 +9,7 @@ use ycoding_store::{Error, session};
 
 pub const TEAM_VIEW_BYTES: usize = 32 * 1024;
 const PREFIX: &str = "Internal orchestration context (JSON). Use it to coordinate work. Do not surface subagent status unless explicitly requested; report a failure only when it blocks the requested outcome:\n";
+const SHELL_GUIDANCE: &str = "Use the latest shell inventory, not historical launch records, to tell which commands are still active. Do not relaunch an active command to recover its result. Background completion is delivered to the owning Session; continue independent work.\n";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rendered {
@@ -122,6 +123,14 @@ pub fn render_team_view(tasks: &[Task], max_bytes: usize) -> Result<Rendered, Er
 }
 
 pub fn render_team_observation(tasks: &[Task], max_bytes: usize) -> Rendered {
+    render_team_observation_with_shells(tasks, max_bytes, None)
+}
+
+pub(crate) fn render_team_observation_with_shells(
+    tasks: &[Task],
+    max_bytes: usize,
+    shell_jobs: Option<&JsonValue>,
+) -> Rendered {
     let mut sorted = tasks.iter().map(observed).collect::<Vec<_>>();
     sorted.sort_by(|left, right| {
         right
@@ -139,9 +148,14 @@ pub fn render_team_observation(tasks: &[Task], max_bytes: usize) -> Rendered {
                     .map(|task| task.json.clone())
                     .collect::<Vec<_>>(),
             )
-            .field("omitted", &(omitted as f64))
-            .finish();
-        let text = format!("{PREFIX}{}", canonical_json(&view));
+            .field("omitted", &(omitted as f64));
+        let view = match shell_jobs {
+            Some(shells) => view.field("activeShellJobs", shells),
+            None => view,
+        }
+        .finish();
+        let guidance = shell_jobs.map_or("", |_| SHELL_GUIDANCE);
+        let text = format!("{PREFIX}{guidance}{}", canonical_json(&view));
         (view, text)
     };
     let mut children = Vec::<&Observed>::new();

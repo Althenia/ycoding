@@ -73,6 +73,10 @@ pub(crate) enum Ink {
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub(crate) enum Hit {
+    CopyMessage {
+        message: String,
+        col: usize,
+    },
     Change {
         message: String,
         path: Option<String>,
@@ -493,35 +497,36 @@ pub(crate) fn cells(line: &Line, width: usize) -> Vec<(crate::style::ContentStyl
         background_color: Some(bg),
         ..ContentStyle::default()
     };
-    let spans = if line.spans.is_empty() {
-        if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
-            base.attributes.set(Attribute::Bold);
-        }
-        vec![(base, line.text.clone())]
-    } else {
-        line.spans
-            .iter()
-            .map(|(style, text)| {
-                let mut style = *style;
-                style.foreground_color = style.foreground_color.or(Some(fg));
-                style.background_color = style.background_color.or(Some(bg));
-                (style, text.clone())
-            })
-            .collect()
-    };
     let mut result = Vec::with_capacity(width);
-    'spans: for (style, text) in spans {
-        for part in safe(&text).graphemes(true) {
+    let mut put = |style: ContentStyle, text: &str| {
+        let escaped = crate::terminal_text::needs_escape(text).then(|| safe(text));
+        for part in escaped.as_deref().unwrap_or(text).graphemes(true) {
             let cells = part.width();
             if cells == 0 {
                 continue;
             }
             if result.len() + cells > width {
-                break 'spans;
+                return false;
             }
             result.push((style, part.to_owned()));
             for _ in 1..cells {
                 result.push((style, String::new()));
+            }
+        }
+        true
+    };
+    if line.spans.is_empty() {
+        if matches!(line.ink, Ink::Primary | Ink::Chrome | Ink::Selected) {
+            base.attributes.set(Attribute::Bold);
+        }
+        put(base, &line.text);
+    } else {
+        for (style, text) in &line.spans {
+            let mut style = *style;
+            style.foreground_color = style.foreground_color.or(Some(fg));
+            style.background_color = style.background_color.or(Some(bg));
+            if !put(style, text) {
+                break;
             }
         }
     }

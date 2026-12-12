@@ -2182,39 +2182,52 @@ fn unprepared<T>(result: Result<T, Error>) -> bool {
     )
 }
 
+fn queue_counter(store: &ReportStore) -> Arc<AtomicUsize> {
+    use ycoding_store::analytics::PresentationChange;
+
+    let queued = Arc::new(AtomicUsize::new(0));
+    let observed = queued.clone();
+    store
+        .client()
+        .analytics()
+        .unwrap()
+        .observe_presentations(move |change| {
+            if matches!(change, PresentationChange::Queued) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    queued
+}
+
 #[test]
 fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested_views() {
-    use ycoding_store::analytics::{Maintenance, PresentationChange};
+    use ycoding_store::analytics::Maintenance;
 
     let (store, service) = setup();
     insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);
     let client = store.client();
     let handle = client.analytics().unwrap();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let observed = queued.clone();
-    handle.observe_presentations(move |change| {
-        if matches!(change, PresentationChange::Queued) {
-            observed.fetch_add(1, Ordering::SeqCst);
-        }
-    });
+    let queued = queue_counter(&store);
     let session = id("ses_one");
     let input = report_input(r#"{"group":"model"}"#);
 
     for _ in 0..3 {
-        assert!(unprepared(service.usage(&session, None)));
+        assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
         assert!(unprepared(service.usage_report(&session, None, &input)));
         assert!(unprepared(service.usage_report_all(&input)));
     }
     handle.prepare_presentations().unwrap();
-    assert!(unprepared(service.usage(&session, None)));
+    assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
+    assert!(unprepared(service.usage_report(&session, None, &input)));
     assert_eq!(queued.load(Ordering::SeqCst), 0);
 
     service.request_usage(Some(&session), None, None).unwrap();
+    service.request_usage(None, None, None).unwrap();
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
     service
         .request_usage(Some(&session), None, Some(&input))
         .unwrap();
-    service.request_usage(None, None, None).unwrap();
-    assert_eq!(queued.load(Ordering::SeqCst), 2);
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
     handle.prepare_presentations().unwrap();
     assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
     let first = service.usage_report(&session, None, &input).unwrap();
@@ -2231,10 +2244,14 @@ fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested
     while handle.maintain().unwrap() == Maintenance::Pending {}
     assert!(store.views.publish().unwrap());
     let published = queued.load(Ordering::SeqCst);
-    assert!(published > 2, "publication queues the requested views");
+    assert!(published > 1, "publication queues the requested views");
 
     for _ in 0..3 {
-        assert_eq!(service.usage(&session, None).unwrap().logical.get(), 1);
+        assert_eq!(
+            service.usage(&session, None).unwrap().logical.get(),
+            2,
+            "own-Session totals are incremental and need no presentation refresh"
+        );
         assert_eq!(
             service
                 .usage_report(&session, None, &input)
@@ -2259,6 +2276,147 @@ fn ordinary_reads_never_schedule_preparation_and_publication_refreshes_requested
         2
     );
     assert_eq!(queued.load(Ordering::SeqCst), published);
+}
+
+#[test]
+fn the_first_session_usage_read_after_publication_needs_no_preparation_request() {
+    use ycoding_core::session::usage_read::prepared_or_request;
+
+    let (store, service) = setup();
+    insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);
+    let queued = queue_counter(&store);
+    let session = id("ses_one");
+
+    let summary = prepared_or_request(&service, Some(&session), None, None, || {
+        service.usage(&session, None)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(summary.logical.get(), 1);
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        service.usage(&id("ses_two"), None).unwrap().logical.get(),
+        0
+    );
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn own_session_summaries_serve_every_session_regardless_of_recency() {
+    use ycoding_core::session::usage_read::prepared_or_request;
+
+    const NAMES: [&str; 10] = [
+        "ses_r00", "ses_r01", "ses_r02", "ses_r03", "ses_r04", "ses_r05", "ses_r06", "ses_r07",
+        "ses_r08", "ses_r09",
+    ];
+    let (store, service) = setup();
+    sessions(
+        &store,
+        NAMES
+            .iter()
+            .map(|name| (*name, None, 1))
+            .collect::<Vec<_>>(),
+    );
+    insert(
+        &store,
+        NAMES
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let mut spec = Spec::new(name, &format!("prq_recent_{index}"), 1);
+                spec.time = 100 + index as i64;
+                spec
+            })
+            .collect(),
+    );
+    let queued = queue_counter(&store);
+
+    for name in NAMES {
+        let session = id(name);
+        let summary = prepared_or_request(&service, Some(&session), None, None, || {
+            service.usage(&session, None)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(summary.logical.get(), 1, "{name}");
+    }
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_childless_subtree_read_reuses_the_prepared_own_session_summary() {
+    use ycoding_core::session::usage_read::prepared_or_request;
+
+    let (store, service) = setup();
+    insert(&store, vec![Spec::new("ses_one", "prq_first", 1)]);
+    let queued = queue_counter(&store);
+    let session = id("ses_one");
+
+    let own = service.usage(&session, None).unwrap().encode();
+    let subtree = prepared_or_request(
+        &service,
+        Some(&session),
+        Some(Selection::Subtree),
+        None,
+        || service.usage(&session, Some(Selection::Subtree)),
+    )
+    .unwrap()
+    .unwrap()
+    .encode();
+    assert_eq!(own, subtree);
+    assert_eq!(string(&subtree, "scope"), "session");
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_root_with_descendants_keeps_own_totals_by_default_and_prepares_family_totals_on_request() {
+    use ycoding_core::session::usage_read::prepared_or_request;
+
+    let (store, service) = setup();
+    sessions(&store, vec![("ses_child", Some("ses_one"), 5)]);
+    insert(
+        &store,
+        vec![
+            Spec::new("ses_one", "prq_root", 1),
+            Spec::new("ses_child", "prq_child", 1),
+        ],
+    );
+    let queued = queue_counter(&store);
+    let root = id("ses_one");
+
+    let own = service.usage(&root, None).unwrap().encode();
+    assert_eq!(string(&own, "scope"), "session");
+    assert_eq!(number(&own, "logical"), 1.0);
+    assert_eq!(queued.load(Ordering::SeqCst), 0);
+
+    let family = prepared_or_request(
+        &service,
+        Some(&root),
+        Some(Selection::Subtree),
+        None,
+        || service.usage(&root, Some(Selection::Subtree)),
+    )
+    .unwrap();
+    assert!(family.is_err());
+    assert_eq!(queued.load(Ordering::SeqCst), 1);
+    store
+        .client()
+        .analytics()
+        .unwrap()
+        .prepare_presentations()
+        .unwrap();
+    let family = service
+        .usage(&root, Some(Selection::Subtree))
+        .unwrap()
+        .encode();
+    assert_eq!(string(&family, "scope"), "family");
+    assert_eq!(number(&family, "logical"), 2.0);
+    assert_eq!(number(&family, "tokens.input"), 20.0);
+    assert_eq!(
+        service.usage(&root, None).unwrap().encode(),
+        own,
+        "the own summary never absorbs descendants"
+    );
 }
 
 fn recorded(

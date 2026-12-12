@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autocompleteBound, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead } from "./composer-logic"
+import { autocompleteBound, defaultVariantForModel, modelSelection, modelSelectionKey, optionsForTrigger, applyMention, pickModelOption, profileForModel, reconcileMentions, sameModel, submission, suggestionTrigger, tokenKey, triggerAt, orderedVariants, visibleModels, orderedModelOptions, modelSpeeds, switchModelSpeed, effortLabel, effortLevel, needsCatalogRead } from "./composer-logic"
 import { readCatalog, type CatalogView, type ModelOption } from "../catalog"
 
 const models: ModelOption[] = [
@@ -136,6 +136,27 @@ test("missing-profile recovery takes precedence over stale effort while valid pr
   expect(modelSelection(models, { providerID: "openai", id: "gpt", profile: "work", variant: "low" }).warning).toContain("Saved effort low is not offered by profile work")
 })
 
+test("Antigravity ACP variant-only models require an offered effort rather than a named profile", () => {
+  const agModels: ModelOption[] = [
+    { providerID: "antigravity", providerName: "Antigravity", id: "gemini-4-neon", name: "Gemini 4 Neon", enabled: false, variants: ["low", "medium", "high"] },
+    { providerID: "antigravity", providerName: "Antigravity", id: "solo", name: "Solo", enabled: true, variants: [] },
+  ]
+  expect(modelSelection(agModels, { providerID: "antigravity", id: "gemini-4-neon", variant: "medium" })).toEqual({
+    model: { providerID: "antigravity", id: "gemini-4-neon", variant: "medium" },
+  })
+  const missingVariant = modelSelection(agModels, { providerID: "antigravity", id: "gemini-4-neon" })
+  expect(missingVariant.blocked).toBe(true)
+  expect(missingVariant.warning).not.toContain("named profile")
+  expect(modelSelection(agModels, { providerID: "antigravity", id: "solo" })).toEqual({
+    model: { providerID: "antigravity", id: "solo" },
+  })
+  expect(defaultVariantForModel(agModels[0]!, undefined)).toBe("medium")
+  expect(defaultVariantForModel({ ...agModels[0]!, variants: ["low", "high"] }, undefined)).toBe("high")
+  expect(defaultVariantForModel(agModels[0]!, undefined, "low")).toBe("low")
+  expect(defaultVariantForModel(agModels[1]!, undefined)).toBeUndefined()
+  expect(defaultVariantForModel({ providerID: "openai", id: "gpt", name: "GPT", variants: ["low", "high"] }, undefined)).toBeUndefined()
+})
+
 test("pending model selections are fenced by connection device and generation", () => {
   const target = { sessionID: "ses_same" }
   expect(modelSelectionKey(target, "dev_a", 2)).toBe(modelSelectionKey(target, "dev_a", 2))
@@ -164,6 +185,25 @@ test("model rows show available recents once before the selected provider and st
     "claude-a", "gpt-a", "gpt-b", "router-a",
   ])
   expect(orderedModelOptions(catalog, [{ providerID: "openai", id: "gpt-a", profile: "work" }, { providerID: "openai", id: "gpt-a", profile: "personal" }], undefined).map((item) => item.id).slice(0, 2)).toEqual(["gpt-a", "gpt-a"])
+})
+
+test("speed families collapse recent identities while preserving their exact selection", () => {
+  const catalog = [
+    { providerID: "p", id: "base", name: "Atlas", variants: ["high"] },
+    { providerID: "p", id: "accelerated", name: "Atlas Fast", variants: ["high"], speed: { base: "base", tier: "fast" }, profiles: [{ name: "work", active: true, variants: ["high"] }] },
+    { providerID: "p", id: "orphan-a", name: "Nova Fast", variants: [], speed: { base: "missing", tier: "fast" } },
+    { providerID: "p", id: "orphan-b", name: "Nova Ultrafast", variants: [], speed: { base: "missing", tier: "ultrafast" } },
+    { providerID: "p", id: "untyped-fast", name: "Untyped Fast", variants: [] },
+  ] satisfies ModelOption[]
+  const recent = { providerID: "p", id: "accelerated", variant: "high", profile: "work" }
+  const rows = orderedModelOptions(catalog, [recent, { providerID: "p", id: "base", profile: "work" }, { providerID: "p", id: "orphan-b" }], undefined)
+  expect(rows.map((item) => item.name)).toEqual(["Atlas", "Nova", "Untyped Fast"])
+  expect(rows[0]?.recentSelection).toEqual(recent)
+  expect(pickModelOption(catalog, rows[0]!, undefined)).toEqual(recent)
+  expect(pickModelOption(catalog, { ...rows[0]!, recentSelection: { providerID: "p", id: "accelerated", profile: "work" } }, undefined, (model) => model.id === "accelerated" ? "high" : undefined)).toEqual(recent)
+  expect(rows[1]?.recentSelection?.id).toBe("orphan-b")
+  expect(modelSpeeds(catalog, { providerID: "p", id: "orphan-b" })?.base.name).toBe("Nova")
+  expect(switchModelSpeed(catalog, { providerID: "p", id: "base", variant: "high" }, "fast")).toEqual({ providerID: "p", id: "accelerated", variant: "high" })
 })
 
 test("effort levels map known variants exactly and unknown variants to one deterministic fallback", () => {

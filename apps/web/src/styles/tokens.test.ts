@@ -8,7 +8,7 @@ import { declarationsWhere, readStylesheet, widthThreshold, type Declarations, t
  * The two layers the contract separates:
  *
  * - invariant: control height, hit area, type size, line height, header rows,
- *   status-strip row, radius, border width, and motion duration never move with
+ *   radius, border width, and motion duration never move with
  *   viewport width;
  * - compositional: the inline gutter and the display step are the only width-driven
  *   values, and both are absolute steps at a declared breakpoint, never a ratio.
@@ -72,7 +72,6 @@ const INVARIANT_LAYOUT = {
   "--yc-header-h": "60px",
   "--yc-header-public-h": "56px",
   "--yc-header-session-h": "44px",
-  "--yc-status-strip-h": "36px",
   "--yc-bottom-nav-h": "56px",
   "--yc-control-h": "44px",
   "--yc-control-h-dense": "36px",
@@ -167,12 +166,12 @@ describe("approved token contract", () => {
   })
 
   test("no web stylesheet or component references a retired token", async () => {
-    const glob = new Bun.Glob("**/*.{css,ts,tsx,html}")
+    const glob = new Bun.Glob("{src,verify,public,test}/**/*.{css,ts,tsx,html}")
     const root = new URL("../..", import.meta.url).pathname
     const retired = new RegExp(`(${REMOVED.join("|")})(?![-a-z0-9])`)
     const offenders: string[] = []
     for await (const file of glob.scan({ cwd: root })) {
-      if (file.includes("node_modules") || file.startsWith("src/content/") || file.endsWith("tokens.test.ts")) continue
+      if (file.startsWith("src/content/") || file.endsWith("tokens.test.ts")) continue
       const text = await Bun.file(`${root}${file}`).text()
       const match = text.match(retired)
       if (match) offenders.push(`${file}: ${match[1]}`)
@@ -216,7 +215,7 @@ describe("approved token contract", () => {
     expect(pick(light, Object.keys(INVARIANT_LAYOUT))).toEqual(INVARIANT_LAYOUT)
   })
 
-  test("declares the header rows, status strip, and structural metrics", async () => {
+  test("declares the header rows and structural metrics", async () => {
     const sheet = await readStylesheet("tokens.css")
     const light = rootDeclarations(sheet)
     expect(pick(light, Object.keys(COMPOSITIONAL_LAYOUT))).toEqual(COMPOSITIONAL_LAYOUT)

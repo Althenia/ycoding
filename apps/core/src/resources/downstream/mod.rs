@@ -14,7 +14,7 @@ use ycoding_schema::{DomainEncode, JsonValue, llm::ToolContent};
 /// subscription-backed downstream inference provider.
 pub const DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use its available MCP tools for all external actions. Do not substitute provider-native execution, skills or subagents for YCoding capabilities. Delegate execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration.";
 
-pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Discover and use only YCoding tools exposed on the `ycoding` MCP server (`mcp_ycoding_<name>`, `mcp_ycoding_<hash>_<name>`, or `call_mcp_tool` with `ServerName: \"ycoding\"` or the session's `ycoding_<hash>` server listed under `<mcp_servers>`, including `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) for all external actions. Do not invoke Antigravity built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `swarm`, `schedule`, `run_workflow`, `manage_task`, `send_message`), native skills, native subagents, or non-bridged MCP servers; they are disabled and rejected by YCoding. Delegate all execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration. Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially.";
+pub const ANTIGRAVITY_DOWNSTREAM_CONTRACT: &str = "You are a downstream inference provider operating within YCoding. YCoding is the authoritative agent harness. Use only tools advertised by the YCoding MCP bridge (including `execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers) for all external actions. Do not invoke Antigravity built-in tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `swarm`, `schedule`, `run_workflow`, `manage_task`, `send_message`), native skills, native subagents, or non-bridged MCP servers; they are disabled and rejected by YCoding. Delegate all execution to YCoding, consume its results and continue reasoning toward the assigned objective. Respect YCoding's session scope, permissions and model-routing configuration. Always parallelize independent work: issue independent tool calls and launch independent subagents concurrently instead of serially.";
 
 pub const CLAUDE_MCP_PREFIX: &str = "mcp__ycoding__";
 pub const ANTIGRAVITY_MCP_PREFIX: &str = "mcp_ycoding_";
@@ -572,6 +572,12 @@ pub(crate) struct PendingBatch {
     calls: Vec<(String, Proposal)>,
 }
 
+#[derive(Debug)]
+pub(crate) enum ToolDeliveryError {
+    ReceiverGone,
+    Mismatch(&'static str),
+}
+
 impl PendingBatch {
     pub(crate) fn push(&mut self, call_id: String, proposal: Proposal) {
         self.calls.push((call_id, proposal));
@@ -583,6 +589,12 @@ impl PendingBatch {
 
     pub(crate) fn len(&self) -> usize {
         self.calls.len()
+    }
+
+    pub(crate) fn receiver_gone(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|(_, proposal)| proposal.cancelled.is_cancelled() || proposal.reply.is_canceled())
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Proposal)> {
@@ -604,42 +616,49 @@ impl PendingBatch {
         &mut self,
         results: Vec<(String, String, ToolResultPayload)>,
         resolve_logical: F,
-    ) -> Result<(), &'static str>
+    ) -> Result<(), ToolDeliveryError>
     where
         F: Fn(&str) -> Option<&'a str>,
     {
         if self.calls.is_empty() {
-            return Err("no pending tool calls");
+            return Err(ToolDeliveryError::Mismatch("no pending tool calls"));
         }
         if results.len() != self.calls.len() {
-            return Err("tool result count did not match pending batch");
+            return Err(ToolDeliveryError::Mismatch(
+                "tool result count did not match pending batch",
+            ));
         }
         let mut by_id = BTreeMap::new();
         for (id, name, payload) in results {
             if by_id.insert(id, (name, payload)).is_some() {
-                return Err("duplicate tool result ID");
+                return Err(ToolDeliveryError::Mismatch("duplicate tool result ID"));
             }
         }
         // Validate every pending call before consuming so failures stay atomic.
         for (call_id, proposal) in &self.calls {
-            if proposal.cancelled.is_cancelled() {
-                return Err("pending tool call was cancelled");
-            }
-            let expected_logical = resolve_logical(&proposal.name).ok_or("unknown bridged tool")?;
+            let expected_logical = resolve_logical(&proposal.name)
+                .ok_or(ToolDeliveryError::Mismatch("unknown bridged tool"))?;
             let Some((result_name, _)) = by_id.get(call_id) else {
-                return Err("missing tool result for pending call");
+                return Err(ToolDeliveryError::Mismatch(
+                    "missing tool result for pending call",
+                ));
             };
             if result_name != expected_logical {
-                return Err("tool result name did not match pending call");
+                return Err(ToolDeliveryError::Mismatch(
+                    "tool result name did not match pending call",
+                ));
             }
+        }
+        if self.receiver_gone() {
+            return Err(ToolDeliveryError::ReceiverGone);
         }
         let calls = std::mem::take(&mut self.calls);
         for (call_id, proposal) in calls {
-            let (_, payload) = by_id
-                .remove(&call_id)
-                .ok_or("missing tool result for pending call")?;
+            let (_, payload) = by_id.remove(&call_id).ok_or(ToolDeliveryError::Mismatch(
+                "missing tool result for pending call",
+            ))?;
             if proposal.reply.send(payload).is_err() {
-                return Err("downstream provider closed pending tool call");
+                return Err(ToolDeliveryError::ReceiverGone);
             }
         }
         Ok(())
@@ -681,13 +700,19 @@ pub(crate) fn compose_system_prompt(
                 "All YCoding tools are exposed on the `ycoding` MCP server as `mcp__ycoding__<name>`. Never attempt to invoke Claude Code native tools, native skills, or native subagents."
             }
             ProviderKind::Antigravity => {
-                "All YCoding tools are exposed on the `ycoding` MCP server as `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or via `call_mcp_tool` with `ServerName: \"ycoding\"` (or the session's `ycoding_<hash>` server listed under `<mcp_servers>`, using `execute` / `mcp_ycoding_execute` for YCoding code-mode tools such as `ycoding_app_*` and configured MCP servers). Never attempt to invoke Antigravity native tools (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, `ask_question`, `update_steps`, `invoke_subagent`, `swarm`, `schedule`, `run_workflow`), native skills, native subagents, or non-bridged MCP servers."
+                "Use the names and parameters in the inline YCoding MCP tool reference. Prefer the exact direct tool name advertised by Antigravity (`mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>`). With `call_mcp_tool`, copy the exact server name shown in `<mcp_servers>` (`ycoding` or `ycoding_<hash>`) into `ServerName` and use the reference name without the direct-call prefix for `ToolName`. Never guess a server or tool name. A failed resource lookup or rejected native tool does not mean the YCoding bridge is unavailable: use the matching advertised YCoding tool and its actual result. Never attempt to invoke Antigravity native tools."
             }
         };
         sections.push(invocation.to_owned());
         let has = |target: &str| tool_names.contains(&target);
         match kind {
             ProviderKind::Antigravity => {
+                if has("task_complete") || has("goal") {
+                    sections.push("Completion is recorded only by the corresponding advertised YCoding tool. A marker in your answer does not complete a goal, settle a tool call, or turn pending work into a result.".to_owned());
+                }
+                if has("shell") {
+                    sections.push("For short shell commands whose output you need now, call the advertised YCoding shell tool with `background: false`. A returned `shellID` means the command was accepted, not that the shell is unavailable. Use its completion result before concluding that the work succeeded, failed, or is blocked.".to_owned());
+                }
                 if has("subagent") {
                     sections.push("To create a YCoding child Session, call `mcp_ycoding_subagent` on the ycoding MCP server with an exact, case-sensitive agent ID from its tool description. Never call Antigravity's `invoke_subagent`.".to_owned());
                 }
@@ -724,7 +749,7 @@ pub(crate) fn render_compact_tool_catalog(tools: &[(String, String, String, Valu
     let mut lines = Vec::with_capacity(tools.len() + 3);
     lines.push("# YCoding MCP tool reference".to_owned());
     lines.push(
-        "Invoke these tools on the `ycoding` (or `ycoding_<hash>`) MCP server via `mcp_ycoding_<name>` / `mcp_ycoding_<hash>_<name>` or `call_mcp_tool` (`ServerName`, `ToolName`, `Arguments`). For full JSON schemas, call `read_resource` on that `ycoding` server with `Uri: \"skill://ycoding-tools/references/TOOLS.md\"` instead of `read_file`."
+        "The entries below give the MCP `ToolName` and parameters. The inline list is enough to invoke each tool; no resource read is required. For additional schema detail, use `skill://ycoding-tools/references/TOOLS.md` only through the advertised YCoding MCP resource interface."
             .to_owned(),
     );
     for (logical_name, mcp_name, description, schema) in tools {
@@ -745,6 +770,15 @@ pub(crate) fn render_compact_tool_catalog(tools: &[(String, String, String, Valu
 }
 
 fn format_compact_params(schema: &Value) -> String {
+    let defs = schema.get("$defs").and_then(Value::as_object);
+    format_compact_object_fields(schema, defs, 0)
+}
+
+fn format_compact_object_fields(
+    schema: &Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+    depth: usize,
+) -> String {
     let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
         return String::new();
     };
@@ -767,14 +801,27 @@ fn format_compact_params(schema: &Value) -> String {
         .into_iter()
         .map(|(name, prop, is_required)| {
             let suffix = if is_required { "" } else { "?" };
-            let ty = compact_schema_type(prop);
+            let ty = compact_schema_type(prop, defs, depth);
             format!("{name}{suffix}: {ty}")
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-fn compact_schema_type(schema: &Value) -> String {
+fn compact_schema_type(
+    schema: &Value,
+    defs: Option<&serde_json::Map<String, Value>>,
+    depth: usize,
+) -> String {
+    if depth < 4
+        && let Some(reference) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(name) = reference
+            .strip_prefix("#/$defs/")
+            .or_else(|| reference.strip_prefix("#/definitions/"))
+        && let Some(target) = defs.and_then(|defs| defs.get(name))
+    {
+        return compact_schema_type(target, defs, depth + 1);
+    }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
         let labels: Vec<String> = values
             .iter()
@@ -793,8 +840,14 @@ fn compact_schema_type(schema: &Value) -> String {
         if kind == "array"
             && let Some(items) = schema.get("items")
         {
-            let inner = compact_schema_type(items);
+            let inner = compact_schema_type(items, defs, depth + 1);
             return format!("{inner}[]");
+        }
+        if kind == "object" && depth < 3 {
+            let fields = format_compact_object_fields(schema, defs, depth + 1);
+            if !fields.is_empty() {
+                return format!("{{{fields}}}");
+            }
         }
         return kind.to_owned();
     }
@@ -805,7 +858,7 @@ fn compact_schema_type(schema: &Value) -> String {
                 if variant.get("type").and_then(Value::as_str) == Some("null") {
                     continue;
                 }
-                let formatted = compact_schema_type(variant);
+                let formatted = compact_schema_type(variant, defs, depth + 1);
                 if !parts.contains(&formatted) {
                     parts.push(formatted);
                 }
@@ -960,6 +1013,10 @@ pub fn sanitize_input_schema(schema: &JsonValue, kind: ProviderKind) -> Result<V
         map.insert("properties".to_owned(), Value::Object(Default::default()));
     }
     let mut sanitized = Value::Object(map);
+    if !defs.is_empty() {
+        let mut seen = Vec::new();
+        inline_local_refs(&mut sanitized, &defs, &mut seen);
+    }
     if kind == ProviderKind::Antigravity {
         portable_patterns(&mut sanitized);
     }
@@ -982,7 +1039,56 @@ pub fn sanitize_output_schema(schema: &JsonValue) -> Option<Value> {
     if !matches!(map.get("properties"), Some(Value::Object(_))) {
         map.insert("properties".to_owned(), Value::Object(Default::default()));
     }
-    Some(Value::Object(map))
+    let defs = map
+        .get("$defs")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut sanitized = Value::Object(map);
+    if !defs.is_empty() {
+        let mut seen = Vec::new();
+        inline_local_refs(&mut sanitized, &defs, &mut seen);
+    }
+    Some(sanitized)
+}
+
+fn inline_local_refs(
+    value: &mut Value,
+    defs: &serde_json::Map<String, Value>,
+    seen: &mut Vec<String>,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                inline_local_refs(item, defs, seen);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(reference) = map.get("$ref").and_then(Value::as_str).map(str::to_owned)
+                && let Some(name) = reference
+                    .strip_prefix("#/$defs/")
+                    .or_else(|| reference.strip_prefix("#/definitions/"))
+                && !seen.iter().any(|visited| visited == name)
+                && let Some(target) = defs.get(name).and_then(Value::as_object)
+            {
+                map.remove("$ref");
+                for (key, field) in target {
+                    map.entry(key.clone()).or_insert_with(|| field.clone());
+                }
+                seen.push(name.to_owned());
+                inline_local_refs(value, defs, seen);
+                seen.pop();
+                return;
+            }
+            for (key, field) in map.iter_mut() {
+                if key == "$defs" || key == "definitions" {
+                    continue;
+                }
+                inline_local_refs(field, defs, seen);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Antigravity validates every advertised `pattern` with Go RE2, which rejects
@@ -1478,6 +1584,7 @@ mod tests {
             &["Workspace instructions".into()],
             &[
                 "read",
+                "shell",
                 "ycoding_app_health_get",
                 "subagent",
                 "subagent_control",
@@ -1500,7 +1607,8 @@ mod tests {
         assert!(antigravity.contains("ycoding_app_*"));
         assert!(antigravity.contains("mcp_ycoding_<name>"));
         assert!(antigravity.contains("mcp_ycoding_<hash>_<name>"));
-        assert!(antigravity.contains("mcp_ycoding_execute"));
+        assert!(antigravity.contains("`execute` for YCoding code-mode tools"));
+        assert!(antigravity.contains("`background: false`"));
         assert!(antigravity.contains("call_mcp_tool"));
         assert!(antigravity.contains("mcp_ycoding_subagent"));
         assert!(antigravity.contains("Never call Antigravity's `invoke_subagent`"));
@@ -1627,6 +1735,35 @@ mod tests {
             rx2.try_recv().unwrap().unwrap(),
             ToolResultPayload::text("B")
         );
+    }
+
+    #[test]
+    fn pending_batch_checks_closed_receivers_before_delivering_to_any_sibling() {
+        let mut batch = PendingBatch::default();
+        let mut receivers = ["live", "closed"].map(|call| {
+            let (reply, receiver) = oneshot::channel();
+            batch.push(
+                call.into(),
+                Proposal {
+                    id: call.into(),
+                    native_tool_use_id: Some(call.into()),
+                    name: "read".into(),
+                    arguments: json!({}),
+                    cancelled: CancellationToken::new(),
+                    reply,
+                },
+            );
+            Some(receiver)
+        });
+        drop(receivers[1].take());
+        let results = ["live", "closed"]
+            .map(|call| (call.into(), "read".into(), ToolResultPayload::text("ok")))
+            .to_vec();
+        assert!(matches!(
+            batch.deliver_matched(results, |_| Some("read")),
+            Err(ToolDeliveryError::ReceiverGone)
+        ));
+        assert!(receivers[0].as_mut().unwrap().try_recv().unwrap().is_none());
     }
 
     #[test]
@@ -1950,5 +2087,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn antigravity_todowrite_inlines_nested_refs_and_renders_compact_item_fields() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../tools/builtin/todowrite.tool.json")).unwrap();
+        let input = sanitize_input_schema(
+            &ycoding_schema::parse_json(&contract["inputSchema"].to_string()).unwrap(),
+            ProviderKind::Antigravity,
+        )
+        .unwrap();
+        let items = &input["properties"]["todos"]["items"];
+        assert_eq!(items["type"], "object");
+        assert!(items.get("$ref").is_none(), "{items}");
+        assert_eq!(items["required"], json!(["content", "status", "priority"]));
+        let output = sanitize_output_schema(
+            &ycoding_schema::parse_json(&contract["outputSchema"].to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(output["properties"]["todos"]["items"]["type"], "object");
+        assert!(output["properties"]["todos"]["items"].get("$ref").is_none());
+
+        let catalog = render_compact_tool_catalog(&[(
+            "todowrite".into(),
+            "todowrite".into(),
+            contract["description"].as_str().unwrap().into(),
+            input,
+        )]);
+        assert!(
+            catalog.contains(
+                "- `todowrite`(todos: {content: string, priority: \"high\"|\"medium\"|\"low\", status: \"pending\"|\"in_progress\"|\"completed\"|\"cancelled\"}[])"
+            ),
+            "{catalog}"
+        );
     }
 }

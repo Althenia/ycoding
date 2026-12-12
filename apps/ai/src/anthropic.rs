@@ -302,6 +302,20 @@ fn server_type(name: &LosslessString) -> Option<&'static str> {
         _ => None,
     }
 }
+fn historical_tool(
+    label: &str,
+    id: &LosslessString,
+    name: &LosslessString,
+    data: &JsonValue,
+) -> JsonValue {
+    let evidence = json::object([
+        ("id", s(id.clone())),
+        ("name", s(name.clone())),
+        ("data", data.clone()),
+    ]);
+    text_block(format!("{label}: {}", ycoding_schema::stringify_json(&evidence)).into())
+}
+
 fn options(request: &Request) -> Option<&JsonValue> {
     request
         .provider_options
@@ -515,6 +529,7 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
             continue;
         }
         let mut content = Vec::new();
+        let mut historical_tools = BTreeMap::new();
         for part in &message.content {
             let block = match (message.role, part) {
                 (Role::User | Role::Assistant, Part::Text(part)) => {
@@ -546,6 +561,28 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                         block
                     }
                 }
+                (Role::Assistant, Part::ToolCall(call))
+                    if call.provider_executed == Some(true)
+                        && server_type(&call.name).is_none() =>
+                {
+                    if call
+                        .provider_metadata
+                        .as_ref()
+                        .and_then(|value| get(value, "anthropic"))
+                        .is_some()
+                    {
+                        return Err(Error::invalid(
+                            "Unsupported Anthropic Messages server tool call in history",
+                        ));
+                    }
+                    historical_tools.insert(&call.id, &call.name);
+                    historical_tool(
+                        "Historical tool call reported by another provider",
+                        &call.id,
+                        &call.name,
+                        &call.input,
+                    )
+                }
                 (Role::Assistant, Part::ToolCall(call)) => {
                     if call.provider_executed != Some(true) && !pending.contains(&call.id) {
                         pending.push(call.id.clone());
@@ -567,6 +604,26 @@ pub fn lower(request: &Request) -> Result<JsonValue, Error> {
                 (Role::Assistant, Part::ToolResult(result))
                     if result.provider_executed == Some(true) =>
                 {
+                    if historical_tools.get(&result.id) == Some(&&result.name)
+                        && result
+                            .provider_metadata
+                            .as_ref()
+                            .and_then(|value| get(value, "anthropic"))
+                            .is_none()
+                    {
+                        let label = if matches!(result.result, ToolResultValue::Error(_)) {
+                            "Historical tool failure reported by another provider"
+                        } else {
+                            "Historical tool result reported by another provider"
+                        };
+                        content.push(historical_tool(
+                            label,
+                            &result.id,
+                            &result.name,
+                            &result.result.to_json(),
+                        ));
+                        continue;
+                    }
                     let kind=server_type(&result.name).ok_or_else(||Error::invalid(format!("Anthropic Messages does not know how to round-trip server tool result for {}",result.name.as_str().unwrap_or(""))))?;
                     json::object([
                         ("type", s(kind)),

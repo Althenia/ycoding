@@ -30,13 +30,6 @@
 .rl-pane-tab[data-tab="running"] { --companion-ink:var(--yc-green-ink); }
 .rl-pane-tab[data-tab="changes"] { --companion-ink:var(--yc-sky-ink); }
 .rl-pane-tab[data-tab="context"] { --companion-ink:var(--yc-violet-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="none"] { --effort-ink:var(--yc-ink-tertiary); }
-:is(.composer__effort, .composer-chip--effort)[data-level="minimal"] { --effort-ink:var(--yc-sky-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="low"] { --effort-ink:var(--yc-teal-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="medium"] { --effort-ink:var(--yc-mint-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="high"] { --effort-ink:var(--yc-amber-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="xhigh"] { --effort-ink:var(--yc-violet-ink); }
-:is(.composer__effort, .composer-chip--effort)[data-level="max"] { --effort-ink:var(--yc-coral-ink); }
 :is(.transcript-md, .transcript-md__code pre, .transcript-md__code code) { user-select:text; -webkit-user-select:text; }
 .rl-changes .rl-file-jump button { align-items:center; gap:8px; border:1px solid transparent; background:transparent; }
 .rl-changes .rl-file-jump button[data-selected="true"] { border-color:var(--yc-line-field); background:var(--yc-plane-raised); color:var(--yc-ink); }

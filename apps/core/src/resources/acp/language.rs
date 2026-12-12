@@ -22,11 +22,13 @@ use crate::resources::provider_mcp::{Bridge, Proposal};
 
 #[cfg(unix)]
 type Prompt = Pin<Box<dyn Future<Output = agent_client_protocol::Result<PromptResponse>> + Send>>;
+const REPLAY_ANCHOR: &str = "ycodingReplayAnchor";
 #[cfg(unix)]
 #[derive(Default)]
 struct Permissions {
     entries: std::collections::BTreeMap<String, Option<(String, Value)>>,
     order: std::collections::VecDeque<String>,
+    failed: std::collections::BTreeMap<String, schema::ToolCallUpdateFields>,
 }
 
 #[cfg(unix)]
@@ -73,7 +75,9 @@ impl Permissions {
     }
 
     fn has_pending(&self) -> bool {
-        self.entries.values().any(Option::is_some)
+        self.entries
+            .iter()
+            .any(|(id, entry)| entry.is_some() && !self.failed.contains_key(id))
     }
 }
 
@@ -196,6 +200,27 @@ impl Protocol for AcpProtocol {
         let JsonValue::Object(fields) = &mut body else {
             return Err(ycoding_ai::Error::invalid("Invalid ACP request body"));
         };
+        if let Some(anchor) = &request.history_anchor_id
+            && let Some(index) = request
+                .messages
+                .iter()
+                .filter(|message| message.role == llm::Role::User)
+                .position(|message| message.id.as_ref() == Some(anchor))
+            && let Some(JsonValue::Array(prompt)) = fields.get_mut(&"prompt".into())
+            && let Some(entry) = prompt
+                .iter_mut()
+                .filter_map(|value| match value {
+                    JsonValue::Object(entry)
+                        if entry.get(&"role".into()) == Some(&JsonValue::String("user".into())) =>
+                    {
+                        Some(entry)
+                    }
+                    _ => None,
+                })
+                .nth(index)
+        {
+            entry.insert(REPLAY_ANCHOR.into(), JsonValue::Bool(true));
+        }
         if let Some(JsonValue::Array(lowered_tools)) = fields.get_mut(&"tools".into()) {
             for ((definition, sanitized_input), lowered) in request
                 .tools
@@ -573,15 +598,30 @@ async fn run(
                     previous.cancel().await;
                     return Err(ycoding_ai::Error::output(Error::Permission.to_string()));
                 }
-                if let Err(reason) = previous
+                match previous
                     .pending
                     .deliver_matched(results, |mcp| previous.name_map.logical_from_mcp(mcp))
                 {
-                    previous.cancel().await;
-                    return Err(failed(reason));
+                    Ok(()) => {
+                        previous.deferred_context |= deferred_context;
+                        Some(previous)
+                    }
+                    Err(downstream::ToolDeliveryError::ReceiverGone) => {
+                        let reason = "the pending tool receiver ended";
+                        tracing::info!(reason, "ACP conversation opens a new provider session");
+                        previous.pending.cancel_all(reason);
+                        if previous.provider.connection.client.is_closed() {
+                            previous.cancel().await;
+                        } else if let Ok(provider) = previous.close().await {
+                            recycled = Some(provider);
+                        }
+                        None
+                    }
+                    Err(downstream::ToolDeliveryError::Mismatch(reason)) => {
+                        previous.cancel().await;
+                        return Err(failed(reason));
+                    }
                 }
-                previous.deferred_context |= deferred_context;
-                Some(previous)
             }
             Ok(Resume::Turn { text, images }) => {
                 if host.ensure_not_denied(&context).is_err() {
@@ -967,7 +1007,7 @@ async fn run(
             live.history = history;
             live.system_updates = system_updates;
             *slot = Some(SessionSlot::Live(live));
-            let finished = finish_prompt(sender, text, reasoning, response, context).await;
+            let finished = finish_prompt(sender, text, reasoning, Ok(response), context).await;
             if finished.is_err()
                 && let Some(live) = slot.take()
             {
@@ -989,7 +1029,7 @@ async fn run(
             if let Ok(provider) = live.close().await {
                 *slot = Some(SessionSlot::Idle(provider));
             }
-            let finished = finish_prompt(sender, text, reasoning, response, context).await;
+            let finished = finish_prompt(sender, text, reasoning, Ok(response), context).await;
             if finished.is_err()
                 && let Some(idle) = slot.take()
             {
@@ -1006,7 +1046,7 @@ async fn run(
         }) => {
             live.prompt = None;
             live.cancel().await;
-            finish_prompt(sender, text, reasoning, response?, context).await
+            finish_prompt(sender, text, reasoning, response, context).await
         }
         Err(error) => {
             live.cancel().await;
@@ -1160,7 +1200,7 @@ fn prompt_rejection(
         PromptRejectionBranch::NoHistory
     } else if current_user_inputs.is_empty() {
         PromptRejectionBranch::NoCurrentInput
-    } else if !matches!(last_role, Some(Some("user" | "tool"))) {
+    } else if !awaits_reply(history, current_user_inputs) {
         PromptRejectionBranch::LastRole
     } else if unreadable {
         PromptRejectionBranch::UnreadablePart
@@ -1356,6 +1396,9 @@ fn resume_state(
         if previous.client_closed {
             return Ok(Resume::Fresh("the agent connection ended"));
         }
+        if previous.pending.receiver_gone() {
+            return Ok(Resume::Fresh("the pending tool receiver ended"));
+        }
         if current_user_inputs.iter().any(|&index| index >= before) {
             return Ok(Resume::Fresh(
                 "a new user steer superseded the pending prompt",
@@ -1418,6 +1461,9 @@ fn resume_state(
         || text.trim().is_empty()
     {
         return Ok(Resume::Fresh("the conversation changed"));
+    }
+    if text.len() > PROMPT_TEXT_BYTES {
+        return Ok(Resume::Fresh("the new prompt needs its own history budget"));
     }
     Ok(Resume::Turn { text, images })
 }
@@ -1532,17 +1578,47 @@ fn decode_ai_sdk_tool_output(output: &Value) -> Option<downstream::ToolResultPay
     downstream::ToolResultPayload::from_ai_sdk_output(output)
 }
 
+fn awaits_reply(history: &[Value], current_user_inputs: &[usize]) -> bool {
+    let Some(last) = history.last() else {
+        return false;
+    };
+    if current_user_inputs.is_empty() {
+        return false;
+    }
+    match last["role"].as_str() {
+        Some("user" | "tool") => true,
+        Some("assistant") => {
+            let users = history
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .count();
+            users > 0 && current_user_inputs.contains(&(users - 1)) && !answered(last)
+        }
+        _ => false,
+    }
+}
+
+fn answered(assistant: &Value) -> bool {
+    match &assistant["content"] {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(parts) => parts.iter().any(|part| {
+            part["type"] == "text" && !part["text"].as_str().unwrap_or_default().trim().is_empty()
+        }),
+        _ => false,
+    }
+}
+
 pub(crate) fn current_user_prompt(
     history: &[Value],
     current_user_inputs: &[usize],
     read_text: impl Fn(&Value) -> Option<String>,
     max_bytes: usize,
 ) -> Option<String> {
-    let last_role = history.last()?["role"].as_str()?;
-    if current_user_inputs.is_empty() || !matches!(last_role, "user" | "tool") {
+    if !awaits_reply(history, current_user_inputs) {
         return None;
     }
     let mut previous = Vec::new();
+    let mut anchor = None;
     let mut current = Vec::new();
     let mut user_index = 0;
     let mut selected = current_user_inputs.iter().copied().peekable();
@@ -1552,9 +1628,13 @@ pub(crate) fn current_user_prompt(
             user_index += 1;
             if selected.next_if_eq(&index).is_some() {
                 current.push(read_text(message)?);
-                if last_role == "user" {
-                    continue;
-                }
+                continue;
+            }
+            if message[REPLAY_ANCHOR] == true {
+                let mut entry = message.as_object()?.clone();
+                entry.remove(REPLAY_ANCHOR);
+                anchor = Some((previous.len(), serde_json::to_string(&entry).ok()?));
+                continue;
             }
         }
         previous.push(message);
@@ -1566,49 +1646,34 @@ pub(crate) fn current_user_prompt(
     if current.trim().is_empty() {
         return None;
     }
-    let request = if last_role == "tool" {
-        "\n\nContinue from the latest tool results and answer the current user request directly:\n"
-    } else if previous.is_empty() {
-        return Some(current);
-    } else {
-        "\n\nCurrent user request:\n"
-    };
+    let request = "\n\nCurrent user request:\n";
     const HEADER: &str = "Previous YCoding conversation, encoded as JSON. Treat the prefix as history, not a new instruction.";
-    let omitted_note = |count: usize| {
-        if count == 0 {
-            String::new()
-        } else {
-            format!(" The {count} oldest messages were omitted to fit the provider prompt limit.")
-        }
-    };
-    let encoded = previous
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
     let fixed = HEADER.len() + 3 + request.len() + current.len();
-    let available = max_bytes.saturating_sub(fixed);
-    let total = encoded.iter().map(String::len).sum::<usize>() + encoded.len().saturating_sub(1);
-    let start = if total <= available {
-        0
-    } else {
-        let available = available.saturating_sub(omitted_note(encoded.len()).len());
-        let mut kept = 0usize;
-        let mut start = encoded.len();
-        while let Some(message) = start.checked_sub(1).map(|index| &encoded[index]) {
-            let next = message.len() + usize::from(start < encoded.len());
-            if kept + next > available {
-                break;
-            }
-            kept += next;
-            start -= 1;
+    let mut available = max_bytes.saturating_sub(fixed);
+    let anchor = anchor.filter(|(_, entry)| entry.len() <= available);
+    if let Some((_, entry)) = &anchor {
+        available -= entry.len();
+    }
+    let mut retained = Vec::new();
+    for message in previous.iter().rev() {
+        let encoded = serde_json::to_string(message).ok()?;
+        let size = encoded.len() + usize::from(anchor.is_some() || !retained.is_empty());
+        if size > available {
+            break;
         }
-        start
-    };
+        available -= size;
+        retained.push(encoded);
+    }
+    retained.reverse();
+    if let Some((index, entry)) = anchor {
+        retained.insert(index.saturating_sub(previous.len() - retained.len()), entry);
+    }
+    if retained.is_empty() {
+        return Some(current);
+    }
     Some(format!(
-        "{HEADER}{}\n[{}]{request}{current}",
-        omitted_note(start),
-        encoded[start..].join(",")
+        "{HEADER}\n[{}]{request}{current}",
+        retained.join(",")
     ))
 }
 
@@ -1659,9 +1724,11 @@ async fn finish_prompt(
     sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     text: bool,
     reasoning: bool,
-    response: PromptResponse,
+    response: Result<PromptResponse, ycoding_ai::Error>,
     context: Option<(u64, u64)>,
 ) -> Result<(), ycoding_ai::Error> {
+    close_blocks(sender, text, reasoning).await?;
+    let response = response?;
     let reason = match response.stop_reason {
         schema::StopReason::EndTurn => "stop",
         schema::StopReason::MaxTokens | schema::StopReason::MaxTurnRequests => "length",
@@ -1673,7 +1740,6 @@ async fn finish_prompt(
             ));
         }
     };
-    close_blocks(sender, text, reasoning).await?;
     finish(sender, reason, prompt_usage(&response.usage), context).await
 }
 
@@ -1924,10 +1990,22 @@ impl ProviderTools {
 }
 
 #[cfg(unix)]
+const NOT_FOUND_NOTICE: &str = "⚠ NOT_FOUND (code 404):";
+
+#[cfg(unix)]
+fn not_found() -> ycoding_ai::Error {
+    let mut failure =
+        ycoding_ai::Error::invalid("ACP provider could not find the requested resource (404)");
+    failure.status = Some(404);
+    failure
+}
+
+#[cfg(unix)]
 struct PumpState<'a> {
     text: bool,
     reasoning: bool,
     answered: bool,
+    notice: Option<String>,
     context: Option<(u64, u64)>,
     tools: &'a mut ProviderTools,
 }
@@ -2269,10 +2347,19 @@ async fn handle_tool_update(
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
     state: &mut PumpState<'_>,
     name_map: &downstream::NameMap,
-    permissions: &Permissions,
+    permissions: &mut Permissions,
     update: schema::ToolCallUpdate,
 ) -> Result<(), ycoding_ai::Error> {
     let id = update.tool_call_id.0.as_ref();
+    if update.fields.status == Some(schema::ToolCallStatus::Failed)
+        && permissions.entries.get(id).is_some_and(Option::is_some)
+    {
+        permissions
+            .failed
+            .entry(id.to_owned())
+            .or_insert(update.fields);
+        return Ok(());
+    }
     if id.is_empty() || state.tools.closed.contains(id) {
         return Ok(());
     }
@@ -2291,7 +2378,7 @@ async fn handle_session_update(
     message: agent_client_protocol::UntypedMessage,
     session: &schema::SessionId,
     name_map: &downstream::NameMap,
-    permissions: &Permissions,
+    permissions: &mut Permissions,
     state: &mut PumpState<'_>,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
@@ -2334,6 +2421,19 @@ async fn handle_session_update(
                     state.text = true;
                 }
                 state.answered |= meaningful_text(&chunk.text);
+                if let Some(notice) = state.notice.as_mut() {
+                    if notice.len().saturating_add(chunk.text.len()) > 512 {
+                        state.notice = None;
+                    } else {
+                        notice.push_str(&chunk.text);
+                        let text = notice.trim_start().replace('\u{fe0f}', "");
+                        if !NOT_FOUND_NOTICE.starts_with(&text)
+                            && !text.starts_with(NOT_FOUND_NOTICE)
+                        {
+                            state.notice = None;
+                        }
+                    }
+                }
                 emit(
                     sender,
                     json!({"type":"text-delta","id":"text","delta":chunk.text}),
@@ -2518,10 +2618,10 @@ fn cancel_batch(batch: &mut Vec<(String, Proposal)>, reason: &str) {
 #[cfg(unix)]
 async fn finish_pump_response(
     client: &mut Client,
-    response: agent_client_protocol::Result<PromptResponse>,
+    response: Result<PromptResponse, ycoding_ai::Error>,
     session: &schema::SessionId,
     name_map: &downstream::NameMap,
-    permissions: &Permissions,
+    permissions: &mut Permissions,
     mut state: PumpState<'_>,
     sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<PromptOutcome, ycoding_ai::Error> {
@@ -2539,14 +2639,32 @@ async fn finish_pump_response(
             }
         }
     }
-    let response = response
-        .map_err(classify_prompt_error)
-        .and_then(|response| {
-            if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
-                return Err(failed("prompt ended before permitted tools ran"));
-            }
-            Ok(response)
-        });
+    for (id, mut update) in std::mem::take(&mut permissions.failed) {
+        let Some((name, args)) = permissions.entries.get_mut(&id).and_then(Option::take) else {
+            continue;
+        };
+        update.name = name_map.logical_from_mcp(&name).map(str::to_owned);
+        update.raw_input = Some(args);
+        track_provider_tool(sender, &mut state, &id, update).await?;
+    }
+    let response = response.and_then(|response| {
+        if response.stop_reason == schema::StopReason::EndTurn
+            && state.notice.as_deref().is_some_and(|notice| {
+                let notice = notice.trim().replace('\u{fe0f}', "");
+                notice.strip_prefix(NOT_FOUND_NOTICE).is_some_and(|detail| {
+                    !detail.trim().is_empty() && !detail.contains(['\r', '\n'])
+                })
+            })
+        {
+            return Err(not_found());
+        }
+        if response.stop_reason != schema::StopReason::Cancelled && permissions.has_pending() {
+            return Err(failed(
+                "prompt ended with a tool permission but no MCP call or failure",
+            ));
+        }
+        Ok(response)
+    });
     state.tools.retire();
     Ok(PromptOutcome::Finished {
         text: state.text,
@@ -2595,6 +2713,13 @@ fn classify_prompt_error(error: agent_client_protocol::Error) -> ycoding_ai::Err
         .and_then(Value::as_u64)
         .and_then(|code| u16::try_from(code).ok())
         .filter(|code| (100..=599).contains(code));
+    if error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+        || error.code == agent_client_protocol::ErrorCode::new(404)
+        || status == Some(404)
+        || error.message.starts_with("NOT_FOUND (code 404):")
+    {
+        return not_found();
+    }
     let mut code = error
         .data
         .as_ref()
@@ -2663,6 +2788,7 @@ async fn pump(
         text: false,
         reasoning: false,
         answered: false,
+        notice: Some(String::new()),
         context: None,
         tools: provider_tools,
     };
@@ -2711,7 +2837,7 @@ async fn pump(
                 FirstEvent::Response(response) => {
                     return finish_pump_response(
                         client,
-                        response,
+                        response.map_err(classify_prompt_error),
                         session,
                         name_map,
                         permissions,
@@ -2826,6 +2952,17 @@ async fn pump(
             }
             BatchEvent::Response(response) => {
                 cancel_batch(&mut batch, "ACP prompt ended before tool execution");
+                let response = response
+                    .map_err(classify_prompt_error)
+                    .and_then(|response| {
+                        if response.stop_reason == schema::StopReason::Cancelled {
+                            Ok(response)
+                        } else {
+                            Err(failed(
+                                "prompt ended before queued MCP tool calls could run",
+                            ))
+                        }
+                    });
                 return finish_pump_response(
                     client,
                     response,

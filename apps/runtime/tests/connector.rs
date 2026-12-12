@@ -440,6 +440,130 @@ async fn connector_assets_deliver_metadata_then_exact_raw_bytes_and_empty_body()
 }
 
 #[compio::test]
+async fn aggregate_bulk_overflow_settles_only_the_overflowing_request_and_keeps_the_connection() {
+    const ASSET_BYTES: usize = 33 << 20;
+    let directory = std::env::temp_dir().join(format!("connector-overflow-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    support::insert_project("prj_connector_overflow", directory.to_str().unwrap()).await;
+    support::insert_session_of(
+        "prj_connector_overflow",
+        "ses_connector_overflow",
+        directory.to_str().unwrap(),
+        None,
+    )
+    .await;
+    let mut dispatcher = test_dispatcher();
+    dispatcher
+        .handle_asset(
+            "session.attachment.read",
+            |_, _: v5::SessionAttachmentReadRequest| async move {
+                ycoding_protocol::Asset::new(
+                    v5::SessionAttachmentReadResult {
+                        data: v5::SessionAssetMetadata {
+                            mime: text("application/octet-stream"),
+                            bytes: ASSET_BYTES as u64,
+                        },
+                    },
+                    vec![255; ASSET_BYTES],
+                )
+                .map_err(|error| ycoding_runtime::Failure::Invalid(error.to_string()))
+            },
+        )
+        .unwrap();
+    let mut relay = Relay::start(5, false, Budgets::default()).await;
+    let (control, connector, _) = setup(dispatcher, access(&relay, None)).await;
+    let opening = relay.opening().await;
+    wait_state(&control, State::On).await;
+    let read = |digest: &str| {
+        opening.request(
+            operation("session.attachment.read").operation_id,
+            session_scope("ses_connector_overflow"),
+            v5::SessionAttachmentReadRequest {
+                params: v5::SessionAttachmentReadRequestParams {
+                    session_id: text("ses_connector_overflow"),
+                    digest: text(&digest.repeat(64)),
+                },
+            }
+            .encode_to_vec(),
+        )
+    };
+    let first = read("1").await;
+    let started = relay.matching(opening.generation, |frame| matches!(&frame.body, Some(v5::frame::Body::BulkStart(start)) if start.request_id == first)).await;
+    let Some(v5::frame::Body::BulkStart(start)) = started.body else {
+        unreachable!()
+    };
+    assert_eq!(start.byte_count as usize, ASSET_BYTES);
+    let second = read("2").await;
+    let sibling = opening
+        .request(
+            operation("workspace.list").operation_id,
+            machine(),
+            v5::WorkspaceListRequest {
+                payload: Default::default(),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+    let (mut refused, mut served, mut transferred) = (false, false, false);
+    let mut bytes = 0;
+    let credit_window = Duration::from_millis(Budgets::default().rate_window_ms);
+    let deadline = std::time::Instant::now() + 2 * credit_window + connector_support::WAIT;
+    while !refused || !served || !transferred {
+        let seen = ycoding_core::exec::timeout(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            relay.frames.recv(),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("transfer stalled at {bytes} bytes (refused={refused}, served={served}, transferred={transferred})")
+        })
+        .unwrap();
+        assert_eq!(seen.generation, opening.generation);
+        match seen.frame.expect("the relay connection stays open").body {
+            Some(v5::frame::Body::Result(result)) if result.request_id == second => {
+                assert!(
+                    matches!(result.outcome, Some(v5::result::Outcome::Error(_))),
+                    "the overflowing request settles with a typed failure, never asset metadata"
+                );
+                refused = true;
+            }
+            Some(v5::frame::Body::Result(result)) if result.request_id == sibling => {
+                assert!(matches!(
+                    result.outcome,
+                    Some(v5::result::Outcome::Success(_))
+                ));
+                served = true;
+            }
+            Some(v5::frame::Body::BulkStart(other)) => {
+                panic!("unexpected transfer for {}", other.request_id)
+            }
+            Some(v5::frame::Body::BulkPiece(piece)) => {
+                assert_eq!(piece.transfer_id, start.transfer_id);
+                assert_eq!(piece.offset as usize, bytes);
+                bytes += piece.data.len();
+            }
+            Some(v5::frame::Body::BulkEnd(end)) => {
+                assert_eq!(end.transfer_id, start.transfer_id);
+                assert_eq!(end.byte_count as usize, ASSET_BYTES);
+                assert!(matches!(
+                    end.outcome,
+                    Some(v5::bulk_end::Outcome::Success(_))
+                ));
+                transferred = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(bytes, ASSET_BYTES);
+    assert_eq!(relay.upgrades(), 1);
+    assert!(relay.openings.try_recv().is_err());
+    wait_state(&control, State::On).await;
+    connector.shutdown().await.unwrap();
+    relay.shutdown().await;
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[compio::test]
 async fn descriptor_roles_close_local_and_remote_dispatch_in_both_directions() {
     let dispatcher = test_dispatcher();
     let request = request(

@@ -340,8 +340,12 @@ async fn usage_scopes_root_and_child_to_own_requests_and_subtree_adds_descendant
             Some(v5::ProviderRequestSummaryScope::ProviderrequestSummaryScopeSession as i32)
         );
         let leaf: v5::SessionUsageResult = success(
-            ready_call(
-                &mut client,"session.usage", session_scope("ses_wire_usage_child"), subtree("ses_wire_usage_child"))
+            client
+                .call(
+                    "session.usage",
+                    session_scope("ses_wire_usage_child"),
+                    subtree("ses_wire_usage_child"),
+                )
                 .await,
         );
         assert_eq!(leaf.data, child.data);

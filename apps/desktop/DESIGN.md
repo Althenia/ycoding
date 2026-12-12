@@ -659,6 +659,8 @@ Field Notes centers an active Session between persistent navigation and an optio
 
 ## Rules
 
+The model picker presents one base-named row for each typed speed family, including Recent. Model settings offer the reported speed routes separately and retain exact model, profile and variant validation.
+
 | ID | Status | Binding statement | Enforcing check |
 |---|---|---|---|
 | D1 | approved | Startup and reconnect MUST retain the saved shared-backend and managed-local flows, genuine loading and failure states, revision fences and explicit connection retry. Open Settings to inspect or change the saved backend. Unavailable reads MUST NEVER become successful empty results. Queued prompt submissions MUST survive reconnect and drain automatically in order with their stable idempotent input IDs. | `test/renderer.test.tsx`; `src/application.rs` |

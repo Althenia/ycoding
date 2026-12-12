@@ -290,6 +290,33 @@ test("subscription context displays measured occupancy instead of prompt-wide to
   }
 })
 
+test("readSnapshot omits out-of-window cacheRead and hitRatio from step diagnostics", () => {
+  const model = { providerID: "antigravity", id: "gemini-4-neon" }
+  const providerCache = { mechanism: "provider-reported", readReported: true, writeReported: false }
+  const assistant = (read: number) => ({
+    id: "msg_a",
+    type: "assistant",
+    model,
+    tokens: { input: 1000, output: 50, reasoning: 0, cache: { read, write: 0 } },
+    metadata: { "ycoding.contextUsed": 40_000 },
+    diagnostics: { contextLimit: 100_000, providerCache },
+    time: { created: 1, completed: 2 },
+  })
+  expect(readSnapshot({ messages: [assistant(200_000)] })?.contextWindow?.stepDiagnostics).toEqual({
+    uncachedInput: 1000,
+    output: 50,
+    reasoning: 0,
+  })
+  expect(readSnapshot({ messages: [assistant(60_000)] })?.contextWindow?.stepDiagnostics).toEqual({
+    uncachedInput: 1000,
+    output: 50,
+    reasoning: 0,
+  })
+  expect(readSnapshot({ messages: [assistant(30_000)] })?.contextWindow?.stepDiagnostics).toMatchObject({
+    cacheRead: 30_000,
+  })
+})
+
 test("Antigravity context display identifies the last provider reading through live and snapshot settlement", () => {
   const model = { providerID: "antigravity", id: "gemini-4-neon" }
   const first = applySessionEvent(createSessionView("ses_a"), event("session.diagnostics.updated", {

@@ -425,13 +425,22 @@ fn stash_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let state = std::env::var_os("XDG_STATE_HOME")
+    if let Some(state) = std::env::var_os("XDG_STATE_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
-        })?;
-    Some(state.join("ycoding").join("prompt-stash.jsonl"))
+        .filter(|path| path.is_absolute())
+    {
+        return Some(state.join("ycoding").join("prompt-stash.jsonl"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())?;
+    Some(
+        home.join(".ycoding")
+            .join("state")
+            .join("prompt-stash.jsonl"),
+    )
 }
 
 pub(crate) fn parse(text: &str) -> Vec<Value> {

@@ -2625,3 +2625,196 @@ async fn core_pool_saturation_and_deferred_wake_benchmark() {
     .await
     .unwrap();
 }
+
+static GLOBAL_POOL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
+
+struct GlobalPoolGuard(Arc<ycoding_core::exec::CorePool>);
+
+impl GlobalPoolGuard {
+    fn install(cores: usize) -> Self {
+        let pool = ycoding_core::exec::CorePool::new(cores).unwrap();
+        ycoding_core::exec::CorePool::install_global(Arc::clone(&pool));
+        Self(pool)
+    }
+}
+
+impl Drop for GlobalPoolGuard {
+    fn drop(&mut self) {
+        ycoding_core::exec::CorePool::clear_global();
+        self.0.shutdown();
+    }
+}
+
+async fn reads_stay_prompt_with_blocked_cores(
+    cores: usize,
+    blocked: impl FnOnce(usize, usize) -> Vec<usize>,
+    sessions: impl FnOnce(&remote_derived_support::Fixture) -> Vec<String>,
+) {
+    let _serial = GLOBAL_POOL.lock().await;
+    timeout(Duration::from_secs(60), async {
+        let guard = GlobalPoolGuard::install(cores);
+        let pool = Arc::clone(&guard.0);
+
+        let fixture = remote_derived_support::Fixture::new().await;
+        let sessions = sessions(&fixture);
+        let alpha_core = pool.core_for_session(&fixture.root);
+        let server = start(
+            fixture.environment(true).services.clone(),
+            standard().unwrap(),
+        )
+        .await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+
+        let mut wedges = Vec::new();
+        let mut releases = Vec::new();
+        for core in blocked(alpha_core, cores) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            wedges.push(pool.spawn_on_core(core, async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }));
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("core entered wedge");
+            releases.push(release_tx);
+        }
+        compio::time::sleep(Duration::from_millis(350)).await;
+
+        let calls = (0..12)
+            .map(|index| {
+                let client = client.clone();
+                let session = sessions[(index / 2) % sessions.len()].clone();
+                ycoding_core::exec::spawn(async move {
+                    if index % 2 == 0 {
+                        client
+                            .call(
+                                "session.list",
+                                Scope::Machine,
+                                domain_json(r#"{"query":{"limit":10}}"#),
+                            )
+                            .await
+                    } else {
+                        client
+                            .call(
+                                "session.get",
+                                Scope::Session(session.clone()),
+                                domain_json(&format!(
+                                    r#"{{"params":{{"sessionID":"{session}"}}}}"#
+                                )),
+                            )
+                            .await
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        let completed = timeout(Duration::from_secs(2), async {
+            for call in calls {
+                call.await.unwrap().unwrap();
+            }
+        })
+        .await;
+
+        for release in releases {
+            let _ = release.send(());
+        }
+        for wedge in wedges {
+            wedge.await.unwrap();
+        }
+
+        completed.expect("reads must not time out while CorePool workers are blocked");
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        fixture.close().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[compio::test]
+async fn session_list_and_session_get_stay_prompt_when_a_core_pool_worker_is_blocked() {
+    reads_stay_prompt_with_blocked_cores(
+        2,
+        |alpha_core, _| vec![alpha_core],
+        |fixture| vec![fixture.root.clone()],
+    )
+    .await;
+    reads_stay_prompt_with_blocked_cores(
+        2,
+        |alpha_core, cores| vec![(alpha_core + 1) % cores],
+        |fixture| vec![fixture.root.clone()],
+    )
+    .await;
+}
+
+#[compio::test]
+async fn reads_stay_prompt_when_two_of_three_core_pool_workers_are_blocked() {
+    reads_stay_prompt_with_blocked_cores(
+        3,
+        |alpha_core, cores| vec![alpha_core, (alpha_core + 1) % cores],
+        |fixture| vec![fixture.root.clone()],
+    )
+    .await;
+}
+
+#[compio::test]
+async fn simultaneous_reads_across_distinct_sessions_stay_prompt_while_a_core_is_blocked() {
+    reads_stay_prompt_with_blocked_cores(
+        2,
+        |alpha_core, _| vec![alpha_core],
+        |fixture| {
+            vec![
+                fixture.root.clone(),
+                fixture.child.clone(),
+                fixture.other.clone(),
+            ]
+        },
+    )
+    .await;
+}
+
+#[compio::test]
+async fn off_session_reads_settle_with_an_error_when_the_core_pool_has_stopped() {
+    let _serial = GLOBAL_POOL.lock().await;
+    timeout(Duration::from_secs(60), async {
+        let guard = GlobalPoolGuard::install(2);
+        let fixture = remote_derived_support::Fixture::new().await;
+        let server = start(
+            fixture.environment(true).services.clone(),
+            standard().unwrap(),
+        )
+        .await;
+        let origin = format!("http://{}", server.address());
+        let client = Client::connect(Endpoint::explicit(&origin, None).unwrap())
+            .await
+            .unwrap();
+        let list = || {
+            client.call(
+                "session.list",
+                Scope::Machine,
+                domain_json(r#"{"query":{"limit":10}}"#),
+            )
+        };
+        list().await.unwrap();
+
+        guard.0.shutdown();
+        let outcome = timeout(Duration::from_secs(10), list())
+            .await
+            .expect("a read the stopped core pool cannot run must settle instead of hanging");
+        assert!(
+            outcome.is_err(),
+            "a read that never ran must settle with a failure"
+        );
+
+        client.shutdown().await.unwrap();
+        server.shutdown().await.unwrap();
+        fixture.close().await;
+    })
+    .await
+    .unwrap();
+}

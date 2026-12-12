@@ -131,7 +131,7 @@ test("light and dark presentation retains contained public and workspace surface
           const rect = (selector) => { const node=document.querySelector(selector); if(!node) return null; const r=node.getBoundingClientRect(); return {top:r.top,bottom:r.bottom,height:r.height,width:r.width} };
           const style = (selector) => { const node=document.querySelector(selector); if(!node) return null; const s=getComputedStyle(node); return {font:s.fontFamily,border:s.borderColor,background:s.backgroundColor,color:s.color} };
           return {theme:document.documentElement.dataset.theme,viewport:innerHeight,scrollHeight:document.documentElement.scrollHeight,scrollWidth:document.documentElement.scrollWidth,
-            app:rect('.app'),workspace:rect('.workspace'),main:rect('.workspace__main'),scroll:rect('.workspace__scroll'),footer:rect('.site-footer'),features:rect('.features'),header:rect('.app-header'),strip:rect('.status-strip'),
+            app:rect('.app'),workspace:rect('.workspace'),main:rect('.workspace__main'),scroll:rect('.workspace__scroll'),footer:rect('.site-footer'),features:rect('.features'),header:rect('.app-header'),connection:rect('.remote-connection'),
             composer:style('.composer__row'),refresh:style('.new-session-composer__refresh'),attach:style('.composer__attach'),picker:style('.composer__controls .mini-picker__trigger'),input:style('.composer__input'),heroGlow:getComputedStyle(document.querySelector('.hero') ?? document.body,'::before').backgroundImage};
         })()`, (value: unknown) => { const record = decodeRecord(value); return { ...record, scrollWidth: (decodeNumber)(record["scrollWidth"]) } })
         console.log(JSON.stringify({ phase, name, width, theme, measures }))

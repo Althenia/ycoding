@@ -1318,3 +1318,280 @@ fn validation_notifies_once_without_commits_and_releases_cancelled_subscriptions
     drop((pending, completed));
     store.shutdown().unwrap();
 }
+
+fn session_record(id: &str) -> ycoding_store::session::Session {
+    ycoding_store::session::Session {
+        id: id.into(),
+        project_id: "prj_test".into(),
+        workspace_id: None,
+        parent_id: None,
+        fork_session_id: None,
+        fork_message_id: None,
+        fork_seq: None,
+        directory: "/synthetic".into(),
+        path: None,
+        title: "Synthetic".into(),
+        cost: 0.0,
+        tokens_input: 0,
+        tokens_output: 0,
+        tokens_reasoning: 0,
+        tokens_cache_read: 0,
+        tokens_cache_write: 0,
+        revert: None,
+        permission: None,
+        autonomy: None,
+        autonomy_revision: 0,
+        orchestration_revision: 0,
+        agent: None,
+        model: None,
+        profile_binding: None,
+        daybreak: None,
+        time_created: 1,
+        time_updated: 1,
+        time_archived: None,
+        time_active: None,
+        time_pinned: None,
+        time_suspended: None,
+        usage_pruned_through: None,
+        origin: None,
+        scope: "bound".into(),
+    }
+}
+
+fn session_request(
+    session: &str,
+    id: &str,
+    model: &str,
+    time: i64,
+    input: i64,
+    cost: Option<f64>,
+) -> ycoding_store::resources::Request {
+    ycoding_store::resources::Request {
+        id: id.into(),
+        session_id: session.into(),
+        input_id: None,
+        assistant_message_id: None,
+        connection_identity_digest: None,
+        source: "step".into(),
+        agent: "build".into(),
+        model: Document::new(
+            parse_json(&format!(r#"{{"providerID":"local","id":"{model}"}}"#)).unwrap(),
+        )
+        .unwrap(),
+        route_id: "synthetic".into(),
+        prompt_cache_key: "synthetic".into(),
+        system_digest: "synthetic".into(),
+        tool_digest: "synthetic".into(),
+        request: time,
+        attempts: 1 + time % 2,
+        invalidation: "none".into(),
+        continuation: "full".into(),
+        cache_read_reported: Some(1),
+        timing: None,
+        cost,
+        tokens: Document::new(
+            parse_json(&format!(
+                r#"{{"input":{input},"output":3,"reasoning":1,"cache":{{"read":2,"write":0}}}}"#
+            ))
+            .unwrap(),
+        )
+        .unwrap(),
+        time_created: time,
+        usage_anchor: None,
+        outcome: Some("completed".into()),
+    }
+}
+
+type Measures = (Vec<i64>, Vec<ycoding_store::Decimal>);
+
+fn session_measures(
+    store: &Store,
+    span: i64,
+) -> std::collections::BTreeMap<(String, String), Measures> {
+    use ycoding_store::{KeyPart, tuple_key, usage_cells::CellTable};
+    let family = "session".into();
+    let start = tuple_key(&[KeyPart::String(&family), KeyPart::I64(span)]);
+    let end = tuple_key(&[KeyPart::String(&family), KeyPart::I64(span + 1)]);
+    let mut measures = std::collections::BTreeMap::<(String, String), Measures>::new();
+    for cell in store
+        .snapshot()
+        .unwrap()
+        .scan::<CellTable>(
+            std::ops::Bound::Included(start.as_slice()),
+            std::ops::Bound::Excluded(end.as_slice()),
+            usize::MAX,
+        )
+        .unwrap()
+    {
+        let key = (
+            cell.dimensions.session_id.to_utf8().unwrap(),
+            ycoding_schema::stringify_json(cell.dimensions.model.value()),
+        );
+        let entry = measures.entry(key).or_insert_with(|| {
+            (
+                vec![0; cell.counts.len()],
+                vec![ycoding_store::Decimal::default(); cell.amounts.len()],
+            )
+        });
+        for (left, right) in entry.0.iter_mut().zip(&cell.counts) {
+            *left += right;
+        }
+        for (left, right) in entry.1.iter_mut().zip(&cell.amounts) {
+            *left = left.checked_add(right).unwrap();
+        }
+    }
+    measures
+}
+
+#[test]
+fn session_totals_backfill_online_and_track_every_leaf_change_in_one_row_per_model() {
+    use ycoding_store::{
+        project,
+        resources::RequestTable,
+        session::SessionTable,
+        usage_cells::{self, SESSION_TOTAL_SPAN},
+    };
+    let fixture = Fixture::new();
+    let client = fixture.store().client().clone();
+    fixture
+        .store()
+        .submit(|tx| {
+            project::ProjectTable::insert(
+                tx,
+                &project::Project {
+                    id: "prj_test".into(),
+                    worktree: "/synthetic".into(),
+                    vcs: None,
+                    name: None,
+                    icon_url: None,
+                    icon_url_override: None,
+                    icon_color: None,
+                    time_created: 1,
+                    time_updated: 1,
+                    time_initialized: None,
+                    sandboxes: vec![],
+                    commands: None,
+                },
+            )?;
+            for id in ["ses_alpha", "ses_beta", "ses_gamma"] {
+                SessionTable::insert(tx, &session_record(id))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    let request = |index: i64| {
+        let session = ["ses_alpha", "ses_beta", "ses_gamma"][index as usize % 3];
+        let model = if index % 4 == 0 { "beta" } else { "alpha" };
+        session_request(
+            session,
+            &format!("prq_{index:05}"),
+            model,
+            index * 7 * 60_000,
+            10 + index,
+            (index % 5 != 0).then_some(0.125),
+        )
+    };
+    let rows = (0..600).map(request).collect::<Vec<_>>();
+    fixture
+        .store()
+        .submit(move |tx| {
+            rows.iter()
+                .try_for_each(|row| RequestTable::insert(tx, row))
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.settle();
+    assert!(
+        session_measures(fixture.store(), SESSION_TOTAL_SPAN).is_empty(),
+        "totals wait for their backfill cursor"
+    );
+
+    let mut next = 600;
+    let mut rounds = 0;
+    while !usage_cells::maintain(&client).unwrap() {
+        rounds += 1;
+        let created = request(next);
+        let replaced = {
+            let mut row = request(rounds * 37 % 600);
+            row.tokens = Document::new(
+                parse_json(
+                    r#"{"input":999,"output":9,"reasoning":0,"cache":{"read":0,"write":7}}"#,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            row.cost = None;
+            row
+        };
+        let removed = RequestTable::primary_key(&request(rounds * 53 % 600 + 1));
+        next += 1;
+        fixture
+            .store()
+            .submit(move |tx| {
+                RequestTable::insert(tx, &created)?;
+                RequestTable::put(tx, &replaced)?;
+                RequestTable::delete(tx, &removed)?;
+                Ok(())
+            })
+            .unwrap()
+            .wait()
+            .unwrap();
+        fixture.settle();
+    }
+    assert!(
+        rounds >= 3,
+        "the backfill ran in bounded batches across writes"
+    );
+    assert!(usage_cells::ready(&client.snapshot().unwrap()).unwrap());
+
+    let expected = session_measures(fixture.store(), 900_000);
+    let totals = session_measures(fixture.store(), SESSION_TOTAL_SPAN);
+    assert_eq!(totals.len(), 6, "three Sessions times two models");
+    assert_eq!(totals, expected);
+    for session in ["ses_alpha", "ses_beta", "ses_gamma"] {
+        let cells =
+            usage_cells::session_totals(&client.snapshot().unwrap(), &session.into()).unwrap();
+        assert_eq!(cells.len(), 2, "{session}");
+        assert!(
+            cells
+                .iter()
+                .all(|cell| cell.dimensions.session_id.as_str() == Some(session))
+        );
+    }
+
+    let late = request(next);
+    fixture
+        .store()
+        .submit(move |tx| RequestTable::insert(tx, &late))
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.settle();
+    assert_eq!(
+        session_measures(fixture.store(), SESSION_TOTAL_SPAN),
+        session_measures(fixture.store(), 900_000),
+        "a completed backfill keeps totals incremental"
+    );
+
+    fixture
+        .store()
+        .submit(|tx| {
+            for id in ["ses_alpha", "ses_beta", "ses_gamma"] {
+                ycoding_store::session::delete(tx, &id.into())?;
+            }
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+    fixture.settle();
+    assert!(session_measures(fixture.store(), SESSION_TOTAL_SPAN).is_empty());
+    fixture.engine().purge().unwrap();
+    assert_eq!(
+        fixture.scalar("SELECT count(*) FROM usage_cell WHERE family='session'"),
+        0.0
+    );
+}

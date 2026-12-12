@@ -879,14 +879,13 @@ fn event_batch_frame(
     subscription_id: &str,
     scope: v5::Scope,
     source_epoch: &str,
-    delivery_ordinal: Option<u64>,
     record: v5::EventRecord,
-) -> Vec<u8> {
+) -> v5::Frame {
     v5::Frame {
         revision: limits::REVISION as u32,
         connection_epoch: Some(connection_epoch.to_owned()),
         ledger: Some(v5::LedgerClass::Event as i32),
-        delivery_ordinal,
+        delivery_ordinal: None,
         tiny_consumed_through: None,
         body: Some(v5::frame::Body::EventBatch(v5::EventBatch {
             subscription_id: subscription_id.to_owned(),
@@ -895,7 +894,77 @@ fn event_batch_frame(
             events: vec![record],
         })),
     }
-    .encode_to_vec()
+}
+
+fn bounded_frame(frame: &v5::Frame) -> Option<Vec<u8>> {
+    (frame.encoded_len() <= limits::SERVER_FRAME_BYTES as usize).then(|| frame.encode_to_vec())
+}
+
+async fn publish_event(
+    publisher: &TrackPublisher,
+    mut frame: v5::Frame,
+    next_ordinal: &mut u64,
+) -> Result<(), (PublishDoneCode, &'static str)> {
+    let backpressure = (PublishDoneCode::TooFarBehind, "track backpressure");
+    frame.delivery_ordinal = Some(*next_ordinal);
+    if let Some(bytes) = bounded_frame(&frame) {
+        if !publisher.send(bytes) {
+            return Err(backpressure);
+        }
+        *next_ordinal += 1;
+        return Ok(());
+    }
+    let encoded_frame_bytes = frame.encoded_len();
+    let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body else {
+        return Err((PublishDoneCode::InternalError, "invalid event frame"));
+    };
+    let record = batch.events.pop().expect("event frame contains one record");
+    let total_bytes = record.encoded_len();
+    if total_bytes > limits::BULK_MESSAGE_BYTES as usize {
+        tracing::warn!(
+            type_name = record.event.type_name,
+            sequence = record.durable.as_ref().map(|position| position.sequence),
+            encoded_frame_bytes,
+            encoded_record_bytes = total_bytes,
+            "event track ended because an event exceeds the transfer bound"
+        );
+        return Err((
+            PublishDoneCode::InternalError,
+            "event exceeds transfer bound",
+        ));
+    }
+    let fragment_type = v5::TrackEventFragment::full_name();
+    let record_bytes = record.encode_to_vec();
+    let piece_bytes = limits::BULK_PIECE_BYTES as usize;
+    for (index, data) in record_bytes.chunks(piece_bytes).enumerate() {
+        if let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body {
+            batch.events.clear();
+            batch.events.push(v5::EventRecord {
+                event_id: record.event_id.clone(),
+                created_ms: record.created_ms,
+                durable: None,
+                event: v5::TypedPayload {
+                    type_name: fragment_type.clone(),
+                    payload: v5::TrackEventFragment {
+                        total_bytes: total_bytes as u32,
+                        offset: (index * piece_bytes) as u32,
+                        data: data.to_vec(),
+                    }
+                    .encode_to_vec(),
+                },
+            });
+        }
+        frame.delivery_ordinal = Some(*next_ordinal);
+        let bytes = bounded_frame(&frame).ok_or((
+            PublishDoneCode::InternalError,
+            "event fragment exceeds frame bound",
+        ))?;
+        if !publisher.send_wait(bytes).await {
+            return Err(backpressure);
+        }
+        *next_ordinal += 1;
+    }
+    Ok(())
 }
 
 fn close_matching_subgroups(
@@ -1036,27 +1105,26 @@ pub(crate) async fn run_session_live_track(
                         LiveLane::Durable => {
                             let closures = closed_subgroups(&item);
                             close_matching_subgroups(&mut subgroups, &closures);
-                            let ordinal = next_ordinal;
-                            next_ordinal += 1;
-                            let bytes = event_batch_frame(
+                            let frame = event_batch_frame(
                                 &connection_epoch,
                                 &sub_id,
                                 scope.clone(),
                                 &source_epoch,
-                                Some(ordinal),
                                 record,
                             );
-                            if !publisher.send(bytes) {
+                            if let Err((code, reason)) =
+                                publish_event(&publisher, frame, &mut next_ordinal).await
+                            {
                                 tracing::info!(
                                     connection = %connection_epoch,
                                     track = %track_name,
-                                    cause = "track_backpressure",
-                                    "session live track ended because outbound queue rejected a durable frame"
+                                    reason,
+                                    "session live track ended during event delivery"
                                 );
                                 for (_, delta) in subgroups.drain() {
                                     delta.finish();
                                 }
-                                publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
+                                publisher.end(code, reason);
                                 return;
                             }
                             if let Some(reason) = terminal_lifecycle(&item) {
@@ -1068,14 +1136,19 @@ pub(crate) async fn run_session_live_track(
                             }
                         }
                         delta_lane => {
-                            let bytes = event_batch_frame(
+                            let frame = event_batch_frame(
                                 &connection_epoch,
                                 &sub_id,
                                 scope.clone(),
                                 &source_epoch,
-                                None,
                                 record,
                             );
+                            let Some(bytes) = bounded_frame(&frame) else {
+                                if let Some(delta) = subgroups.remove(&delta_lane) {
+                                    delta.reset_timeout();
+                                }
+                                continue;
+                            };
                             let entry = match subgroups.entry(delta_lane.clone()) {
                                 std::collections::hash_map::Entry::Occupied(entry) => {
                                     entry.into_mut()
@@ -1183,24 +1256,23 @@ pub(crate) async fn run_index_track(
                     let Some(record) = index_notice(&item, &core, remote) else {
                         continue;
                     };
-                    let ordinal = next_ordinal;
-                    next_ordinal += 1;
-                    let bytes = event_batch_frame(
+                    let frame = event_batch_frame(
                         &connection_epoch,
                         sub_id,
                         scope.clone(),
                         &source_epoch,
-                        Some(ordinal),
                         record,
                     );
-                    if !publisher.send(bytes) {
+                    if let Err((code, reason)) =
+                        publish_event(&publisher, frame, &mut next_ordinal).await
+                    {
                         tracing::info!(
                             connection = %connection_epoch,
                             track = "index",
-                            cause = "track_backpressure",
-                            "index track ended because outbound queue rejected a frame"
+                            reason,
+                            "index track ended during event delivery"
                         );
-                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
+                        publisher.end(code, reason);
                         return;
                     }
                 }
@@ -1403,24 +1475,23 @@ async fn run_session_log_track_with_subscribe<S>(
                             payload: record.item.encode_to_vec(),
                         },
                     };
-                    let ordinal = next_ordinal;
-                    next_ordinal += 1;
-                    let bytes = event_batch_frame(
+                    let frame = event_batch_frame(
                         &connection_epoch,
                         &sub_id,
                         scope.clone(),
                         &source_epoch,
-                        Some(ordinal),
                         event_record,
                     );
-                    if !publisher.send(bytes) {
+                    if let Err((code, reason)) =
+                        publish_event(&publisher, frame, &mut next_ordinal).await
+                    {
                         tracing::info!(
                             connection = %connection_epoch,
                             track = %track_name,
-                            cause = "track_backpressure",
-                            "session log track ended because outbound queue rejected a frame"
+                            reason,
+                            "session log track ended during event delivery"
                         );
-                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
+                        publisher.end(code, reason);
                         return;
                     }
                     next = Some(entry.seq);
@@ -1445,24 +1516,23 @@ async fn run_session_log_track_with_subscribe<S>(
                             payload: synced_item.encode_to_vec(),
                         },
                     };
-                    let ordinal = next_ordinal;
-                    next_ordinal += 1;
-                    let bytes = event_batch_frame(
+                    let frame = event_batch_frame(
                         &connection_epoch,
                         &sub_id,
                         scope.clone(),
                         &source_epoch,
-                        Some(ordinal),
                         synced_record,
                     );
-                    if !publisher.send(bytes) {
+                    if let Err((code, reason)) =
+                        publish_event(&publisher, frame, &mut next_ordinal).await
+                    {
                         tracing::info!(
                             connection = %connection_epoch,
                             track = %track_name,
-                            cause = "track_backpressure",
-                            "session log track ended because outbound queue rejected a synced frame"
+                            reason,
+                            "session log track ended during sync delivery"
                         );
-                        publisher.end(PublishDoneCode::TooFarBehind, "track backpressure");
+                        publisher.end(code, reason);
                         return;
                     }
                     hydrated = true;
@@ -1549,6 +1619,41 @@ mod tests {
         ycoding_store::{Metadata, Options, Store, native, session::Event},
     };
     use ycoding_protocol::validate_binary;
+
+    #[test]
+    fn track_frame_bound_includes_the_envelope() {
+        let mut frame = event_batch_frame(
+            "connection",
+            "log",
+            v5::Scope {
+                target: Some(v5::scope::Target::Machine(v5::Empty {})),
+            },
+            "source",
+            v5::EventRecord {
+                event_id: "event".into(),
+                created_ms: 1,
+                durable: None,
+                event: v5::TypedPayload {
+                    type_name: v5::IndexNotice::full_name(),
+                    payload: vec![0; limits::SERVER_FRAME_BYTES as usize],
+                },
+            },
+        );
+        frame.delivery_ordinal = Some(128);
+        let cap = limits::SERVER_FRAME_BYTES as usize;
+        let overhead = frame.encoded_len() - cap;
+        for size in [cap - 1, cap, cap + 1] {
+            let Some(v5::frame::Body::EventBatch(batch)) = &mut frame.body else {
+                unreachable!()
+            };
+            batch.events[0].event.payload.resize(size - overhead, 0);
+            assert_eq!(frame.encoded_len(), size);
+            assert_eq!(
+                bounded_frame(&frame).as_ref().map(Vec::len),
+                (size <= cap).then_some(size)
+            );
+        }
+    }
 
     struct NoLocations;
 

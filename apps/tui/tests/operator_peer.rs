@@ -423,7 +423,7 @@ enum Payload {
     Signed,
 }
 
-/// An installer-managed `$HOME/.local/bin` holding this build as `ycoding`, plus the fake
+/// An installer-managed `$HOME/.ycoding/bin` holding this build as `ycoding`, plus the fake
 /// GitHub release boundary (`curl`) and platform (`uname`) on `PATH`.
 struct Install {
     root: std::path::PathBuf,
@@ -447,7 +447,7 @@ impl Install {
             .unwrap_or_else(|error| panic!("{} is not a fresh root: {error}", root.display()));
         let install = Self { root };
         for directory in [
-            "home/.local/bin",
+            "home/.ycoding/bin",
             "bin",
             "fixture/assets",
             "state",
@@ -479,7 +479,7 @@ impl Install {
     }
 
     fn dir(&self) -> std::path::PathBuf {
-        self.root.join("home/.local/bin")
+        self.root.join("home/.ycoding/bin")
     }
 
     fn fixture(&self) -> std::path::PathBuf {
@@ -655,7 +655,13 @@ impl Install {
         let (done, finished) = oneshot::channel();
         let mut arguments = vec!["update"];
         arguments.extend_from_slice(args);
-        let mut command = self.command(&self.dir().join("ycoding"), &arguments);
+        let executable = self.dir().join("ycoding");
+        let executable = if executable.exists() {
+            executable
+        } else {
+            self.root.join("home/.local/bin/ycoding")
+        };
+        let mut command = self.command(&executable, &arguments);
         let update = async move {
             let output = compio::runtime::spawn_blocking(move || command.output().unwrap())
                 .await
@@ -691,6 +697,32 @@ fn asset_requests(version: &str) -> [String; 2] {
         format!("{base}/ycoding-{version}-checksums.txt"),
         format!("{base}/ycoding-{version}-darwin-arm64.tar.gz"),
     ]
+}
+
+#[compio::test]
+async fn update_migrates_verified_legacy_install_and_restarts_from_new_directory() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.15.2");
+    let legacy = install.root.join("home/.local/bin");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::rename(install.dir(), &legacy).unwrap();
+    std::fs::write(legacy.join("unrelated"), "keep").unwrap();
+    install.releases(&[("v0.15.2", false, false)]);
+    install.publish("0.15.2", Payload::Signed, |_| {});
+    let output = install.update_against(&[], &[]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("Migrating ycoding 0.15.2"));
+    assert!(install.dir().join("ycoding").is_file());
+    assert!(install.dir().join(".ycoding-native-release").is_file());
+    assert!(!legacy.join("ycoding").exists());
+    assert!(!legacy.join(".ycoding-native-release").exists());
+    assert_eq!(
+        std::fs::read_to_string(legacy.join("unrelated")).unwrap(),
+        "keep"
+    );
+    assert!(install.log().contains("ycoding service restart\n"));
 }
 
 #[test]
@@ -781,7 +813,7 @@ fn update_refuses_unmanaged_executables_and_unverified_installations() {
     assert_eq!(elsewhere.status.code(), Some(1));
     let stderr = text(&elsewhere.stderr);
     assert!(stderr.contains("self-update is unavailable"), "{stderr}");
-    assert!(stderr.contains(".local/bin/ycoding"), "{stderr}");
+    assert!(stderr.contains(".ycoding/bin/ycoding"), "{stderr}");
     assert_eq!(install.requests(), Vec::<String>::new());
 
     write_executable(
@@ -942,7 +974,7 @@ fn update_restores_the_previous_install_when_replacement_fails() {
     install.publish("0.15.2", Payload::Signed, |_| {});
     write_executable(
         &install.root.join("bin/mv"),
-        "#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ \"$destination\" = \"$HOME/.local/bin/.ycoding-native-release\" ] && [ ! -e \"$FIXTURE/mv-failed\" ]; then touch \"$FIXTURE/mv-failed\"; exit 70; fi\nexec /bin/mv \"$@\"\n",
+        "#!/bin/sh\ndestination=\nfor argument do destination=$argument; done\nif [ \"$destination\" = \"$HOME/.ycoding/bin/.ycoding-native-release\" ] && [ ! -e \"$FIXTURE/mv-failed\" ]; then touch \"$FIXTURE/mv-failed\"; exit 70; fi\nexec /bin/mv \"$@\"\n",
     );
     let output = install.update(&[]);
     assert_eq!(output.status.code(), Some(1));
@@ -954,4 +986,46 @@ fn update_restores_the_previous_install_when_replacement_fails() {
     assert!(!text(&output.stdout).contains("Updated"));
     assert_eq!(install.snapshot(), before);
     assert_eq!(install.receipt().split(' ').next(), Some("0.15.1"));
+}
+
+#[test]
+fn update_force_reinstalls_same_or_older_version_and_restarts_server_regardless() {
+    if !pinned_signing() {
+        return;
+    }
+    let install = Install::new("0.15.2");
+    install.releases(&[("v0.15.2", false, false)]);
+    install.publish("0.15.2", Payload::Signed, |_| {});
+    let output = install.update(&["-f"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(
+        stdout.starts_with("Reinstalling ycoding 0.15.2\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Updated ycoding to 0.15.2\n"), "{stdout}");
+    assert!(
+        !stdout.contains("YCODING_PROGRESS"),
+        "progress protocol lines must not leak to stdout: {stdout}"
+    );
+    assert!(
+        stdout.ends_with(
+            "Restarting the background server...\nManaged runtime restarted (PID 4242)\nRestarted the background server\n"
+        ),
+        "{stdout}"
+    );
+    assert!(install.log().ends_with("ycoding service restart\n"));
+
+    let newer = Install::new("0.15.3");
+    newer.releases(&[("v0.15.2", false, false)]);
+    newer.publish("0.15.2", Payload::Signed, |_| {});
+    let forced = newer.update(&["--force"]);
+    assert!(forced.status.success(), "{}", text(&forced.stderr));
+    let forced_stdout = text(&forced.stdout);
+    assert!(
+        forced_stdout.starts_with("Updating ycoding from 0.15.3 to 0.15.2\n"),
+        "{forced_stdout}"
+    );
+    assert!(newer.receipt().starts_with("0.15.2 "));
+    assert!(newer.log().ends_with("ycoding service restart\n"));
 }

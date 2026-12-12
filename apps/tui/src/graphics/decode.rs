@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
@@ -10,10 +11,8 @@ use ::image::{
     ImageReader, Rgba, RgbaImage,
 };
 
-const MIB: u64 = 1024 * 1024;
+pub(crate) const MIB: u64 = 1024 * 1024;
 
-pub(crate) const CACHE_BYTES: u64 = 128 * MIB;
-pub(crate) const QUEUE: usize = 8;
 pub(crate) const DEFAULT_CELL: (u16, u16) = (10, 20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -174,6 +173,18 @@ pub(crate) fn probe(bytes: &[u8], limits: &Limits) -> Result<(Format, u32, u32),
         .map_err(|error| refusal(error, limits))?;
     check(width, height, limits)?;
     Ok((format, width, height))
+}
+
+pub(crate) fn footprint(bytes: &[u8], limits: &Limits) -> Result<u64, Refusal> {
+    let (format, width, height) = probe(bytes, limits)?;
+    let canvas = u64::from(width) * u64::from(height) * 4;
+    let decoded = match format {
+        Format::Gif => limits
+            .frames_bytes
+            .min(canvas.saturating_mul(u64::from(limits.frames))),
+        Format::Png | Format::Jpeg | Format::WebP => canvas,
+    };
+    Ok(bytes.len() as u64 + decoded)
 }
 
 #[derive(Clone, Debug)]
@@ -366,18 +377,18 @@ impl Rendered {
     }
 }
 
-fn scaled(image: &RgbaImage, rect: PixelRect, width: u32, height: u32) -> RgbaImage {
+fn scaled(image: &RgbaImage, rect: PixelRect, width: u32, height: u32) -> Cow<'_, RgbaImage> {
     let full = rect.x == 0 && rect.y == 0 && (rect.width, rect.height) == image.dimensions();
-    let source = if full {
-        None
-    } else {
-        Some(imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height).to_image())
-    };
-    let source = source.as_ref().unwrap_or(image);
-    if source.dimensions() == (width, height) {
-        source.clone()
-    } else {
-        imageops::resize(source, width, height, FilterType::Triangle)
+    let view = imageops::crop_imm(image, rect.x, rect.y, rect.width, rect.height);
+    match (full, (rect.width, rect.height) == (width, height)) {
+        (true, true) => Cow::Borrowed(image),
+        (false, true) => Cow::Owned(view.to_image()),
+        _ => Cow::Owned(imageops::resize(
+            &*view,
+            width,
+            height,
+            FilterType::Triangle,
+        )),
     }
 }
 
@@ -532,6 +543,140 @@ pub(crate) mod tests {
         data[6..8].copy_from_slice(&width.to_le_bytes());
         data[8..10].copy_from_slice(&height.to_le_bytes());
         data
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = u32::MAX;
+        for byte in bytes {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        !crc
+    }
+
+    fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    fn apng_bytes(width: u32, height: u32, frames: u32) -> Vec<u8> {
+        let still = png_bytes(&solid(width, height, [10, 200, 30, 255]));
+        let mut chunks = Vec::new();
+        let mut at = 8;
+        while at < still.len() {
+            let len = u32::from_be_bytes(still[at..at + 4].try_into().unwrap()) as usize;
+            let kind: [u8; 4] = still[at + 4..at + 8].try_into().unwrap();
+            chunks.push((kind, still[at + 8..at + 8 + len].to_vec()));
+            at += 12 + len;
+        }
+        let ihdr = &chunks.iter().find(|(kind, _)| kind == b"IHDR").unwrap().1;
+        let idat: Vec<u8> = chunks
+            .iter()
+            .filter(|(kind, _)| kind == b"IDAT")
+            .flat_map(|(_, data)| data.clone())
+            .collect();
+        let control = |sequence: u32| {
+            let mut data = Vec::new();
+            for value in [sequence, width, height, 0, 0] {
+                data.extend_from_slice(&value.to_be_bytes());
+            }
+            data.extend_from_slice(&[0, 1, 0, 10, 0, 0]);
+            data
+        };
+        let mut out = still[..8].to_vec();
+        png_chunk(&mut out, b"IHDR", ihdr);
+        let mut actl = frames.to_be_bytes().to_vec();
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        png_chunk(&mut out, b"acTL", &actl);
+        png_chunk(&mut out, b"fcTL", &control(0));
+        png_chunk(&mut out, b"IDAT", &idat);
+        let mut sequence = 1;
+        for _ in 1..frames {
+            png_chunk(&mut out, b"fcTL", &control(sequence));
+            let mut fdat = (sequence + 1).to_be_bytes().to_vec();
+            fdat.extend_from_slice(&idat);
+            png_chunk(&mut out, b"fdAT", &fdat);
+            sequence += 2;
+        }
+        png_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    fn animated_webp(width: u32, height: u32, frames: u32) -> Vec<u8> {
+        let still = webp_bytes(width, height);
+        let vp8l = still[12..].to_vec();
+        let side = |value: u32| (value - 1).to_le_bytes()[..3].to_vec();
+        let riff_chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut chunk = kind.to_vec();
+            chunk.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            chunk.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                chunk.push(0);
+            }
+            chunk
+        };
+        let mut vp8x = vec![0x12, 0, 0, 0];
+        vp8x.extend(side(width));
+        vp8x.extend(side(height));
+        let mut body = b"WEBP".to_vec();
+        body.extend(riff_chunk(b"VP8X", &vp8x));
+        body.extend(riff_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+        for _ in 0..frames {
+            let mut frame = vec![0; 6];
+            frame.extend(side(width));
+            frame.extend(side(height));
+            frame.extend_from_slice(&[100, 0, 0, 0]);
+            frame.extend_from_slice(&vp8l);
+            body.extend(riff_chunk(b"ANMF", &frame));
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn large_animated_png_and_webp_decode_to_one_bounded_frame() {
+        for (bytes, format) in [
+            (apng_bytes(600, 400, 40), Format::Png),
+            (animated_webp(600, 400, 40), Format::WebP),
+        ] {
+            let decoded = decode(&bytes, &Limits::DEFAULT).expect("decode");
+            assert_eq!(decoded.format, format);
+            assert_eq!((decoded.width, decoded.height), (600, 400));
+            assert_eq!(decoded.frames.len(), 1);
+            assert_eq!(decoded.bytes(), 600 * 400 * 4);
+            assert_eq!(
+                footprint(&bytes, &Limits::DEFAULT),
+                Ok(bytes.len() as u64 + 600 * 400 * 4)
+            );
+        }
+    }
+
+    #[test]
+    fn footprint_reserves_encoded_bytes_and_the_largest_decoded_output() {
+        let gif = gif_bytes(4, 2, &[([1, 0, 0, 255], 50), ([2, 0, 0, 255], 50)]);
+        assert_eq!(
+            footprint(&gif, &Limits::DEFAULT),
+            Ok(gif.len() as u64 + 4 * 2 * 4 * 120)
+        );
+        let big = gif_header(4000, 4000);
+        assert_eq!(
+            footprint(&big, &Limits::DEFAULT),
+            Ok(big.len() as u64 + 64 * MIB)
+        );
+        let decoded = decode(&gif, &Limits::DEFAULT).expect("decode");
+        assert!(decoded.bytes() + gif.len() as u64 <= footprint(&gif, &Limits::DEFAULT).unwrap());
+        assert_eq!(
+            footprint(&gif_header(8000, 8000), &Limits::DEFAULT),
+            Err(Refusal::DecodedTooLarge { limit: 64 * MIB })
+        );
     }
 
     #[test]

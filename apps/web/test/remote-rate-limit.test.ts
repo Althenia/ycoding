@@ -53,7 +53,7 @@ async function harness(count: number, statusGate?: Promise<void>) {
     if (operation === "telemetry.consent.get")
       return { data: { noticeVersion: 1, consent: { enabled: false, noticeVersion: 1, decidedAt: 1 } } }
     if (operation === "session.snapshot") return fixtureSnapshot(request.sessionID!).data
-    if (operation === "session.log") return { data: [] }
+    if (operation === "session.log.read") return { data: [] }
     if (["session.todo.list", "session.permission.list", "session.guardrail.request.list", "session.pending.list"].includes(operation))
       return { data: [] }
     if (operation === "session.form.list") return []

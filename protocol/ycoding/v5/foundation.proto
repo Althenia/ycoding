@@ -236,6 +236,11 @@ message EventBatch {
   required string source_epoch = 3;
   repeated EventRecord events = 4;
 }
+message TrackEventFragment {
+  required uint32 total_bytes = 1;
+  required uint32 offset = 2;
+  required bytes data = 3;
+}
 message StreamEnd { required string subscription_id = 1; }
 enum LedgerClass { NORMAL = 1; EVENT = 2; BULK = 3; TINY = 4; }
 message Ping { required uint64 id = 1; }

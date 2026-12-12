@@ -29,6 +29,7 @@ pub const REBUILD_SLICE_PAGES: usize = 64;
 pub const REPORT_DEADLINE: Duration = Duration::from_secs(5);
 pub const MAINTENANCE_DEADLINE: Duration = Duration::from_secs(60);
 pub(super) const MAINTENANCE_SLICE_BUDGET: Duration = Duration::from_millis(2_500);
+const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 pub const REPORT_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub const ROW_BYTES: usize = 64 * 1024;
 pub const REPORT_ROWS: usize = 4096;
@@ -1687,7 +1688,7 @@ impl Handle {
                     interrupt.interrupt();
                 }
                 let error = cancellation.deadline();
-                let _ = receipt.recv();
+                let _ = receipt.recv_timeout(INTERRUPT_GRACE);
                 Err(error)
             }
         }

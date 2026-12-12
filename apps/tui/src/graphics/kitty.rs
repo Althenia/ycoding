@@ -135,6 +135,11 @@ impl Ids {
     pub(crate) fn release_placement(&mut self, id: PlacementId) {
         self.placements.release(id.0);
     }
+
+    #[cfg(test)]
+    pub(crate) fn live(&self) -> (usize, usize) {
+        (self.images.live.len(), self.placements.live.len())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -264,20 +269,23 @@ pub(crate) fn encode(command: &Command<'_>, pass: Passthrough, out: &mut Vec<u8>
 }
 
 fn chunked(out: &mut Vec<u8>, pass: Passthrough, first: &str, rest: &str, data: &[u8]) {
-    let encoded = base64(data);
-    let count = encoded.len().div_ceil(CHUNK);
+    const RAW: usize = CHUNK / 4 * 3;
+    let count = data.len().div_ceil(RAW);
     if count <= 1 {
-        apc(out, pass, first, &encoded);
+        apc(out, pass, first, &base64(data));
         return;
     }
-    for (index, chunk) in encoded.chunks(CHUNK).enumerate() {
+    let mut encoded = Vec::with_capacity(CHUNK);
+    for (index, chunk) in data.chunks(RAW).enumerate() {
         let more = u8::from(index + 1 < count);
         let control = if index == 0 {
             format!("{first},m={more}")
         } else {
             format!("{rest},m={more}")
         };
-        apc(out, pass, &control, chunk);
+        encoded.clear();
+        encode64(chunk, &mut encoded);
+        apc(out, pass, &control, &encoded);
     }
 }
 
@@ -306,8 +314,13 @@ fn apc(out: &mut Vec<u8>, pass: Passthrough, control: &str, payload: &[u8]) {
 }
 
 fn base64(data: &[u8]) -> Vec<u8> {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    encode64(data, &mut out);
+    out
+}
+
+fn encode64(data: &[u8], out: &mut Vec<u8>) {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     for chunk in data.chunks(3) {
         let bytes = [
             chunk[0],
@@ -323,7 +336,6 @@ fn base64(data: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 pub(crate) fn placeholder(row: u16, col: u16) -> Option<String> {

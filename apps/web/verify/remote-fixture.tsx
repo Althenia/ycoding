@@ -1607,7 +1607,7 @@ function createFixtureStore(): Fixture {
       return { status: "ok", value: { subscription_id: `sub_fixture_${++nextSubscriptionID}` } }
     }
     if (operation === "event.unsubscribe" && targetSessionID !== undefined) subscribedSessions.delete(targetSessionID)
-    if (operation === "session.log") return { status: "ok", value: { data: [], watermark: snapshotWatermark } }
+    if (operation === "session.log.read") return { status: "ok", value: { data: { items: [], watermark: snapshotWatermark } } }
     return { status: "ok", value: null }
   }
 

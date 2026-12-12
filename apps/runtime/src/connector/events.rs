@@ -152,10 +152,8 @@ impl Driver {
             self.events.unavailable.remove(&session);
             if let Some(starting) = self.events.starting.remove(&session) {
                 for (result, scope) in starting.deferred {
-                    if let Some(settled) =
-                        self.subscription_result(Settled::Result(result), scope)?
-                    {
-                        self.complete(settled)?;
+                    if let Some(result) = self.subscription_result(result, scope)? {
+                        self.respond(result)?;
                     }
                 }
             }
@@ -243,8 +241,8 @@ impl Driver {
             }
         }
         for (result, scope) in starting.deferred {
-            if let Some(settled) = self.subscription_result(Settled::Result(result), scope)? {
-                self.complete(settled)?;
+            if let Some(result) = self.subscription_result(result, scope)? {
+                self.respond(result)?;
             }
         }
         Ok(())
@@ -312,12 +310,9 @@ impl Driver {
     /// Rewrites a remote subscription result for the relay. `None` means the result waits for its Session interest.
     pub(super) fn subscription_result(
         &mut self,
-        settled: Settled,
+        mut result: v5::Result,
         scope: v5::Scope,
-    ) -> Result<Option<Settled>, Error> {
-        let Settled::Result(mut result) = settled else {
-            return Ok(Some(settled));
-        };
+    ) -> Result<Option<v5::Result>, Error> {
         if self.events.pending_logs.contains_key(&result.request_id)
             && matches!(result.outcome, Some(v5::result::Outcome::Success(_)))
             && let Some(v5::scope::Target::Session(session)) = scope.target.clone()
@@ -336,7 +331,7 @@ impl Driver {
                 Failure::Unavailable("Session event interest is unavailable".into())
                     .payload(descriptor),
             ));
-            return Ok(Some(Settled::Result(result)));
+            return Ok(Some(result));
         }
         if let Some(request) = self.events.pending_logs.remove(&result.request_id) {
             if let Some(v5::result::Outcome::Success(payload)) = &result.outcome {
@@ -392,16 +387,16 @@ impl Driver {
                     .associations
                     .insert(result.request_id.clone(), (id, scope));
             }
-            return Ok(Some(Settled::Result(result)));
+            return Ok(Some(result));
         }
         let Some(descriptor) = ycoding_protocol::OPERATIONS.iter().find(|operation| {
             operation.operation_id == result.operation_id
                 && operation.diagnostic_name == "event.subscribe"
         }) else {
-            return Ok(Some(Settled::Result(result)));
+            return Ok(Some(result));
         };
         if !matches!(result.outcome, Some(v5::result::Outcome::Success(_))) {
-            return Ok(Some(Settled::Result(result)));
+            return Ok(Some(result));
         }
         let Some(v5::scope::Target::Session(session)) = scope.target.clone() else {
             return Err(Error::Incompatible);
@@ -415,7 +410,7 @@ impl Driver {
                 Failure::Unavailable("Session event interest is unavailable".into())
                     .payload(descriptor),
             ));
-            return Ok(Some(Settled::Result(result)));
+            return Ok(Some(result));
         };
         result.outcome = Some(v5::result::Outcome::Success(v5::TypedPayload {
             type_name: descriptor.result_type.clone(),
@@ -427,7 +422,7 @@ impl Driver {
         self.events
             .associations
             .insert(result.request_id.clone(), (id, scope));
-        Ok(Some(Settled::Result(result)))
+        Ok(Some(result))
     }
 
     pub(super) fn settle_subscription(&mut self, request_id: &str) -> Result<(), Error> {
@@ -775,6 +770,15 @@ impl Driver {
                         }
                     }
                     Err(ProtocolError::Limit) => break,
+                    Err(ProtocolError::UnsupportedVariant) => {
+                        tracing::warn!(
+                            subscription = %id,
+                            sequence = seq,
+                            "remote log stream ended because the event requires a track transfer"
+                        );
+                        ended.push(id.clone());
+                        break;
+                    }
                     Err(error) => return Err(super::protocol_error(error)),
                 }
             }

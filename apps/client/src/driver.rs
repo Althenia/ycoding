@@ -405,6 +405,7 @@ struct Driver {
     tracks: HashMap<u64, TrackEntry>,
     next_track: u64,
     budgets: Arc<BudgetPool>,
+    fragment_budget: Arc<Semaphore>,
     close: Option<Close>,
     stop: Arc<Stop>,
 }
@@ -489,6 +490,7 @@ async fn run(
         tracks: HashMap::new(),
         next_track: 0,
         budgets: BudgetPool::new(),
+        fragment_budget: Arc::new(Semaphore::new(limits::BULK_MESSAGE_BYTES as usize)),
         close: None,
         stop: stop.clone(),
     };
@@ -743,6 +745,7 @@ impl Driver {
             end,
             cancel: cancel_rx,
             durable_budget: budget,
+            fragment_budget: self.fragment_budget.clone(),
             source_epoch: self.source_epoch.clone(),
             connection_epoch,
         }))
@@ -1293,8 +1296,100 @@ struct TrackTask {
     end: oneshot::Sender<Result<(), Error>>,
     cancel: oneshot::Receiver<Error>,
     durable_budget: BudgetSlice,
+    fragment_budget: Arc<Semaphore>,
     source_epoch: Arc<str>,
     connection_epoch: String,
+}
+
+const MALFORMED_FRAGMENT: Error = Error::ResyncRequired("invalid event fragment");
+
+struct PartialEvent {
+    batch: v5::EventBatch,
+    id: String,
+    created_ms: i64,
+    bytes: Vec<u8>,
+    total: usize,
+    permit: OwnedPermit,
+}
+
+fn assemble_event_batch(
+    fragment: &mut Option<PartialEvent>,
+    mut batch: v5::EventBatch,
+    budget: &Arc<Semaphore>,
+) -> Result<Option<(v5::EventBatch, Option<OwnedPermit>)>, Error> {
+    let fragment_type = v5::TrackEventFragment::full_name();
+    if !batch
+        .events
+        .iter()
+        .any(|record| record.event.type_name == fragment_type)
+    {
+        return if fragment.is_some() {
+            Err(MALFORMED_FRAGMENT)
+        } else {
+            Ok(Some((batch, None)))
+        };
+    }
+    if batch.events.len() != 1 {
+        return Err(MALFORMED_FRAGMENT);
+    }
+    let record = batch.events.pop().ok_or(MALFORMED_FRAGMENT)?;
+    if record.durable.is_some() {
+        return Err(MALFORMED_FRAGMENT);
+    }
+    let piece = decode_strict::<v5::TrackEventFragment>(&record.event.payload)
+        .map_err(|_| MALFORMED_FRAGMENT)?;
+    let total = piece.total_bytes as usize;
+    let offset = piece.offset as usize;
+    let end = offset + piece.data.len();
+    let bound = limits::BULK_PIECE_BYTES as usize;
+    if total > limits::BULK_MESSAGE_BYTES as usize
+        || piece.data.is_empty()
+        || !offset.is_multiple_of(bound)
+        || end > total
+        || piece.data.len() != (total - offset).min(bound)
+    {
+        return Err(MALFORMED_FRAGMENT);
+    }
+    if fragment.is_none() {
+        if offset != 0 {
+            return Err(MALFORMED_FRAGMENT);
+        }
+        let permit = budget
+            .try_acquire_owned(total)
+            .map_err(|_| Error::ResyncRequired("event transfer budget exhausted"))?;
+        *fragment = Some(PartialEvent {
+            batch: batch.clone(),
+            id: record.event_id.clone(),
+            created_ms: record.created_ms,
+            bytes: Vec::with_capacity(total),
+            total,
+            permit,
+        });
+    }
+    let partial = fragment.as_mut().ok_or(MALFORMED_FRAGMENT)?;
+    if partial.bytes.len() != offset
+        || partial.total != total
+        || partial.batch != batch
+        || partial.id != record.event_id
+        || partial.created_ms != record.created_ms
+    {
+        return Err(MALFORMED_FRAGMENT);
+    }
+    partial.bytes.extend_from_slice(&piece.data);
+    if end != total {
+        return Ok(None);
+    }
+    let partial = fragment.take().ok_or(MALFORMED_FRAGMENT)?;
+    let record =
+        decode_strict::<v5::EventRecord>(&partial.bytes).map_err(|_| MALFORMED_FRAGMENT)?;
+    if record.event_id != partial.id
+        || record.created_ms != partial.created_ms
+        || record.event.type_name == fragment_type
+    {
+        return Err(MALFORMED_FRAGMENT);
+    }
+    batch.events.push(record);
+    Ok(Some((batch, Some(partial.permit))))
 }
 
 async fn run_track(mut task: TrackTask) {
@@ -1303,6 +1398,7 @@ async fn run_track(mut task: TrackTask) {
         .as_ref()
         .map(|_| Arc::new(Semaphore::new(DELTA_BUDGET_BYTES)));
     let mut synced = false;
+    let mut fragment = None;
     let mut end = Some(task.end);
     let mut finish = |result: Result<(), Error>| {
         if let Some(end) = end.take() {
@@ -1378,7 +1474,21 @@ async fn run_track(mut task: TrackTask) {
                                 Err(async_channel::TrySendError::Closed(_)) => return,
                             }
                         } else {
-                            let Some(permit) = task.durable_budget.try_acquire(frame_bytes) else {
+                            let (batch, reassembled) = match assemble_event_batch(
+                                &mut fragment,
+                                batch,
+                                &task.fragment_budget,
+                            ) {
+                                Ok(Some(complete)) => complete,
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    finish(Err(error));
+                                    return;
+                                }
+                            };
+                            let Some(permit) = reassembled
+                                .or_else(|| task.durable_budget.try_acquire(frame_bytes))
+                            else {
                                 finish(Err(Error::ResyncRequired("event buffer is full")));
                                 return;
                             };
@@ -1447,6 +1557,9 @@ async fn run_track(mut task: TrackTask) {
                 ..
             } => {
                 match &task.kind {
+                    _ if fragment.is_some() => {
+                        finish(Err(Error::ResyncRequired("incomplete event transfer")));
+                    }
                     TrackKind::Log(plan) if !(plan.is_finite() && synced) => {
                         finish(Err(Error::ResyncRequired(
                             "stream ended without a complete replay",
@@ -1554,6 +1667,71 @@ fn send_disposition(sent: &AtomicBool) -> Error {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn fragments_hold_shared_budget_until_complete_or_abandoned() {
+        let piece = limits::BULK_PIECE_BYTES as usize;
+        let record = v5::EventRecord {
+            event_id: "event".into(),
+            created_ms: 7,
+            durable: Some(v5::DurablePosition {
+                aggregate_id: "session".into(),
+                sequence: 42,
+                version: 1,
+            }),
+            event: v5::TypedPayload {
+                type_name: "example".into(),
+                payload: vec![5; piece],
+            },
+        };
+        let bytes = record.encode_to_vec();
+        let fragment = |offset: usize| v5::EventBatch {
+            subscription_id: "log".into(),
+            scope: v5::Scope {
+                target: Some(v5::scope::Target::Session("session".into())),
+            },
+            source_epoch: "source".into(),
+            events: vec![v5::EventRecord {
+                event_id: record.event_id.clone(),
+                created_ms: record.created_ms,
+                durable: None,
+                event: v5::TypedPayload {
+                    type_name: v5::TrackEventFragment::full_name(),
+                    payload: v5::TrackEventFragment {
+                        total_bytes: bytes.len() as u32,
+                        offset: offset as u32,
+                        data: bytes[offset..(offset + piece).min(bytes.len())].to_vec(),
+                    }
+                    .encode_to_vec(),
+                },
+            }],
+        };
+        let budget = Arc::new(Semaphore::new(bytes.len()));
+        let mut assembling = None;
+        assert!(assemble_event_batch(&mut assembling, fragment(piece), &budget).is_err());
+        assert!(
+            assemble_event_batch(&mut assembling, fragment(0), &budget)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(budget.available_permits(), 0);
+        assert!(assemble_event_batch(&mut None, fragment(0), &budget).is_err());
+        assert!(assemble_event_batch(&mut assembling, fragment(0), &budget).is_err());
+        drop(assembling.take());
+        assert_eq!(budget.available_permits(), bytes.len());
+        assert!(
+            assemble_event_batch(&mut assembling, fragment(0), &budget)
+                .unwrap()
+                .is_none()
+        );
+        let (decoded, permit) = assemble_event_batch(&mut assembling, fragment(piece), &budget)
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.events, [record]);
+        assert_eq!(budget.available_permits(), 0);
+        drop(permit);
+        assert_eq!(budget.available_permits(), bytes.len());
+    }
 
     #[test]
     fn allocate_rejects_when_available_is_below_min_stream_budget() {

@@ -67,12 +67,11 @@ function Fixture() {
   if (query.has("shell")) {
     void import("../src/styles/base.css")
     void import("../src/styles/remote.css")
-    return <div class="app app--office" style={{ display: "grid", "grid-template-rows": "60px 36px minmax(0, 1fr)", height: "100dvh", overflow: "hidden" }}>
-      <header style={{ "background-color": "var(--yc-plane-raised)", padding: "12px" }}>Office workspace header</header>
-      <div style={{ "background-color": "var(--yc-plane-hover)", padding: "4px 12px" }}>Connected</div>
-      <div class="workspace__main"><div class="workspace__scroll"><div class="route-panel">
+    return <div class="app app--office">
+      <header class="workspace__topbar">Office workspace header</header>
+      <div class="workspace"><main class="workspace__main"><div class="workspace__scroll"><div class="route-panel">
         <OfficeWorkspace snapshot={snapshot()} preferences={preferences()} renderKey="shell" requestCount={0} onSelectSession={setSelected} onNormalView={() => setNormal(true)} onShowRequests={() => setNormal(true)} onLoadMoreTeam={() => {}} />
-      </div></div></div>
+      </div></div></main></div>
     </div>
   }
   return <main style={{ "font-family": "system-ui", margin: "0 auto", padding: "16px", "max-width": "1400px" }}>

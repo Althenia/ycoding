@@ -599,10 +599,11 @@ pub(super) fn default_path(server: &str, root: &str) -> Result<PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .map(|path| path.join("ycoding"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".ycoding/data")))
         .ok_or_else(|| failure("state-io-failed"))?;
     Ok(data
-        .join("ycoding/tasks/decision-follow")
+        .join("tasks/decision-follow")
         .join(server)
         .join(format!("{root}.json")))
 }

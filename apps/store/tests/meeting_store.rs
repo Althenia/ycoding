@@ -618,7 +618,7 @@ fn meeting_location_realpath_hash_and_data_home_match_ts_without_creating_resour
             .unwrap()
             .parent()
             .unwrap(),
-        home.join(".local/share/ycoding/meeting")
+        home.join(".ycoding/data/meeting")
     );
     #[cfg(unix)]
     {
