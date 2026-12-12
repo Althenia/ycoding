@@ -116,12 +116,10 @@ impl Drop for ReapOnDrop<'_> {
 
 struct CancelSearch {
     running: Arc<Running>,
-    abort: tokio::task::AbortHandle,
 }
 impl Drop for CancelSearch {
     fn drop(&mut self) {
         self.running.cancel();
-        self.abort.abort();
     }
 }
 
@@ -131,12 +129,9 @@ async fn background_search<T: Send + 'static>(
     let running = Arc::new(Running::default());
     let worker = {
         let running = running.clone();
-        tokio::task::spawn_blocking(move || search(&running))
+        crate::exec::spawn_blocking(move || search(&running))
     };
-    let _cancel = CancelSearch {
-        running,
-        abort: worker.abort_handle(),
-    };
+    let _cancel = CancelSearch { running };
     worker.await.map_err(io::Error::other)?
 }
 

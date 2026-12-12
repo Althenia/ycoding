@@ -674,40 +674,44 @@ impl Local {
         let owner = owner.clone();
         let selection = selection.clone();
         let job = job.clone();
-        tokio::spawn(async move {
-            let lock = runner.ingress_lock(crate::instructions::join(
-                &["compact-worker:".into(), owner.id.as_lossless().clone()],
-                "",
-            ));
-            let _guard = lock.lock().await;
-            let id = compaction_execution::job_id(&job.id)?;
-            let store = &runner.0.services.store;
-            if let Some(settled) = store.compaction_job(&id)?
-                && matches!(settled.status.as_str(), Some("ended" | "failed"))
-            {
-                return Ok(settled);
-            }
-            let settled = runner
-                .execute_compaction(&owner, &selection, &job, &id)
-                .await?;
-            if settled.status.as_str() == Some("ended") {
-                store
-                    .clear_continuation(&owner.id, runner.0.services.clock.now())
-                    .await?;
-                if let Some(sdk) = runner
-                    .0
-                    .services
-                    .claude
-                    .as_ref()
-                    .and_then(|host| host.accounts.sdk())
+        let (tx, rx) = futures_channel::oneshot::channel();
+        crate::exec::spawn(async move {
+            let outcome = async move {
+                let lock = runner.ingress_lock(crate::instructions::join(
+                    &["compact-worker:".into(), owner.id.as_lossless().clone()],
+                    "",
+                ));
+                let _guard = lock.lock().await;
+                let id = compaction_execution::job_id(&job.id)?;
+                let store = &runner.0.services.store;
+                if let Some(settled) = store.compaction_job(&id)?
+                    && matches!(settled.status.as_str(), Some("ended" | "failed"))
                 {
-                    sdk.cancel(owner.id.as_lossless()).await;
+                    return Ok(settled);
                 }
+                let settled =
+                    Box::pin(runner.execute_compaction(&owner, &selection, &job, &id)).await?;
+                if settled.status.as_str() == Some("ended") {
+                    store
+                        .clear_continuation(&owner.id, runner.0.services.clock.now())
+                        .await?;
+                    if let Some(sdk) = runner
+                        .0
+                        .services
+                        .claude
+                        .as_ref()
+                        .and_then(|host| host.accounts.sdk())
+                    {
+                        sdk.cancel(owner.id.as_lossless()).await;
+                    }
+                }
+                Ok(settled)
             }
-            Ok(settled)
+            .await;
+            let _ = tx.send(outcome);
         })
-        .await
-        .map_err(|_| ycoding_store::Error::Domain {
+        .detach();
+        rx.await.map_err(|_| ycoding_store::Error::Domain {
             kind: "compaction.worker",
             message: "Compaction worker stopped before settlement",
         })?
@@ -731,9 +735,9 @@ impl Local {
             owner.id.clone(),
             attribution.anchor().cloned(),
         );
-        let helper = self.resolve_helper(owner, selection).await;
+        let helper = Box::pin(self.resolve_helper(owner, selection)).await;
         let helper_session = match &helper {
-            Some(helper) => Some(self.helper_session(owner, helper, job).await?),
+            Some(helper) => Some(Box::pin(self.helper_session(owner, helper, job)).await?),
             None => None,
         };
         let resolved = helper.as_ref().zip(helper_session.as_ref());
@@ -742,8 +746,7 @@ impl Local {
                 let attribution = attribution.clone();
                 Box::pin(async move {
                     let (helper, session) = resolved?;
-                    self.helper_request(helper, session, prompt, attribution)
-                        .await
+                    Box::pin(self.helper_request(helper, session, prompt, attribution)).await
                 })
             };
         let generate: Generate<'_> = &generate;
@@ -911,21 +914,20 @@ impl Local {
         }
         let mut bounded = helper.clone();
         bounded.model.defaults.output_limit = request.generation.max_tokens;
-        let streamed = self
-            .stream_helper(StreamInput {
-                helper: &bounded,
-                session,
-                source: "compaction",
-                agent: &"compaction".into(),
-                permissions: &[],
-                system: SUMMARY_TEMPLATE,
-                prompt,
-                cancellation: None,
-                character_limit: None,
-                require_stop: true,
-                attribution,
-            })
-            .await?;
+        let streamed = Box::pin(self.stream_helper(StreamInput {
+            helper: &bounded,
+            session,
+            source: "compaction",
+            agent: &"compaction".into(),
+            permissions: &[],
+            system: SUMMARY_TEMPLATE,
+            prompt,
+            cancellation: None,
+            character_limit: None,
+            require_stop: true,
+            attribution,
+        }))
+        .await?;
         (!streamed.failed && !streamed.text.trim().is_empty()).then_some(streamed.text)
     }
 

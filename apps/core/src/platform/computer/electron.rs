@@ -8,6 +8,10 @@ pub enum Fuse {
 
 pub use super::types::Code;
 use super::types::{Action, NativeError, Outcome, Target};
+use crate::exec::TaskHandle;
+use compio_ws::tungstenite;
+use futures_channel::oneshot;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     net::{SocketAddr, TcpStream},
@@ -15,11 +19,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
-use tokio_tungstenite::tungstenite;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -196,30 +195,28 @@ pub struct DebugTarget {
 }
 pub struct Bridge {
     runtime: Arc<dyn Runtime>,
-    http: reqwest::Client,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
 }
 impl Bridge {
     pub fn new(runtime: Arc<dyn Runtime>) -> Result<Self, NativeError> {
+        crate::exec::http_client_builder()
+            .no_proxy()
+            .redirect(cyper::redirect::Policy::none())
+            .build()
+            .map_err(|_| unavailable())?;
         Ok(Self {
             runtime,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_millis(800))
-                .build()
-                .map_err(|_| unavailable())?,
             tasks: Mutex::new(Vec::new()),
         })
     }
     pub async fn owned_endpoint(&self, pid: u32) -> Result<Option<Endpoint>, NativeError> {
         let runtime = self.runtime.clone();
-        let ports = tokio::task::spawn_blocking(move || runtime.owned_ports(pid))
+        let ports = crate::exec::spawn_blocking(move || runtime.owned_ports(pid))
             .await
             .map_err(|_| unavailable())?
             .map_err(|_| unavailable())?;
         for port in ports {
-            if let Some(endpoint) = endpoint(&self.http, port).await {
+            if let Some(endpoint) = endpoint(port).await {
                 return Ok(Some(endpoint));
             }
         }
@@ -227,7 +224,7 @@ impl Bridge {
     }
     pub async fn is_electron(&self, pid: u32) -> Result<bool, NativeError> {
         let runtime = self.runtime.clone();
-        tokio::task::spawn_blocking(move || {
+        crate::exec::spawn_blocking(move || {
             let app = runtime.app_path(pid).map_err(|_| unavailable())?;
             match app {
                 Some(app) => runtime.framework_exists(&app).map_err(|_| unavailable()),
@@ -245,19 +242,17 @@ impl Bridge {
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<Option<BridgeResult>, NativeError> {
         let runtime = self.runtime.clone();
-        let http = self.http.clone();
-        let handle = tokio::runtime::Handle::current();
+        let (ep_tx, ep_rx) =
+            async_channel::unbounded::<(u16, std::sync::mpsc::SyncSender<Option<Endpoint>>)>();
+        crate::exec::spawn_local(async move {
+            while let Ok((port, reply)) = ep_rx.recv().await {
+                let _ = reply.send(endpoint(port).await);
+            }
+        })
+        .detach();
         let (sender, receiver) = oneshot::channel();
-        let task = tokio::task::spawn_blocking(move || {
-            let result = perform(
-                runtime.as_ref(),
-                &http,
-                &handle,
-                target,
-                window,
-                operation,
-                signal,
-            );
+        let task = crate::exec::spawn_blocking(move || {
+            let result = perform(runtime.as_ref(), &ep_tx, target, window, operation, signal);
             let _ = sender.send(result);
         });
         self.tasks
@@ -281,20 +276,28 @@ impl Bridge {
     }
 }
 
-async fn endpoint(http: &reqwest::Client, port: u16) -> Option<Endpoint> {
-    let response = http
-        .get(format!("http://127.0.0.1:{port}/json/list"))
-        .send()
-        .await
+async fn endpoint(port: u16) -> Option<Endpoint> {
+    let http = crate::exec::http_client_builder()
+        .no_proxy()
+        .redirect(cyper::redirect::Policy::none())
+        .build()
         .ok()?;
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > 1_000_000)
-    {
-        return None;
-    }
-    let text = response.text().await.ok()?;
+    let request = http
+        .get(format!("http://127.0.0.1:{port}/json/list"))
+        .ok()?;
+    let text = crate::exec::timeout(Duration::from_millis(800), async {
+        let response = request.send().await.ok()?;
+        if !response.status().is_success()
+            || response
+                .content_length()
+                .is_some_and(|length| length > 1_000_000)
+        {
+            return None;
+        }
+        response.text().await.ok()
+    })
+    .await
+    .ok()??;
     if text.encode_utf16().count() > 1_000_000 {
         return None;
     }
@@ -504,10 +507,18 @@ fn placement(socket: &mut Socket) -> Result<Option<(Rect, Rect)>, NativeError> {
     )))
 }
 
+fn query_endpoint(
+    ep_tx: &async_channel::Sender<(u16, std::sync::mpsc::SyncSender<Option<Endpoint>>)>,
+    port: u16,
+) -> Option<Endpoint> {
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+    ep_tx.try_send((port, reply_tx)).ok()?;
+    reply_rx.recv().ok().flatten()
+}
+
 fn perform(
     runtime: &dyn Runtime,
-    http: &reqwest::Client,
-    handle: &tokio::runtime::Handle,
+    ep_tx: &async_channel::Sender<(u16, std::sync::mpsc::SyncSender<Option<Endpoint>>)>,
     target: Target,
     window: Window,
     operation: Operation,
@@ -528,7 +539,7 @@ fn perform(
     let fuse = inspect_fuse(&bytes);
     let owned = |runtime: &dyn Runtime| -> Result<Option<Endpoint>, NativeError> {
         for port in runtime.owned_ports(pid).map_err(|_| unavailable())? {
-            if let Some(endpoint) = handle.block_on(endpoint(http, port)) {
+            if let Some(endpoint) = query_endpoint(ep_tx, port) {
                 return Ok(Some(endpoint));
             }
         }
@@ -601,8 +612,7 @@ fn perform(
             if initial.contains(&port) {
                 continue;
             }
-            if let Some(endpoint) = handle
-                .block_on(endpoint(http, port))
+            if let Some(endpoint) = query_endpoint(ep_tx, port)
                 .filter(|endpoint| endpoint.targets.iter().any(|target| target.kind == "node"))
             {
                 found = Some(endpoint);

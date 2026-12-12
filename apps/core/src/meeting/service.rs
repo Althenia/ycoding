@@ -10,15 +10,16 @@ use super::runtime::{
     HEARTBEAT_TIMEOUT, MeetingRuntime, ProviderFactory, RuntimeOptions, SessionFactory,
 };
 use super::store::MeetingDatabase;
+use crate::exec::TaskHandle;
 use crate::session::analysis::{Analysis, Generator};
 use crate::tools::registry::{Registration, RegistrationError, Registry};
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 const SETTINGS: &str = "settings.json";
 const DATABASE: &str = "meetings.redb";
@@ -137,7 +138,7 @@ struct Parts {
     runtime: Arc<MeetingRuntime>,
     questions: Option<Arc<Questions>>,
     bridge: Bridge,
-    expiry: JoinHandle<()>,
+    expiry: TaskHandle<()>,
     stop_expiry: watch::Sender<bool>,
 }
 
@@ -148,7 +149,7 @@ pub struct MeetingService {
     bridge: Bridge,
     lock: RuntimeLock,
     directory: PathBuf,
-    expiry: JoinHandle<()>,
+    expiry: TaskHandle<()>,
     stop_expiry: watch::Sender<bool>,
 }
 
@@ -233,7 +234,7 @@ impl MeetingService {
             }
         };
         let (stop_expiry, stopped) = watch::channel(false);
-        let expiry = tokio::spawn(expire(runtime.clone(), stopped, options.expiry_interval));
+        let expiry = crate::exec::spawn(expire(runtime.clone(), stopped, options.expiry_interval));
         Ok(Parts {
             runtime,
             questions,
@@ -320,9 +321,12 @@ async fn expire(
     interval: Duration,
 ) {
     loop {
-        let finished = tokio::select! {
-            _ = stopped.wait_for(|stopped| *stopped) => true,
-            _ = tokio::time::sleep(interval) => false,
+        let stop = stopped.wait_for(|stopped| *stopped).fuse();
+        let sleep = crate::exec::sleep(interval).fuse();
+        futures_util::pin_mut!(stop, sleep);
+        let finished = futures_util::select! {
+            _ = stop => true,
+            _ = sleep => false,
         };
         if finished {
             return;

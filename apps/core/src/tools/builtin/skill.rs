@@ -33,7 +33,7 @@ const INPUT_SCHEMA: &str = r#"{"type":"object","properties":{"id":{"type":"strin
 const OUTPUT_SCHEMA: &str = r#"{"type":"object","properties":{"name":{"type":"string"},"directory":{"type":"string"},"output":{"type":"string"},"alreadyActive":{"type":"boolean"},"conflicts":{"type":"object","properties":{"skills":{"type":"array","items":{"type":"string"}},"instructions":{"type":"array","items":{"type":"string"}}},"required":["skills","instructions"],"additionalProperties":false},"entry":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"frontmatter":{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string"}},"required":["name","description"]},"resources":{"anyOf":[{"type":"array","items":{"type":"object","properties":{"uri":{"type":"string"},"digest":{"type":"string","pattern":"^sha256:[a-f0-9]{64}$"},"size":{"type":"integer","minimum":0}},"required":["uri","digest","size"],"additionalProperties":false}},{"const":"dynamic"}]}},"required":["server","uri","frontmatter","resources"],"additionalProperties":false}},"required":["name","directory","output"],"additionalProperties":false}"#;
 
 pub struct SkillTool {
-    pub skills: Arc<tokio::sync::Mutex<crate::resources::skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<crate::resources::skill::Service>>,
     pub mcp: Weak<crate::resources::mcp::Service>,
     pub sessions: crate::session::store::Service,
     pub reader: Read,

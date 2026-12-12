@@ -22,6 +22,22 @@ export type ReleaseEntry = {
 
 export const RELEASES: readonly ReleaseEntry[] = [
   {
+    version: "0.15.0",
+    date: "2026-12-07",
+    title: "Thread-per-core compio runtime and durable event cursors",
+    tags: ["Changed", "Fixed"],
+    changes: [
+      { tag: "Changed", text: "Native processes (`ycoding-runtime`, `ycoding-tui`, `ycoding-desktop`, and `native-executor`) run on a thread-per-core `compio` runtime with deterministic per-Session core pinning, replacing the previous Tokio runtime while keeping one Session draining at a time and concurrent execution across Sessions." },
+      { tag: "Changed", text: "Local WebTransport, QMux WebSocket, HTTP/TLS, and Model Context Protocol (MCP) transports run on native `compio` implementations with unchanged MoQ draft-16 framing, close-code mapping, and provider compatibility." },
+      { tag: "Changed", text: "Event-driven runtime consumers (MCP event subscriptions, Goal decisions, and Project coordination) track durable positions in the fact log and catch up from their saved cursors after restarts or queue overflow, while usage summary publication runs off the store writer thread." },
+      { tag: "Changed", text: "The combined `v<version>` release publishes only the Apple Silicon CLI archive; Desktop archives ship from `desktop-v<version>` releases." },
+      { tag: "Fixed", text: "Anthropic and AI SDK Anthropic rolling cache breakpoints align with moved mid-conversation system updates instead of anchoring on preceding messages." },
+      { tag: "Fixed", text: "Store upgrades recognize predecessor catalogs across recent Session tables and preserve legacy task records during upgrade." },
+      { tag: "Fixed", text: "Managed `--service` startup yields cleanly when another runtime holds the storage lease, and remote connector lock ownership releases immediately on drop across concurrent child spawns." },
+      { tag: "Fixed", text: "Bundled Desktop backend stdout draining handles large shutdown output without closing stdout early, and non-regular catalog paths such as Unix FIFOs read reliably during startup." },
+    ],
+  },
+  {
     version: "0.14.1",
     date: "2026-12-07",
     title: "Faster Session switching, model picker tiers, and Antigravity hardening",

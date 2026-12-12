@@ -6,7 +6,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::mpsc;
 use ycoding_ai::{
     Error,
     auth::Auth,
@@ -67,13 +66,16 @@ impl LanguageAttempt for Language {
     }
 }
 
-fn language() -> (mpsc::Sender<Result<JsonValue, Error>>, Arc<Language>) {
-    let (send, parts) = mpsc::channel(2);
+fn language() -> (
+    async_channel::Sender<Result<JsonValue, Error>>,
+    Arc<Language>,
+) {
+    let (send, parts) = async_channel::bounded(2);
     (
         send,
         Arc::new(Language {
             inputs: Mutex::new(Vec::new()),
-            parts: Mutex::new(Some(parts)),
+            parts: Mutex::new(Some(LanguageParts::from(parts))),
             failure: None,
         }),
     )
@@ -257,7 +259,7 @@ fn invalid_factory_metadata_is_rejected_without_starting_an_attempt() {
     assert!(language.inputs.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_language_codec_streams_text_tools_and_usage_without_http() {
     let (send, language) = language();
     let mut info = info("fixture-sdk");
@@ -286,7 +288,7 @@ async fn real_language_codec_streams_text_tools_and_usage_without_http() {
     )))
     .await
     .unwrap();
-    let first = tokio::time::timeout(WATCHDOG, async {
+    let first = ycoding_core::exec::timeout(WATCHDOG, async {
         loop {
             match stream.next().await.unwrap() {
                 Some(Event::TextDelta(delta)) => break delta.text,
@@ -298,7 +300,7 @@ async fn real_language_codec_streams_text_tools_and_usage_without_http() {
     .await
     .unwrap();
     assert_eq!(first.as_str(), Some("Hello"));
-    let producer = tokio::spawn(async move {
+    let producer = ycoding_core::exec::spawn(async move {
         for part in [
             json!({"type":"text-end","id":"text"}),
             json!({"type":"tool-input-start","id":"call","toolName":"lookup"}),
@@ -312,7 +314,7 @@ async fn real_language_codec_streams_text_tools_and_usage_without_http() {
     });
     let mut tool = None;
     let mut finishes = Vec::new();
-    tokio::time::timeout(WATCHDOG, async {
+    ycoding_core::exec::timeout(WATCHDOG, async {
         while let Some(event) = stream.next().await.unwrap() {
             match event {
                 Event::ToolCall(call) => tool = Some(call),
@@ -352,7 +354,7 @@ async fn real_language_codec_streams_text_tools_and_usage_without_http() {
     assert!(observed.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_startup_and_stream_errors_preserve_the_ai_failure() {
     let mut failure = Error::new(Reason::QuotaExceeded, "Synthetic quota failure");
     failure.code = Some("fixture_failure".into());
@@ -380,7 +382,7 @@ async fn language_startup_and_stream_errors_preserve_the_ai_failure() {
     send.send(Err(Error::interrupted())).await.unwrap();
     let mut stream = executor.stream(&request).await.unwrap();
     let mut visible = false;
-    let actual = tokio::time::timeout(WATCHDOG, async {
+    let actual = ycoding_core::exec::timeout(WATCHDOG, async {
         loop {
             match stream.next().await {
                 Ok(Some(Event::TextDelta(_))) => visible = true,
@@ -398,7 +400,7 @@ async fn language_startup_and_stream_errors_preserve_the_ai_failure() {
     assert!(send.is_closed());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_the_factory_stream_cancels_its_owned_language_receiver() {
     let (send, language) = language();
     let request = Request::new(from_language(&info("fixture-sdk"), language).unwrap());
@@ -408,7 +410,9 @@ async fn dropping_the_factory_stream_cancels_its_owned_language_receiver() {
         .unwrap();
     assert!(!send.is_closed());
     drop(stream);
-    tokio::time::timeout(WATCHDOG, send.closed()).await.unwrap();
+    ycoding_core::exec::timeout(WATCHDOG, send.closed())
+        .await
+        .unwrap();
 }
 
 fn activation(fixture: &ToolFixture) -> Arc<Activation> {
@@ -422,7 +426,7 @@ fn activation(fixture: &ToolFixture) -> Arc<Activation> {
     ))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unbound_context_and_unclaimed_native_models_remain_native() {
     let fixture = ToolFixture::new();
     let context = ProviderContext::new(BTreeMap::new(), "test")
@@ -454,7 +458,7 @@ async fn unbound_context_and_unclaimed_native_models_remain_native() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plugin_binding_is_single_assignment_and_scoped_to_its_directory() {
     let fixture = ToolFixture::new();
     let context = ProviderContext::new(BTreeMap::new(), "test")
@@ -492,7 +496,7 @@ async fn plugin_binding_is_single_assignment_and_scoped_to_its_directory() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closed_but_retained_activation_does_not_fall_back_to_native() {
     let fixture = ToolFixture::new();
     let context = ProviderContext::new(BTreeMap::new(), "test")

@@ -8,7 +8,7 @@ use std::{
 
 pub struct Prepared {
     pub child: Vec<(i32, OwnedFd)>,
-    pub parent: BTreeMap<u32, (FdDirection, tokio::net::UnixStream)>,
+    pub parent: BTreeMap<u32, (FdDirection, UnixStream)>,
 }
 
 pub fn prepare(fds: &BTreeMap<u32, FdDirection>) -> io::Result<Prepared> {
@@ -29,8 +29,7 @@ pub fn prepare(fds: &BTreeMap<u32, FdDirection>) -> io::Result<Prepared> {
     for fd in 3..=max {
         let source: OwnedFd = if let Some(direction) = fds.get(&fd) {
             let (read, write) = UnixStream::pair()?;
-            read.set_nonblocking(true)?;
-            parent.insert(fd, (*direction, tokio::net::UnixStream::from_std(read)?));
+            parent.insert(fd, (*direction, read));
             write.into()
         } else {
             std::fs::OpenOptions::new()

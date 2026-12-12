@@ -11,7 +11,7 @@ fn command(script: &str) -> AppServerCommand {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn close_closes_stdin_sends_term_and_never_escalates_to_kill() {
     let root = std::env::temp_dir().join(format!("ycoding-codex-close-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
@@ -40,9 +40,9 @@ async fn close_closes_stdin_sends_term_and_never_escalates_to_kill() {
             libc::kill(pid as i32, libc::SIGKILL);
         }
     }
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(3), async {
         while ycoding_core::platform::process::is_alive(pid).unwrap() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -54,7 +54,7 @@ async fn close_closes_stdin_sends_term_and_never_escalates_to_kill() {
     assert!(events.contains("TERM"), "TERM was not delivered: {events}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn app_server_uses_official_sequence_ignores_unrelated_lines_and_closes() {
     let script = r#"let buffer='';let step=0;for await(const chunk of Bun.stdin.stream()){buffer+=new TextDecoder().decode(chunk);while(buffer.includes('\n')){const at=buffer.indexOf('\n');const line=JSON.parse(buffer.slice(0,at));buffer=buffer.slice(at+1);if(step===0){if(line.method!=='initialize'||line.id!==0||JSON.stringify(line.params)!==JSON.stringify({clientInfo:{name:'ycoding',title:'YCoding',version:'1'}}))process.exit(10);console.log('not-json');console.log(JSON.stringify({id:99,result:{}}));console.log(JSON.stringify({id:0,result:{userAgent:'fixture'}}));}if(step===1&&JSON.stringify(line)!==JSON.stringify({method:'initialized'}))process.exit(11);if(step===2){if(line.method!=='account/rateLimits/read'||line.id!==1)process.exit(12);console.log(JSON.stringify({id:1,result:{rateLimits:{primary:{usedPercent:25,windowDurationMins:300,resetsAt:1790000000}}}}));}step++;}}"#;
     let result = load_app_server(
@@ -70,7 +70,7 @@ async fn app_server_uses_official_sequence_ignores_unrelated_lines_and_closes() 
     assert_eq!(result.windows[0].used, Some(25.0));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn app_server_rpc_errors_exits_timeout_and_buffer_limit_are_typed() {
     let rpc = command(
         r#"for await(const c of Bun.stdin.stream()){console.log(JSON.stringify({id:0,error:{message:'fixture-private'}}));}"#,
@@ -113,7 +113,7 @@ async fn app_server_rpc_errors_exits_timeout_and_buffer_limit_are_typed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configuration_composes_read_only_app_server_snapshot_into_available_provider_list() {
     use ycoding_core::resources::{
         config::{Configuration, LoadOptions, Roots},

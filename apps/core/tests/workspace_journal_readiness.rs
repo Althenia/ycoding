@@ -33,10 +33,11 @@ fn pending_canonical_seed_is_not_an_empty_ready_workspace() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn family_backfill_and_validation_completion_wake_pending_inventory() {
+    use maitake_sync::WaitQueue;
     use std::{sync::Arc, time::Duration};
-    use tokio::{sync::Notify, time::timeout};
+    use ycoding_core::exec::timeout;
     use ycoding_store::usage_cells;
     let directory =
         std::env::temp_dir().join(format!("ycoding-view-validation-{}", std::process::id()));
@@ -50,14 +51,16 @@ async fn family_backfill_and_validation_completion_wake_pending_inventory() {
         assert!(!service.views_current().unwrap());
         assert!(!usage_cells::maintain(&store).unwrap());
         assert!(!service.views_current().unwrap());
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(WaitQueue::new());
         let _subscription = service.wake_on_view_progress(Arc::downgrade(&wake));
-        timeout(Duration::from_secs(1), wake.notified())
+        timeout(Duration::from_secs(1), wake.wait())
             .await
+            .unwrap()
             .unwrap();
         assert!(usage_cells::maintain(&store).unwrap());
-        timeout(Duration::from_secs(1), wake.notified())
+        timeout(Duration::from_secs(1), wake.wait())
             .await
+            .unwrap()
             .unwrap();
         assert!(service.views_current().unwrap());
     }
@@ -66,11 +69,12 @@ async fn family_backfill_and_validation_completion_wake_pending_inventory() {
     {
         let service = Service::new(store.client());
         assert!(!service.views_current().unwrap());
-        let wake = Arc::new(Notify::new());
+        let wake = Arc::new(WaitQueue::new());
         let _subscription = service.wake_on_view_progress(Arc::downgrade(&wake));
         assert!(usage_cells::maintain(&store).unwrap());
-        timeout(Duration::from_secs(1), wake.notified())
+        timeout(Duration::from_secs(1), wake.wait())
             .await
+            .unwrap()
             .unwrap();
         assert!(service.views_current().unwrap());
     }

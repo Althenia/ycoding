@@ -8,6 +8,7 @@ use crate::{
     },
     tools::{code_mode::Cancellation, policy::helper::CompactionScope},
 };
+use futures_util::FutureExt;
 use std::{collections::BTreeMap, sync::Arc};
 use ycoding_ai::llm;
 use ycoding_schema::{
@@ -129,10 +130,9 @@ impl Local {
         );
         meter.waiting(services.clock.nanos());
         let opened = match input.cancellation {
-            Some(cancellation) => tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => None,
-                opened = services.executor.stream(&request) => Some(opened),
+            Some(cancellation) => futures_util::select_biased! {
+                _ = cancellation.cancelled().fuse() => None,
+                opened = services.executor.stream(&request).fuse() => Some(opened),
             },
             None => Some(services.executor.stream(&request).await),
         };
@@ -141,13 +141,12 @@ impl Local {
             Some(Err(_)) => streamed.failed = true,
             Some(Ok(mut stream)) => loop {
                 let next = match input.cancellation {
-                    Some(cancellation) => tokio::select! {
-                        biased;
-                        _ = cancellation.cancelled() => {
+                    Some(cancellation) => futures_util::select_biased! {
+                        _ = cancellation.cancelled().fuse() => {
                             streamed.cancelled = true;
                             break;
                         }
-                        next = stream.next() => next,
+                        next = stream.next().fuse() => next,
                     },
                     None => stream.next().await,
                 };

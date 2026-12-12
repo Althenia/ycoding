@@ -1,28 +1,26 @@
 use super::{
-    configuration, output_schema, skills,
+    configuration, output_schema,
+    protocol::{
+        ClientConfig, ClientJsonRpcMessage, DiscoverResult, ErrorCode, ErrorData,
+        JsonRpcNotification, JsonRpcRequest, RequestId, SubscriptionFilter,
+    },
+    session::{
+        ClientHandler, ClientInitializeError, ClientLifecycleMode, ClientPeer, ClientSession,
+        ServiceError, Transport, serve_client,
+    },
+    skills,
     stdio::Stdio,
-    transport::{Pinned, Renewal},
+    transport::{Pinned, Renewal, StreamableHttpTransport, StreamableHttpTransportConfig},
 };
-use crate::platform::process;
-use rmcp::{
-    RoleClient, ServiceExt,
-    model::{
-        ClientConfig, ClientJsonRpcMessage, ClientRequest, ClientResult, CustomRequest,
-        DiscoverResult, ErrorCode, ErrorData, ProtocolVersion, ServerNotification, ServerRequest,
-        SubscriptionFilter,
-    },
-    service::{
-        ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
-        PeerRequestOptions, RequestContext, RunningService, ServiceError,
-    },
-    transport::{
-        StreamableHttpClientTransport, Transport,
-        streamable_http_client::StreamableHttpClientTransportConfig,
-    },
+use crate::{
+    exec::{CancellationToken, JoinSet, TaskHandle, fs, sleep, spawn, timeout_at},
+    platform::process,
 };
+use async_broadcast as broadcast;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     future::Future,
@@ -32,11 +30,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    sync::{broadcast, watch},
-    task::{JoinHandle, JoinSet},
+    time::{Duration, Instant},
 };
 use ycoding_schema::{
     DomainDecode, DomainEncode, LosslessString, mcp::ServerConfig, mcp_skill, parse_json,
@@ -177,7 +171,7 @@ impl Handler {
             Some("elicitation/create") => {
                 let Some(handler) = &self.hooks.elicitation else {
                     return Err(ErrorData::new(
-                        ErrorCode(-32601),
+                        ErrorCode::METHOD_NOT_FOUND,
                         "Elicitation is unavailable",
                         None,
                     ));
@@ -190,9 +184,18 @@ impl Handler {
                     return Ok(json!({"action":"accept","content":{}}));
                 }
                 let (cancel, signal) = watch::channel(false);
-                let mut result = tokio::select! {
-                    result=handler(self.server.clone(),value["params"].clone(),signal)=>result.map_err(|_|ErrorData::new(ErrorCode(-32603),"Elicitation failed",None))?,
-                    _=cancelled=>{cancel.send_replace(true);return Err(ErrorData::new(ErrorCode(-32000),"Elicitation cancelled",None))},
+                let mut result = {
+                    let mut handle_fut = std::pin::pin!(
+                        handler(self.server.clone(), value["params"].clone(), signal).fuse()
+                    );
+                    let mut cancelled_fut = std::pin::pin!(cancelled.fuse());
+                    futures_util::select! {
+                        result = handle_fut => result.map_err(|_| ErrorData::new(ErrorCode(-32603), "Elicitation failed", None))?,
+                        _ = cancelled_fut => {
+                            let _ = cancel.send_replace(true);
+                            return Err(ErrorData::new(ErrorCode(-32000), "Elicitation cancelled", None));
+                        }
+                    }
                 };
                 if value["params"]["mode"] == "url" {
                     result = json!({"action":result["action"]});
@@ -214,49 +217,35 @@ impl Handler {
                 }
                 Ok(result)
             }
-            _ => Err(ErrorData::new(ErrorCode(-32601), "Method not found", None)),
+            _ => Err(ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                "Method not found",
+                None,
+            )),
         }
     }
 }
 
-impl rmcp::Service<RoleClient> for Handler {
+impl ClientHandler for Handler {
     async fn handle_request(
         &self,
-        request: ServerRequest,
-        context: RequestContext<RoleClient>,
-    ) -> Result<ClientResult, ErrorData> {
-        let value = serde_json::to_value(request)
-            .map_err(|_| ErrorData::new(ErrorCode(-32603), "Invalid request", None))?;
-        serde_json::from_value(self.answer(&value, context.ct.cancelled()).await?)
-            .map_err(|_| ErrorData::new(ErrorCode(-32603), "Invalid client result", None))
+        request: JsonRpcRequest,
+        cancelled: CancellationToken,
+    ) -> Result<Value, ErrorData> {
+        let value = json!({
+            "method": request.method,
+            "params": request.params.unwrap_or(Value::Null),
+        });
+        self.answer(&value, cancelled.cancelled()).await
     }
-    async fn handle_notification(
-        &self,
-        notification: ServerNotification,
-        _context: NotificationContext<RoleClient>,
-    ) -> Result<(), ErrorData> {
-        let value = serde_json::to_value(notification)
-            .map_err(|_| ErrorData::new(ErrorCode(-32603), "Invalid notification", None))?;
-        if let Some(method) = value["method"].as_str() {
-            let _ = self.notifications.send(Notification {
-                method: method.into(),
-                params: value["params"].clone(),
-            });
-        }
-        Ok(())
+    async fn handle_notification(&self, notification: JsonRpcNotification) {
+        let _ = self.notifications.try_broadcast(Notification {
+            method: notification.method,
+            params: notification.params.unwrap_or(Value::Null),
+        });
     }
-    fn get_info(&self) -> ClientConfig {
+    fn client_config(&self) -> ClientConfig {
         self.info.clone()
-    }
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Owned(
-            SUPPORTED_VERSIONS
-                .iter()
-                .map(|version| {
-                    serde_json::from_value(json!(version)).expect("pinned protocol version")
-                })
-                .collect(),
-        )
     }
 }
 
@@ -274,11 +263,12 @@ pub struct ToolResult {
 
 pub struct Connection {
     server: String,
-    peer: Peer<RoleClient>,
-    running: Mutex<Option<RunningService<RoleClient, Handler>>>,
+    peer: ClientPeer,
+    running: Mutex<Option<ClientSession>>,
     cancellations: Arc<Mutex<JoinSet<()>>>,
-    listener: Mutex<Option<JoinHandle<()>>>,
+    listener: Mutex<Option<TaskHandle<()>>>,
     notifications: broadcast::Sender<Notification>,
+    _notifications_inactive: broadcast::InactiveReceiver<Notification>,
     handler: Handler,
     renewal: Arc<AtomicBool>,
     app_session_expired: Arc<AtomicBool>,
@@ -313,7 +303,7 @@ impl Connection {
             directory.display(),
             stringify_json(&config.encode())
         );
-        let connection = Self::open(
+        let connection = Box::pin(Self::open(
             server,
             config,
             directory,
@@ -321,7 +311,7 @@ impl Connection {
             environment,
             hooks,
             &known,
-        )
+        ))
         .await;
         let mut legacy = LEGACY.lock().map_err(|_| Error::Closed)?;
         match &connection {
@@ -345,7 +335,9 @@ impl Connection {
         hooks: Hooks,
         known: &str,
     ) -> Result<Self, Error> {
-        let (notifications, _) = broadcast::channel(256);
+        let (mut notifications, notifications_rx) = broadcast::broadcast(256);
+        notifications.set_overflow(true);
+        let notifications_inactive = notifications_rx.deactivate();
         let mut capabilities = json!({"roots":{}});
         if hooks.elicitation.is_some() {
             capabilities["elicitation"] = json!({"form":{"applyDefaults":true},"url":{}});
@@ -376,7 +368,7 @@ impl Connection {
         );
         let legacy = LEGACY.lock().map_err(|_| Error::Closed)?.contains(known);
         let modern = || ClientLifecycleMode::Discover {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            preferred_versions: vec![MODERN_VERSION.to_owned()],
         };
         let mut process_id = None;
         let renewal = Arc::new(AtomicBool::new(false));
@@ -387,7 +379,7 @@ impl Connection {
                     directory,
                     config.cwd.as_ref().and_then(LosslessString::as_str),
                 );
-                let metadata = tokio::fs::metadata(&cwd).await.map_err(|error| {
+                let metadata = fs::metadata(&cwd).await.map_err(|error| {
                     Error::Connect(
                         if matches!(
                             error.kind(),
@@ -468,13 +460,17 @@ impl Connection {
                 let modern_era = replay.is_some();
                 let transport = Pinned::new(transport, notifications.clone(), replay);
                 if modern_era {
-                    tokio::time::timeout(
+                    crate::exec::timeout(
                         startup,
-                        handler.clone().serve_with_lifecycle(transport, modern()),
+                        serve_client(handler.clone(), transport, modern()),
                     )
                     .await
                 } else {
-                    tokio::time::timeout(startup, handler.clone().serve(transport)).await
+                    crate::exec::timeout(
+                        startup,
+                        serve_client(handler.clone(), transport, ClientLifecycleMode::Initialize),
+                    )
+                    .await
                 }
                 .map_err(|_| Error::Timeout)?
                 .map_err(|error| Error::Connect(error.to_string()))?
@@ -489,19 +485,19 @@ impl Connection {
                 if !["http", "https"].contains(&parsed.scheme()) {
                     return Err(Error::Connect("Unsupported MCP URL scheme".into()));
                 }
-                let mut transport_config = StreamableHttpClientTransportConfig::with_uri(uri);
+                let mut transport_config = StreamableHttpTransportConfig::with_uri(uri);
                 transport_config.retry_config = Arc::new(super::transport::SdkRetry);
                 transport_config.max_sse_event_size = MAX_SSE_EVENT_SIZE;
                 if let Some(headers) = &config.headers {
                     for (name, value) in headers.iter() {
                         transport_config.custom_headers.insert(
-                            reqwest::header::HeaderName::from_bytes(
+                            http::header::HeaderName::from_bytes(
                                 name.to_utf8()
                                     .map_err(|_| Error::Connect("Invalid MCP header name".into()))?
                                     .as_bytes(),
                             )
                             .map_err(|_| Error::Connect("Invalid MCP header name".into()))?,
-                            reqwest::header::HeaderValue::from_str(
+                            http::header::HeaderValue::from_str(
                                 &LosslessString::decode(value)
                                     .map_err(|_| Error::Connect("Invalid MCP header value".into()))?
                                     .to_utf8()
@@ -522,7 +518,7 @@ impl Connection {
                 );
                 let transport = || {
                     Pinned::new(
-                        StreamableHttpClientTransport::with_client(
+                        StreamableHttpTransport::with_client(
                             http.clone(),
                             transport_config.clone(),
                         ),
@@ -531,14 +527,22 @@ impl Connection {
                     )
                 };
                 let initialize = || async {
-                    tokio::time::timeout(startup, handler.clone().serve(transport())).await
+                    crate::exec::timeout(
+                        startup,
+                        Box::pin(serve_client(
+                            handler.clone(),
+                            transport(),
+                            ClientLifecycleMode::Initialize,
+                        )),
+                    )
+                    .await
                 };
                 let served = if legacy {
                     initialize().await
                 } else {
-                    match tokio::time::timeout(
+                    match crate::exec::timeout(
                         startup,
-                        handler.clone().serve_with_lifecycle(transport(), modern()),
+                        Box::pin(serve_client(handler.clone(), transport(), modern())),
                     )
                     .await
                     {
@@ -592,6 +596,7 @@ impl Connection {
             cancellations: Arc::new(Mutex::new(JoinSet::new())),
             listener: Mutex::new(listener),
             notifications,
+            _notifications_inactive: notifications_inactive,
             handler,
             renewal,
             app_session_expired,
@@ -623,7 +628,7 @@ impl Connection {
         self.process_id
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Notification> {
-        self.notifications.subscribe()
+        self.notifications.new_receiver()
     }
     pub fn is_closed(&self) -> bool {
         self.peer.is_transport_closed()
@@ -667,16 +672,14 @@ impl Connection {
 
     pub async fn close(&self) -> Result<(), Error> {
         let listener = self.listener.lock().map_err(|_| Error::Closed)?.take();
-        if let Some(listener) = listener {
+        if let Some(mut listener) = listener {
             listener.abort();
             if listener.await.is_err_and(|error| !error.is_cancelled()) {
                 return Err(Error::Closed);
             }
         }
-        let mut cancellations = std::mem::replace(
-            &mut *self.cancellations.lock().map_err(|_| Error::Closed)?,
-            JoinSet::new(),
-        );
+        let mut cancellations =
+            std::mem::take(&mut *self.cancellations.lock().map_err(|_| Error::Closed)?);
         while let Some(result) = cancellations.join_next().await {
             result.map_err(|_| Error::Closed)?;
         }
@@ -737,9 +740,11 @@ impl Connection {
                 return Err(Error::InvalidResult("inputRequests"));
             }
             if responses.is_empty() {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {},
-                    _ = cancelled(signal.clone()) => return Err(Error::Cancelled),
+                let mut sleep_fut = std::pin::pin!(sleep(Duration::from_millis(250)).fuse());
+                let mut cancel_fut = std::pin::pin!(cancelled(signal.clone()).fuse());
+                futures_util::select! {
+                    _ = sleep_fut => {},
+                    _ = cancel_fut => return Err(Error::Cancelled),
                 }
             }
             let Some(fields) = params.as_object_mut() else {
@@ -764,13 +769,15 @@ impl Connection {
         timeout: Duration,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<Value, Error> {
-        self.send_request(CustomRequest::new(method, Some(params)), timeout, signal)
+        self.send_request(method, params, false, timeout, signal)
             .await
     }
 
     async fn send_request(
         &self,
-        request: CustomRequest,
+        method: &str,
+        params: Value,
+        app_read: bool,
         timeout: Duration,
         signal: Option<watch::Receiver<bool>>,
     ) -> Result<Value, Error> {
@@ -779,10 +786,7 @@ impl Connection {
         }
         let handle = self
             .peer
-            .send_cancellable_request(
-                ClientRequest::CustomRequest(request),
-                PeerRequestOptions::with_timeout(timeout),
-            )
+            .send_cancellable_request(method, Some(params), app_read, Some(timeout))
             .await
             .map_err(service_error)?;
         let mut guard = CancelOnDrop {
@@ -790,11 +794,18 @@ impl Connection {
             id: Some(handle.id.clone()),
             tasks: self.cancellations.clone(),
         };
-        let response = tokio::select! {result=handle.await_response()=>result.map_err(service_error),_=cancelled(signal)=>Err(Error::Cancelled)};
+        let response = {
+            let mut resp_fut = std::pin::pin!(handle.await_response().fuse());
+            let mut cancel_fut = std::pin::pin!(cancelled(signal).fuse());
+            futures_util::select! {
+                result = resp_fut => result.map_err(service_error),
+                _ = cancel_fut => Err(Error::Cancelled),
+            }
+        };
         if !matches!(response, Err(Error::Cancelled)) {
             guard.id = None;
         }
-        serde_json::to_value(response?).map_err(|_| Error::InvalidResult("response"))
+        response
     }
 
     async fn list(
@@ -913,7 +924,7 @@ impl Connection {
             .await
     }
     pub(super) async fn native_resources(&self) -> Result<(Vec<Value>, Vec<Value>), Error> {
-        tokio::try_join!(
+        futures_util::try_join!(
             self.resource_list(
                 false,
                 &[
@@ -1021,11 +1032,11 @@ impl Connection {
         Ok(Some(result))
     }
     pub(super) async fn read_app_resource(&self, uri: &str) -> Option<String> {
-        let mut request = CustomRequest::new("resources/read", Some(json!({"uri":uri})));
-        request.extensions.insert(super::transport::AppRead);
         let result = self
             .send_request(
-                request,
+                "resources/read",
+                json!({"uri":uri}),
+                true,
                 self.catalog_timeout.min(Duration::from_secs(10)),
                 None,
             )
@@ -1246,7 +1257,7 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if let Ok(listener) = self.listener.get_mut()
-            && let Some(listener) = listener.take()
+            && let Some(mut listener) = listener.take()
         {
             listener.abort();
         }
@@ -1270,9 +1281,9 @@ async fn probe(transport: &mut Stdio, timeout: Duration, info: &ClientConfig) ->
     if transport.send(request).await.is_err() {
         return Probe::Gone;
     }
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     loop {
-        let Ok(Some(message)) = tokio::time::timeout_at(deadline, transport.receive()).await else {
+        let Ok(Some(message)) = timeout_at(deadline, transport.receive()).await else {
             return Probe::Gone;
         };
         let Ok(message) = serde_json::to_value(message) else {
@@ -1312,9 +1323,11 @@ async fn probe(transport: &mut Stdio, timeout: Duration, info: &ClientConfig) ->
 
 fn legacy_answer(error: &ClientInitializeError) -> bool {
     match error {
-        ClientInitializeError::JsonRpcError(_) | ClientInitializeError::ExpectedInitResult(_) => {
-            true
-        }
+        ClientInitializeError::JsonRpcError(data) => !matches!(
+            data.code,
+            ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY | ErrorCode::HEADER_MISMATCH
+        ),
+        ClientInitializeError::ExpectedInitResult(_) => true,
         ClientInitializeError::NoCompatibleProtocolVersion {
             server_supported, ..
         } => !server_supported
@@ -1325,11 +1338,11 @@ fn legacy_answer(error: &ClientInitializeError) -> bool {
 }
 
 async fn listen(
-    peer: &Peer<RoleClient>,
+    peer: &ClientPeer,
     capabilities: &Value,
     timeout: Duration,
     notifications: broadcast::Sender<Notification>,
-) -> Option<JoinHandle<()>> {
+) -> Option<TaskHandle<()>> {
     let filter = ["tools", "prompts", "resources"]
         .into_iter()
         .filter(|kind| capabilities[kind]["listChanged"] == true)
@@ -1339,28 +1352,23 @@ async fn listen(
         return None;
     }
     let filter = serde_json::from_value::<SubscriptionFilter>(Value::Object(filter)).ok()?;
-    let mut subscription = tokio::time::timeout(timeout, peer.listen(filter))
+    let mut subscription = crate::exec::timeout(timeout, peer.listen(filter))
         .await
         .ok()?
         .ok()?;
-    Some(tokio::spawn(async move {
+    Some(spawn(async move {
         while let Ok(Some(notification)) = subscription.next().await {
-            let Ok(value) = serde_json::to_value(notification) else {
-                continue;
-            };
-            if let Some(method) = value["method"].as_str() {
-                let _ = notifications.send(Notification {
-                    method: method.into(),
-                    params: value["params"].clone(),
-                });
-            }
+            let _ = notifications.try_broadcast(Notification {
+                method: notification.method,
+                params: notification.params.unwrap_or(Value::Null),
+            });
         }
     }))
 }
 
 struct CancelOnDrop {
-    peer: Peer<RoleClient>,
-    id: Option<rmcp::model::RequestId>,
+    peer: ClientPeer,
+    id: Option<RequestId>,
     tasks: Arc<Mutex<JoinSet<()>>>,
 }
 impl Drop for CancelOnDrop {
@@ -1372,15 +1380,7 @@ impl Drop for CancelOnDrop {
             let peer = self.peer.clone();
             tasks.spawn(async move {
                 let _ = peer
-                    .send_notification(
-                        rmcp::model::CancelledNotification::new(
-                            rmcp::model::CancelledNotificationParam::new(
-                                Some(id),
-                                Some("Request cancelled".into()),
-                            ),
-                        )
-                        .into(),
-                    )
+                    .send_cancelled(id, Some("Request cancelled".into()))
                     .await;
             });
         }
@@ -1393,10 +1393,13 @@ async fn cancelled(signal: Option<watch::Receiver<bool>>) {
         return;
     };
     loop {
-        if *signal.borrow() {
+        if *signal.borrow_and_update() {
             return;
         }
         if signal.changed().await.is_err() {
+            if *signal.borrow_and_update() {
+                return;
+            }
             std::future::pending::<()>().await;
             return;
         }

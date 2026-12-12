@@ -107,7 +107,7 @@ impl State {
 
 pub(crate) async fn read(client: &Client, location: &Location) -> Result {
     use serde_json::json;
-    let checked = tokio::time::timeout(
+    let checked = compio::time::timeout(
         crate::model::CATALOG_TIMEOUT,
         client.call(
             "provider.get",

@@ -1,13 +1,13 @@
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
 use std::{
     collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_core::{
     event_feed::{Data, Ephemeral, Feed, Payload, Scope, Subscriber},
@@ -42,7 +42,7 @@ struct Codex {
     endpoint: String,
     used: Arc<AtomicU32>,
     fail: Arc<AtomicBool>,
-    server: tokio::task::JoinHandle<()>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Codex {
@@ -54,11 +54,10 @@ impl Codex {
         let server = {
             let used = used.clone();
             let fail = fail.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn_local(async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut bytes = vec![0; 4096];
-                    let size = socket.read(&mut bytes).await.unwrap();
+                    let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
                     let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
                     let (status, body) = if !request.starts_with("GET /wham/usage ") {
                         (403, "{}".to_owned())
@@ -80,9 +79,10 @@ impl Codex {
                                 "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             )
-                            .as_bytes(),
+                            .into_bytes(),
                         )
                         .await
+                        .0
                         .unwrap();
                 }
             })
@@ -95,7 +95,7 @@ impl Codex {
         }
     }
 
-    async fn shutdown(self) {
+    async fn shutdown(mut self) {
         self.server.abort();
         assert!(self.server.await.unwrap_err().is_cancelled());
     }
@@ -337,7 +337,7 @@ fn core_store() -> Store {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn forecast_attaches_a_whole_window_pace_to_an_unbound_account() {
     let store = core_store();
     let usage = anthropic_service(&store);
@@ -375,7 +375,7 @@ async fn forecast_attaches_a_whole_window_pace_to_an_unbound_account() {
     usage.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pace_requires_a_current_available_snapshot() {
     let harness = Harness::start().await;
     harness.refresh(&harness.usage, 60, 0).await;
@@ -401,7 +401,7 @@ async fn pace_requires_a_current_available_snapshot() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn alerts_reach_the_feed_once_without_session_location_or_account() {
     let harness = Harness::start().await;
     let usage = harness.fed();
@@ -441,7 +441,7 @@ async fn alerts_reach_the_feed_once_without_session_location_or_account() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pending_alert_without_a_feed_is_retried_once_a_feed_is_attached() {
     let harness = Harness::start().await;
     harness.refresh(&harness.usage, 40, 0).await;
@@ -467,7 +467,7 @@ async fn a_pending_alert_without_a_feed_is_retried_once_a_feed_is_attached() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observed_windows_alert_only_for_a_bound_account() {
     let store = core_store();
     let feed = Feed::attach(&store.client());

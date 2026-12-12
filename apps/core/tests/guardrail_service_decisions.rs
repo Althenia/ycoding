@@ -86,7 +86,7 @@ fn input(session: &SessionId, command: &str) -> Input {
 async fn settled(
     wait: Wait<Result<guardrails::Reservation, guardrails::Error>>,
 ) -> Result<guardrails::Reservation, guardrails::Error> {
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    ycoding_core::exec::timeout(Duration::from_secs(5), wait)
         .await
         .expect("guardrail settlement timed out")
         .expect("guardrail sender dropped")
@@ -140,7 +140,7 @@ fn private_provenance(events: &[JsonValue]) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_defer() {
     for (mode, deferred) in [("manual", false), ("auto", false), ("auto", true)] {
         for config in [settings(), invalid()] {
@@ -181,7 +181,7 @@ async fn manual_waits_for_a_human_and_auto_approves_every_ask_with_or_without_de
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_with_defer_moves_the_review_to_the_review_box() {
     let harness = Harness::new();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -213,7 +213,7 @@ async fn manual_with_defer_moves_the_review_to_the_review_box() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deny_rules_block_in_every_mode_even_with_skip_review() {
     for mode in ["manual", "auto"] {
         for deferred in [false, true] {
@@ -239,7 +239,7 @@ async fn deny_rules_block_in_every_mode_even_with_skip_review() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn always_from_the_review_box_approves_the_rule_ids_for_the_whole_family() {
     let harness = Harness::new();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -282,7 +282,7 @@ async fn always_from_the_review_box_approves_the_rule_ids_for_the_whole_family()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_reconciles_a_pending_child_once_without_crossing_session_ownership() {
     let harness = Harness::new();
     let root = harness.fixture.session_with(
@@ -341,7 +341,7 @@ async fn auto_reconciles_a_pending_child_once_without_crossing_session_ownership
     assert!(durable(&harness, &root, "session.guardrail.approved.1").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrails_auto_does_not_change_manual_permission_asks_or_denies() {
     let harness = Harness::new();
     let root =
@@ -384,7 +384,7 @@ async fn guardrails_auto_does_not_change_manual_permission_asks_or_denies() {
     reservation.release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_waits_for_shell_capacity_and_cannot_exceed_subagent_capacity() {
     let harness = Harness::new();
     let root =
@@ -434,7 +434,7 @@ async fn auto_waits_for_shell_capacity_and_cannot_exceed_subagent_capacity() {
     running.release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_withdraws_deferred_guardrails_even_while_defer_stays_on_without_replay_or_a_grant() {
     let harness = Harness::new();
     let root = harness.fixture.session_with(

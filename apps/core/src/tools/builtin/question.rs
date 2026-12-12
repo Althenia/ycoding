@@ -7,6 +7,7 @@ use crate::tools::{
     policy::forms::{Error as FormError, Forms},
     registry::{Failure, Tool, ToolFuture},
 };
+use futures_util::FutureExt;
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::{
@@ -110,7 +111,7 @@ impl Tool for Question {
                 Err(FormError::ReviewFull { .. }) => return Ok(unanswered(questions.len(), "reviewFull", JsonValue::Bool(true), None, "The review box is full, so this question was not recorded. Do not guess an answer; continue independent work and stop when only blocked work remains.".into())),
                 Err(error) => return Err(Failure::Defect(format!("{error:?}"))),
             };
-            let state = tokio::select! { biased; _ = context.cancellation.cancelled() => return Err(Failure::Cancelled), state = wait => state.map_err(|_| Failure::Cancelled)? };
+            let state = futures_util::select_biased! { _ = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled), state = wait.fuse() => state.map_err(|_| Failure::Cancelled)? };
             if let Some(error) = self.forms.failure(&form_id) {
                 if matches!(error, FormError::ReviewFull { .. }) {
                     return Ok(unanswered(questions.len(), "reviewFull", JsonValue::Bool(true), None, "The review box is full, so this question was not recorded. Do not guess an answer; continue independent work and stop when only blocked work remains.".into()));

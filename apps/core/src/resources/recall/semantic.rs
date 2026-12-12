@@ -437,7 +437,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    #[tokio::test]
+    #[compio::test]
     async fn install_provisions_the_pin_and_lets_a_failed_load_retry() {
         let (base, _) = serve(vec![("onnx/model.onnx", b"abc"), ("config.json", b"hello")]);
         let root = scratch("semantic-install");
@@ -449,7 +449,7 @@ mod tests {
         let started = Instant::now();
         while semantic.status() != Status::Failed {
             assert!(started.elapsed() < Duration::from_secs(10));
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            crate::exec::sleep(Duration::from_millis(10)).await;
         }
         let directory = semantic.install().await.unwrap();
         assert_eq!(directory, provision::directory(&root.0, &FIXTURE));
@@ -457,7 +457,7 @@ mod tests {
         assert_eq!(semantic.status(), Status::Idle);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn new_is_lazy_and_warm_if_provisioned_stays_idle_when_unprovisioned() {
         let root = scratch("semantic-warm-if-provisioned");
         let vectors = root.0.join("vectors.bin");
@@ -478,7 +478,7 @@ mod tests {
         let wait = Instant::now();
         while semantic.shared.probing.load(Ordering::Acquire) {
             assert!(wait.elapsed() < Duration::from_secs(5));
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            crate::exec::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(semantic.status(), Status::Idle);
 

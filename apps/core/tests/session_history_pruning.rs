@@ -295,7 +295,7 @@ async fn stage_revert(service: &Service, session: &session::Id, to: &str) {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_preserves_required_rows_events_usage_and_request_ledger() {
     let store = support::store();
     let client = store.client();
@@ -478,7 +478,7 @@ async fn pruning_preserves_required_rows_events_usage_and_request_ledger() {
     assert_eq!(counts(&store, "ses_main"), (after.0 + 1, after.1 + 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messages() {
     let store = support::store();
     let client = store.client();
@@ -540,7 +540,7 @@ async fn committed_checkpoint_is_prepared_and_survives_removal_of_covered_messag
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn covering_job_errors_expire_after_seven_days() {
     let store = support::store();
     let client = store.client();
@@ -592,7 +592,7 @@ async fn covering_job_errors_expire_after_seven_days() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
     let store = support::store();
     let client = store.client();
@@ -777,7 +777,7 @@ async fn pruning_rechecks_active_revert_job_and_digest_per_batch() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn covered_attachment_creates_durable_retirement_candidate() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -815,7 +815,7 @@ async fn covered_attachment_creates_durable_retirement_candidate() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_retires_covered_legacy_compaction_rows_without_job_identity() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -862,7 +862,7 @@ async fn pruning_retires_covered_legacy_compaction_rows_without_job_identity() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prepared_usage_invalidates_when_admission_receipts_are_backfilled() {
     let store = support::store();
     let client = store.client();
@@ -970,7 +970,7 @@ fn usage_pricing_releases_its_source_snapshot_and_rejects_stale_publication() {
     assert!(views.read_prepared(&[]).unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn admission_receipt_rejects_unbounded_metadata_provenance() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1031,7 +1031,7 @@ async fn admission_receipt_rejects_unbounded_metadata_provenance() {
     assert!(!format!("{receipt:?}").contains(&body));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_admission_receipts_are_ready_before_pruning() {
     let store = support::store();
     let client = store.client();
@@ -1086,7 +1086,7 @@ async fn legacy_admission_receipts_are_ready_before_pruning() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruned_prompt_retry_returns_original_admission_until_revert() {
     let store = support::store();
     let client = store.client();
@@ -1187,7 +1187,7 @@ async fn pruned_prompt_retry_returns_original_admission_until_revert() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruning_changes_neither_next_provider_request_nor_live_state() {
     let store = support::store();
     let client = store.client();
@@ -1224,7 +1224,7 @@ async fn pruning_changes_neither_next_provider_request_nor_live_state() {
     assert_eq!(state(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_backfill_and_repeated_sweep_are_idempotent() {
     let store = support::store();
     let client = store.client();
@@ -1254,7 +1254,7 @@ async fn startup_backfill_and_repeated_sweep_are_idempotent() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn summary_floor_may_precede_the_context_state_boundary() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1290,7 +1290,7 @@ async fn summary_floor_may_precede_the_context_state_boundary() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn activation_event_cutoff_preserves_references_to_a_retained_tail_message() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1342,7 +1342,7 @@ async fn activation_event_cutoff_preserves_references_to_a_retained_tail_message
     assert!(events(&store, "ses_tail_during_compaction").contains(&consumed));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_batch_rechecks_checkpoint_and_session_fences() {
     for fence in [
         "sequence", "digest", "revert", "pending", "running", "ended", "boundary", "session",
@@ -1481,7 +1481,7 @@ async fn every_batch_rechecks_checkpoint_and_session_fences() {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[compio::test]
 async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_restores() {
     use ycoding_store::{Options, backup};
     let directory =
@@ -1495,7 +1495,7 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
     let before = counts(&store, "ses_backup");
     let original_messages = rows(&store, "ses_backup");
     let original_events = events(&store, "ses_backup");
-    let (entered, started) = tokio::sync::oneshot::channel();
+    let (entered, started) = futures_channel::oneshot::channel();
     let (release, wait) = std::sync::mpsc::channel();
     let backup_client = client.clone();
     let worker = std::thread::spawn(move || {
@@ -1508,20 +1508,20 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
             .unwrap()
     });
     started.await.unwrap();
-    let pruning = service.prune_compacted(&scenario.session, 2, none);
-    tokio::pin!(pruning);
-    tokio::select! {
-        result = &mut pruning => panic!("pruning settled before backup: {result:?}"),
-        result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::task::yield_now().await;
+    use futures_util::FutureExt;
+    let mut pruning = std::pin::pin!(service.prune_compacted(&scenario.session, 2, none).fuse());
+    futures_util::select! {
+        result = pruning.as_mut() => panic!("pruning settled before backup: {result:?}"),
+        result = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+            ycoding_core::exec::yield_now().await;
             client.submit(|_| Ok(())).unwrap().await.unwrap();
-        }) => result.unwrap(),
+        }).fuse() => result.unwrap(),
     }
     assert_eq!(counts(&store, "ses_backup"), before);
     assert!(!backup::path(&path).exists());
     assert!(!backup::marker(&path).exists());
     release.send(()).unwrap();
-    let pruned = tokio::time::timeout(std::time::Duration::from_secs(10), &mut pruning)
+    let pruned = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), &mut pruning)
         .await
         .unwrap()
         .unwrap();
@@ -1539,7 +1539,7 @@ async fn file_pruning_waits_for_backup_without_blocking_runtime_or_writer_and_re
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     use ycoding_store::backup;
     let directory = std::env::temp_dir().join(format!(
@@ -1588,7 +1588,7 @@ async fn invalid_backup_keeps_all_compacted_rows_until_retry() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() {
     use ycoding_store::backup;
     let directory = std::env::temp_dir().join(format!(
@@ -1681,7 +1681,7 @@ async fn checkpoint_sweeps_seal_backup_only_when_eligible_rows_can_be_deleted() 
     assert_eq!(after_eligible, (true, true));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_sweeps_do_not_seal_backup_and_first_retention_deletion_is_restorable() {
     use ycoding_store::{Options, backup};
     let directory =
@@ -1735,7 +1735,7 @@ async fn empty_sweeps_do_not_seal_backup_and_first_retention_deletion_is_restora
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_keeps_projections_context_and_latest_lifecycle_at_exact_grace() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1804,7 +1804,7 @@ async fn settled_sweep_keeps_projections_context_and_latest_lifecycle_at_exact_g
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_retires_only_legacy_progress_through_terminal_while_busy() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1843,7 +1843,7 @@ async fn settled_sweep_retires_only_legacy_progress_through_terminal_while_busy(
     assert_eq!(events(&store, name), expected);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1969,7 +1969,7 @@ async fn settled_sweep_replaces_projected_fork_images_at_exact_idle_boundary() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_preserves_unprojected_call_evidence() {
     let store = support::store();
     let client = store.client();
@@ -2003,7 +2003,7 @@ async fn settled_sweep_preserves_unprojected_call_evidence() {
     assert!(events(&store, name).contains(&success));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_invalid_backup_bounded_pause_and_reopen_keep_original() {
     use ycoding_store::{Options, backup};
     let dir = std::env::temp_dir().join(format!("ycoding-settled-backup-{}", std::process::id()));
@@ -2099,7 +2099,7 @@ async fn settled_sweep_invalid_backup_bounded_pause_and_reopen_keep_original() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_exempts_remote_staged_busy_and_newer_executions() {
     let store = support::store();
     let client = store.client();
@@ -2180,7 +2180,7 @@ async fn settled_sweep_exempts_remote_staged_busy_and_newer_executions() {
     assert_eq!(state(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_does_not_erase_an_unchecked_work_declaration() {
     use ycoding_core::{
         job::Jobs,
@@ -2274,7 +2274,7 @@ async fn settled_sweep_does_not_erase_an_unchecked_work_declaration() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order() {
     use ycoding_core::session::provider_request::Begin;
     let store = support::store();
@@ -2343,7 +2343,7 @@ async fn settled_sweep_removes_the_last_request_event_without_losing_reset_order
     assert!(position().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_keeps_delivery_evidence_only_after_the_pending_admission() {
     use ycoding_store::coordination::{Group, GroupTable, Member, MemberTable};
     let store = support::store();
@@ -2406,7 +2406,7 @@ async fn settled_sweep_keeps_delivery_evidence_only_after_the_pending_admission(
     assert_eq!(event_starts(), vec![3]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_sweep_prunes_shell_updates_by_shell_identity_and_preserves_output() {
     let store = support::store();
     let service = Service::new(store.client());

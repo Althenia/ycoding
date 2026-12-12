@@ -19,7 +19,7 @@ struct StandIn {
     status: u16,
     body: String,
     blocked: AtomicBool,
-    entered: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
 }
 
 impl StandIn {
@@ -36,7 +36,7 @@ impl StandIn {
             status: 204,
             body: String::new(),
             blocked: AtomicBool::new(false),
-            entered: tokio::sync::Notify::new(),
+            entered: maitake_sync::WaitQueue::new(),
         }
     }
 }
@@ -45,7 +45,7 @@ impl Network for StandIn {
     fn resolve(&self, host: String, cancellation: Cancellation) -> ResultFuture<'_, Vec<IpAddr>> {
         Box::pin(async move {
             self.lookups.lock().unwrap().push(host);
-            self.entered.notify_one();
+            self.entered.wake();
             if self.blocked.load(Ordering::Acquire) {
                 cancellation.cancelled().await;
             }
@@ -111,7 +111,7 @@ fn public_address_rules_cover_private_reserved_ipv4_ipv6_and_mapped_bypasses() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_attempt_resolves_again_and_connects_to_the_validated_address_with_original_tls_name()
 {
     let network = Arc::new(StandIn::new(&["8.8.8.8"]));
@@ -144,7 +144,7 @@ async fn every_attempt_resolves_again_and_connects_to_the_validated_address_with
     assert_eq!(connects[0].body, r#"{"synthetic":true}"#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsafe_urls_empty_dns_and_mixed_public_private_answers_never_connect() {
     for url in [
         "http://callback.invalid",
@@ -183,7 +183,7 @@ async fn unsafe_urls_empty_dns_and_mixed_public_private_answers_never_connect() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dns_rebinding_to_a_private_address_is_rejected_on_the_next_attempt() {
     let network = Arc::new(StandIn::new(&["8.8.8.8"]));
     let http = ProtectedHttp::with_network(network.clone());
@@ -199,7 +199,7 @@ async fn dns_rebinding_to_a_private_address_is_rejected_on_the_next_attempt() {
     assert_eq!(network.connections.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn redirects_are_returned_without_following_and_both_bodies_obey_the_byte_limit() {
     let network = Arc::new(StandIn {
         status: 302,
@@ -231,25 +231,26 @@ async fn redirects_are_returned_without_following_and_both_bodies_obey_the_byte_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_interrupts_dns_and_the_attempt_deadline_includes_resolution() {
     let network = Arc::new(StandIn::new(&["8.8.8.8"]));
     network.blocked.store(true, Ordering::Release);
     let http = ProtectedHttp::with_network(network.clone());
     let cancelled = Cancellation::default();
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let cancelled = cancelled.clone();
         async move {
             http.send(request("https://callback.invalid"), cancelled)
                 .await
         }
     });
-    tokio::time::timeout(Duration::from_secs(3), network.entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(3), network.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     cancelled.cancel();
     assert!(
-        tokio::time::timeout(Duration::from_secs(3), task)
+        ycoding_core::exec::timeout(Duration::from_secs(3), task)
             .await
             .unwrap()
             .unwrap()
@@ -259,7 +260,7 @@ async fn cancellation_interrupts_dns_and_the_attempt_deadline_includes_resolutio
     let mut short = request("https://callback.invalid");
     short.timeout_ms = 1;
     assert!(
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_secs(3),
             ProtectedHttp::with_network(network.clone()).send(short, Cancellation::default())
         )

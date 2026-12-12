@@ -1,23 +1,53 @@
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
-    serve::ListenerExt,
 };
+use bytes::{Buf, Bytes};
+use compio::{
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
+use compio_ws::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+use cyper_axum::ws::WebSocketUpgrade;
+use futures_util::{FutureExt, future::join, pin_mut, select_biased};
 use prost::Message;
-use std::{net::SocketAddr, time::Duration};
-use tokio::{net::TcpListener, sync::mpsc, time::timeout};
-use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
+use std::{
+    collections::HashSet,
+    io,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+use url::Url;
 use ycoding_moq::{
-    Carrier, Error, Incoming, LOCAL_PATH, Listener, Mapping, Options, PublishDoneCode,
+    ALPN, Carrier, Error, Incoming, LOCAL_PATH, Listener, Mapping, Options, PublishDoneCode,
     PublishDoneStatus, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_UNAUTHORIZED,
-    RESET_DELIVERY_TIMEOUT, SUBPROTOCOL, TrackEvent, accept_websocket_with_options, dial_websocket,
-    dial_websocket_with_options, dial_webtransport, dial_webtransport_with_options,
+    RESET_DELIVERY_TIMEOUT, SUBPROTOCOL, TrackEvent, accept_websocket_with_options,
+    compio_webtransport::{WtError, WtListener, dial_session},
+    dial_websocket, dial_websocket_with_options, dial_webtransport, dial_webtransport_with_options,
     offers_subprotocol,
+    transport::{TransportError, TransportRecvStream, TransportSendStream, TransportSession},
 };
 use ycoding_protocol::{decode_strict, limits, v5};
+
+struct NoDelayListener(TcpListener);
+
+impl cyper_axum::Listener for NoDelayListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = <TcpListener as cyper_axum::Listener>::accept(&mut self.0).await;
+        let _ = stream.set_nodelay(true);
+        (stream, addr)
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
 
 const WAIT: Duration = Duration::from_secs(10);
 const TOKEN: &[u8] = b"Basic eWNvZGluZzpmaXh0dXJl";
@@ -69,10 +99,10 @@ async fn webtransport_pair_with_options(
         .parse()
         .unwrap();
     let digest = pin(&listener);
-    let (initiator, responder) = tokio::join!(
+    let (initiator, responder) = join(
         timeout(
             WAIT,
-            dial_webtransport_with_options(url, vec![digest], Some(TOKEN), initiator_options)
+            dial_webtransport_with_options(url, vec![digest], Some(TOKEN), initiator_options),
         ),
         async {
             let request = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
@@ -81,8 +111,9 @@ async fn webtransport_pair_with_options(
                 .accept_with_options(responder_options)
                 .await
                 .unwrap()
-        }
-    );
+        },
+    )
+    .await;
     (initiator.unwrap().unwrap(), responder)
 }
 
@@ -101,7 +132,7 @@ fn pin(listener: &Listener) -> [u8; 32] {
 
 struct Relay {
     address: SocketAddr,
-    accepted: mpsc::Receiver<Result<Carrier, Error>>,
+    accepted: async_channel::Receiver<Result<Carrier, Error>>,
 }
 
 async fn relay(cap: u64, select: bool) -> Relay {
@@ -109,24 +140,22 @@ async fn relay(cap: u64, select: bool) -> Relay {
 }
 
 async fn relay_with_options(options: Options, select: bool) -> Relay {
-    let (sender, accepted) = mpsc::channel(4);
+    let (sender, accepted) = async_channel::bounded(4);
     let router = Router::new()
         .route(LOCAL_PATH, get(upgrade))
         .with_state((sender, options, select));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(
-            listener.tap_io(|socket| socket.set_nodelay(true).unwrap()),
-            router,
-        )
-        .await
-        .unwrap()
-    });
+    compio::runtime::spawn(async move {
+        cyper_axum::serve(NoDelayListener(listener), router)
+            .await
+            .unwrap()
+    })
+    .detach();
     Relay { address, accepted }
 }
 
-type RelayState = (mpsc::Sender<Result<Carrier, Error>>, Options, bool);
+type RelayState = (async_channel::Sender<Result<Carrier, Error>>, Options, bool);
 
 async fn upgrade(
     State((sender, options, select)): State<RelayState>,
@@ -156,24 +185,25 @@ async fn websocket_pair_with_options(
     initiator_options: Options,
     responder_options: Options,
 ) -> (Carrier, Carrier) {
-    let mut relay = relay_with_options(responder_options, true).await;
+    let relay = relay_with_options(responder_options, true).await;
     let request = format!("ws://{}{LOCAL_PATH}", relay.address)
         .into_client_request()
         .unwrap();
-    let (initiator, responder) = tokio::join!(
+    let (initiator, responder) = join(
         timeout(
             WAIT,
-            dial_websocket_with_options(request, initiator_options)
+            dial_websocket_with_options(request, initiator_options),
         ),
-        timeout(WAIT, relay.accepted.recv())
-    );
+        timeout(WAIT, relay.accepted.recv()),
+    )
+    .await;
     (
         initiator.unwrap().unwrap(),
         responder.unwrap().unwrap().unwrap(),
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn webtransport_carries_v5_frames_in_order_both_ways() {
     let (mut initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
     for ordinal in 0..32 {
@@ -206,14 +236,14 @@ async fn webtransport_carries_v5_frames_in_order_both_ways() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responder_frames_queued_before_the_peer_subscribes_arrive_in_order() {
     let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
         .parse()
         .unwrap();
     let digest = pin(&listener);
-    let dial = tokio::spawn(dial_webtransport(url, vec![digest], Some(TOKEN), 1 << 20));
+    let dial = compio::runtime::spawn(dial_webtransport(url, vec![digest], Some(TOKEN), 1 << 20));
     let request = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
     let responder = request.accept(1 << 20).await.unwrap();
     for ordinal in 0..8 {
@@ -223,7 +253,7 @@ async fn responder_frames_queued_before_the_peer_subscribes_arrive_in_order() {
     expect_frames(&mut initiator, 0..8, 64).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn qmux_frames_span_records_and_keep_order() {
     let (mut initiator, mut responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
     let size = 40_000;
@@ -243,7 +273,7 @@ async fn qmux_frames_span_records_and_keep_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oversize_objects_are_reported_from_the_length_prefix() {
     let (initiator, mut responder) = websocket_pair(1_024).await;
     assert!(initiator.send(frame(0, 100)));
@@ -255,7 +285,7 @@ async fn oversize_objects_are_reported_from_the_length_prefix() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn webtransport_close_codes_map_to_application_errors() {
     let (mut initiator, responder) = webtransport_pair(1 << 20).await;
     responder.close(1012, "restarting").await;
@@ -268,14 +298,14 @@ async fn webtransport_close_codes_map_to_application_errors() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_or_foreign_tokens_close_with_4401() {
     let mut listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     for token in [None, Some(&b"Basic d3Jvbmc6dG9rZW4="[..])] {
         let url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
             .parse()
             .unwrap();
-        let dial = tokio::spawn({
+        let dial = compio::runtime::spawn({
             let digest = pin(&listener);
             let token = token.map(<[u8]>::to_vec);
             async move { dial_webtransport(url, vec![digest], token.as_deref(), 1 << 20).await }
@@ -291,7 +321,7 @@ async fn missing_or_foreign_tokens_close_with_4401() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn webtransport_refuses_a_foreign_certificate_or_path() {
     let listener = Listener::bind("127.0.0.1".parse().unwrap()).unwrap();
     let url: url::Url = format!("https://127.0.0.1:{}{LOCAL_PATH}", listener.port())
@@ -319,7 +349,7 @@ async fn webtransport_refuses_a_foreign_certificate_or_path() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn qmux_upgrades_require_the_exact_subprotocol() {
     let relay = relay(1 << 20, true).await;
     for offered in ["qmux-01.moqt-15", "qmux-01.moqt-16, qmux-01", "qmux-01"] {
@@ -331,8 +361,8 @@ async fn qmux_upgrades_require_the_exact_subprotocol() {
             HeaderValue::from_str(offered).unwrap(),
         );
         assert!(matches!(
-            tokio_tungstenite::connect_async(request).await,
-            Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            compio_ws::connect_async(request).await,
+            Err(compio_ws::tungstenite::Error::Http(response))
                 if response.status() == StatusCode::BAD_REQUEST
         ));
     }
@@ -354,11 +384,11 @@ async fn relay_without_selection() -> SocketAddr {
     relay(1 << 20, false).await.address
 }
 
-#[tokio::test]
+#[compio::test]
 async fn long_lived_sessions_carry_more_than_one_moq_net_group_of_objects() {
     let (initiator, mut responder) = webtransport_pair(1 << 20).await;
     let count = 12_000u64;
-    let sender = tokio::spawn(async move {
+    let sender = compio::runtime::spawn(async move {
         for ordinal in 0..count {
             assert!(initiator.send(frame(ordinal, 900)));
         }
@@ -381,13 +411,17 @@ async fn long_lived_sessions_carry_more_than_one_moq_net_group_of_objects() {
 #[path = "carrier/latency.rs"]
 mod latency;
 
-#[tokio::test]
+#[compio::test]
 async fn stalled_bulk_consumer_can_send_control_after_a_cancelled_receive() {
     let (mut sender, mut slow) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
-    tokio::select! {
-        biased;
-        incoming = sender.recv() => panic!("unexpected pre-transfer message: {incoming:?}"),
-        _ = std::future::ready(()) => {}
+    {
+        let recv = sender.recv().fuse();
+        let ready = std::future::ready(()).fuse();
+        pin_mut!(recv, ready);
+        select_biased! {
+            incoming = recv => panic!("unexpected pre-transfer message: {incoming:?}"),
+            () = ready => {}
+        }
     }
     for ordinal in 0..128 {
         assert!(sender.send(frame(ordinal, 40_000)));
@@ -442,7 +476,7 @@ async fn assert_negotiated_pair(mut initiator: Carrier, mut responder: Carrier, 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn namespace_negotiation_matrix_works_over_webtransport_and_qmux() {
     let cap = limits::SERVER_FRAME_BYTES;
     for (init_tracks, resp_tracks, expected) in [
@@ -470,8 +504,8 @@ async fn namespace_negotiation_matrix_works_over_webtransport_and_qmux() {
 async fn exercise_multi_track_priorities(mut initiator: Carrier, mut responder: Carrier) {
     assert_eq!(initiator.mapping(), Mapping::Tracks);
     assert_eq!(responder.mapping(), Mapping::Tracks);
-    let mut resp_requests = responder.take_track_requests().unwrap();
-    let mut init_requests = initiator.take_track_requests().unwrap();
+    let resp_requests = responder.take_track_requests().unwrap();
+    let init_requests = initiator.take_track_requests().unwrap();
 
     let mut index_rx = initiator.subscribe_track("index").unwrap();
     let mut live_rx = initiator.subscribe_track("session/ses-1/live").unwrap();
@@ -601,7 +635,7 @@ async fn exercise_multi_track_priorities(mut initiator: Carrier, mut responder: 
     assert!(!index_pub.send(frame(99, 16)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn multi_track_delivery_with_priorities_works_over_webtransport_and_qmux() {
     let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
     exercise_multi_track_priorities(initiator, responder).await;
@@ -611,7 +645,7 @@ async fn multi_track_delivery_with_priorities_works_over_webtransport_and_qmux()
 }
 
 async fn exercise_delta_reset_isolation(mut initiator: Carrier, mut responder: Carrier) {
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
     let mut live_rx = initiator.subscribe_track("session/ses-1/live").unwrap();
     let mut sibling_rx = initiator.subscribe_track("session/ses-2/live").unwrap();
 
@@ -689,7 +723,7 @@ async fn exercise_delta_reset_isolation(mut initiator: Carrier, mut responder: C
     expect_frames(&mut initiator, 5..6, 64).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn delta_subgroup_reset_delivery_timeout_preserves_durable_and_sibling_tracks() {
     let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
     exercise_delta_reset_isolation(initiator, responder).await;
@@ -702,7 +736,7 @@ async fn exercise_repeated_publish_done_and_sliding_max_request_id(
     mut initiator: Carrier,
     mut responder: Carrier,
 ) {
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
     let mut stable_rx = initiator.subscribe_track("session/stable/live").unwrap();
     let stable_req = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     assert_eq!(stable_req.track(), "session/stable/live");
@@ -789,7 +823,7 @@ async fn exercise_repeated_publish_done_and_sliding_max_request_id(
     expect_frames(&mut initiator, 1000..1001, 64).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_publish_done_exceeds_initial_request_window_while_sibling_delivers() {
     let (initiator, responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
     exercise_repeated_publish_done_and_sliding_max_request_id(initiator, responder).await;
@@ -798,10 +832,10 @@ async fn repeated_publish_done_exceeds_initial_request_window_while_sibling_deli
     exercise_repeated_publish_done_and_sliding_max_request_id(initiator, responder).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn webtransport_stalled_delta_reader_does_not_block_durable_or_sibling_tracks() {
     let (mut initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
 
     let mut noisy_rx = initiator.subscribe_track("session/noisy/live").unwrap();
     let mut quiet_rx = initiator.subscribe_track("session/quiet/live").unwrap();
@@ -853,7 +887,7 @@ async fn webtransport_stalled_delta_reader_does_not_block_durable_or_sibling_tra
     for ordinal in 0..5u64 {
         assert!(noisy_pub.send(frame(ordinal, 256)));
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    sleep(Duration::from_millis(50)).await;
     for ordinal in 0..5u64 {
         assert_eq!(
             next_track_event(&mut noisy_rx).await,
@@ -867,11 +901,11 @@ async fn webtransport_stalled_delta_reader_does_not_block_durable_or_sibling_tra
     noisy_delta.reset_timeout();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dynamic_oversize_stays_isolated_while_control_oversize_ends_session() {
     let cap = 1_024;
     let (mut initiator, mut responder) = webtransport_pair(cap).await;
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
 
     let mut track_a = initiator.subscribe_track("session/a/live").unwrap();
     let mut track_b = initiator.subscribe_track("session/b/live").unwrap();
@@ -915,10 +949,10 @@ async fn dynamic_oversize_stays_isolated_while_control_oversize_ends_session() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn slow_track_ended_replay_is_not_truncated_by_drain_timer() {
     let (initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
 
     let mut log_rx = initiator
         .subscribe_track("session/ses-log/log/sub-1")
@@ -934,7 +968,7 @@ async fn slow_track_ended_replay_is_not_truncated_by_drain_timer() {
     log_pub.end(PublishDoneCode::TrackEnded, "log complete");
 
     for ordinal in 0..TOTAL {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        sleep(Duration::from_millis(30)).await;
         assert_eq!(
             next_track_event(&mut log_rx).await,
             TrackEvent::Frame {
@@ -952,10 +986,10 @@ async fn slow_track_ended_replay_is_not_truncated_by_drain_timer() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn track_ended_drains_finishing_delta_subgroup_without_reset() {
     let (initiator, mut responder) = webtransport_pair(limits::SERVER_FRAME_BYTES).await;
-    let mut requests = responder.take_track_requests().unwrap();
+    let requests = responder.take_track_requests().unwrap();
 
     let mut live_rx = initiator.subscribe_track("session/ses-drain/live").unwrap();
     let live_req = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
@@ -999,4 +1033,334 @@ async fn track_ended_drains_finishing_delta_subgroup_without_reset() {
     assert!(saw_durable);
     assert!(saw_delta_ended);
     assert_eq!(saw_deltas, vec![frame(2, 64), frame(3, 64)]);
+}
+
+async fn wt_write_all<S: TransportSendStream>(
+    send: &mut S,
+    mut data: &[u8],
+) -> Result<(), S::Error> {
+    while !data.is_empty() {
+        let written = send.write(data).await?;
+        assert!(written > 0);
+        data = &data[written..];
+    }
+    Ok(())
+}
+
+async fn wt_write_all_buf<S: TransportSendStream>(
+    send: &mut S,
+    mut data: Bytes,
+) -> Result<(), S::Error> {
+    while data.has_remaining() {
+        let written = send.write_buf(&mut data).await?;
+        assert!(written > 0);
+    }
+    Ok(())
+}
+
+async fn wt_read_to_end<R: TransportRecvStream>(recv: &mut R) -> Result<Vec<u8>, R::Error> {
+    let mut out = Vec::new();
+    while let Some(chunk) = recv.read_chunk(16 * 1024).await? {
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn wt_read_exact<R: TransportRecvStream>(
+    recv: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, R::Error> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let chunk = recv
+            .read_chunk(len - out.len())
+            .await?
+            .expect("unexpected EOF before exact bytes");
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn parse_sha256_hex(digest: &str) -> [u8; 32] {
+    assert_eq!(digest.len(), 64);
+    assert!(
+        digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    );
+    std::array::from_fn(|index| u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16).unwrap())
+}
+
+#[compio::test]
+async fn webtransport_compio_session_round_trip() {
+    const CLOSE_CASES: &[(u16, &str)] = &[
+        (1002, "malformed"),
+        (4401, "unauthorized"),
+        (1012, "service restart"),
+    ];
+
+    let mut listener = WtListener::bind(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+    let port = listener.port();
+    let pin = parse_sha256_hex(&listener.certificate_sha256()[0]);
+    let url: Url = format!("https://127.0.0.1:{port}{LOCAL_PATH}")
+        .parse()
+        .unwrap();
+
+    let bad_pin = timeout(WAIT, dial_session(url.clone(), vec![[0x55; 32]]))
+        .await
+        .unwrap();
+    assert!(bad_pin.is_err());
+
+    let wrong_path_url: Url = format!("https://127.0.0.1:{port}/wrong").parse().unwrap();
+    let (client_404, server_404) = join(
+        timeout(WAIT, dial_session(wrong_path_url, vec![pin])),
+        async {
+            let incoming = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            assert_eq!(incoming.url().path(), "/wrong");
+            incoming.accept().await
+        },
+    )
+    .await;
+    assert!(matches!(client_404.unwrap(), Err(WtError::Status(404))));
+    assert!(matches!(server_404, Err(WtError::Status(404))));
+
+    let (client_403, server_403) =
+        join(timeout(WAIT, dial_session(url.clone(), vec![pin])), async {
+            let incoming = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            assert_eq!(incoming.url().path(), LOCAL_PATH);
+            assert_eq!(incoming.protocols(), &[ALPN.to_owned()]);
+            incoming.reject(403).await
+        })
+        .await;
+    assert!(matches!(client_403.unwrap(), Err(WtError::Status(403))));
+    server_403.unwrap();
+
+    let (client_res, server_res) =
+        join(timeout(WAIT, dial_session(url.clone(), vec![pin])), async {
+            let incoming = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            incoming.accept().await
+        })
+        .await;
+    let client = client_res.unwrap().unwrap();
+    let server = server_res.unwrap();
+    assert_eq!(client.protocol(), Some(ALPN));
+    assert_eq!(server.protocol(), Some(ALPN));
+
+    let large: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let large_expected = large.clone();
+    let large_client = client.clone();
+    let large_server = server.clone();
+    let (client_large, server_large) = join(
+        async move {
+            let (mut send, mut recv) = timeout(WAIT, large_client.open_bi())
+                .await
+                .unwrap()
+                .unwrap();
+            send.set_priority(255);
+            wt_write_all_buf(&mut send, Bytes::from(large))
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            timeout(WAIT, wt_read_to_end(&mut recv))
+                .await
+                .unwrap()
+                .unwrap()
+        },
+        async move {
+            let (mut send, mut recv) = timeout(WAIT, large_server.accept_bi())
+                .await
+                .unwrap()
+                .unwrap();
+            let body = timeout(WAIT, wt_read_to_end(&mut recv))
+                .await
+                .unwrap()
+                .unwrap();
+            send.set_priority(254);
+            wt_write_all_buf(&mut send, Bytes::from(body))
+                .await
+                .unwrap();
+            send.finish().unwrap();
+        },
+    )
+    .await;
+    assert_eq!(client_large, large_expected);
+    let () = server_large;
+
+    const UNI_COUNT: usize = 8;
+    const BI_COUNT: usize = 4;
+    let uni_client = client.clone();
+    let uni_server = server.clone();
+    let bi_client = client.clone();
+    let bi_server = server.clone();
+    let (uni_received, bi_received) = join(
+        async move {
+            let mut senders = Vec::new();
+            for idx in 0..UNI_COUNT {
+                let s = uni_client.clone();
+                senders.push(compio::runtime::spawn(async move {
+                    let mut send = timeout(WAIT, s.open_uni()).await.unwrap().unwrap();
+                    send.set_priority(255 - (idx as u8 % 4));
+                    let payload = format!("uni-stream-{idx}");
+                    wt_write_all(&mut send, payload.as_bytes()).await.unwrap();
+                    send.finish().unwrap();
+                }));
+            }
+            let mut got = HashSet::new();
+            for _ in 0..UNI_COUNT {
+                let mut recv = timeout(WAIT, uni_server.accept_uni())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let bytes = timeout(WAIT, wt_read_to_end(&mut recv))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                got.insert(String::from_utf8(bytes).unwrap());
+            }
+            for task in senders {
+                task.await.unwrap();
+            }
+            got
+        },
+        async move {
+            let mut tasks = Vec::new();
+            for idx in 0..BI_COUNT {
+                let s = bi_client.clone();
+                tasks.push(compio::runtime::spawn(async move {
+                    let (mut send, mut recv) = timeout(WAIT, s.open_bi()).await.unwrap().unwrap();
+                    send.set_priority(252 + (idx as u8 % 4));
+                    let msg = format!("bi-stream-{idx}");
+                    wt_write_all(&mut send, msg.as_bytes()).await.unwrap();
+                    send.finish().unwrap();
+                    let reply = timeout(WAIT, wt_read_to_end(&mut recv))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(reply, format!("echo:{msg}").as_bytes());
+                    msg
+                }));
+            }
+            let mut server_tasks = Vec::new();
+            for _ in 0..BI_COUNT {
+                let (mut send, mut recv) =
+                    timeout(WAIT, bi_server.accept_bi()).await.unwrap().unwrap();
+                server_tasks.push(compio::runtime::spawn(async move {
+                    let msg = timeout(WAIT, wt_read_to_end(&mut recv))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let mut reply = b"echo:".to_vec();
+                    reply.extend_from_slice(&msg);
+                    wt_write_all(&mut send, &reply).await.unwrap();
+                    send.finish().unwrap();
+                }));
+            }
+            let mut got = HashSet::new();
+            for task in tasks {
+                got.insert(task.await.unwrap());
+            }
+            for task in server_tasks {
+                task.await.unwrap();
+            }
+            got
+        },
+    )
+    .await;
+    let expected_uni: HashSet<String> = (0..UNI_COUNT)
+        .map(|idx| format!("uni-stream-{idx}"))
+        .collect();
+    let expected_bi: HashSet<String> = (0..BI_COUNT)
+        .map(|idx| format!("bi-stream-{idx}"))
+        .collect();
+    assert_eq!(uni_received, expected_uni);
+    assert_eq!(bi_received, expected_bi);
+
+    let (c2s_tx, c2s_rx) = async_channel::bounded::<()>(1);
+    let (s2c_tx, s2c_rx) = async_channel::bounded::<()>(1);
+    join(
+        async {
+            let mut send = timeout(WAIT, client.open_uni()).await.unwrap().unwrap();
+            wt_write_all(&mut send, b"sync").await.unwrap();
+            timeout(WAIT, c2s_rx.recv()).await.unwrap().unwrap();
+            send.reset(RESET_DELIVERY_TIMEOUT);
+
+            let mut recv = timeout(WAIT, client.accept_uni()).await.unwrap().unwrap();
+            let marker = timeout(WAIT, wt_read_exact(&mut recv, 4))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(marker, b"sync");
+            s2c_tx.send(()).await.unwrap();
+            let err = timeout(WAIT, recv.read_chunk(1024))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.stream_error(), Some(0x11));
+        },
+        async {
+            let mut recv = timeout(WAIT, server.accept_uni()).await.unwrap().unwrap();
+            let marker = timeout(WAIT, wt_read_exact(&mut recv, 4))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(marker, b"sync");
+            c2s_tx.send(()).await.unwrap();
+            let err = timeout(WAIT, recv.read_chunk(1024))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err.stream_error(), Some(RESET_DELIVERY_TIMEOUT));
+
+            let mut send = timeout(WAIT, server.open_uni()).await.unwrap().unwrap();
+            wt_write_all(&mut send, b"sync").await.unwrap();
+            timeout(WAIT, s2c_rx.recv()).await.unwrap().unwrap();
+            send.reset(0x11);
+        },
+    )
+    .await;
+
+    drop(client);
+    drop(server);
+
+    for &(v5_code, reason) in CLOSE_CASES {
+        let wire = u32::from(v5_code) + 64;
+        let (c_res, s_res) = join(timeout(WAIT, dial_session(url.clone(), vec![pin])), async {
+            let incoming = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            incoming.accept().await
+        })
+        .await;
+        let c = c_res.unwrap().unwrap();
+        let s = s_res.unwrap();
+        c.close(wire, reason);
+        let (c_closed, s_closed) = join(timeout(WAIT, c.closed()), timeout(WAIT, s.closed())).await;
+        let _ = c_closed.unwrap();
+        let (got_wire, got_reason) = s_closed
+            .unwrap()
+            .session_error()
+            .expect("expected WebTransport close capsule error");
+        assert_eq!(got_wire, wire);
+        assert_eq!((got_wire - 64) as u16, v5_code);
+        assert_eq!(got_reason, reason);
+    }
+
+    for &(v5_code, reason) in CLOSE_CASES {
+        let wire = u32::from(v5_code) + 64;
+        let (c_res, s_res) = join(timeout(WAIT, dial_session(url.clone(), vec![pin])), async {
+            let incoming = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            incoming.accept().await
+        })
+        .await;
+        let c = c_res.unwrap().unwrap();
+        let s = s_res.unwrap();
+        s.close(wire, reason);
+        let (c_closed, s_closed) = join(timeout(WAIT, c.closed()), timeout(WAIT, s.closed())).await;
+        let _ = s_closed.unwrap();
+        let (got_wire, got_reason) = c_closed
+            .unwrap()
+            .session_error()
+            .expect("expected WebTransport close capsule error");
+        assert_eq!(got_wire, wire);
+        assert_eq!((got_wire - 64) as u16, v5_code);
+        assert_eq!(got_reason, reason);
+    }
 }

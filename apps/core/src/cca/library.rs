@@ -4,6 +4,12 @@ use super::{
     error::{AuthorizationDenied, BoxFuture, ExecutorError},
     signal::Signal,
 };
+use crate::exec::TaskHandle;
+use async_lock::OnceCell;
+use compio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -11,11 +17,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::OnceCell,
 };
 
 pub const LIBRARY_PROCESS_URL: &str = "ycoding-library://process";
@@ -59,7 +60,7 @@ pub trait LibraryFactory: Send + Sync {
 
 struct Owner {
     backend: Arc<dyn LibraryProcess>,
-    closing: tokio::sync::Mutex<bool>,
+    closing: maitake_sync::Mutex<bool>,
     active: AtomicUsize,
 }
 impl Owner {
@@ -77,7 +78,7 @@ struct Bridge {
     owners: Mutex<HashMap<String, Arc<Owner>>>,
     closed: AtomicBool,
     address: OnceCell<(String, String)>,
-    server: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    server: Mutex<Option<TaskHandle<()>>>,
 }
 
 #[derive(Clone)]
@@ -90,12 +91,12 @@ pub struct LibraryLease {
     bridge: LibraryBridge,
     secret: Vec<u8>,
     pending: Mutex<(Vec<u8>, Vec<u8>)>,
-    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    watcher: Mutex<Option<TaskHandle<()>>>,
 }
 
 impl LibraryLease {
     pub async fn close(&self) -> Result<(), ExecutorError> {
-        if let Some(watcher) = self
+        if let Some(mut watcher) = self
             .watcher
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -214,9 +215,12 @@ struct Request {
 }
 async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     let mut buffer: Vec<u8> = vec![];
-    let mut chunk = [0u8; 4096];
+    let mut chunk = Vec::with_capacity(4096);
     let end = loop {
-        let count = socket.read(&mut chunk).await.ok()?;
+        chunk.clear();
+        let compio::BufResult(res, returned) = socket.read(chunk).await;
+        chunk = returned;
+        let count = res.ok()?;
         if count == 0 {
             return None;
         }
@@ -262,7 +266,10 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
         });
     }
     while body.len() < length {
-        let count = socket.read(&mut chunk).await.ok()?;
+        chunk.clear();
+        let compio::BufResult(res, returned) = socket.read(chunk).await;
+        chunk = returned;
+        let count = res.ok()?;
         if count == 0 {
             return None;
         }
@@ -288,12 +295,12 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
 impl Bridge {
     async fn handle(self: Arc<Self>, mut socket: TcpStream, host: String) {
         let outcome =
-            tokio::time::timeout(Duration::from_secs(30), self.respond(&mut socket, &host)).await;
+            crate::exec::timeout(Duration::from_secs(30), self.respond(&mut socket, &host)).await;
         let bytes = match outcome {
             Ok(bytes) => bytes,
             Err(_) => return,
         };
-        let _ = socket.write_all(&bytes).await;
+        let _ = socket.write_all(bytes).await.0;
         let _ = socket.shutdown().await;
     }
 
@@ -531,10 +538,13 @@ impl LibraryBridge {
         self.0
             .address
             .get_or_try_init(|| async move {
-                let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| {
+                let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|_| {
                     ExecutorError::new(-32603, "Private Library listener unavailable")
                 })?;
-                let port = listener
+                std_listener.set_nonblocking(true).map_err(|_| {
+                    ExecutorError::new(-32603, "Private Library listener unavailable")
+                })?;
+                let port = std_listener
                     .local_addr()
                     .map_err(|_| {
                         ExecutorError::new(-32603, "Private Library listener unavailable")
@@ -543,9 +553,15 @@ impl LibraryBridge {
                 let host = format!("127.0.0.1:{port}");
                 let served = bridge.clone();
                 let served_host = host.clone();
-                let task = tokio::spawn(async move {
+                let task = crate::exec::spawn_local(async move {
+                    let Ok(listener) = TcpListener::from_std(std_listener) else {
+                        return;
+                    };
                     while let Ok((socket, _)) = listener.accept().await {
-                        tokio::spawn(served.clone().handle(socket, served_host.clone()));
+                        crate::exec::spawn_local(
+                            served.clone().handle(socket, served_host.clone()),
+                        )
+                        .detach();
                     }
                 });
                 *bridge
@@ -574,7 +590,7 @@ impl LibraryBridge {
         let token = format!("Bearer {secret}");
         let owner = Arc::new(Owner {
             backend,
-            closing: tokio::sync::Mutex::new(false),
+            closing: maitake_sync::Mutex::new(false),
             active: AtomicUsize::new(0),
         });
         if self.0.closed.load(Ordering::Acquire) || signals.iter().any(Signal::is_cancelled) {
@@ -599,7 +615,7 @@ impl LibraryBridge {
         } else {
             let bridge = self.clone();
             let (owner, token) = (owner.clone(), token.clone());
-            Some(tokio::spawn(async move {
+            Some(crate::exec::spawn(async move {
                 let linked = Signal::any(&signals);
                 linked.signal().cancelled().await;
                 bridge
@@ -641,7 +657,7 @@ impl LibraryBridge {
         for owner in owners {
             let _ = owner.close().await;
         }
-        if let Some(task) = self
+        if let Some(mut task) = self
             .0
             .server
             .lock()

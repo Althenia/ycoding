@@ -1,12 +1,13 @@
 use crate::{
     client::Cancellation,
+    runtime as time,
     session_tools::{Owner, Session},
     ui::{Page, State},
     workspace::{Lease, Workspace, WorkspaceError, location_scope},
 };
+use futures_util::FutureExt as _;
 use serde_json::Value;
 use std::{io, path::Path, process::Stdio, sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time};
 use ycoding_client::{
     Location,
     terminal::{Binding, Control, Owner as TerminalOwner, Replay, Socket, TIMEOUT, Target},
@@ -90,37 +91,63 @@ pub enum Command {
 pub(crate) async fn run(
     workspace: &Workspace,
     request: &Request,
-    commands: mpsc::Receiver<(u64, Command)>,
+    commands: async_channel::Receiver<(u64, Command)>,
     publish: impl Fn(Content),
 ) {
-    let output = tokio::select! {
-        biased;
-        _ = request.cancel.cancelled() => return,
-        result = async {
-            if let Kind::Draft { directory, text } = &request.kind {
-                return edit_draft(directory, text).await.map(|text| Some(Content::Draft(text)));
+    let output = {
+        let mut cancelled = std::pin::pin!(request.cancel.cancelled().fuse());
+        let mut work = std::pin::pin!(
+            async {
+                if let Kind::Draft { directory, text } = &request.kind {
+                    return edit_draft(directory, text)
+                        .await
+                        .map(|text| Some(Content::Draft(text)));
+                }
+                let Owner::Session(owner) = &request.owner else {
+                    return Err("Open a Session first.".into());
+                };
+                let Some(revision) = request.revision else {
+                    return Err("Connect to a backend first.".into());
+                };
+                if owner.standalone || !Path::new(&owner.directory).is_absolute() {
+                    return Err("This Session has no working folder.".into());
+                }
+                let lease = workspace
+                    .lease(Some(revision), false)
+                    .map_err(|error| error.to_string())?;
+                let mut lease_cancelled = std::pin::pin!(lease.cancel.cancelled().fuse());
+                let mut inner = std::pin::pin!(
+                    async {
+                        let record =
+                            time::timeout(TIMEOUT, workspace.session_at(&lease, &owner.id))
+                                .await
+                                .map_err(|_| "The Session read timed out.")?
+                                .map_err(|error| error.to_string())?;
+                        if Session::from(&record) != *owner {
+                            return Err("The Session changed. Reopen Session actions.".into());
+                        }
+                        match &request.kind {
+                            Kind::Terminal(id) => {
+                                terminal(workspace, &lease, owner, id, commands, &publish).await
+                            }
+                            Kind::Editor => editor(&owner.directory, &publish).await,
+                            Kind::Draft { .. } => Ok(()),
+                        }
+                        .map_err(|error| error.to_string())
+                    }
+                    .fuse()
+                );
+                futures_util::select_biased! {
+                    _ = lease_cancelled => Ok(None),
+                    result = inner => result.map(|()| None),
+                }
             }
-            let Owner::Session(owner) = &request.owner else { return Err("Open a Session first.".into()); };
-            let Some(revision) = request.revision else { return Err("Connect to a backend first.".into()); };
-            if owner.standalone || !Path::new(&owner.directory).is_absolute() {
-                return Err("This Session has no working folder.".into());
-            }
-            let lease = workspace.lease(Some(revision), false).map_err(|error| error.to_string())?;
-            tokio::select! {
-                biased;
-                _ = lease.cancel.cancelled() => Ok(None),
-                result = async {
-                    let record = time::timeout(TIMEOUT, workspace.session_at(&lease, &owner.id)).await
-                        .map_err(|_| "The Session read timed out.")?.map_err(|error| error.to_string())?;
-                    if Session::from(&record) != *owner { return Err("The Session changed. Reopen Session actions.".into()); }
-                    match &request.kind {
-                        Kind::Terminal(id) => terminal(workspace, &lease, owner, id, commands, &publish).await,
-                        Kind::Editor => editor(&owner.directory, &publish).await,
-                        Kind::Draft { .. } => Ok(()),
-                    }.map_err(|error| error.to_string())
-                } => result.map(|()| None),
-            }
-        } => result,
+            .fuse()
+        );
+        futures_util::select_biased! {
+            _ = cancelled => return,
+            result = work => result,
+        }
     };
     match output {
         Ok(Some(content)) => publish(content),
@@ -136,13 +163,20 @@ async fn edit_draft(directory: &str, text: &str) -> Result<Option<String>, Strin
         else {
             return Ok(None);
         };
-        let status = tokio::process::Command::from(draft.command())
+        let mut command = draft.command();
+        let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status()
-            .await?;
+            .spawn()?;
+        let mut guard = time::KillOnDrop::new(child.id());
+        let status = time::spawn_blocking(move || {
+            let mut child = child;
+            child.wait()
+        })
+        .await
+        .map_err(io::Error::from)??;
+        guard.disarm();
         draft.finish(status).map(Some)
     };
     edit.await.map_err(|_: io::Error| {
@@ -153,13 +187,11 @@ async fn edit_draft(directory: &str, text: &str) -> Result<Option<String>, Strin
 #[cfg(unix)]
 pub(crate) async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::Result<()> {
     use ycoding_client::{editor::zed_selection, editor_socket};
-    let (_folder, locations) = tokio::sync::watch::channel(directory.to_owned());
-    let (events, mut received) = mpsc::channel(8);
-    let connection = editor_socket::run(locations, events);
-    tokio::pin!(connection);
+    let (_folder, locations) = see::sync::channel(directory.to_owned());
+    let (events, received) = async_channel::bounded(8);
+    let mut connection = std::pin::pin!(editor_socket::run(locations, events).fuse());
     let mut fallback = false;
     let mut tick = time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut zed = None;
     let mut selection = None;
     let mut status = "Connecting to IDE…";
@@ -168,11 +200,51 @@ pub(crate) async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::R
             status,
             selection: selection.clone(),
         });
-        tokio::select! {
-            _ = &mut connection => return Ok(()),
-            event = received.recv() => {
-                let Some(event) = event else { return Ok(()); };
-                if event["directory"].as_str() != Some(directory) { continue; }
+        enum EditorEvent {
+            Closed,
+            Message(Result<Value, async_channel::RecvError>),
+            Tick,
+            Zed(Result<Result<Option<Value>, String>, compio::runtime::JoinError>),
+        }
+        let poll_tick = fallback && zed.is_none();
+        let event = {
+            let mut msg = std::pin::pin!(received.recv().fuse());
+            let mut tick_fut = std::pin::pin!(
+                async {
+                    if poll_tick {
+                        tick.tick().await;
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            let mut zed_fut = std::pin::pin!(
+                async {
+                    if let Some(handle) = zed.as_mut() {
+                        handle.await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                _ = connection => EditorEvent::Closed,
+                event = msg => EditorEvent::Message(event),
+                _ = tick_fut => EditorEvent::Tick,
+                next = zed_fut => EditorEvent::Zed(next),
+            }
+        };
+        match event {
+            EditorEvent::Closed => return Ok(()),
+            EditorEvent::Message(event) => {
+                let Ok(event) = event else {
+                    return Ok(());
+                };
+                if event["directory"].as_str() != Some(directory) {
+                    continue;
+                }
                 match event["method"].as_str() {
                     Some("editor.connected") => {
                         fallback = false;
@@ -187,25 +259,35 @@ pub(crate) async fn editor(directory: &str, publish: &impl Fn(Content)) -> io::R
                         selection = None;
                     }
                     Some("editor.unavailable") => {
-                        if !fallback { status = "No IDE selection is reported."; }
+                        if !fallback {
+                            status = "No IDE selection is reported.";
+                        }
                         fallback = true;
                     }
                     Some("selection_changed") if !fallback => {
-                        if let Some(next) = editor_socket::selection(&event["params"]) { selection = Some(next); }
+                        if let Some(next) = editor_socket::selection(&event["params"]) {
+                            selection = Some(next);
+                        }
                     }
                     _ => {}
                 }
             }
-            _ = tick.tick(), if fallback && zed.is_none() => {
+            EditorEvent::Tick => {
                 let directory = directory.to_owned();
-                zed = Some(tokio::task::spawn_blocking(move || zed_selection(Path::new(&directory))));
+                zed = Some(time::spawn_blocking(move || {
+                    zed_selection(Path::new(&directory))
+                }));
             }
-            next = async { zed.as_mut().expect("Zed read is active").await }, if zed.is_some() => {
+            EditorEvent::Zed(next) => {
                 zed = None;
                 match next {
                     Ok(Ok(next)) => {
                         selection = next;
-                        status = if selection.is_some() { "Zed selection" } else { "No IDE selection is reported." };
+                        status = if selection.is_some() {
+                            "Zed selection"
+                        } else {
+                            "No IDE selection is reported."
+                        };
                     }
                     _ => {
                         selection = None;
@@ -341,7 +423,7 @@ async fn terminal(
     lease: &Lease,
     owner: &Session,
     id: &str,
-    mut commands: mpsc::Receiver<(u64, Command)>,
+    commands: async_channel::Receiver<(u64, Command)>,
     publish: &impl Fn(Content),
 ) -> io::Result<()> {
     let location = Location {
@@ -388,61 +470,136 @@ async fn terminal(
         Err(error) => terminal.status = error.to_string(),
     }
     let interval = Duration::from_secs(1);
-    let mut tick = time::interval_at(time::Instant::now() + interval, interval);
-    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut tick = time::interval_at(std::time::Instant::now() + interval, interval);
     loop {
         terminal.show(publish);
         let ready = terminal.ready();
         let binding = terminal.binding;
         let mut refresh = false;
-        tokio::select! {
-            event = async { terminal.socket.as_mut().expect("Terminal socket is attached").next().await }, if terminal.socket.is_some() => {
-                match event {
-                    Ok(bytes) => match terminal.replay.frame(&bytes) {
-                        Ok(data) => {
-                            if let Some(data) = data { terminal.emulator.process(data); }
-                            if terminal.replay.ended() {
-                                terminal.socket = None;
-                                terminal.ended = true;
-                                terminal.status = "Terminal stream ended".into();
-                                terminal.show(publish);
-                                refresh = true;
-                            } else {
-                                terminal.status = if terminal.ready() { "Synchronized" } else { "Replaying terminal output…" }.into();
-                            }
-                        }
-                        Err(error) => {
-                            terminal.detach();
-                            terminal.status = format!("{error}. Earlier output may no longer be retained.");
-                            terminal.show(publish);
-                            return Ok(());
-                        }
-                    },
-                    Err(error) => { terminal.detach(); terminal.status = error.to_string(); }
+        enum TerminalEvent {
+            Socket(io::Result<Vec<u8>>),
+            Command(Result<(u64, Command), async_channel::RecvError>),
+            Tick,
+        }
+        let ended = terminal.ended;
+        let event = {
+            let mut socket_fut = std::pin::pin!(
+                async {
+                    if let Some(socket) = terminal.socket.as_mut() {
+                        socket.next().await
+                    } else {
+                        std::future::pending().await
+                    }
                 }
+                .fuse()
+            );
+            let mut command_fut = std::pin::pin!(commands.recv().fuse());
+            let mut tick_fut = std::pin::pin!(
+                async {
+                    if !ended {
+                        tick.tick().await;
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                event = socket_fut => TerminalEvent::Socket(event),
+                command = command_fut => TerminalEvent::Command(command),
+                _ = tick_fut => TerminalEvent::Tick,
             }
-            command = commands.recv() => {
-                let Some((epoch, command)) = command else { return Ok(()); };
-                if epoch != terminal.epoch { continue; }
+        };
+        match event {
+            TerminalEvent::Socket(event) => match event {
+                Ok(bytes) => match terminal.replay.frame(&bytes) {
+                    Ok(data) => {
+                        if let Some(data) = data {
+                            terminal.emulator.process(data);
+                        }
+                        if terminal.replay.ended() {
+                            terminal.socket = None;
+                            terminal.ended = true;
+                            terminal.status = "Terminal stream ended".into();
+                            terminal.show(publish);
+                            refresh = true;
+                        } else {
+                            terminal.status = if terminal.ready() {
+                                "Synchronized"
+                            } else {
+                                "Replaying terminal output…"
+                            }
+                            .into();
+                        }
+                    }
+                    Err(error) => {
+                        terminal.detach();
+                        terminal.status =
+                            format!("{error}. Earlier output may no longer be retained.");
+                        terminal.show(publish);
+                        return Ok(());
+                    }
+                },
+                Err(error) => {
+                    terminal.detach();
+                    terminal.status = error.to_string();
+                }
+            },
+            TerminalEvent::Command(command) => {
+                let Ok((epoch, command)) = command else {
+                    return Ok(());
+                };
+                if epoch != terminal.epoch {
+                    continue;
+                }
                 match command {
                     Command::Scroll(lines) => {
                         let pos = terminal.emulator.screen().scrollback();
-                        terminal.emulator.screen_mut().set_scrollback(pos.saturating_add_signed(lines));
+                        terminal
+                            .emulator
+                            .screen_mut()
+                            .set_scrollback(pos.saturating_add_signed(lines));
                     }
                     Command::Control(action) if ready && binding.permits(action) => {
                         terminal.detach();
                         terminal.status = "Changing terminal control…".into();
                         terminal.show(publish);
-                        let result = attachment.info("pty.control", attachment.target.control_request(binding, action)).await;
-                        terminal.status = match result { Ok(_) => "Reconnecting…".into(), Err(error) => error.to_string() };
+                        let result = attachment
+                            .info(
+                                "pty.control",
+                                attachment.target.control_request(binding, action),
+                            )
+                            .await;
+                        terminal.status = match result {
+                            Ok(_) => "Reconnecting…".into(),
+                            Err(error) => error.to_string(),
+                        };
                         refresh = true;
                     }
-                    Command::Fit { rows, cols } if ready && binding.owner == TerminalOwner::User => {
-                        match attachment.info("pty.update", attachment.target.size_request(binding, rows, cols)).await {
-                            Ok(TerminalInfo { binding: current, size: (rows, cols), running: true, .. }) if current == binding => terminal.emulator.screen_mut().set_size(rows, cols),
+                    Command::Fit { rows, cols }
+                        if ready && binding.owner == TerminalOwner::User =>
+                    {
+                        match attachment
+                            .info(
+                                "pty.update",
+                                attachment.target.size_request(binding, rows, cols),
+                            )
+                            .await
+                        {
+                            Ok(TerminalInfo {
+                                binding: current,
+                                size: (rows, cols),
+                                running: true,
+                                ..
+                            }) if current == binding => {
+                                terminal.emulator.screen_mut().set_size(rows, cols)
+                            }
                             result => {
                                 terminal.detach();
-                                terminal.status = result.err().map_or_else(|| "Terminal control changed".into(), |error| error.to_string());
+                                terminal.status = result.err().map_or_else(
+                                    || "Terminal control changed".into(),
+                                    |error| error.to_string(),
+                                );
                                 refresh = true;
                             }
                         }
@@ -450,8 +607,15 @@ async fn terminal(
                     input if ready && binding.owner == TerminalOwner::User => {
                         if let Some(data) = input_bytes(input, terminal.emulator.screen()) {
                             terminal.emulator.screen_mut().set_scrollback(0);
-                            let socket = terminal.socket.as_mut().expect("Synchronized terminal socket");
-                            if socket.write(binding, &terminal.replay, data.into_bytes()).await.is_err() {
+                            let socket = terminal
+                                .socket
+                                .as_mut()
+                                .expect("Synchronized terminal socket");
+                            if socket
+                                .write(binding, &terminal.replay, data.into_bytes())
+                                .await
+                                .is_err()
+                            {
                                 terminal.detach();
                                 terminal.status = "Terminal input delivery was not confirmed. Check the output before typing again.".into();
                             }
@@ -460,7 +624,9 @@ async fn terminal(
                     _ => {}
                 }
             }
-            _ = tick.tick(), if !terminal.ended => { refresh = true; }
+            TerminalEvent::Tick => {
+                refresh = true;
+            }
         }
         if !refresh {
             continue;

@@ -4,9 +4,9 @@ use crate::{
     native::{self, Native},
     projection::Projection,
 };
+use compio::runtime::JoinHandle;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use tokio::{sync::mpsc, task::JoinHandle};
 use ycoding_client::Scope;
 
 pub struct Update {
@@ -20,12 +20,7 @@ struct Watch {
     live_cursor: Option<u64>,
     roots: BTreeSet<String>,
     parent: Option<String>,
-    task: JoinHandle<()>,
-}
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    _task: JoinHandle<()>,
 }
 
 pub struct Feeds {
@@ -33,14 +28,14 @@ pub struct Feeds {
     pub decisions: Decisions,
     watches: BTreeMap<String, Watch>,
     opened: BTreeSet<String>,
-    send: mpsc::Sender<Update>,
-    pub receive: mpsc::Receiver<Update>,
+    send: async_channel::Sender<Update>,
+    pub receive: async_channel::Receiver<Update>,
     generation: u64,
 }
 
 impl Default for Feeds {
     fn default() -> Self {
-        let (send, receive) = mpsc::channel(128);
+        let (send, receive) = async_channel::bounded(128);
         Self {
             projection: Projection::default(),
             decisions: Decisions::default(),
@@ -182,7 +177,7 @@ impl Feeds {
         let generation = self.generation;
         let thread = id.to_owned();
         let send = self.send.clone();
-        let task = tokio::spawn(async move {
+        let task = compio::runtime::spawn(async move {
             loop {
                 let event = match live.next().await {
                     Ok(Some(row)) => native::value(row),
@@ -212,7 +207,7 @@ impl Feeds {
                 live_cursor: None,
                 roots,
                 parent: snapshot["session"]["parentID"].as_str().map(str::to_owned),
-                task,
+                _task: task,
             },
         );
         Ok(frames)
@@ -480,7 +475,7 @@ mod tests {
                 live_cursor: None,
                 roots: BTreeSet::from([SESSION.into()]),
                 parent: None,
-                task: tokio::spawn(std::future::pending()),
+                _task: compio::runtime::spawn(std::future::pending()),
             },
         );
         let requests = feeds
@@ -505,7 +500,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn live_settlement_covered_by_attach_snapshot_closes_the_exact_request_once() {
         let (mut feeds, native, requests) = ready_attach().await;
         let id = &requests[0]["id"];
@@ -540,7 +535,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn queued_terminal_settlement_hides_only_the_unpublished_matching_request() {
         let (mut feeds, native, mut notices) = ready_attach().await;
         let other = json!({"id":notices[0]["id"],"method":"mcpServer/elicitation/request","params":{"threadId":"ses_other"}});
@@ -556,7 +551,7 @@ mod tests {
         assert!(feeds.receive.is_empty());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn unsubscribing_an_unopened_child_keeps_the_parent_activity_feed() {
         let mut feeds = Feeds::default();
         feeds.opened.insert("parent".into());
@@ -568,7 +563,7 @@ mod tests {
                 live_cursor: None,
                 roots: BTreeSet::from(["parent".into()]),
                 parent: Some("parent".into()),
-                task: tokio::spawn(std::future::pending()),
+                _task: compio::runtime::spawn(std::future::pending()),
             },
         );
         assert!(!feeds.close("child"));

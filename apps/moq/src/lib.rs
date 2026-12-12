@@ -1,9 +1,15 @@
+pub mod compio_qmux;
+pub mod compio_webtransport;
 mod session;
+pub mod transport;
 mod websocket;
 mod webtransport;
 mod wire;
 
 use bytes::Bytes;
+use compio::{runtime::JoinHandle, time::timeout};
+use futures_channel::oneshot;
+use futures_util::{FutureExt, future::Fuse, pin_mut, select_biased};
 use std::{
     sync::{
         Arc,
@@ -11,11 +17,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
-    time::timeout,
-};
+
+pub use compio_ws::tungstenite;
 
 pub use websocket::{
     SUBPROTOCOL, accept_websocket, accept_websocket_with_options, dial_websocket,
@@ -186,10 +189,10 @@ pub enum Error {
 
 pub struct Carrier {
     mapping: Mapping,
-    outgoing: Option<mpsc::UnboundedSender<Bytes>>,
-    incoming: mpsc::Receiver<Incoming>,
-    commands: Option<mpsc::UnboundedSender<session::SessionCmd>>,
-    track_requests: Option<mpsc::UnboundedReceiver<TrackRequest>>,
+    outgoing: Option<async_channel::Sender<Bytes>>,
+    incoming: async_channel::Receiver<Incoming>,
+    commands: Option<async_channel::Sender<session::SessionCmd>>,
+    track_requests: Option<async_channel::Receiver<TrackRequest>>,
     next_local_sub: AtomicU64,
     close: Option<oneshot::Sender<(u16, String, oneshot::Sender<()>)>>,
     task: Option<JoinHandle<()>>,
@@ -205,7 +208,7 @@ impl Carrier {
             return false;
         };
         // A terminated session reports its reason through `recv`, so sending stays accepted.
-        let _ = outgoing.send(Bytes::from(frame));
+        let _ = outgoing.try_send(Bytes::from(frame));
         true
     }
 
@@ -228,11 +231,11 @@ impl Carrier {
             return Err(Error::Closed(None));
         };
         let local_id = self.next_local_sub.fetch_add(1, Ordering::Relaxed);
-        let (durable_tx, durable_rx) = mpsc::channel(64);
-        let (delta_tx, delta_rx) = mpsc::channel(64);
-        let (status_tx, status_rx) = mpsc::unbounded_channel();
+        let (durable_tx, durable_rx) = async_channel::bounded(64);
+        let (delta_tx, delta_rx) = async_channel::bounded(64);
+        let (status_tx, status_rx) = async_channel::unbounded();
         commands
-            .send(session::SessionCmd::Subscribe {
+            .try_send(session::SessionCmd::Subscribe {
                 local_id,
                 track,
                 durable: durable_tx,
@@ -254,12 +257,12 @@ impl Carrier {
         })
     }
 
-    pub fn take_track_requests(&mut self) -> Option<mpsc::UnboundedReceiver<TrackRequest>> {
+    pub fn take_track_requests(&mut self) -> Option<async_channel::Receiver<TrackRequest>> {
         self.track_requests.take()
     }
 
     pub async fn accept_track(&mut self) -> Option<TrackRequest> {
-        self.track_requests.as_mut()?.recv().await
+        self.track_requests.as_ref()?.recv().await.ok()
     }
 
     pub async fn close(mut self, code: u16, reason: &str) {
@@ -276,9 +279,7 @@ impl Carrier {
 
 impl Drop for Carrier {
     fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
+        let _ = self.task.take();
     }
 }
 
@@ -293,9 +294,9 @@ impl TrackRequest {
     }
 
     pub fn accept(mut self, priority: u8) -> TrackPublisher {
-        let (cmds_tx, cmds_rx) = mpsc::unbounded_channel();
+        let (cmds_tx, cmds_rx) = async_channel::unbounded();
         let (abort_tx, abort_rx) = oneshot::channel();
-        let (closed_tx, closed_rx) = watch::channel(false);
+        let (closed_tx, closed_rx) = see::sync::channel(false);
         let sent = self.decision.take().is_some_and(|decision| {
             decision
                 .send(session::TrackDecision::Accept {
@@ -307,7 +308,7 @@ impl TrackRequest {
                 .is_ok()
         });
         if !sent {
-            let (closed_tx, closed_rx) = watch::channel(true);
+            let (closed_tx, closed_rx) = see::sync::channel(true);
             drop(closed_tx);
             return TrackPublisher {
                 cmds: None,
@@ -346,10 +347,10 @@ impl Drop for TrackRequest {
 }
 
 pub struct TrackPublisher {
-    cmds: Option<mpsc::UnboundedSender<session::PublishCmd>>,
+    cmds: Option<async_channel::Sender<session::PublishCmd>>,
     abort_end: Option<oneshot::Sender<(PublishDoneCode, String)>>,
     next_subgroup: Arc<AtomicU64>,
-    closed: watch::Receiver<bool>,
+    closed: see::sync::Receiver<bool>,
 }
 
 impl TrackPublisher {
@@ -358,7 +359,7 @@ impl TrackPublisher {
             return false;
         }
         self.cmds.as_ref().is_some_and(|cmds| {
-            cmds.send(session::PublishCmd::Frame(Bytes::from(frame)))
+            cmds.try_send(session::PublishCmd::Frame(Bytes::from(frame)))
                 .is_ok()
         })
     }
@@ -371,9 +372,9 @@ impl TrackPublisher {
             return Err(Error::Closed(None));
         };
         let id = self.next_subgroup.fetch_add(1, Ordering::Relaxed);
-        let (sub_tx, sub_rx) = mpsc::channel(SUBGROUP_QUEUE_CAP);
+        let (sub_tx, sub_rx) = async_channel::bounded(SUBGROUP_QUEUE_CAP);
         let (reset_tx, reset_rx) = oneshot::channel();
-        cmds.send(session::PublishCmd::OpenSubgroup {
+        cmds.try_send(session::PublishCmd::OpenSubgroup {
             id,
             priority: priority.min(MAX_PRIORITY),
             cmds: sub_rx,
@@ -391,7 +392,7 @@ impl TrackPublisher {
     pub fn end(mut self, code: PublishDoneCode, reason: &str) {
         if code == PublishDoneCode::TrackEnded {
             if let Some(cmds) = self.cmds.take() {
-                let _ = cmds.send(session::PublishCmd::End {
+                let _ = cmds.try_send(session::PublishCmd::End {
                     code,
                     reason: reason.into(),
                 });
@@ -419,7 +420,7 @@ impl Drop for TrackPublisher {
     fn drop(&mut self) {
         self.abort_end = None;
         if let Some(cmds) = self.cmds.take() {
-            let _ = cmds.send(session::PublishCmd::End {
+            let _ = cmds.try_send(session::PublishCmd::End {
                 code: PublishDoneCode::TrackEnded,
                 reason: String::new(),
             });
@@ -429,9 +430,9 @@ impl Drop for TrackPublisher {
 
 pub struct SubgroupPublisher {
     id: u64,
-    cmds: Option<mpsc::Sender<Bytes>>,
+    cmds: Option<async_channel::Sender<Bytes>>,
     reset: Option<oneshot::Sender<u32>>,
-    closed: watch::Receiver<bool>,
+    closed: see::sync::Receiver<bool>,
 }
 
 impl SubgroupPublisher {
@@ -474,15 +475,15 @@ impl Drop for SubgroupPublisher {
 
 pub struct TrackReceiver {
     local_id: u64,
-    durable: mpsc::Receiver<TrackEvent>,
-    delta: mpsc::Receiver<TrackEvent>,
-    status: mpsc::UnboundedReceiver<TrackEvent>,
+    durable: async_channel::Receiver<TrackEvent>,
+    delta: async_channel::Receiver<TrackEvent>,
+    status: async_channel::Receiver<TrackEvent>,
     terminal: Option<TrackEvent>,
     finished: bool,
     durable_closed: bool,
     delta_closed: bool,
     status_closed: bool,
-    commands: Option<mpsc::UnboundedSender<session::SessionCmd>>,
+    commands: Option<async_channel::Sender<session::SessionCmd>>,
 }
 
 impl TrackReceiver {
@@ -516,14 +517,29 @@ impl TrackReceiver {
                 self.commands = None;
                 return None;
             }
-            tokio::select! {
-                biased;
-                event = self.durable.recv(), if !self.durable_closed => match event {
-                    Some(event) => return Some(event),
-                    None => self.durable_closed = true,
+            let durable = if self.durable_closed {
+                Fuse::terminated()
+            } else {
+                self.durable.recv().fuse()
+            };
+            let status = if self.status_closed {
+                Fuse::terminated()
+            } else {
+                self.status.recv().fuse()
+            };
+            let delta = if self.delta_closed {
+                Fuse::terminated()
+            } else {
+                self.delta.recv().fuse()
+            };
+            pin_mut!(durable, status, delta);
+            select_biased! {
+                event = durable => match event {
+                    Ok(event) => return Some(event),
+                    Err(_) => self.durable_closed = true,
                 },
-                event = self.status.recv(), if !self.status_closed => match event {
-                    Some(event) => {
+                event = status => match event {
+                    Ok(event) => {
                         if let Ok(durable) = self.durable.try_recv() {
                             self.terminal = Some(event);
                             return Some(durable);
@@ -543,19 +559,24 @@ impl TrackReceiver {
                         self.commands = None;
                         return Some(event);
                     }
-                    None => self.status_closed = true,
+                    Err(_) => self.status_closed = true,
                 },
-                event = self.delta.recv(), if !self.delta_closed => match event {
-                    Some(event) => return Some(event),
-                    None => self.delta_closed = true,
+                event = delta => match event {
+                    Ok(event) => return Some(event),
+                    Err(_) => self.delta_closed = true,
                 },
+                complete => {
+                    self.finished = true;
+                    self.commands = None;
+                    return None;
+                }
             }
         }
     }
 
     pub fn unsubscribe(mut self) {
         if let Some(commands) = self.commands.take() {
-            let _ = commands.send(session::SessionCmd::Unsubscribe {
+            let _ = commands.try_send(session::SessionCmd::Unsubscribe {
                 local_id: self.local_id,
             });
         }
@@ -565,7 +586,7 @@ impl TrackReceiver {
 impl Drop for TrackReceiver {
     fn drop(&mut self) {
         if let Some(commands) = self.commands.take() {
-            let _ = commands.send(session::SessionCmd::Unsubscribe {
+            let _ = commands.try_send(session::SessionCmd::Unsubscribe {
                 local_id: self.local_id,
             });
         }

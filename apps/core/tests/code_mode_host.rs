@@ -133,7 +133,7 @@ fn runtime(host: Arc<Host>) -> Runtime {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn undefined_output_is_distinct_from_null_and_normalizes_only_at_data_boundaries() {
     let host = Arc::new(Host::default());
     let runtime = runtime(host.clone());
@@ -148,7 +148,7 @@ async fn undefined_output_is_distinct_from_null_and_normalizes_only_at_data_boun
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hooks_observe_only_admitted_decoded_calls_and_settled_sanitized_outcomes() {
     let host = Arc::new(Host::default());
     let runtime = runtime(host.clone());
@@ -191,7 +191,7 @@ async fn hooks_observe_only_admitted_decoded_calls_and_settled_sanitized_outcome
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn abandoned_calls_emit_start_without_a_settled_end_outcome() {
     let host = Arc::new(Host::default());
     let result = runtime(host.clone())
@@ -204,7 +204,7 @@ async fn abandoned_calls_emit_start_without_a_settled_end_outcome() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn search_uses_promise_admission_and_the_same_observation_boundary() {
     let host = Arc::new(Host::default());
     let result=runtime(host.clone()).execute("const promise=search({query:'echo',limit:1,ignored:'drop'}); const result=await promise; await tools.host.echo({}); return [promise instanceof Promise,result.items[0].path]",Cancellation::default()).await;
@@ -223,7 +223,7 @@ async fn search_uses_promise_admission_and_the_same_observation_boundary() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn distinguishes_builtin_search_from_a_registered_search_tool() {
     let host = Arc::new(Host::default());
     let result = runtime(host.clone())
@@ -252,7 +252,7 @@ async fn distinguishes_builtin_search_from_a_registered_search_tool() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reports_the_tools_actually_invoked_with_decoded_input_and_tool_kind() {
     let host = Arc::new(Host::default());
     let result = runtime(host.clone())

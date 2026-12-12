@@ -1,7 +1,7 @@
 #![cfg(unix)]
 include!("policy_fixture.rs");
+use compio::io::{AsyncBufRead, BufReader};
 use std::{ops::Bound, time::Duration};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use ycoding_core::platform::shell::ledger::{self, Ledger, Process};
 use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, LosslessString, shell::Id};
 use ycoding_store::{
@@ -68,20 +68,47 @@ fn row(fixture: &Fixture, id: &Id) -> Option<ycoding_store::resources::Shell> {
         .unwrap()
 }
 
+struct Lines(BufReader<compio::process::ChildStdout>);
+impl Lines {
+    fn new(stdout: compio::process::ChildStdout) -> Self {
+        Self(BufReader::new(stdout))
+    }
+    async fn read_line(&mut self, out: &mut String) -> std::io::Result<usize> {
+        let mut bytes = Vec::new();
+        loop {
+            let buf = self.0.fill_buf().await?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                bytes.extend_from_slice(&buf[..=pos]);
+                self.0.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            bytes.extend_from_slice(buf);
+            self.0.consume(len);
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let len = text.len();
+        out.push_str(&text);
+        Ok(len)
+    }
+}
+
 struct Orphan {
-    child: tokio::process::Child,
+    child: Option<compio::process::Child>,
     pid: u32,
-    lines: BufReader<tokio::process::ChildStdout>,
+    lines: Lines,
 }
 impl Orphan {
     async fn new(script: &str) -> Self {
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .args(["-c", script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
+        let mut command = compio::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command.stdin(std::process::Stdio::null()).unwrap();
+        command.stdout(std::process::Stdio::piped()).unwrap();
+        command.stderr(std::process::Stdio::null()).unwrap();
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -91,15 +118,29 @@ impl Orphan {
             });
         }
         let mut child = command.spawn().unwrap();
-        let pid = child.id().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap());
+        let pid = child.id();
+        let mut lines = Lines::new(child.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(3), lines.read_line(&mut ready))
+        ycoding_core::exec::timeout(Duration::from_secs(3), lines.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(ready, "READY\n");
-        Self { child, pid, lines }
+        Self {
+            child: Some(child),
+            pid,
+            lines,
+        }
+    }
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.take().unwrap().wait().await
+    }
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.child.as_mut().unwrap().kill()
+    }
+    fn is_still_running(&self) -> bool {
+        let mut status: libc::c_int = 0;
+        unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, libc::WNOHANG) == 0 }
     }
 }
 impl Drop for Orphan {
@@ -110,7 +151,7 @@ impl Drop for Orphan {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notice_retention_admission_and_real_store_reopen() {
     let path = DatabaseFile(
         std::env::temp_dir().join(format!("ycoding-wp009-ledger-{}.redb", std::process::id())),
@@ -166,7 +207,7 @@ async fn notice_retention_admission_and_real_store_reopen() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconcile_terminates_dead_owner_and_only_retains_owed_notice() {
     use std::os::unix::process::ExitStatusExt;
     let fixture = Fixture::default();
@@ -192,10 +233,8 @@ async fn reconcile_terminates_dead_owner_and_only_retains_owed_notice() {
         )
         .await
         .unwrap();
-    let (report, status) = tokio::join!(
-        ledger.reconcile(Duration::from_millis(100)),
-        child.child.wait()
-    );
+    let (report, status) =
+        futures_util::join!(ledger.reconcile(Duration::from_millis(100)), child.wait());
     let report = report.unwrap();
     assert!(!report.process_list_unavailable);
     assert!(report.signal_failures.is_empty());
@@ -213,7 +252,7 @@ async fn reconcile_terminates_dead_owner_and_only_retains_owed_notice() {
     assert!(row(&fixture, &shell).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_owner_and_mismatched_process_identity_are_never_signalled() {
     let fixture = Fixture::default();
     let ledger = Ledger::new(fixture.store.client());
@@ -239,16 +278,16 @@ async fn live_owner_and_mismatched_process_identity_are_never_signalled() {
         .await
         .unwrap();
     ledger.reconcile(Duration::from_millis(50)).await.unwrap();
-    assert!(child.child.try_wait().unwrap().is_none());
+    assert!(child.is_still_running());
     assert!(row(&fixture, &live).is_some());
     assert!(row(&fixture, &stale).is_none());
     unsafe {
         libc::kill(-(child.pid as i32), libc::SIGKILL);
     }
-    child.child.wait().await.unwrap();
+    child.wait().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconciliation_escalates_and_terminates_leaderless_groups() {
     use std::os::unix::process::ExitStatusExt;
     let fixture = Fixture::default();
@@ -267,10 +306,7 @@ async fn reconciliation_escalates_and_terminates_leaderless_groups() {
         .await
         .unwrap();
     ledger.reconcile(Duration::from_millis(50)).await.unwrap();
-    assert_eq!(
-        child.child.wait().await.unwrap().signal(),
-        Some(libc::SIGKILL)
-    );
+    assert_eq!(child.wait().await.unwrap().signal(), Some(libc::SIGKILL));
     assert!(row(&fixture, &shell).is_none());
     let mut child = Orphan::new("tail -f /dev/null & printf 'READY\n'; echo $!; wait").await;
     let mut descendant = String::new();
@@ -288,13 +324,13 @@ async fn reconciliation_escalates_and_terminates_leaderless_groups() {
         )
         .await
         .unwrap();
-    child.child.start_kill().unwrap();
-    child.child.wait().await.unwrap();
+    child.kill().unwrap();
+    child.wait().await.unwrap();
     assert!(ycoding_core::platform::process::is_alive(descendant).unwrap());
     ledger.reconcile(Duration::from_millis(50)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    ycoding_core::exec::timeout(Duration::from_secs(3), async {
         while ycoding_core::platform::process::is_alive(descendant).unwrap() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -372,7 +408,7 @@ async fn owed(ledger: &Ledger, shell: &Id, session: &str, pid: u32) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconcile_settles_more_orphans_than_the_writer_queue_can_hold() {
     let fixture = Fixture::default();
     fixture.session("ses_recover", None, 0, false, None);
@@ -423,7 +459,7 @@ async fn reconcile_settles_more_orphans_than_the_writer_queue_can_hold() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconcile_retires_more_lost_notices_than_fit_in_one_transaction() {
     let fixture = Fixture::default();
     fixture.session("ses_retained", None, 0, false, None);
@@ -471,7 +507,7 @@ async fn reconcile_retires_more_lost_notices_than_fit_in_one_transaction() {
     assert_eq!(ledger.lost_sessions().unwrap(), vec!["ses_retained".into()]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lost_notices_of_terminal_subagents_are_acknowledged_and_discarded_at_startup() {
     let fixture = Fixture::default();
     fixture.session("ses_lost_root", None, 0, false, None);
@@ -530,7 +566,7 @@ async fn lost_notices_of_terminal_subagents_are_acknowledged_and_discarded_at_st
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lost_notice_is_acknowledged_only_by_a_newer_execution_start_and_pruned_for_deleted_sessions()
  {
     let fixture = Fixture::default();
@@ -639,7 +675,7 @@ async fn lost_notice_is_acknowledged_only_by_a_newer_execution_start_and_pruned_
     assert!(row(&fixture, &missing).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_process_ids_never_match_surviving_groups_and_are_reconciled_without_signalling() {
     let fixture = Fixture::default();
     let ledger = Ledger::new(fixture.store.client());

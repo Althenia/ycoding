@@ -6,7 +6,7 @@ fn u6_ax(role: &str, name: &str, backend: i64, properties: Value, value: Option<
     node
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_ax_expands_deep_options_and_menu_items_with_stable_row_locators() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -75,7 +75,7 @@ async fn popup_ax_expands_deep_options_and_menu_items_with_stable_row_locators()
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_ax_expansion_is_bounded_and_reports_truncation() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -130,7 +130,7 @@ fn popup_row_behavior() -> Value {
     behavior
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_rows_bind_each_locator_to_its_row_and_recheck_hit_targets() {
     bounded(async {
         let mut behavior = popup_row_behavior();
@@ -211,7 +211,7 @@ async fn popup_rows_bind_each_locator_to_its_row_and_recheck_hit_targets() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_row_scans_keep_container_and_page_side_truncation_bounds() {
     bounded(async {
         let mut behavior = popup_row_behavior();
@@ -275,7 +275,7 @@ fn listbox_behavior(combobox: bool, selected: bool, value: &str) -> Value {
     behavior
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_selection_requires_selected_state_or_closed_combobox_value_confirmation() {
     bounded(async {
         for (combobox, selected, value, confirmed) in [
@@ -325,7 +325,7 @@ async fn popup_selection_requires_selected_state_or_closed_combobox_value_confir
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_selection_rejects_invalid_options_before_dispatch_and_keeps_selected_options_idle() {
     bounded(async {
         for (action, disabled, already_selected, collapsed) in [
@@ -363,7 +363,7 @@ async fn popup_selection_rejects_invalid_options_before_dispatch_and_keeps_selec
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn applied_fill_and_select_responses_are_not_replayed_after_context_loss() {
     bounded(async {
         for kind in ["fill", "select"] {
@@ -412,7 +412,7 @@ async fn applied_fill_and_select_responses_are_not_replayed_after_context_loss()
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_secret_fields_refuse_fill_and_type_before_any_input_dispatch() {
     bounded(async {
         for (name, attributes) in [
@@ -449,7 +449,7 @@ async fn popup_secret_fields_refuse_fill_and_type_before_any_input_dispatch() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn chrome_for_testing_banner_keeps_the_minimum_major() {
     bounded(async {
         for (banner, available) in [
@@ -469,7 +469,7 @@ async fn chrome_for_testing_banner_keeps_the_minimum_major() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_observation_reports_state_locators_and_sensitive_fields() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -537,7 +537,7 @@ async fn u6_observation_reports_state_locators_and_sensitive_fields() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_fill_select_check_and_hover_drive_the_page_and_report_control_state() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -613,7 +613,7 @@ async fn u6_fill_select_check_and_hover_drive_the_page_and_report_control_state(
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_sensitive_fields_refuse_fill_type_and_editing_keys_before_dispatch() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -738,7 +738,7 @@ fn key_dispatched(commands: &[Value]) -> bool {
         .any(|command| command["method"] == "Input.dispatchKeyEvent")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_keyboard_activation_uses_native_enter_and_space_after_verified_focus() {
     bounded(async {
         for (key, expected) in [("Enter", "\r"), ("Space", " "), (" ", " ")] {
@@ -778,7 +778,7 @@ async fn popup_keyboard_activation_uses_native_enter_and_space_after_verified_fo
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_keyboard_keeps_account_code_ordinary_and_blocks_secret_or_unknown_editable_focus() {
     bounded(async {
         for (name, refused) in [
@@ -816,7 +816,7 @@ async fn popup_keyboard_keeps_account_code_ordinary_and_blocks_secret_or_unknown
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn popup_keyboard_modifiers_do_not_emit_activation_text() {
     bounded(async {
         let behavior = focus_behavior(
@@ -868,7 +868,7 @@ fn popup_inferred_rows_reject_interactive_shadow_and_incompletely_described_cont
     assert!(!is_safe(row));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_closed_shadow_root_is_refused_before_dispatch() {
     bounded(async {
         let mut node = focus_node("INPUT", 41, json!(["type", "text", "name", "ordinary"]));
@@ -885,7 +885,7 @@ async fn u6_key_focus_closed_shadow_root_is_refused_before_dispatch() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_owned_frame_leaf_is_dispatched_after_child_inspection() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -918,7 +918,7 @@ async fn u6_key_focus_owned_frame_leaf_is_dispatched_after_child_inspection() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_unowned_frame_leaf_is_refused_before_dispatch() {
     bounded(async {
         let mut node = focus_node(
@@ -944,7 +944,7 @@ async fn u6_key_focus_unowned_frame_leaf_is_refused_before_dispatch() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_disconnected_leaf_is_refused_before_dispatch() {
     bounded(async {
         let behavior = focus_behavior(
@@ -959,7 +959,7 @@ async fn u6_key_focus_disconnected_leaf_is_refused_before_dispatch() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_accessible_name_sensitive_leaf_is_refused_before_dispatch() {
     bounded(async {
         let behavior = focus_behavior(
@@ -974,7 +974,7 @@ async fn u6_key_focus_accessible_name_sensitive_leaf_is_refused_before_dispatch(
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_key_focus_ordinary_leaf_is_dispatched() {
     bounded(async {
         let behavior = focus_behavior(
@@ -988,7 +988,7 @@ async fn u6_key_focus_ordinary_leaf_is_dispatched() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_dialog_is_observed_and_answered_through_cdp() {
     bounded(async {
         let fixture = Fixture::with("normal", page_behavior());
@@ -1028,7 +1028,7 @@ async fn u6_dialog_is_observed_and_answered_through_cdp() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_waits_cover_url_text_load_and_locator_state() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -1075,7 +1075,7 @@ async fn u6_waits_cover_url_text_load_and_locator_state() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u6_capture_passes_clip_full_page_and_element_bounds() {
     bounded(async {
         let fixture = Fixture::with("normal", page_behavior());
@@ -1125,7 +1125,7 @@ async fn u6_capture_passes_clip_full_page_and_element_bounds() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_type_preserves_every_utf16_code_unit_through_the_real_cdp_writer() {
     bounded(async {
         let fixture = Fixture::with("normal", page_behavior());
@@ -1136,7 +1136,7 @@ async fn parity_type_preserves_every_utf16_code_unit_through_the_real_cdp_writer
                 .unwrap(),
         )
         .unwrap();
-        let (_cancel, signal) = tokio::sync::watch::channel(false);
+        let (_cancel, signal) = see::sync::channel(false);
         owner
             .page()
             .act(action, vec!["https://example.test".into()], signal)
@@ -1168,7 +1168,7 @@ async fn parity_type_preserves_every_utf16_code_unit_through_the_real_cdp_writer
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_observation_preserves_lone_surrogates_and_noninteractive_text() {
     bounded(async {
         let fixture = Fixture::new("normal");
@@ -1193,7 +1193,7 @@ async fn parity_observation_preserves_lone_surrogates_and_noninteractive_text() 
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_added_isolated_actions_drive_cdp_without_a_live_chrome() {
     bounded(async {
         for (action, method, response) in [
@@ -1241,7 +1241,7 @@ async fn parity_added_isolated_actions_drive_cdp_without_a_live_chrome() {
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_wait_uses_fresh_semantics_and_cancellation_without_mutating_input() {
     bounded(async {
         let fixture = Fixture::with("normal", page_behavior());
@@ -1261,9 +1261,9 @@ async fn parity_wait_uses_fresh_semantics_and_cancellation_without_mutating_inpu
                 .iter()
                 .any(|method| method.starts_with("Input."))
         );
-        let (_cancel, signal) = tokio::sync::watch::channel(true);
+        let (_cancel, signal) = see::sync::channel(true);
         let action = decode(json!({"type":"wait","timeoutMs":30000}));
-        let result = tokio::time::timeout(
+        let result = crate::exec::timeout(
             Duration::from_secs(1),
             owner
                 .page()
@@ -1283,7 +1283,7 @@ async fn parity_wait_uses_fresh_semantics_and_cancellation_without_mutating_inpu
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_isolated_mode_rejects_external_os_and_profile_only_actions_before_effect_dispatch()
 {
     bounded(async {
@@ -1319,7 +1319,7 @@ async fn parity_isolated_mode_rejects_external_os_and_profile_only_actions_befor
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_console_events_are_bounded_and_preserve_their_frame_page() {
     bounded(async {
         let mut behavior = page_behavior();
@@ -1344,7 +1344,7 @@ async fn parity_console_events_are_bounded_and_preserve_their_frame_page() {
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_frame_authority_does_not_grant_top_document_navigation() {
     bounded(async {
         use super::super::{admission::Admission, chrome_executor::IsolatedChrome, isolated};
@@ -1416,7 +1416,7 @@ async fn parity_frame_authority_does_not_grant_top_document_navigation() {
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_oopif_discovery_observation_and_actions_keep_session_local_semantic_refs() {
     bounded(async {
         let mut behavior = page_behavior();

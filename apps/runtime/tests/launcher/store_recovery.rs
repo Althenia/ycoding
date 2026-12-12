@@ -21,6 +21,9 @@ fn previous() -> Catalog {
                         "consumer_cursor",
                         "workspace_view",
                         "workspace_view_source",
+                        "external_invocation",
+                        "session_admission_receipt",
+                        "session_attachment_retirement",
                     ]
                     .contains(&t.name)
                 })
@@ -153,7 +156,7 @@ fn interrupt(backup: &Path) {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupted_pre_prune_upgrade_restarts_with_session_and_worktree_intact() {
     let directory = Directory::new();
     let file = directory.0.join("synthetic.redb");

@@ -9,6 +9,7 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::JsonValue;
@@ -45,9 +46,9 @@ impl Tool for Browser {
                 paired: self.paired.as_ref(),
                 isolated: self.isolated.as_deref(),
             };
-            let structured = tokio::select! {
-                result = boundary::execute(services, &policy, &call, input) => result.map_err(Failure::message)?,
-                () = context.cancellation.cancelled() => return Err(Failure::Cancelled),
+            let structured = futures_util::select! {
+                result = boundary::execute(services, &policy, &call, input).fuse() => result.map_err(Failure::message)?,
+                () = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled),
             };
             let parts = boundary::model_output(&structured);
             Ok(output(structured, parts))

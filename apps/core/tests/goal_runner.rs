@@ -2,24 +2,24 @@
 #[allow(dead_code)]
 mod session_flow_support;
 
+use futures_channel::oneshot;
 use session_flow_support::{
     REJECTED, Reply, Root, TEXT, TOOL, admit, file_store, held_echo, local_clock, record, registry,
     server, server_replies, server_status, session_tools_registry, tool_reply, world,
 };
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot};
 use ycoding_core::session::{autonomy, run_coordinator::Coordinator, store::Service};
 use ycoding_schema::{parse_json, session};
 use ycoding_store::session as store_session;
 
 struct GoalClock {
-    time: tokio::sync::watch::Sender<i64>,
-    sleeps: mpsc::UnboundedSender<i64>,
+    time: see::sync::Sender<i64>,
+    sleeps: async_channel::Sender<i64>,
 }
 impl GoalClock {
-    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<i64>) {
-        let (time, _) = tokio::sync::watch::channel(1);
-        let (sleeps, receiver) = mpsc::unbounded_channel();
+    fn new() -> (Arc<Self>, async_channel::Receiver<i64>) {
+        let (time, _) = see::sync::channel(1);
+        let (sleeps, receiver) = async_channel::unbounded();
         (Arc::new(Self { time, sleeps }), receiver)
     }
     fn advance(&self, millis: i64) {
@@ -36,14 +36,14 @@ impl ycoding_core::session::runner::Clock for GoalClock {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
         let deadline = self.now() + millis as i64;
         let mut time = self.time.subscribe();
-        self.sleeps.send(deadline).unwrap();
+        self.sleeps.try_send(deadline).unwrap();
         Box::pin(async move {
             time.wait_for(|time| *time >= deadline).await.unwrap();
         })
     }
 }
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(20), future)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), future)
         .await
         .unwrap()
 }
@@ -54,7 +54,7 @@ fn goal_state(service: &autonomy::Service) -> autonomy::Goal {
     service.get(&goal_id()).unwrap().goal.unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stalled_tool_is_cancelled_while_parallel_sibling_and_matching_retry_complete() {
     bounded(async {
         let root = Root::new();
@@ -63,32 +63,32 @@ async fn stalled_tool_is_cancelled_while_parallel_sibling_and_matching_retry_com
         let autonomy = autonomy::Service::new(store.client());
         autonomy.set_goal(&goal_id(), autonomy::Goal::new("Ship the change", None, None)).await.unwrap();
         let tools = session_tools_registry(&store.client());
-        let (started, mut starts) = mpsc::unbounded_channel();
-        let (ended, mut ends) = mpsc::unbounded_channel();
+        let (started, starts) = async_channel::unbounded();
+        let (ended, ends) = async_channel::unbounded();
         let registration = tools.register(vec![("hang".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new("Wait until cancelled", parse_json(r#"{"type":"object"}"#).unwrap(), None, None, move |input, context| {
             let started = started.clone();
             let ended = ended.clone();
             Box::pin(async move {
                 if ycoding_schema::stringify_json(&input).contains("release") { return Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() }); }
-                struct End(mpsc::UnboundedSender<()>);
-                impl Drop for End { fn drop(&mut self) { self.0.send(()).unwrap(); } }
+                struct End(async_channel::Sender<()>);
+                impl Drop for End { fn drop(&mut self) { self.0.try_send(()).unwrap(); } }
                 let _end = End(ended);
-                started.send(()).unwrap();
+                started.try_send(()).unwrap();
                 context.cancellation.cancelled().await;
                 Err(ycoding_core::tools::registry::Failure::Cancelled)
             })
         }))), ("echo".into(), Arc::new(ycoding_core::tools::registry::DynamicTool::new("Complete independently", parse_json(r#"{"type":"object"}"#).unwrap(), None, None, |input, _| Box::pin(async move { Ok(ycoding_ai::llm::ToolOutput { structured: input, content: Vec::new() }) }))))], ycoding_core::tools::registry::Options::direct()).unwrap();
         let parallel = "data: {\"id\":\"parallel\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_hang\",\"type\":\"function\",\"function\":{\"name\":\"hang\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"call_echo\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"parallel\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
-        let (endpoint, mut requests, server) = server(vec![parallel, tool_reply("goal", r#"{"action":"complete"}"#), tool_reply("hang", r#"{"label":"release"}"#), tool_reply("goal", r#"{"action":"complete"}"#), TEXT]).await;
+        let (endpoint, requests, server) = server(vec![parallel, tool_reply("goal", r#"{"action":"complete"}"#), tool_reply("hang", r#"{"label":"release"}"#), tool_reply("goal", r#"{"action":"complete"}"#), TEXT]).await;
         let (clock, _sleeps) = GoalClock::new();
         let coordinator = Coordinator::new(Arc::new(local_clock(&store, &endpoint, tools, clock.clone())));
         admit(&sessions, "ses_one", "start", "Ship it", "steer").await;
-        let run = { let coordinator = coordinator.clone(); tokio::spawn(async move { coordinator.run(&goal_id()).await }) };
+        let run = { let coordinator = coordinator.clone(); ycoding_core::exec::spawn(async move { coordinator.run(&goal_id()).await }) };
         starts.recv().await.unwrap();
         loop {
             let messages = ycoding_schema::stringify_json(&ycoding_schema::DomainEncode::encode(&sessions.context(&goal_id()).unwrap()));
             if messages.contains("call_echo") && messages.contains("completed") { break; }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
         clock.advance(601_000);
         run.await.unwrap().unwrap();
@@ -101,7 +101,7 @@ async fn stalled_tool_is_cancelled_while_parallel_sibling_and_matching_retry_com
         assert_eq!((goal.status, goal.stalls, goal.no_progress), (autonomy::GoalStatus::Completed, Some(1), 0));
         assert!(goal.failure.is_none());
         let mut count = 0;
-        while requests.recv().await.is_some() { count += 1; }
+        while requests.recv().await.is_ok() { count += 1; }
         assert_eq!(count, 5);
         coordinator.shutdown().await.unwrap();
         server.await.unwrap();
@@ -109,7 +109,7 @@ async fn stalled_tool_is_cancelled_while_parallel_sibling_and_matching_retry_com
     }).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn silent_provider_stream_retries_as_a_read_failure_and_clean_step_clears_failure() {
     bounded(async {
         let root = Root::new();
@@ -121,9 +121,9 @@ async fn silent_provider_stream_retries_as_a_read_failure_and_clean_step_clears_
             .await
             .unwrap();
         let (release, gate) = oneshot::channel();
-        let (endpoint, mut requests, server) =
+        let (endpoint, requests, server) =
             server_replies(vec![Reply::Held(gate, TEXT), Reply::Status(200, TEXT)]).await;
-        let (clock, mut sleeps) = GoalClock::new();
+        let (clock, sleeps) = GoalClock::new();
         let coordinator = Coordinator::new(Arc::new(local_clock(
             &store,
             &endpoint,
@@ -133,7 +133,7 @@ async fn silent_provider_stream_retries_as_a_read_failure_and_clean_step_clears_
         admit(&sessions, "ses_one", "start", "Ship it", "steer").await;
         let run = {
             let coordinator = coordinator.clone();
-            tokio::spawn(async move { coordinator.run(&goal_id()).await })
+            ycoding_core::exec::spawn(async move { coordinator.run(&goal_id()).await })
         };
         requests.recv().await.unwrap();
         clock.advance(601_000);
@@ -159,7 +159,7 @@ async fn silent_provider_stream_retries_as_a_read_failure_and_clean_step_clears_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_failure() {
     bounded(async {
         let root = Root::new();
@@ -191,10 +191,10 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
             .unwrap();
         let tools = session_tools_registry(&store.client());
         let goal_tools = tools.materialize(&[]);
-        let (started, mut starts) = mpsc::unbounded_channel();
+        let (started, starts) = async_channel::unbounded();
         let (progress, receive_progress) = oneshot::channel();
-        let receive_progress = Arc::new(tokio::sync::Mutex::new(Some(receive_progress)));
-        let (progressed, mut observed_progress) = mpsc::unbounded_channel();
+        let receive_progress = Arc::new(maitake_sync::Mutex::new(Some(receive_progress)));
+        let (progressed, observed_progress) = async_channel::unbounded();
         let registration = tools
             .register(
                 vec![(
@@ -209,7 +209,7 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
                             let progress = receive_progress.clone();
                             let progressed = progressed.clone();
                             Box::pin(async move {
-                                started.send(()).unwrap();
+                                started.try_send(()).unwrap();
                                 progress.lock().await.take().unwrap().await.unwrap();
                                 context
                                     .report(ycoding_core::tools::context::Progress {
@@ -217,7 +217,7 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
                                         content: Vec::new(),
                                     })
                                     .await;
-                                progressed.send(()).unwrap();
+                                progressed.try_send(()).unwrap();
                                 context.cancellation.cancelled().await;
                                 Err(ycoding_core::tools::registry::Failure::Cancelled)
                             })
@@ -228,7 +228,7 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
             )
             .unwrap();
         let (endpoint, _requests, server) = server(vec![TOOL, TEXT]).await;
-        let (clock, mut sleeps) = GoalClock::new();
+        let (clock, sleeps) = GoalClock::new();
         let local = local_clock(&store, &endpoint, tools, clock.clone());
         let coordinator = Coordinator::new(Arc::new(local));
         admit(
@@ -242,7 +242,7 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
         let run = {
             let coordinator = coordinator.clone();
             let child = child.clone();
-            tokio::spawn(async move { coordinator.run(&child).await })
+            ycoding_core::exec::spawn(async move { coordinator.run(&child).await })
         };
         starts.recv().await.unwrap();
         let set_task = |state: &str| {
@@ -321,7 +321,7 @@ async fn waiting_child_and_tool_progress_reset_the_stall_clock_without_owner_fai
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execution_admits_one_recovery_then_waits_and_renews_only_after_user_input_changes() {
     bounded(async {
         let world = world();
@@ -331,7 +331,7 @@ async fn execution_admits_one_recovery_then_waits_and_renews_only_after_user_inp
             .set_goal(&id, autonomy::Goal::new("Ship it", None, None))
             .await
             .unwrap();
-        let (endpoint, mut requests, server) = server_status(vec![(400, REJECTED); 4]).await;
+        let (endpoint, requests, server) = server_status(vec![(400, REJECTED); 4]).await;
         world.place("/goal-recovery", &endpoint, registry());
         admit(
             &world.sessions,
@@ -400,7 +400,7 @@ async fn execution_admits_one_recovery_then_waits_and_renews_only_after_user_inp
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn standalone_tools_keep_their_normal_cancellation_lifetime_without_goal_watchdogs() {
     bounded(async {
         let root = Root::new();
@@ -422,11 +422,11 @@ async fn standalone_tools_keep_their_normal_cancellation_lifetime_without_goal_w
             .set_goal(&goal_id(), autonomy::Goal::new("Ship it", None, None))
             .await
             .unwrap();
-        let (started, mut starts) = mpsc::unbounded_channel();
-        let (ended, mut ends) = mpsc::unbounded_channel();
+        let (started, starts) = async_channel::unbounded();
+        let (ended, ends) = async_channel::unbounded();
         let (tools, _registration) = held_echo(started, ended);
         let (endpoint, _requests, server) = server(vec![TOOL]).await;
-        let (clock, mut sleeps) = GoalClock::new();
+        let (clock, sleeps) = GoalClock::new();
         let coordinator = Coordinator::new(Arc::new(local_clock(
             &store,
             &endpoint,
@@ -436,7 +436,7 @@ async fn standalone_tools_keep_their_normal_cancellation_lifetime_without_goal_w
         admit(&sessions, "ses_one", "start", "Work", "steer").await;
         let run = {
             let coordinator = coordinator.clone();
-            tokio::spawn(async move { coordinator.run(&goal_id()).await })
+            ycoding_core::exec::spawn(async move { coordinator.run(&goal_id()).await })
         };
         starts.recv().await.unwrap();
         clock.advance(1_200_000);

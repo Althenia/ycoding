@@ -2,11 +2,15 @@ mod support;
 
 use axum::{
     Router,
-    extract::{State, WebSocketUpgrade},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
+use compio::net::TcpListener;
+use cyper_axum::ws::WebSocketUpgrade;
+use futures_util::FutureExt;
+use maitake_sync::Mutex;
 use prost::{Message, Name};
 use std::{
     collections::BTreeSet,
@@ -16,11 +20,7 @@ use std::{
 use support::{
     Client, insert_session, machine, services, session_scope, start, success, text, units, world,
 };
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, mpsc},
-    time::timeout,
-};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     event_feed::{Data, Feed, ephemeral::Fragment},
     ycoding_schema::{
@@ -47,7 +47,7 @@ use ycoding_runtime::{
 };
 
 const WAIT: Duration = Duration::from_secs(5);
-static SERIAL: Mutex<()> = Mutex::const_new(());
+static SERIAL: Mutex<()> = Mutex::new(());
 
 async fn next_track_event(receiver: &mut TrackReceiver) -> TrackEvent {
     timeout(WAIT, receiver.recv())
@@ -162,7 +162,7 @@ async fn append_batch_renames(session_id: &str, prefix: &str, count: usize) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn sibling_session_track_continues_across_repeated_internal_error_and_overflow_faults() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_a", "/project", None).await;
@@ -287,7 +287,7 @@ async fn sibling_session_track_continues_across_repeated_internal_error_and_over
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn idle_delta_subgroup_stays_open_past_delivery_timeout_and_closes_at_durable_boundary() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_delta", "/project", None).await;
@@ -357,10 +357,10 @@ async fn idle_delta_subgroup_stays_open_past_delivery_timeout_and_closes_at_dura
     let quiet_deadline = Instant::now() + Duration::from_millis(300);
     while Instant::now() < quiet_deadline {
         let remaining = quiet_deadline.saturating_duration_since(Instant::now());
-        tokio::select! {
-            event = track.recv() => panic!("quiet delta subgroup must not reset on idle: {event:?}"),
-            _ = client.step() => {}
-            _ = tokio::time::sleep(remaining) => break,
+        futures_util::select! {
+            event = track.recv().fuse() => panic!("quiet delta subgroup must not reset on idle: {event:?}"),
+            _ = client.step().fuse() => {}
+            _ = ycoding_core::exec::sleep(remaining).fuse() => break,
         }
     }
 
@@ -408,7 +408,7 @@ async fn idle_delta_subgroup_stays_open_past_delivery_timeout_and_closes_at_dura
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_log_track_follow_emits_synced_once_across_wakes() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_log_follow", "/project", None).await;
@@ -503,7 +503,7 @@ async fn session_log_track_follow_emits_synced_once_across_wakes() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn index_track_delivers_compact_notices_without_message_text_during_delta_burst() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_noisy", "/project", None).await;
@@ -610,7 +610,7 @@ impl Credentials for RelayAccess {
 }
 
 async fn relay_tracks_upgrade(
-    State(tx): State<mpsc::Sender<ycoding_moq::Carrier>>,
+    State(tx): State<async_channel::Sender<ycoding_moq::Carrier>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -635,7 +635,7 @@ async fn relay_tracks_upgrade(
         })
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() {
     let _serial = SERIAL.lock().await;
     let dir = std::env::temp_dir().join(format!("ycoding-remote-tracks-{}", std::process::id()));
@@ -648,14 +648,14 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
     insert_session("ses_remote_valid", valid_dir.to_str().unwrap(), None).await;
     insert_session("ses_remote_unplaced", missing_dir.to_str().unwrap(), None).await;
 
-    let (carrier_tx, mut carrier_rx) = mpsc::channel::<ycoding_moq::Carrier>(1);
+    let (carrier_tx, carrier_rx) = async_channel::bounded::<ycoding_moq::Carrier>(1);
     let app = Router::new()
         .route(ycoding_moq::AGENT_PATH, get(relay_tracks_upgrade))
         .with_state(carrier_tx);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let relay_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+    let mut relay_task = ycoding_core::exec::spawn_local(async move {
+        let _ = cyper_axum::serve(listener, app).await;
     });
 
     let feed = Feed::attach(&world().store);
@@ -753,7 +753,7 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
             Instant::now() < deadline,
             "connector did not reach State::On"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
 
     // 1. Missing session is rejected without closing the connection.
@@ -785,7 +785,7 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
         .subscribe_track("session/ses_remote_valid/live")
         .unwrap();
     let mut index = relay_carrier.subscribe_track("index").unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(25)).await;
 
     append_rename("ses_remote_valid", "evt_remote_valid_1", "Remote OK").await;
     let TrackEvent::Frame { subgroup, payload } = next_track_event(&mut valid).await else {
@@ -811,7 +811,7 @@ async fn remote_connector_tracks_enforce_target_verify_and_isolate_rejections() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_legacy", "/project", None).await;
@@ -865,7 +865,7 @@ async fn legacy_peer_downgrades_cleanly_and_preserves_event_subscribe_behavior()
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongside_control_rpcs() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_tracks_direct_log", "/project", None).await;
@@ -920,7 +920,7 @@ async fn native_client_subscribe_session_log_streams_on_dedicated_track_alongsid
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_pending_list_handlers_do_not_boot_cold_location() {
     let _serial = SERIAL.lock().await;
     insert_session("ses_cold_lists", "/cold-unloaded-location", None).await;

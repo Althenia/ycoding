@@ -33,7 +33,7 @@ pub struct Core {
     pub(crate) goal_workers: Arc<crate::session_autonomy::Workers>,
     pub generation: ycoding_core::generation_activity::Service,
     pub usage_dashboard: Option<ycoding_core::usage_dashboard::Service>,
-    pub(crate) quota_published: Option<tokio::sync::watch::Sender<()>>,
+    pub(crate) quota_published: Option<see::sync::Sender<()>>,
     pub coordination: ycoding_core::coordination::Service,
     pub coordination_runtime: Option<ycoding_core::coordination::runtime::Runtime>,
     pub(crate) captured: Arc<crate::remote_derived::captured::Cache>,
@@ -236,7 +236,7 @@ pub struct CatalogServices {
     pub references: ycoding_core::resources::domain_state::DomainState<
         ycoding_core::resources::reference::Service,
     >,
-    pub skills: Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<ycoding_core::resources::skill::Service>>,
     pub roots: ycoding_core::resources::config::Roots,
     pub diagnostics: Vec<ycoding_core::ycoding_schema::config::Diagnostic>,
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,

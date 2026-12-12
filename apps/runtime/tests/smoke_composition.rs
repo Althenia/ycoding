@@ -21,10 +21,10 @@ async fn cold_start(host: &production_owner::Host) {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("smoke-composition-{}", std::process::id()));
     std::fs::create_dir_all(root.join("home")).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move {
-        axum::serve(
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(
             listener,
             axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
         )

@@ -2,8 +2,8 @@ use crate::platform::process::{
     KillOptions, KillSignal, NativeGroupSystem,
     tree::{Group, Owned},
 };
+use compio::process::{ChildStdin, ChildStdout, Command};
 use std::{io, process::Stdio, sync::Arc, time::Duration};
-use tokio::process::{ChildStdin, ChildStdout, Command};
 
 pub(crate) struct Process {
     child: Owned,
@@ -14,11 +14,9 @@ impl Process {
     pub(crate) async fn spawn(
         command: &mut Command,
     ) -> io::Result<(Self, ChildStdin, ChildStdout)> {
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
+        let _ = command.stdin(Stdio::piped());
+        let _ = command.stdout(Stdio::piped());
+        let _ = command.stderr(Stdio::null());
         #[cfg(unix)]
         command.process_group(0);
         let mut child = Owned::new(command.spawn()?, cfg!(unix));
@@ -43,12 +41,13 @@ impl Process {
                 signal: KillSignal::Term,
                 force_kill_after: Some(Duration::from_millis(500)),
             };
-            let (stopped, reaped) = tokio::join!(self.group.stop(options), self.child.wait());
+            let (stopped, reaped) =
+                futures_util::join!(self.group.stop(options), self.child.wait());
             stopped?;
             reaped?;
             Ok(())
         };
-        tokio::time::timeout(Duration::from_secs(5), cleanup)
+        crate::exec::timeout(Duration::from_secs(5), cleanup)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ACP process cleanup timed out"))?
     }
@@ -73,18 +72,19 @@ impl Drop for Process {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use compio::io::compat::AsyncReadStream;
+    use futures_util::AsyncBufReadExt;
 
-    #[tokio::test]
+    #[compio::test]
     async fn acp_process_shutdown_reaps_a_cooperative_child() {
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = compio::process::Command::new("/bin/sh");
         command.args([
             "-c",
             "trap 'exit 0' TERM; echo ready; while read line; do :; done",
         ]);
         let (process, input, output) = Process::spawn(&mut command).await.unwrap();
         let pid = process.child.id().unwrap();
-        let mut output = BufReader::new(output);
+        let mut output = std::pin::pin!(AsyncReadStream::new(output));
         let mut line = String::new();
         output.read_line(&mut line).await.unwrap();
         assert_eq!(line, "ready\n");
@@ -97,14 +97,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn acp_process_shutdown_forces_an_uncooperative_child() {
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = compio::process::Command::new("/bin/sh");
         command.args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"]);
         let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
         let pid = process.child.id().unwrap();
+        let mut output = std::pin::pin!(AsyncReadStream::new(output));
         let mut line = String::new();
-        BufReader::new(output).read_line(&mut line).await.unwrap();
+        output.read_line(&mut line).await.unwrap();
         let descendant: u32 = line.trim().parse().unwrap();
         process.shutdown().await.unwrap();
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
@@ -115,49 +116,51 @@ mod tests {
         assert!(!crate::platform::process::is_alive(descendant).unwrap());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn acp_process_drop_kills_child_group() {
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = compio::process::Command::new("/bin/sh");
         command.args(["-c", "sleep 30 & echo $!; wait"]);
         let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
         let pid = process.child.id().unwrap();
+        let mut output = std::pin::pin!(AsyncReadStream::new(output));
         let mut line = String::new();
-        BufReader::new(output).read_line(&mut line).await.unwrap();
+        output.read_line(&mut line).await.unwrap();
         let descendant: i32 = line.trim().parse().unwrap();
         drop(process);
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        crate::exec::timeout(std::time::Duration::from_secs(3), async {
             loop {
                 if !crate::platform::process::is_alive(pid).unwrap()
                     && !crate::platform::process::is_alive(descendant as u32).unwrap()
                 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         })
         .await
         .unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn acp_process_cancelled_shutdown_kills_child() {
-        let mut command = tokio::process::Command::new("/bin/sh");
+        let mut command = compio::process::Command::new("/bin/sh");
         command.args([
             "-c",
             "trap '' TERM; echo ready; while read line; do :; done",
         ]);
         let (process, _input, output) = Process::spawn(&mut command).await.unwrap();
         let pid = process.child.id().unwrap();
+        let mut output = std::pin::pin!(AsyncReadStream::new(output));
         let mut line = String::new();
-        BufReader::new(output).read_line(&mut line).await.unwrap();
+        output.read_line(&mut line).await.unwrap();
         assert_eq!(line, "ready\n");
-        let shutdown = tokio::spawn(process.shutdown());
-        tokio::task::yield_now().await;
+        let mut shutdown = crate::exec::spawn(process.shutdown());
+        crate::exec::yield_now().await;
         shutdown.abort();
         let _ = shutdown.await;
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        crate::exec::timeout(std::time::Duration::from_secs(3), async {
             while crate::platform::process::is_alive(pid).unwrap() {
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         })
         .await

@@ -85,7 +85,7 @@ async fn ready(
     service: &'static str,
     message: &'static str,
 ) -> Result<(), Failure> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), (services.ready)())
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), (services.ready)())
         .await
         .map_err(|_| Failure::ServiceUnavailable {
             service,

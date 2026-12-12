@@ -1,7 +1,7 @@
 use crate::{Fault, Runtime};
+use async_lock::OnceCell;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
-use tokio::sync::OnceCell;
 use ycoding_client::{Client, Domain, Endpoint, Scope, Subscription};
 
 pub struct Native {
@@ -62,7 +62,7 @@ impl Native {
         let response = if op == "native.mcp.call" {
             request.await
         } else {
-            tokio::time::timeout(Duration::from_secs(30), request)
+            compio::time::timeout(Duration::from_secs(30), request)
                 .await
                 .map_err(|_| {
                     Fault::internal(
@@ -104,7 +104,7 @@ impl Native {
                 json!({"scope":{"session":id}}),
             )
         };
-        tokio::time::timeout(
+        compio::time::timeout(
             Duration::from_secs(30),
             self.client().await?.subscribe(op, scope, domain(&body)?),
         )

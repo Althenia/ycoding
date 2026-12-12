@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::time::Duration;
 
 use ring::digest::{Context, SHA256};
@@ -57,8 +58,22 @@ impl VerifiedRuntime {
         &self.channel
     }
 
-    pub(crate) fn command(&self) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(self.executable());
+    pub(crate) fn command(&self) -> compio::process::Command {
+        let mut command = compio::process::Command::new(self.executable());
+        command
+            .env("YCODING_CHANNEL", self.channel())
+            .env_remove("YCODING_PASSWORD")
+            .env_remove("YCODING_SERVER_PASSWORD")
+            .env_remove("YCODING_VERSION")
+            .stdin(Stdio::null())
+            .unwrap()
+            .stderr(Stdio::null())
+            .unwrap();
+        command
+    }
+
+    pub(crate) fn std_command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(self.executable());
         command
             .env("YCODING_CHANNEL", self.channel())
             .env_remove("YCODING_PASSWORD")
@@ -121,24 +136,37 @@ impl Bundle {
             const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop.local""#;
             #[cfg(not(feature = "local-bundle"))]
             const REQUIREMENT: &str = r#"=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85""#;
-            let mut command = tokio::process::Command::new("/usr/bin/codesign");
-            command
-                .args(["--verify", "--deep", "--strict", "-R", REQUIREMENT])
-                .arg(&self.app)
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true);
-            let status = tokio::time::timeout(Duration::from_secs(20), command.status()).await;
-            if !matches!(status, Ok(Ok(status)) if status.success()) {
+            let app = self.app.clone();
+            let status = crate::runtime::timeout(
+                Duration::from_secs(20),
+                compio::runtime::spawn(async move {
+                    let mut command = compio::process::Command::new("/usr/bin/codesign");
+                    command
+                        .args(["--verify", "--deep", "--strict", "-R", REQUIREMENT])
+                        .arg(&app)
+                        .env_clear()
+                        .stdin(Stdio::null())
+                        .unwrap()
+                        .stdout(Stdio::null())
+                        .unwrap()
+                        .stderr(Stdio::null())
+                        .unwrap();
+                    let child = command.spawn()?;
+                    let mut guard = crate::runtime::KillOnDrop::new(child.id());
+                    let status = child.wait().await?;
+                    guard.disarm();
+                    Ok::<_, std::io::Error>(status)
+                }),
+            )
+            .await;
+            if !matches!(status, Ok(Ok(Ok(status))) if status.success()) {
                 return Err(ResourceError::Signature);
             }
             let bundle = self.clone();
-            let runtime = tokio::task::spawn_blocking(move || bundle.verify_inventory())
+            let runtime = crate::runtime::spawn_blocking(move || bundle.verify_inventory())
                 .await
                 .map_err(|_| ResourceError::Inventory)??;
-            let mut signed_version = tokio::process::Command::new("/usr/bin/plutil");
+            let mut signed_version = compio::process::Command::new("/usr/bin/plutil");
             signed_version
                 .args([
                     "-extract",
@@ -154,7 +182,7 @@ impl Bundle {
                 return Err(ResourceError::Version);
             }
             let expected = format!("ycoding-runtime {}\n", runtime.version());
-            let mut probe = tokio::process::Command::new(runtime.executable());
+            let mut probe = compio::process::Command::new(runtime.executable());
             probe.arg("--version");
             if !output_matches(probe, expected.as_bytes()).await {
                 return Err(ResourceError::Version);
@@ -286,33 +314,42 @@ impl Bundle {
 }
 
 #[cfg(target_os = "macos")]
-async fn output_matches(mut command: tokio::process::Command, expected: &[u8]) -> bool {
-    use tokio::io::AsyncReadExt;
+async fn output_matches(mut command: compio::process::Command, expected: &[u8]) -> bool {
+    use compio::{buf::BufResult, io::AsyncReadExt as _};
 
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut child = command
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("missing probe output"))?;
-        let mut output = Vec::with_capacity(expected.len() + 1);
-        stdout
-            .take(expected.len() as u64 + 1)
-            .read_to_end(&mut output)
-            .await?;
-        if output != expected {
-            return Ok::<_, std::io::Error>(false);
-        }
-        Ok(child.wait().await?.success())
-    })
+    let expected = expected.to_vec();
+    let result = crate::runtime::timeout(
+        Duration::from_secs(5),
+        compio::runtime::spawn(async move {
+            let mut child = command
+                .env_clear()
+                .stdin(Stdio::null())
+                .unwrap()
+                .stdout(Stdio::piped())
+                .unwrap()
+                .stderr(Stdio::null())
+                .unwrap()
+                .spawn()?;
+            let mut guard = crate::runtime::KillOnDrop::new(child.id());
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| std::io::Error::other("missing probe output"))?;
+            let BufResult(res, output) = stdout
+                .take(expected.len() as u64 + 1)
+                .read_to_end(Vec::with_capacity(expected.len() + 1))
+                .await;
+            res?;
+            if output != expected {
+                return Ok::<_, std::io::Error>(false);
+            }
+            let status = child.wait().await?;
+            guard.disarm();
+            Ok(status.success())
+        }),
+    )
     .await;
-    matches!(result, Ok(Ok(true)))
+    matches!(result, Ok(Ok(Ok(true))))
 }
 
 fn open_file(path: &Path) -> Result<File, ResourceError> {
@@ -486,7 +523,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bundled_runtime_stdio_readiness_and_eof_retirement() {
         use crate::backend::{Backend, NativeBackend, Spawned};
         use crate::client::Endpoint;
@@ -524,7 +561,7 @@ printf '%s\n' "$$" > "$0.eof"
             mut process,
             readiness,
         } = NativeBackend::new(bundle).spawn(&runtime).unwrap();
-        let endpoint = tokio::time::timeout(Duration::from_secs(5), readiness)
+        let endpoint = crate::runtime::timeout(Duration::from_secs(5), readiness)
             .await
             .expect("synthetic child did not report readiness")
             .unwrap();
@@ -544,7 +581,7 @@ printf '%s\n' "$$" > "$0.eof"
         assert!(!eof_marker.exists());
         assert!(!process.is_lost());
 
-        tokio::time::timeout(Duration::from_secs(10), process.retire())
+        crate::runtime::timeout(Duration::from_secs(10), process.retire())
             .await
             .expect("synthetic child did not retire")
             .unwrap();

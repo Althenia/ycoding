@@ -18,12 +18,12 @@ pub async fn stage(
     let files = request.payload.files.unwrap_or(true);
     let sessions = core.sessions.clone();
     let execution = core.execution;
-    let handle = tokio::runtime::Handle::current();
     let staged = {
         let id = id.clone();
-        tokio::task::spawn_blocking(move || {
+        ycoding_core::exec::spawn_blocking(move || {
             let snapshots = services.snapshots(&info);
-            handle.block_on(revert::stage_idle(
+            let runtime = compio::runtime::Runtime::new()?;
+            Ok::<_, std::io::Error>(runtime.block_on(revert::stage_idle(
                 &sessions,
                 execution,
                 &snapshots,
@@ -31,9 +31,10 @@ pub async fn stage(
                 &message,
                 files,
                 ids::now_millis(),
-            ))
+            )))
         })
         .await
+        .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
     };
     let staged = staged.map_err(|error| failure(error, &id))?;
@@ -53,20 +54,21 @@ pub async fn clear(
     let (info, services) = core.locations.session_async(&id).await?;
     let sessions = core.sessions.clone();
     let execution = core.execution;
-    let handle = tokio::runtime::Handle::current();
     let cleared = {
         let id = id.clone();
-        tokio::task::spawn_blocking(move || {
+        ycoding_core::exec::spawn_blocking(move || {
             let snapshots = services.snapshots(&info);
-            handle.block_on(revert::clear_idle(
+            let runtime = compio::runtime::Runtime::new()?;
+            Ok::<_, std::io::Error>(runtime.block_on(revert::clear_idle(
                 &sessions,
                 execution,
                 &snapshots,
                 &id,
                 ids::now_millis(),
-            ))
+            )))
         })
         .await
+        .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Session revert unavailable".into()))?
     };
     cleared.map_err(|error| failure(error, &id))?;

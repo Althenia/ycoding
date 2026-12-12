@@ -1,12 +1,13 @@
 use super::{code_mode::Cancellation, context::Context, materialization, registry::Failure};
 use crate::session::{prompt_cache::sha256, store};
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
 };
-use tokio::sync::watch;
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
     DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, domain,
@@ -681,11 +682,12 @@ async fn wait_for_settlement(
     current: &CurrentCheck,
     cancellation: &Cancellation,
 ) -> Result<(), Error> {
-    if !*receiver.borrow() {
-        tokio::select! {
-            _ = receiver.changed() => {}
-            _ = cancellation.cancelled() => return Err(Error::Execution(Failure::Cancelled)),
+    if !*receiver.borrow_and_update() {
+        futures_util::select! {
+            _ = receiver.changed().fuse() => {},
+            _ = cancellation.cancelled().fuse() => return Err(Error::Execution(Failure::Cancelled)),
         }
+        let _ = receiver.borrow_and_update();
     }
     current().await.map_err(Error::Execution)?;
     if cancellation.is_cancelled() {

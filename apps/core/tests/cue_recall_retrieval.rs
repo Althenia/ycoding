@@ -681,15 +681,18 @@ fn pin(tamper: bool) -> Pin {
     }
 }
 
-async fn serve() -> (String, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn serve() -> (String, ycoding_core::exec::TaskHandle<()>) {
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
+    };
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = [0u8; 2048];
-            let n = socket.read(&mut buffer).await.unwrap();
+            let BufResult(res, buffer) = socket.read(Vec::with_capacity(2048)).await;
+            let n = res.unwrap();
             let request = String::from_utf8_lossy(&buffer[..n]).to_string();
             let body = PAYLOADS
                 .iter()
@@ -708,16 +711,16 @@ async fn serve() -> (String, tokio::task::JoinHandle<()>) {
                 None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     .to_vec(),
             };
-            socket.write_all(&response).await.unwrap();
+            socket.write_all(response).await.0.unwrap();
         }
     });
     (base, task)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provisioning_downloads_pinned_files_verifies_them_and_is_idempotent() {
     let scratch = Scratch::new("provision");
-    let (base, server) = serve().await;
+    let (base, mut server) = serve().await;
     let pinned = pin(false);
     let dir = provision::provision(&scratch.0, &pinned, Some(&base))
         .await
@@ -731,10 +734,10 @@ async fn provisioning_downloads_pinned_files_verifies_them_and_is_idempotent() {
     assert_eq!(again, dir);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provisioning_rejects_content_that_fails_the_pinned_digest() {
     let scratch = Scratch::new("tamper");
-    let (base, server) = serve().await;
+    let (base, mut server) = serve().await;
     let pinned = pin(true);
     let error = provision::provision(&scratch.0, &pinned, Some(&base))
         .await

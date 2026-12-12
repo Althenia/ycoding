@@ -3,12 +3,13 @@ use crate::{
     connection::event_streams::{event_record, item_type},
     convert, log,
 };
+use maitake_sync::WaitQueue;
 use prost::{Message, Name};
+use see::sync as watch;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
 };
-use tokio::sync::{Notify, watch};
 use ycoding_core::{
     event_feed::{Data, Item, Payload, Scope},
     ycoding_schema::{
@@ -945,12 +946,12 @@ pub(crate) async fn run_session_live_track(
         target: Some(v5::scope::Target::Session(session_text)),
     };
     let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
-    let wake = Arc::new(Notify::new());
+    let wake = Arc::new(WaitQueue::new());
     let notify = wake.clone();
     let Ok((subscriber, _)) =
         core.events
             .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                notify.notify_one()
+                notify.wake()
             })
     else {
         publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
@@ -1072,16 +1073,32 @@ pub(crate) async fn run_session_live_track(
                 }
             }
         }
-        tokio::select! {
-            _ = publisher.closed() => return,
-            _ = stop.wait_for(|stopped| *stopped) => {
+        enum Wait {
+            Closed,
+            Stopped,
+            Woke,
+        }
+        let wait = {
+            use futures_util::FutureExt as _;
+            let mut closed = std::pin::pin!(publisher.closed().fuse());
+            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
+            let mut woke = std::pin::pin!(wake.wait().fuse());
+            futures_util::select! {
+                _ = closed => Wait::Closed,
+                _ = stopped => Wait::Stopped,
+                _ = woke => Wait::Woke,
+            }
+        };
+        match wait {
+            Wait::Closed => return,
+            Wait::Stopped => {
                 for (_, delta) in subgroups.drain() {
                     delta.finish();
                 }
                 publisher.end(PublishDoneCode::GoingAway, "connection closing");
                 return;
             }
-            _ = wake.notified() => {}
+            Wait::Woke => {}
         }
     }
 }
@@ -1098,13 +1115,11 @@ pub(crate) async fn run_index_track(
     let scope = v5::Scope {
         target: Some(v5::scope::Target::Machine(v5::Empty {})),
     };
-    let wake = Arc::new(Notify::new());
+    let wake = Arc::new(WaitQueue::new());
     let notify = wake.clone();
     let Ok(subscriber) = core
         .events
-        .subscribe_types(Scope::Global, INDEX_EVENT_TYPES, move || {
-            notify.notify_one()
-        })
+        .subscribe_types(Scope::Global, INDEX_EVENT_TYPES, move || notify.wake())
     else {
         publisher.end(PublishDoneCode::InternalError, "subscriber unavailable");
         return;
@@ -1151,13 +1166,29 @@ pub(crate) async fn run_index_track(
                 }
             }
         }
-        tokio::select! {
-            _ = publisher.closed() => return,
-            _ = stop.wait_for(|stopped| *stopped) => {
+        enum Wait {
+            Closed,
+            Stopped,
+            Woke,
+        }
+        let wait = {
+            use futures_util::FutureExt as _;
+            let mut closed = std::pin::pin!(publisher.closed().fuse());
+            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
+            let mut woke = std::pin::pin!(wake.wait().fuse());
+            futures_util::select! {
+                _ = closed => Wait::Closed,
+                _ = stopped => Wait::Stopped,
+                _ = woke => Wait::Woke,
+            }
+        };
+        match wait {
+            Wait::Closed => return,
+            Wait::Stopped => {
                 publisher.end(PublishDoneCode::GoingAway, "connection closing");
                 return;
             }
-            _ = wake.notified() => {}
+            Wait::Woke => {}
         }
     }
 }
@@ -1189,7 +1220,7 @@ pub(crate) async fn run_session_log_track(
         |core, session_id, notify| {
             core.events
                 .subscribe_with_watermark(Scope::Session(session_id.clone()), None, move || {
-                    notify.notify_one()
+                    notify.wake()
                 })
                 .map(|(sub, _)| sub)
         },
@@ -1214,7 +1245,7 @@ async fn run_session_log_track_with_subscribe<S>(
     S: Fn(
         &Core,
         &session::Id,
-        Arc<Notify>,
+        Arc<WaitQueue>,
     )
         -> Result<ycoding_core::event_feed::Subscriber, ycoding_core::event_feed::ResumeError>,
 {
@@ -1224,7 +1255,7 @@ async fn run_session_log_track_with_subscribe<S>(
         target: Some(v5::scope::Target::Session(session_text.clone())),
     };
     let source_epoch_lossless = LosslessString::from(source_epoch.as_str());
-    let wake = Arc::new(Notify::new());
+    let wake = Arc::new(WaitQueue::new());
     let mut subscriber = if follow {
         match subscribe(&core, &session_id, wake.clone()) {
             Ok(sub) => Some(sub),
@@ -1261,8 +1292,10 @@ async fn run_session_log_track_with_subscribe<S>(
                 let page = {
                     let sessions = core.sessions.clone();
                     let id = session_id.clone();
-                    match tokio::task::spawn_blocking(move || sessions.log(&id, next, LOG_PAGE))
-                        .await
+                    match ycoding_core::exec::spawn_blocking(move || {
+                        sessions.log(&id, next, LOG_PAGE)
+                    })
+                    .await
                     {
                         Ok(Ok(page)) => page,
                         Ok(Err(ycoding_core::ycoding_store::Error::Domain {
@@ -1408,13 +1441,29 @@ async fn run_session_log_track_with_subscribe<S>(
         if dirty {
             continue;
         }
-        tokio::select! {
-            _ = publisher.closed() => return,
-            _ = stop.wait_for(|stopped| *stopped) => {
+        enum Wait {
+            Closed,
+            Stopped,
+            Woke,
+        }
+        let wait = {
+            use futures_util::FutureExt as _;
+            let mut closed = std::pin::pin!(publisher.closed().fuse());
+            let mut stopped = std::pin::pin!(stop.wait_for(|stopped| *stopped).fuse());
+            let mut woke = std::pin::pin!(wake.wait().fuse());
+            futures_util::select! {
+                _ = closed => Wait::Closed,
+                _ = stopped => Wait::Stopped,
+                _ = woke => Wait::Woke,
+            }
+        };
+        match wait {
+            Wait::Closed => return,
+            Wait::Stopped => {
                 publisher.end(PublishDoneCode::GoingAway, "connection closing");
                 return;
             }
-            _ = wake.notified() => {}
+            Wait::Woke => {}
         }
     }
 }
@@ -1742,15 +1791,16 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn session_log_track_follow_ends_with_internal_error_on_subscribe_failure() {
-        use axum::{Router, extract::WebSocketUpgrade, routing::get};
+        use axum::{Router, routing::get};
+        use compio::net::TcpListener;
+        use cyper_axum::ws::WebSocketUpgrade;
         use std::time::Duration;
-        use tokio::net::TcpListener;
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use ycoding_moq::tungstenite::client::IntoClientRequest;
         use ycoding_moq::{PublishDoneStatus, TrackEvent};
 
-        let (server_tx, mut server_rx) = tokio::sync::mpsc::channel(1);
+        let (server_tx, server_rx) = async_channel::bounded(1);
         let app = Router::new().route(
             "/moq",
             get(move |upgrade: WebSocketUpgrade| {
@@ -1771,24 +1821,25 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+        let mut server_task = ycoding_core::exec::spawn_local(async move {
+            let _ = cyper_axum::serve(listener, app).await;
         });
 
         let request = format!("ws://{addr}/moq").into_client_request().unwrap();
         let client_carrier = ycoding_moq::dial_websocket(request, limits::SERVER_FRAME_BYTES)
             .await
             .unwrap();
-        let mut server_carrier = tokio::time::timeout(Duration::from_secs(5), server_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let mut track_requests = server_carrier.take_track_requests().unwrap();
+        let mut server_carrier =
+            ycoding_core::exec::timeout(Duration::from_secs(5), server_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        let track_requests = server_carrier.take_track_requests().unwrap();
 
         let mut receiver = client_carrier
             .subscribe_track("session/ses_sub_fail/log/sub_1")
             .unwrap();
-        let request = tokio::time::timeout(Duration::from_secs(5), track_requests.recv())
+        let request = ycoding_core::exec::timeout(Duration::from_secs(5), track_requests.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1797,7 +1848,7 @@ mod tests {
         let (core, _store) = test_core();
         let (_stop_tx, stop_rx) = watch::channel(false);
         let session_id = session::Id::new("ses_sub_fail").unwrap();
-        let runner = tokio::spawn(run_session_log_track_with_subscribe(
+        let runner = ycoding_core::exec::spawn(run_session_log_track_with_subscribe(
             publisher,
             core,
             session_id,
@@ -1811,7 +1862,7 @@ mod tests {
             |_, _, _| Err(ycoding_core::event_feed::ResumeError::Ahead { latest: 0 }),
         ));
 
-        let done = tokio::time::timeout(Duration::from_secs(5), async {
+        let done = ycoding_core::exec::timeout(Duration::from_secs(5), async {
             loop {
                 let event = receiver.recv().await.expect("receiver closed unexpectedly");
                 if matches!(event, TrackEvent::Done { .. }) {

@@ -277,7 +277,7 @@ impl Harness {
         control.set(true).await.unwrap();
         let opening = relay.opening().await;
         let mut observe = control.observe();
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             connector_support::WAIT,
             observe.wait_for(|(_, state)| state.state == ycoding_runtime::connector::State::On),
         )
@@ -391,7 +391,7 @@ fn no_private(bytes: &[u8]) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authority() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -674,7 +674,7 @@ async fn all_16_successes_cross_real_connector_and_reject_expired_owner_authorit
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn all_16_missing_backend_failures_are_descriptor_typed_over_the_connector() {
     let fixture = Fixture::new().await;
     let tables = ycoding_core::ycoding_store::session::TABLES
@@ -714,7 +714,7 @@ async fn all_16_missing_backend_failures_are_descriptor_typed_over_the_connector
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn authentication_validates_offers_prompts_links_attempt_binding_and_capacity() {
     let mut fixture = Fixture::new().await;
     fixture.oauth(
@@ -887,7 +887,7 @@ async fn authentication_validates_offers_prompts_links_attempt_binding_and_capac
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn advertised_workspaces_are_backend_derived_and_revalidated_before_catalog_or_auth() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -1009,7 +1009,7 @@ async fn advertised_workspaces_are_backend_derived_and_revalidated_before_catalo
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn direct_family_side_chats_reuse_ids_admit_context_and_reject_foreign_or_deleted_members() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -1204,7 +1204,7 @@ async fn direct_family_side_chats_reuse_ids_admit_context_and_reject_foreign_or_
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_closed_before_kill() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -1283,7 +1283,7 @@ async fn family_shells_use_recorded_locations_filter_foreign_owners_and_fail_clo
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn family_shell_list_preserves_parallel_owners_and_omits_completed_commands() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -1337,7 +1337,7 @@ async fn family_shell_list_preserves_parallel_owners_and_omits_completed_command
         (&fixture.child_platform, &second),
     ] {
         let completed =
-            tokio::time::timeout(connector_support::WAIT, platform.shell.wait(&shell.id))
+            ycoding_core::exec::timeout(connector_support::WAIT, platform.shell.wait(&shell.id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -1387,11 +1387,11 @@ fn patch_tool(path: &str) -> JsonValue {
 struct CapturedTrace(
     Arc<std::sync::Mutex<Vec<u8>>>,
     Arc<std::sync::Mutex<Option<Arc<CapturedGate>>>>,
-    Arc<tokio::sync::Notify>,
+    Arc<maitake_sync::WaitQueue>,
 );
 struct CapturedGate {
     session: String,
-    started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    started: std::sync::Mutex<Option<futures_channel::oneshot::Sender<()>>>,
     released: std::sync::Mutex<bool>,
     changed: std::sync::Condvar,
 }
@@ -1410,7 +1410,7 @@ impl Drop for CapturedRelease {
 impl std::io::Write for CapturedTrace {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
-        self.2.notify_waiters();
+        self.2.wake_all();
         let gate = self.1.lock().unwrap().clone();
         if let Some(gate) = gate
             && String::from_utf8_lossy(bytes).contains("captured input page read")
@@ -1436,7 +1436,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedTrace {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownership() {
     let trace = CapturedTrace::default();
     tracing_subscriber::fmt()
@@ -1639,7 +1639,7 @@ async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownersh
         .identity
         .source_epoch = "derived-reset".into();
     let mut harness = Harness::new(environment).await;
-    let (started, waiting) = tokio::sync::oneshot::channel();
+    let (started, waiting) = futures_channel::oneshot::channel();
     let gate = Arc::new(CapturedGate {
         session: fixture.root.clone(),
         started: std::sync::Mutex::new(Some(started)),
@@ -1656,7 +1656,7 @@ async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownersh
             request().encode_to_vec(),
         )
         .await;
-    tokio::time::timeout(connector_support::WAIT, waiting)
+    ycoding_core::exec::timeout(connector_support::WAIT, waiting)
         .await
         .unwrap()
         .unwrap();
@@ -1668,9 +1668,10 @@ async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownersh
             request().encode_to_vec(),
         )
         .await;
-    tokio::time::timeout(connector_support::WAIT, async {
+    ycoding_core::exec::timeout(connector_support::WAIT, async {
         loop {
-            let changed = trace.2.notified();
+            let mut changed = std::pin::pin!(trace.2.wait());
+            let _ = changed.as_mut().subscribe();
             let requests = String::from_utf8(trace.0.lock().unwrap().clone())
                 .unwrap()
                 .lines()
@@ -1681,7 +1682,7 @@ async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownersh
             if requests >= 4 {
                 break;
             }
-            changed.await;
+            let _ = changed.await;
         }
     })
     .await
@@ -1814,7 +1815,7 @@ async fn captured_native_relay_reuses_unchanged_inputs_and_rejects_moved_ownersh
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn captured_changes_attribute_parent_launch_send_and_answer_and_bind_stable_pages() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -2007,7 +2008,7 @@ async fn captured_changes_attribute_parent_launch_send_and_answer_and_bind_stabl
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn active_family_summaries_are_sanitized_and_status_projects_roots() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -2101,7 +2102,7 @@ async fn active_family_summaries_are_sanitized_and_status_projects_roots() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn root_only_family_activity_crosses_the_real_connector_socket() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -2126,7 +2127,7 @@ async fn root_only_family_activity_crosses_the_real_connector_socket() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn remote_family_selections_beyond_fifteen_members_are_refused_before_member_reads() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -2165,7 +2166,7 @@ async fn remote_family_selections_beyond_fifteen_members_are_refused_before_memb
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn command_auth_cancels_and_expired_oauth_attempts_cannot_be_polled() {
     let mut fixture = Fixture::new().await;
     let id = fixture.integration.clone();
@@ -2273,7 +2274,7 @@ async fn command_auth_cancels_and_expired_oauth_attempts_cannot_be_polled() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn uncertain_auth_begin_keeps_its_reservation_without_replaying_provider_work() {
     let mut fixture = Fixture::new().await;
     let calls = fixture.calls.clone();
@@ -2313,7 +2314,7 @@ async fn uncertain_auth_begin_keeps_its_reservation_without_replaying_provider_w
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn status_separates_pending_attention_and_failed_roots() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;
@@ -2410,7 +2411,7 @@ async fn status_separates_pending_attention_and_failed_roots() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn status_reports_loss_only_roots_and_preserves_inactive_pending_attention() {
     let fixture = Fixture::new().await;
     let failed = format!("{}_lost_failed", fixture.root);
@@ -2513,7 +2514,7 @@ async fn status_reports_loss_only_roots_and_preserves_inactive_pending_attention
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn provider_auth_refresh_crosses_the_real_connector_and_reports_the_refresh_outcome_for_a_named_profile()
  {
     let fixture = Fixture::new().await;
@@ -2577,7 +2578,7 @@ async fn provider_auth_refresh_crosses_the_real_connector_and_reports_the_refres
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn dots_computer_operations_are_served_to_relay_callers_and_reach_the_service_boundary() {
     let fixture = Fixture::new().await;
     let mut harness = Harness::new(fixture.environment(true)).await;

@@ -180,10 +180,7 @@ impl Scratch {
             .repository
             .unwrap()
             .id;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = compio::runtime::Runtime::new().unwrap();
         for (scope, content) in [
             (
                 Scope::Knowledge,

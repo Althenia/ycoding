@@ -1,10 +1,10 @@
 use super::{Error, mcp::Server};
 use crate::{dispatch::Boxed, ids};
+use see::sync as watch;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::watch;
 use ycoding_core::{
     remote::Device,
     ycoding_schema::{JsonValue, parse_json},
@@ -67,7 +67,7 @@ struct Inner {
     device: Device,
     intent: watch::Sender<Intent>,
     status: watch::Sender<(Intent, Status)>,
-    transition: tokio::sync::Mutex<()>,
+    transition: maitake_sync::Mutex<()>,
     server: Arc<Server>,
 }
 
@@ -119,7 +119,7 @@ impl Control {
             device,
             intent,
             status,
-            transition: tokio::sync::Mutex::new(()),
+            transition: maitake_sync::Mutex::new(()),
             server: Arc::new(Server::default()),
         }))
     }
@@ -159,7 +159,7 @@ impl Control {
                     .checked_add(1)
                     .ok_or(Error::Setup)?,
             };
-            self.0.status.send_replace((
+            let _ = self.0.status.send_replace((
                 next,
                 Status {
                     state: if enabled {
@@ -172,7 +172,7 @@ impl Control {
             ));
             next
         };
-        self.0.intent.send_replace(next);
+        let _ = self.0.intent.send_replace(next);
         Ok(self.status())
     }
 
@@ -191,18 +191,18 @@ impl Control {
             enabled: false,
             generation: self.0.status.borrow().0.generation.saturating_add(1),
         };
-        self.0.status.send_replace((
+        let _ = self.0.status.send_replace((
             next,
             Status {
                 state: State::Off,
                 message: None,
             },
         ));
-        self.0.intent.send_replace(next);
+        let _ = self.0.intent.send_replace(next);
     }
 
     pub(crate) fn publish(&self, generation: u64, state: State, message: Option<&'static str>) {
-        self.0.status.send_if_modified(|status| {
+        let _ = self.0.status.send_if_modified(|status| {
             if status.0.generation != generation || !status.0.enabled {
                 return false;
             }
@@ -217,7 +217,7 @@ impl Control {
 }
 
 async fn read_private(path: &Path) -> Result<Option<String>, Error> {
-    let metadata = match tokio::fs::symlink_metadata(path).await {
+    let metadata = match ycoding_core::exec::fs::symlink_metadata(path).await {
         Ok(value) => value,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(Error::Preference),
@@ -225,14 +225,14 @@ async fn read_private(path: &Path) -> Result<Option<String>, Error> {
     if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > SAVED_BYTES {
         return Err(Error::Preference);
     }
-    tokio::fs::read_to_string(path)
+    ycoding_core::exec::fs::read_to_string(path)
         .await
         .map(Some)
         .map_err(|_| Error::Preference)
 }
 
 async fn write_private(path: PathBuf, contents: String, prefix: &'static str) -> Result<(), Error> {
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         if std::fs::symlink_metadata(&path).is_ok_and(|info| {
             info.file_type().is_symlink() || !info.is_file() || info.len() > SAVED_BYTES
         }) {

@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::{model, parse_json, provider};
 use ycoding_core::ycoding_store::{
     resources::{Request, RequestTable},
@@ -135,7 +135,7 @@ async fn ready_call(
             "usage never became ready"
         );
         let (store, views) = (store.clone(), views.clone());
-        tokio::task::spawn_blocking(move || {
+        ycoding_core::exec::spawn_blocking(move || {
             static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _serial = PUBLISH.lock().unwrap_or_else(|error| error.into_inner());
             if published {
@@ -173,7 +173,7 @@ async fn seed_requests(rows: Vec<Request>) {
         .await
         .unwrap();
     let client = world().store.clone();
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         while ycoding_core::ycoding_store::usage_cells::consume(&client)
             .unwrap()
             .position
@@ -215,7 +215,7 @@ fn report_request(session: &str, query: v5::SessionUsageReportQuery) -> Vec<u8> 
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
     bounded(async {
         seed_sessions(vec![
@@ -318,7 +318,7 @@ async fn usage_summarizes_the_root_family_and_scopes_a_child_to_itself() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn usage_report_groups_sorts_pages_and_rejects_invalid_zones() {
     bounded(async {
         seed_sessions(vec![
@@ -469,7 +469,7 @@ fn captured_request(session: &str, after: Option<u64>, limit: Option<u64>) -> Ve
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn captured_inputs_page_with_an_exclusive_cursor_and_preserve_patch_bytes() {
     bounded(async {
         seed_sessions(vec![session_row("ses_wire_captured", None)]).await;
@@ -580,7 +580,7 @@ async fn captured_inputs_page_with_an_exclusive_cursor_and_preserve_patch_bytes(
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn compaction_list_reports_job_keyed_history_with_cumulative_totals() {
     bounded(async {
         seed_sessions(vec![

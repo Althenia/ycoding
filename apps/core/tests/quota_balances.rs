@@ -1,3 +1,8 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -5,10 +10,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_core::resources::{
     auth::{Client, claude},
@@ -28,7 +29,7 @@ type Handler = Arc<dyn Fn(&str) -> (u16, String) + Send + Sync>;
 struct Server {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Drop for Server {
@@ -42,18 +43,18 @@ async fn server(handler: Handler) -> Server {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
             let handler = handler.clone();
             let captured = captured.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn_local(async move {
                 let mut bytes = Vec::new();
-                let mut chunk = [0; 4096];
                 loop {
-                    let count = socket.read(&mut chunk).await.unwrap_or(0);
+                    let BufResult(count, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                    let count = count.unwrap_or(0);
                     if count == 0 {
                         break;
                     }
@@ -71,10 +72,11 @@ async fn server(handler: Handler) -> Server {
                             "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         )
-                        .as_bytes(),
+                        .into_bytes(),
                     )
                     .await;
-            });
+            })
+            .detach();
         }
     });
     Server {
@@ -128,7 +130,7 @@ async fn openai_service(seed: u8, secret_json: &str, handler: Handler) -> (Store
     (store, server, service)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_non_admin_key_reports_api_credit_balance_only() {
     let (store, server, service) = openai_service(
         21,
@@ -157,7 +159,7 @@ async fn openai_non_admin_key_reports_api_credit_balance_only() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_non_admin_balance_failure_is_not_reported_as_zero() {
     let (store, _server, service) = openai_service(
         22,
@@ -174,7 +176,7 @@ async fn openai_non_admin_balance_failure_is_not_reported_as_zero() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_admin_organization_failure_falls_back_to_balance_with_message() {
     let (store, _server, service) = openai_service(
         23,
@@ -205,7 +207,7 @@ async fn openai_admin_organization_failure_falls_back_to_balance_with_message() 
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn openai_admin_success_appends_balance_and_balance_failure_only_adds_message() {
     for (seed, balance_status, balance_body, expect_window) in [
         (24u8, 200u16, r#"{"total_available":12}"#, true),
@@ -322,7 +324,7 @@ fn claude_handler(profile_body: &'static str, prepaid_body: &'static str) -> Han
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_prepaid_balance_is_appended_in_dollars_for_the_same_token() {
     let root = profile_root();
     write_profile(&root, "synthetic-token");
@@ -373,7 +375,7 @@ async fn claude_prepaid_balance_is_appended_in_dollars_for_the_same_token() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_token_change_after_profile_aborts_balance_only() {
     let root = profile_root();
     write_profile(&root, "synthetic-first");
@@ -406,7 +408,7 @@ async fn claude_token_change_after_profile_aborts_balance_only() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_invalid_organization_uuid_reports_balance_unavailable_without_balance_request() {
     let root = profile_root();
     write_profile(&root, "synthetic-token");
@@ -454,7 +456,7 @@ fn header_observation() -> provider_usage::Observation {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_header_observation_survives_later_failed_fetch_with_its_message() {
     let root = profile_root();
     write_profile(&root, "synthetic-token");
@@ -480,7 +482,7 @@ async fn anthropic_header_observation_survives_later_failed_fetch_with_its_messa
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_header_observation_keeps_cached_prepaid_balance() {
     let root = profile_root();
     write_profile(&root, "synthetic-token");

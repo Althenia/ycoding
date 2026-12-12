@@ -33,7 +33,7 @@ impl Drop for Fixture {
         std::fs::remove_dir_all(&self.root).unwrap();
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn installed_version_probe_requires_152_and_recognized_google_chrome_stdout() {
     for (stdout, available, reason) in [
         (
@@ -67,7 +67,7 @@ async fn installed_version_probe_requires_152_and_recognized_google_chrome_stdou
         );
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn unsupported_platform_or_architecture_never_executes_the_program() {
     let fixture = Fixture::new("Google Chrome 152.0", 0);
     for (platform, arch) in [("linux", "arm64"), ("darwin", "x64"), ("win32", "arm64")] {
@@ -80,7 +80,7 @@ async fn unsupported_platform_or_architecture_never_executes_the_program() {
     }
     assert!(!fixture.root.join("calls").exists());
 }
-#[tokio::test]
+#[compio::test]
 async fn missing_program_failed_exit_and_probe_timeout_report_unavailable() {
     let fixture = Fixture::new("Google Chrome 152.0", 1);
     for program in [fixture.root.join("missing"), fixture.root.join("chrome")] {

@@ -69,7 +69,7 @@ pub async fn load_app_server(
 }
 struct Process {
     child: process::Process,
-    output: tokio::sync::mpsc::Receiver<process::Chunk>,
+    output: process::OutputReceiver,
     buffer: Vec<u8>,
     next: u64,
 }
@@ -92,7 +92,7 @@ impl Process {
         if let Some(params) = params {
             super::super::super::catalog::set(&mut message, "params", params);
         }
-        tokio::time::timeout(timeout, async {
+        crate::exec::timeout(timeout, async {
             self.write(&message).await?;
             loop {
                 if let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
@@ -111,7 +111,7 @@ impl Process {
                         .cloned()
                         .unwrap_or(JsonValue::Null));
                 }
-                let chunk = self.output.recv().await.ok_or(Error::Rpc)?;
+                let chunk = self.output.recv().await.map_err(|_| Error::Rpc)?;
                 if chunk.kind != process::StreamKind::Stdout {
                     continue;
                 }
@@ -126,14 +126,31 @@ impl Process {
     }
     async fn close(mut self) -> Result<(), Error> {
         let exit = {
-            let shutdown = self.child.shutdown_gracefully(Duration::from_millis(500));
-            tokio::pin!(shutdown);
+            use futures_util::FutureExt;
+            enum Step<T> {
+                Exited(T),
+                OutputClosed,
+                OutputChunk,
+            }
+            let mut shutdown = std::pin::pin!(
+                self.child
+                    .shutdown_gracefully(Duration::from_millis(500))
+                    .fuse()
+            );
             loop {
-                tokio::select! {
-                    result = &mut shutdown => break result.map_err(|_| Error::Rpc)?,
-                    chunk = self.output.recv() => {
-                        if chunk.is_none() { break shutdown.await.map_err(|_| Error::Rpc)?; }
+                match futures_util::select! {
+                    result = shutdown.as_mut() => Step::Exited(result),
+                    chunk = self.output.recv().fuse() => {
+                        if chunk.is_err() {
+                            Step::OutputClosed
+                        } else {
+                            Step::OutputChunk
+                        }
                     }
+                } {
+                    Step::Exited(result) => break result.map_err(|_| Error::Rpc)?,
+                    Step::OutputClosed => break shutdown.await.map_err(|_| Error::Rpc)?,
+                    Step::OutputChunk => {}
                 }
             }
         };

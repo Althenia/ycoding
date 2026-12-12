@@ -447,7 +447,7 @@ async fn question_flow(host: &production_owner::Host, root: PathBuf) {
             .next()
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(2_500)).await;
     assert!(
         matches!(
             services.forms.state(&asked.id).unwrap(),
@@ -533,7 +533,7 @@ async fn child_question_flow(host: &production_owner::Host, root: PathBuf) {
         question.is_some(),
         "the child question must wait for its parent"
     );
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(2_500)).await;
     let row = task_row(&store);
     assert_eq!(row.state.as_str(), Some("waiting"));
     assert_eq!(
@@ -594,7 +594,7 @@ async fn approval_flow(host: &production_owner::Host, root: PathBuf) {
     )
     .await;
     let running = resume(&core, SESSION);
-    let asked = tokio::time::timeout(
+    let asked = ycoding_core::exec::timeout(
         Duration::from_secs(20),
         until(|| services.permissions.for_session(&id).into_iter().next()),
     )
@@ -830,10 +830,10 @@ async fn admit(core: &Core, session: &str, message: &str, text: &str) {
 fn resume(
     core: &Core,
     session: &str,
-) -> tokio::task::JoinHandle<ycoding_core::session::run_coordinator::Outcome> {
+) -> ycoding_core::exec::TaskHandle<ycoding_core::session::run_coordinator::Outcome> {
     let execution = core.execution;
     let session = id(session);
-    tokio::spawn(async move { execution.resume(&session).await })
+    ycoding_core::exec::spawn(async move { execution.resume(&session).await })
 }
 
 async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
@@ -841,7 +841,7 @@ async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = probe() {
             return value;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -924,13 +924,13 @@ fn events(store: &ycoding_core::ycoding_store::Client, session: &str) -> Vec<(St
 struct Provider {
     endpoint: String,
     bodies: Arc<Mutex<Vec<String>>>,
-    stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<()>,
+    stop: futures_channel::oneshot::Sender<()>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Provider {
     async fn start(replies: Vec<String>) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let bodies = Arc::new(Mutex::new(Vec::new()));
         let recorded = bodies.clone();
@@ -955,9 +955,9 @@ impl Provider {
                 }
             }),
         );
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
+        let (stop, stopped) = futures_channel::oneshot::channel();
+        let server = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, router)
                 .with_graceful_shutdown(async {
                     let _ = stopped.await;
                 })
@@ -1064,7 +1064,7 @@ fn run(
     production_owner::run(|host| {
         let flow = body(host);
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(60), flow)
+            ycoding_core::exec::timeout(Duration::from_secs(60), flow)
                 .await
                 .unwrap();
         })

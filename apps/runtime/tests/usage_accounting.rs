@@ -34,7 +34,7 @@ use ycoding_runtime::{
 };
 
 const DAY: i64 = 86_400_000;
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 fn peer() -> Peer {
     Peer::authenticate(
@@ -378,7 +378,7 @@ fn accounting_reads_are_private_unpaged_session_reads_for_local_remote_and_relay
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_and_remote_reads_return_the_same_prompt_and_task_costs() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new().await;
@@ -480,7 +480,7 @@ async fn local_and_remote_reads_return_the_same_prompt_and_task_costs() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn invalid_identifier_lists_and_mismatched_sessions_are_invalid_requests() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new().await;
@@ -542,7 +542,7 @@ async fn invalid_identifier_lists_and_mismatched_sessions_are_invalid_requests()
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn task_costs_name_the_rejected_session_and_unknown_scopes_are_not_found() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new().await;
@@ -631,7 +631,7 @@ async fn task_costs_name_the_rejected_session_and_unknown_scopes_are_not_found()
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn each_read_takes_records_days_from_the_runtime_retention_accessor() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new().await;

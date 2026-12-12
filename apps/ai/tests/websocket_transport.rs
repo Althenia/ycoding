@@ -1,10 +1,10 @@
-use futures_util::{SinkExt, StreamExt};
-use std::sync::Arc;
-use tokio::net::TcpListener;
-use tokio_tungstenite::{
+use compio::net::TcpListener;
+use compio_ws::{
     accept_async, accept_hdr_async,
     tungstenite::{Message, handshake::server},
 };
+use futures_util::{FutureExt, StreamExt};
+use std::sync::Arc;
 struct AssertHeaders;
 impl server::Callback for AssertHeaders {
     fn on_request(
@@ -36,11 +36,11 @@ fn prepared(address: std::net::SocketAddr) -> ycoding_ai::route::Prepared {
         .prepare(&Request::new(route.model("claude-sonnet-4-5")))
         .unwrap()
 }
-#[tokio::test]
+#[compio::test]
 async fn websocket_actual_headers_text_binary_and_normal_close() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = accept_hdr_async(socket, AssertHeaders).await.unwrap();
         let message = socket.next().await.unwrap().unwrap().into_text().unwrap();
@@ -88,11 +88,11 @@ fn continuation() -> Continuation {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn continuation_reuses_connection_and_rejects_expired_without_replay() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(socket).await.unwrap();
         assert!(
@@ -170,11 +170,11 @@ fn prepared_model(address: std::net::SocketAddr) -> ycoding_ai::llm::Model {
     .model("claude-sonnet-4-5")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_close_before_terminal_reopens_without_previous_response() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(socket).await.unwrap();
         socket.next().await.unwrap().unwrap();
@@ -244,11 +244,11 @@ async fn session_close_before_terminal_reopens_without_previous_response() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn full_replay_does_not_send_previous_id() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = compio::runtime::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(socket).await.unwrap();
         for _ in 0..2 {
@@ -283,30 +283,45 @@ async fn full_replay_does_not_send_previous_id() {
     assert_eq!(stringify_json(&parse_json("{}").unwrap()), "{}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capacity_overflow_evicts_settled_not_active_connections() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (controls_tx, controls_rx) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
+    let (controls_tx, controls_rx) = futures_channel::oneshot::channel();
+    let server = compio::runtime::spawn(async move {
+        let mut tasks = Vec::new();
         let mut controls = Vec::new();
         for _ in 0..65 {
             let (socket, _) = listener.accept().await.unwrap();
-            let (send, response) = tokio::sync::oneshot::channel();
-            let (closed_tx, closed) = tokio::sync::oneshot::channel();
+            let (send, response) = futures_channel::oneshot::channel();
+            let (closed_tx, closed) = futures_channel::oneshot::channel();
             controls.push((send, closed));
-            tasks.spawn(async move {let mut socket=accept_async(socket).await.unwrap();socket.next().await.unwrap().unwrap();
-                tokio::select! {
-                    response=response=>if response.is_ok() {socket.send(Message::Text(r#"{"type":"response.completed","response":{"id":"done"}}"#.into())).await.unwrap();let _=socket.next().await;},
-                    _=socket.next()=>{}
+            tasks.push(compio::runtime::spawn(async move {
+                let mut socket = accept_async(socket).await.unwrap();
+                socket.next().await.unwrap().unwrap();
+                enum Outcome {
+                    Response(Result<(), futures_channel::oneshot::Canceled>),
+                    Closed,
                 }
-                let _=closed_tx.send(());
-            });
+                let outcome = futures_util::select! {
+                    response = response.fuse() => Outcome::Response(response),
+                    _ = socket.next().fuse() => Outcome::Closed,
+                };
+                if let Outcome::Response(Ok(())) = outcome {
+                    socket
+                        .send(Message::Text(
+                            r#"{"type":"response.completed","response":{"id":"done"}}"#.into(),
+                        ))
+                        .await
+                        .unwrap();
+                    let _ = socket.next().await;
+                }
+                let _ = closed_tx.send(());
+            }));
         }
         controls_tx.send(controls).unwrap();
-        while let Some(task) = tasks.join_next().await {
-            task.unwrap();
+        for task in tasks {
+            task.await.unwrap();
         }
     });
     let mut transport = JsonTransport::new(|_| Ok(parse_json("{}").unwrap()));
@@ -340,16 +355,15 @@ async fn capacity_overflow_evicts_settled_not_active_connections() {
     );
     drop(last);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), closed)
+        compio::time::timeout(std::time::Duration::from_secs(2), closed)
             .await
             .is_ok(),
         "settled overflow connection was retained"
     );
     assert!(
-        controls.iter_mut().all(|(_, closed)| matches!(
-            closed.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        )),
+        controls
+            .iter_mut()
+            .all(|(_, closed)| matches!(closed.try_recv(), Ok(None))),
         "active connection evicted"
     );
     drop(connections);
@@ -357,23 +371,46 @@ async fn capacity_overflow_evicts_settled_not_active_connections() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idle_timer_closes_retained_socket_without_closing_active_socket() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (release, ready) = tokio::sync::oneshot::channel();
-    let (idle_closed_tx, idle_closed) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
+    let (release, ready) = futures_channel::oneshot::channel();
+    let (idle_closed_tx, idle_closed) = futures_channel::oneshot::channel();
+    let server = compio::runtime::spawn(async move {
         let (active, _) = listener.accept().await.unwrap();
         let mut active = accept_async(active).await.unwrap();
         active.next().await.unwrap().unwrap();
-        let active = tokio::spawn(async move {
-            let mut ready = ready;
+        let active = compio::runtime::spawn(async move {
+            let mut ready = ready.fuse();
             let mut pings = 0;
+            enum ActiveEvent {
+                Message(Option<Result<Message, compio_ws::tungstenite::Error>>),
+                Ready,
+            }
             loop {
-                tokio::select! {
-                    message=active.next()=>match message.unwrap().unwrap() {Message::Ping(bytes)=>{pings+=1;active.send(Message::Pong(bytes)).await.unwrap();},other=>panic!("active connection changed before release: {other:?}")},
-                    _=&mut ready=>{active.send(Message::Text(r#"{"type":"response.completed","response":{"id":"active"}}"#.into())).await.unwrap();break;}
+                let event = futures_util::select! {
+                    message = active.next().fuse() => ActiveEvent::Message(message),
+                    _ = ready => ActiveEvent::Ready,
+                };
+                match event {
+                    ActiveEvent::Message(message) => match message.unwrap().unwrap() {
+                        Message::Ping(bytes) => {
+                            pings += 1;
+                            active.send(Message::Pong(bytes)).await.unwrap();
+                        }
+                        other => panic!("active connection changed before release: {other:?}"),
+                    },
+                    ActiveEvent::Ready => {
+                        active
+                            .send(Message::Text(
+                                r#"{"type":"response.completed","response":{"id":"active"}}"#
+                                    .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        break;
+                    }
                 }
             }
             pings
@@ -425,7 +462,7 @@ async fn idle_timer_closes_retained_socket_without_closing_active_socket() {
     idle.next().await.unwrap().unwrap();
     drop(idle);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(75), idle_closed)
+        compio::time::timeout(std::time::Duration::from_secs(75), idle_closed)
             .await
             .unwrap()
             .unwrap()
@@ -444,15 +481,15 @@ async fn idle_timer_closes_retained_socket_without_closing_active_socket() {
     assert!(server.await.unwrap() >= 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn websocket_non_terminal_error_preserves_previous_response_anchor() {
     use ycoding_ai::{auth::Auth, llm, route::Executor};
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    compio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let (release_tx, release_rx) = futures_channel::oneshot::channel();
+        let server = compio::runtime::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(socket).await.unwrap();
 
@@ -570,16 +607,16 @@ async fn websocket_non_terminal_error_preserves_previous_response_anchor() {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn websocket_incremental_handles_reformatted_function_call_arguments_and_stateless_reasoning()
 {
     use ycoding_ai::{auth::Auth, llm, route::Executor};
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    compio::time::timeout(std::time::Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(async move {
+        let (release_tx, release_rx) = futures_channel::oneshot::channel();
+        let server = compio::runtime::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(socket).await.unwrap();
 
@@ -668,9 +705,12 @@ async fn websocket_incremental_handles_reformatted_function_call_arguments_and_s
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn websocket_upgrade_http_errors_preserve_status_headers_and_redaction() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
+    };
     use ycoding_ai::provider_error::{AuthenticationKind, Reason};
 
     for (status_line, extra_headers, body, expected_reason, expected_code, expected_retry_ms) in [
@@ -693,15 +733,15 @@ async fn websocket_upgrade_http_errors_preserve_status_headers_and_redaction() {
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = socket.read(&mut buf).await.unwrap();
+            let BufResult(res, _) = socket.read(Vec::with_capacity(2048)).await;
+            let _ = res.unwrap();
             let reply = format!(
                 "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.write_all(reply).await.0.unwrap();
         });
         let transport = JsonTransport::new(|_| {
             Ok(parse_json(r#"{"type":"response.create","input":"hello"}"#).unwrap())
@@ -729,7 +769,7 @@ async fn websocket_upgrade_http_errors_preserve_status_headers_and_redaction() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn previous_response_not_found_code_and_connection_limit_reset_session() {
     for (error_frame, expected_kind) in [
         (
@@ -743,7 +783,7 @@ async fn previous_response_not_found_code_and_connection_limit_reset_session() {
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(socket).await.unwrap();
             socket.next().await.unwrap().unwrap();

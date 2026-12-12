@@ -1,9 +1,9 @@
+use maitake_sync::WaitQueue;
 use serde_json::json;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-use tokio::sync::Notify;
 use ycoding_core::platform::computer::{
     self,
     service::{Coordinator, Invoke},
@@ -13,9 +13,9 @@ use ycoding_core::platform::computer::{
 struct Native {
     calls: Mutex<Vec<Request>>,
     results: Mutex<VecDeque<Result<Success, NativeError>>>,
-    entered: Notify,
-    finished: Notify,
-    proceed: Notify,
+    entered: WaitQueue,
+    finished: WaitQueue,
+    proceed: WaitQueue,
     hold: std::sync::atomic::AtomicBool,
 }
 impl Native {
@@ -23,9 +23,9 @@ impl Native {
         Self {
             calls: Mutex::new(Vec::new()),
             results: Mutex::new(VecDeque::new()),
-            entered: Notify::new(),
-            finished: Notify::new(),
-            proceed: Notify::new(),
+            entered: WaitQueue::new(),
+            finished: WaitQueue::new(),
+            proceed: WaitQueue::new(),
             hold: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -34,14 +34,14 @@ impl Invoke for Native {
     fn invoke<'a>(
         &'a self,
         request: Request,
-        _signal: tokio::sync::watch::Receiver<bool>,
+        _signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<Success, NativeError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(request.clone());
             if self.hold.load(std::sync::atomic::Ordering::Acquire) {
-                self.entered.notify_one();
-                self.proceed.notified().await;
-                self.finished.notify_one();
+                self.entered.wake();
+                let _ = self.proceed.wait().await;
+                self.finished.wake();
             }
             self.results.lock().unwrap().pop_front().unwrap_or_else(|| {
                 Ok(Success {
@@ -84,7 +84,7 @@ fn click(session: &str, call: &str, revision: &str, window: u64) -> Request {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_inspection_and_location_fences_precede_dispatch() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");
@@ -121,7 +121,7 @@ async fn exact_inspection_and_location_fences_precede_dispatch() {
     assert_eq!(native.calls.lock().unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unknown_outcomes_and_native_stale_revisions_require_new_inspection_and_never_replay() {
     for code in [
         Code::UnknownOutcome,
@@ -174,7 +174,7 @@ async fn unknown_outcomes_and_native_stale_revisions_require_new_inspection_and_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn settled_revision_chains_and_unchanged_is_not_repeated() {
     let native = Arc::new(Native::new());
     let service = Coordinator::new(native.clone(), "darwin").service();
@@ -205,7 +205,7 @@ async fn settled_revision_chains_and_unchanged_is_not_repeated() {
     assert_eq!(native.calls.lock().unwrap().len(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancel_is_session_and_location_scoped_and_late_success_does_not_restore_claim() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");
@@ -214,7 +214,7 @@ async fn cancel_is_session_and_location_scoped_and_late_success_does_not_restore
     native
         .hold
         .store(true, std::sync::atomic::Ordering::Release);
-    let task = tokio::spawn({
+    let task = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -222,11 +222,11 @@ async fn cancel_is_session_and_location_scoped_and_late_success_does_not_restore
                 .await
         }
     });
-    native.entered.notified().await;
+    let _ = native.entered.wait().await;
     assert!(!other.cancel("ses_a", "call"));
     assert!(!service.cancel("ses_b", "call"));
     assert!(service.cancel("ses_a", "call"));
-    native.proceed.notify_one();
+    native.proceed.wake();
     assert!(task.await.unwrap().is_err());
     assert!(
         service
@@ -237,7 +237,7 @@ async fn cancel_is_session_and_location_scoped_and_late_success_does_not_restore
     assert_eq!(native.calls.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn desktop_focus_mutations_on_distinct_windows_are_serialized() {
     let native = Arc::new(Native::new());
     let service = Coordinator::new(native.clone(), "darwin").service();
@@ -253,24 +253,24 @@ async fn desktop_focus_mutations_on_distinct_windows_are_serialized() {
     native
         .hold
         .store(true, std::sync::atomic::Ordering::Release);
-    let first = tokio::spawn({
+    let first = ycoding_core::exec::spawn({
         let service = service.clone();
         async move { service.execute(click("ses_a", "first", "rev-1", 73)).await }
     });
-    native.entered.notified().await;
-    let second = tokio::spawn({
+    let _ = native.entered.wait().await;
+    let second = ycoding_core::exec::spawn({
         let service = service.clone();
         async move { service.execute(click("ses_a", "second", "rev-1", 74)).await }
     });
-    native.proceed.notify_one();
+    native.proceed.wake();
     first.await.unwrap().unwrap();
-    native.entered.notified().await;
-    native.proceed.notify_one();
+    let _ = native.entered.wait().await;
+    native.proceed.wake();
     second.await.unwrap().unwrap();
     assert_eq!(native.calls.lock().unwrap().len(), 4);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn browser_tabs_claim_whole_windows_atomically_and_quit_invalidates_pid_claims() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");
@@ -335,7 +335,7 @@ async fn browser_tabs_claim_whole_windows_atomically_and_quit_invalidates_pid_cl
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_platform_never_invokes_native() {
     let native = Arc::new(Native::new());
     let service = Coordinator::new(native.clone(), "linux").service();
@@ -349,7 +349,7 @@ async fn unsupported_platform_never_invokes_native() {
     assert!(native.calls.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_the_caller_keeps_native_settlement_owned_until_focus_restore() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");
@@ -361,7 +361,7 @@ async fn dropping_the_caller_keeps_native_settlement_owned_until_focus_restore()
     native
         .hold
         .store(true, std::sync::atomic::Ordering::Release);
-    let caller = tokio::spawn({
+    let mut caller = ycoding_core::exec::spawn({
         let service = service.clone();
         async move {
             service
@@ -369,16 +369,17 @@ async fn dropping_the_caller_keeps_native_settlement_owned_until_focus_restore()
                 .await
         }
     });
-    native.entered.notified().await;
+    let _ = native.entered.wait().await;
     caller.abort();
     assert!(caller.await.unwrap_err().is_cancelled());
-    native.proceed.notify_one();
-    tokio::time::timeout(
+    native.proceed.wake();
+    ycoding_core::exec::timeout(
         std::time::Duration::from_millis(100),
-        native.finished.notified(),
+        native.finished.wait(),
     )
     .await
-    .expect("Native settlement must remain owned after the caller is dropped");
+    .expect("Native settlement must remain owned after the caller is dropped")
+    .unwrap();
     coordinator.shutdown().await.unwrap();
     assert!(
         service
@@ -388,7 +389,7 @@ async fn dropping_the_caller_keeps_native_settlement_owned_until_focus_restore()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_release_invalidates_its_claims_across_every_location() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");
@@ -413,7 +414,7 @@ async fn session_release_invalidates_its_claims_across_every_location() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_mutations_keep_the_target_locked_and_settle_unknown_without_restoring_claims() {
     for operation in [
         Operation::DesktopClick,
@@ -443,11 +444,11 @@ async fn cancelled_mutations_keep_the_target_locked_and_settle_unknown_without_r
             ),
             _ => click("ses_a", "mutation", "rev-1", 73),
         };
-        let task = tokio::spawn({
+        let task = ycoding_core::exec::spawn({
             let service = service.clone();
             async move { service.execute(request).await }
         });
-        native.entered.notified().await;
+        let _ = native.entered.wait().await;
         assert!(service.cancel("ses_a", "mutation"));
         if operation == Operation::DesktopClick {
             assert!(
@@ -457,7 +458,7 @@ async fn cancelled_mutations_keep_the_target_locked_and_settle_unknown_without_r
                     .is_err()
             );
         }
-        native.proceed.notify_one();
+        native.proceed.wake();
         let computer::service::Error::Native(error) = task.await.unwrap().unwrap_err() else {
             panic!("cancelled mutation must be a native unknown outcome")
         };
@@ -476,7 +477,7 @@ async fn cancelled_mutations_keep_the_target_locked_and_settle_unknown_without_r
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn private_display_is_shared_and_last_unstage_stops_the_display_owner() {
     let native = Arc::new(Native::new());
     let coordinator = Coordinator::new(native.clone(), "darwin");

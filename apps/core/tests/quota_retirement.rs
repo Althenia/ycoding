@@ -1,5 +1,6 @@
+use compio::net::TcpListener;
+use futures_util::FutureExt;
 use std::collections::BTreeMap;
-use tokio::net::TcpListener;
 use ycoding_core::resources::{
     credential,
     model::quota::{Endpoints, Service},
@@ -7,7 +8,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{parse_json, provider, provider_usage, schema::NonNegativeInt};
 use ycoding_store::{Catalog, Metadata, Options, Store, resources};
 
-#[tokio::test]
+#[compio::test]
 async fn retired_quotas_reject_direct_reads_and_observations_without_requesting_endpoints() {
     let store = Store::disposable(
         Options::core(),
@@ -65,9 +66,9 @@ async fn retired_quotas_reject_direct_reads_and_observations_without_requesting_
             )
             .unwrap_err();
         assert_eq!(rejected.to_string(), "Provider no longer supported");
-        let snapshot = tokio::select! {
-            snapshot = service.get(id.clone(), Some(saved.id()), true, 100) => snapshot,
-            _ = listener.accept() => panic!("retired quota contacted its endpoint"),
+        let snapshot = futures_util::select! {
+            snapshot = service.get(id.clone(), Some(saved.id()), true, 100).fuse() => snapshot,
+            _ = listener.accept().fuse() => panic!("retired quota contacted its endpoint"),
         };
         assert_eq!(snapshot.status.as_str(), Some("unsupported"));
         assert_eq!(

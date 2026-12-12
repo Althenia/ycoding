@@ -32,11 +32,7 @@ impl Host {
 }
 
 pub fn run(body: impl for<'a> FnOnce(&'a Host) -> Pin<Box<dyn Future<Output = ()> + 'a>>) {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let held = Rc::new(RefCell::new(Held::default()));
     let joined = ProductionOwner::scope(&runtime, |owner| {
         let host = Host {

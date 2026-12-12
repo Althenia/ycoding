@@ -1,11 +1,12 @@
 use super::*;
+use crate::runtime::timeout;
+use compio::buf::BufResult;
+use compio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use compio::net::TcpListener;
 use prost::{Message as _, Name as _};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpListener;
-use tokio::time::timeout;
 use ycoding_moq::{Carrier, Incoming, Listener, Mapping, Options, PublishDoneCode};
 use ycoding_protocol::connection::{
     Budgets, Config, Connection, Decision, Direction, EventMetadata,
@@ -26,6 +27,7 @@ struct Fixture {
     listener: Listener,
     origin: String,
     health: Arc<AtomicUsize>,
+    _health_server: compio::runtime::JoinHandle<()>,
 }
 
 fn operation(name: &str) -> &'static v5::OperationDescriptor {
@@ -210,13 +212,13 @@ impl Fixture {
         .to_string();
         let served = Arc::new(AtomicUsize::new(0));
         let count = served.clone();
-        tokio::spawn(async move {
+        let health_server = compio::runtime::spawn(async move {
             loop {
                 let (mut socket, _) = health.accept().await.unwrap();
                 let mut request = Vec::new();
                 while !request.ends_with(b"\r\n\r\n") {
-                    let mut byte = [0];
-                    socket.read_exact(&mut byte).await.unwrap();
+                    let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                    res.unwrap();
                     request.push(byte[0]);
                 }
                 count.fetch_add(1, Ordering::SeqCst);
@@ -224,13 +226,15 @@ impl Fixture {
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
                     document.len()
                 );
-                socket.write_all(response.as_bytes()).await.unwrap();
+                let BufResult(res, _) = socket.write_all(response.into_bytes()).await;
+                res.unwrap();
             }
         });
         Self {
             listener,
             origin,
             health: served,
+            _health_server: health_server,
         }
     }
 
@@ -245,7 +249,7 @@ impl Fixture {
     }
 
     async fn connect_with(&mut self, options: Options) -> (NativeClient, Runtime) {
-        let (client, runtime) = tokio::join!(
+        let (client, runtime) = futures_util::join!(
             timeout(
                 GUARD,
                 SharedClient::connect(SharedEndpoint::explicit(&self.origin, None).unwrap())
@@ -293,7 +297,7 @@ impl Fixture {
 
     async fn established(&mut self) -> (NativeClient, Runtime) {
         let (native, mut runtime) = self.connect().await;
-        let (first, ()) = tokio::join!(next(&native), runtime.accept("sub-1"));
+        let (first, ()) = futures_util::join!(next(&native), runtime.accept("sub-1"));
         assert_eq!(
             first,
             Ok(Some(ClientEvent::Connected {
@@ -322,7 +326,7 @@ fn event_id(event: Result<Option<ClientEvent>, ClientError>) -> String {
 }
 
 async fn sibling(native: &NativeClient, runtime: &mut Runtime, id: &str) -> Subscription {
-    let (stream, ()) = tokio::join!(
+    let (stream, ()) = futures_util::join!(
         native.client.subscribe(
             "event.subscribe",
             Scope::Global,
@@ -335,7 +339,7 @@ async fn sibling(native: &NativeClient, runtime: &mut Runtime, id: &str) -> Subs
     stream
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stream_local_gap_resubscribes_once_on_the_same_transport_and_keeps_sibling_streams() {
     let mut fixture = Fixture::bind().await;
     let (native, mut runtime) = fixture.established().await;
@@ -344,7 +348,7 @@ async fn stream_local_gap_resubscribes_once_on_the_same_transport_and_keeps_sibl
     assert_eq!(event_id(next(&native).await), "evt-before");
 
     runtime.end("sub-1");
-    let (refresh, resubscribed) = tokio::join!(
+    let (refresh, resubscribed) = futures_util::join!(
         next(&native),
         timeout(Duration::from_secs(2), runtime.accept("sub-2"))
     );
@@ -370,7 +374,7 @@ async fn stream_local_gap_resubscribes_once_on_the_same_transport_and_keeps_sibl
     assert_eq!(fixture.health.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exhausted_event_buffer_resubscribes_once_without_retiring_the_transport() {
     let mut fixture = Fixture::bind().await;
     let (native, mut runtime) = fixture.established().await;
@@ -392,7 +396,7 @@ async fn exhausted_event_buffer_resubscribes_once_without_retiring_the_transport
     );
     runtime.flush();
     runtime.end("sub-1");
-    let (refreshes, resubscribed) = tokio::join!(
+    let (refreshes, resubscribed) = futures_util::join!(
         async {
             loop {
                 match next(&native).await {
@@ -413,7 +417,7 @@ async fn exhausted_event_buffer_resubscribes_once_without_retiring_the_transport
     assert_eq!((refreshes, fixture.health.load(Ordering::SeqCst)), (1, 1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_backend_source_ends_the_stream_so_the_lifecycle_retires_the_transport() {
     let mut fixture = Fixture::bind().await;
     let (native, mut runtime) = fixture.established().await;
@@ -422,7 +426,7 @@ async fn changed_backend_source_ends_the_stream_so_the_lifecycle_retires_the_tra
     assert_eq!(next(&native).await, Ok(None));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closed_transport_ends_the_stream_without_a_refresh() {
     let mut fixture = Fixture::bind().await;
     let (native, runtime) = fixture.established().await;
@@ -453,14 +457,14 @@ fn track_event_frame(
     .encode_to_vec()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_sessions() {
     let mut fixture = Fixture::bind().await;
     let (native, mut runtime) = fixture.connect_tracks().await;
     assert!(native.client.supports_tracks());
-    let mut requests = runtime.socket.take_track_requests().unwrap();
+    let requests = runtime.socket.take_track_requests().unwrap();
 
-    let (first, index_req) = tokio::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (first, index_req) = futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
     assert_eq!(
         first,
         Ok(Some(ClientEvent::Connected {
@@ -498,7 +502,7 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         vec![notice],
     )));
 
-    let (delivered, ses_reqs) = tokio::join!(next(&native), async {
+    let (delivered, ses_reqs) = futures_util::join!(next(&native), async {
         let first = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
         let second = timeout(GUARD, requests.recv()).await.unwrap().unwrap();
         (first, second)
@@ -521,7 +525,8 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     let ses_b_pub = req_b.accept(1);
 
     ses_a_pub.end(PublishDoneCode::InternalError, "encode failed");
-    let (resync_a, retry_a_req) = tokio::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (resync_a, retry_a_req) =
+        futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
     assert_eq!(
         resync_a,
         Ok(Some(ClientEvent::SessionResync("ses_a".into())))
@@ -550,7 +555,8 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
     assert_eq!(event_id(next(&native).await), "evt-b-1");
 
     index_pub.end(PublishDoneCode::TooFarBehind, "slow");
-    let (resync_idx, retry_idx_req) = tokio::join!(next(&native), timeout(GUARD, requests.recv()));
+    let (resync_idx, retry_idx_req) =
+        futures_util::join!(next(&native), timeout(GUARD, requests.recv()));
     assert_eq!(resync_idx, Ok(Some(ClientEvent::IndexResync)));
     let retry_idx_req = retry_idx_req.unwrap().unwrap();
     assert_eq!(retry_idx_req.track(), "index");
@@ -575,7 +581,7 @@ async fn tracks_resubscribe_only_failed_index_or_session_track_and_sync_live_ses
         vec![ses_b_event_2],
     )));
     let (delivered_b2, closed_a) =
-        tokio::join!(next(&native), timeout(GUARD, ses_a_retry_pub.closed()));
+        futures_util::join!(next(&native), timeout(GUARD, ses_a_retry_pub.closed()));
     assert_eq!(event_id(delivered_b2), "evt-b-2");
     assert!(
         closed_a.is_ok(),

@@ -9,6 +9,7 @@ use crate::{
         policy::helper::{self, Models},
     },
 };
+use futures_util::FutureExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -63,7 +64,7 @@ impl Service {
     ) -> Result<LosslessString, Error> {
         let current = match &self.refresh {
             Some(refresh) => Some(
-                tokio::select! { biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), current = refresh() => current.map_err(|_| Error::Model("Location configuration could not be prepared".into()))? },
+                futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), current = refresh().fuse() => current.map_err(|_| Error::Model("Location configuration could not be prepared".into()))? },
             ),
             None => None,
         };
@@ -106,7 +107,7 @@ impl Service {
                     .and_then(|saved| self.models.models.catalog().default_selection(&saved))
             })
             .ok_or_else(|| Error::Model("Session model unavailable".into()))?;
-        let resolved = tokio::select! {biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), result = self.models.resolve(&session, &selected) => result.map_err(Error::Model)?};
+        let resolved = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), result = self.models.resolve(&session, &selected).fuse() => result.map_err(Error::Model)? };
         let sources = instructions::combine(vec![
             self.instructions.clone(),
             self.store
@@ -128,7 +129,7 @@ impl Service {
                 .map_err(Error::Instructions)?,
             None => sources,
         };
-        let preview = tokio::select! {biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), preview = self.store.preview_instructions(id, &sources) => preview.map_err(Error::Instructions)?};
+        let preview = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), preview = self.store.preview_instructions(id, &sources).fuse() => preview.map_err(Error::Instructions)? };
         let mut history = self.store.model_history(id).map_err(Error::Store)?;
         history.extend(preview.updates);
         history.sort_by_key(|entry| entry.seq);
@@ -196,7 +197,7 @@ impl Service {
         .map_err(|error| Error::Model(error.to_string()))?;
         context.cancellation = cancellation.clone();
         let extensions = self.extensions.iter().map(Arc::as_ref).collect::<Vec<_>>();
-        let transformed = tokio::select! {biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), request = extension::context::prepare(&request, &resolved.selection, Some(&resolved.model.route.id), &context, &extensions) => request.map_err(Error::Extension)?};
+        let transformed = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), request = extension::context::prepare(&request, &resolved.selection, Some(&resolved.model.route.id), &context, &extensions).fuse() => request.map_err(Error::Extension)? };
         let mut request = helper::request(
             &session,
             &resolved,
@@ -206,7 +207,7 @@ impl Service {
         );
         request.tools.clear();
         request.tool_choice = Some(llm::ToolChoice::None);
-        let response = tokio::select! {biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), response = self.executor.generate(&request) => response.map_err(Error::Provider)?};
+        let response = futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Err(Error::Cancelled), response = self.executor.generate(&request).fuse() => response.map_err(Error::Provider)? };
         Ok(LosslessString::from_utf16(
             response
                 .message

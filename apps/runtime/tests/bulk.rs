@@ -3,7 +3,7 @@ mod support;
 use prost::Message;
 use std::{sync::Arc, time::Duration};
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::{connection::Outcome, limits, v5};
 use ycoding_runtime::{Environment, LocalAuth, Settled};
 
@@ -28,7 +28,7 @@ fn urls(count: usize, width: usize) -> v5::ServerGetResult {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn results_over_the_inline_bound_stream_as_typed_bulk_under_bulk_credit() {
     bounded(async {
         const COUNT: usize = 20_000;
@@ -85,7 +85,7 @@ async fn results_over_the_inline_bound_stream_as_typed_bulk_under_bulk_credit() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn results_over_the_typed_message_bound_are_refused_with_a_typed_error() {
     bounded(async {
         for (count, width) in [(70_000, 1_000), (40_000, 1)] {

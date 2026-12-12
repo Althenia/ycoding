@@ -1,5 +1,12 @@
 use super::super::process::{self, Command, RunOptions};
-use std::{collections::BTreeSet, io, io::Read, ops::Bound, sync::OnceLock, time::Duration};
+use std::{
+    collections::BTreeSet,
+    io,
+    io::Read,
+    ops::Bound,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use ycoding_schema::{DomainEncode, JsonValue, LosslessString, shell::Id};
 use ycoding_store::{
     Client, Error, IndexOrder, IndexQuery, KeyPart, Snapshot, TableSpec, Write,
@@ -248,7 +255,7 @@ impl Ledger {
     ) -> io::Result<(Reconciliation, Option<ProcessSnapshot>)> {
         let client = self.0.clone();
         let (pending, stale_keys) =
-            tokio::task::spawn_blocking(move || -> Result<(Vec<Shell>, Vec<Vec<u8>>), Error> {
+            crate::exec::spawn_blocking(move || -> Result<(Vec<Shell>, Vec<Vec<u8>>), Error> {
                 let snapshot = client.snapshot()?;
                 let mut cursor: Option<Vec<u8>> = None;
                 let mut pending = Vec::new();
@@ -333,7 +340,7 @@ impl Ledger {
                 return Ok((report, None));
             }
         };
-        let mut work = tokio::task::JoinSet::new();
+        let mut work = crate::exec::JoinSet::new();
         let mut orphaned = Vec::new();
         for row in pending {
             if alive(&snapshot, Some(row.owner_pid), Some(&row.owner_started)) {
@@ -348,10 +355,10 @@ impl Ledger {
                 if let Err(error) = signal(&row, false) {
                     failures.push((row.id.clone(), error.to_string()));
                 }
-                let deadline = tokio::time::Instant::now() + grace;
+                let deadline = Instant::now() + grace;
                 let mut exited = false;
-                while tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(100).min(grace)).await;
+                while Instant::now() < deadline {
+                    crate::exec::sleep(Duration::from_millis(100).min(grace)).await;
                     if processes().await.is_ok_and(|after| survivors(&row, &after)) {
                         continue;
                     }
@@ -510,7 +517,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
-    #[tokio::test]
+    #[compio::test]
     async fn clean_ledger_reconcile_submits_zero_writes_and_returns_no_snapshot() {
         let store = crate::test_support::store();
         let ledger = Ledger::new(store.client());
@@ -527,7 +534,7 @@ mod tests {
             .unwrap();
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        let (report, snapshot) = tokio::time::timeout(
+        let (report, snapshot) = crate::exec::timeout(
             Duration::from_secs(2),
             ledger.reconcile_and_snapshot(Duration::from_millis(10)),
         )
@@ -542,7 +549,7 @@ mod tests {
         hold.await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn stale_lost_rows_are_pruned_without_spawning_ps() {
         let store = crate::test_support::store();
         let ledger = Ledger::new(store.client());

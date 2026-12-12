@@ -123,7 +123,7 @@ fn assert_fake_output(response: &ycoding_ai::llm::Response) {
     )));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn process_provider_round_trips_text_tool_call_and_usage() {
     let package = "aisdk:@ai-sdk/openai-compatible";
     let fixture = ToolFixture::new();
@@ -193,7 +193,7 @@ async fn process_provider_round_trips_text_tool_call_and_usage() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropped_attempts_cancel_and_the_generation_stays_usable() {
     let package = "aisdk:@ycoding-ai/ai/providers/openai-compatible";
     let fixture = ToolFixture::new();
@@ -209,7 +209,7 @@ async fn dropped_attempts_cancel_and_the_generation_stays_usable() {
     .await
     .unwrap();
     let provider = provider::find(package).unwrap();
-    let pending = tokio::spawn(async move {
+    let mut pending = ycoding_core::exec::spawn(async move {
         let _ = provider
             .attempt(ProcessInput {
                 model: "fake".into(),
@@ -220,10 +220,10 @@ async fn dropped_attempts_cancel_and_the_generation_stays_usable() {
             })
             .await;
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(200)).await;
     pending.abort();
     let _ = pending.await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_fake_output(&response(package).await);
     extension.shutdown().await;
     fixture.cleanup();

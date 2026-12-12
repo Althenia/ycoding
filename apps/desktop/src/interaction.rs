@@ -135,7 +135,7 @@ pub(crate) enum Output {
 
 pub(crate) struct Flow {
     pub view: View,
-    pub flight: Option<(u64, Call, tokio::task::AbortHandle)>,
+    pub flight: Option<(u64, Call, crate::runtime::AbortHandle)>,
     refresh: bool,
     mutation: Option<Command>,
 }
@@ -344,7 +344,7 @@ pub(crate) async fn execute(workspace: &Workspace, owner: &Owner, call: Call) ->
             .expect("Session params")
             .extend(input.as_object().expect("Interaction input").clone());
         let scope = session_scope(&owner.session.id);
-        tokio::time::timeout(Duration::from_secs(8), async {
+        crate::runtime::timeout(Duration::from_secs(8), async {
             if mutation {
                 workspace.mutate(&lease, name, scope, params).await
             } else {

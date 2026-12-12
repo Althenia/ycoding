@@ -29,7 +29,7 @@ fn held_reason(error: PrepareError) -> &'static str {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_backed_executor_with_ready_prerequisites_may_be_served() {
     let calls = Arc::new(AtomicUsize::new(0));
     let ready = prepare(
@@ -41,7 +41,7 @@ async fn a_backed_executor_with_ready_prerequisites_may_be_served() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unready_operator_prerequisites_hold_before_any_capability_is_considered() {
     let calls = Arc::new(AtomicUsize::new(0));
     let held = prepare(
@@ -56,7 +56,7 @@ async fn unready_operator_prerequisites_hold_before_any_capability_is_considered
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_advertised_capability_without_a_backend_holds_with_its_own_reason() {
     type MissingBackend = (&'static str, fn(&mut BackendFeatures));
     let cases: [MissingBackend; 6] = [
@@ -83,7 +83,7 @@ async fn every_advertised_capability_without_a_backend_holds_with_its_own_reason
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_config_read_advertised_and_backed_passes_readiness() {
     let mut info = canonical_info();
     info.capabilities.credential_masking = None;
@@ -93,7 +93,7 @@ async fn environment_config_read_advertised_and_backed_passes_readiness() {
     assert!(ready().await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn core_backed_features_pass_readiness_for_all_canonical_capabilities() {
     assert!(
         prepare(

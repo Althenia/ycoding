@@ -64,7 +64,7 @@ fn init_repository(root: &std::path::Path) {
     assert!(commit.success());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lists_worktrees_with_current_branch_and_permissions() {
     let fixture = ToolFixture::new();
     init_repository(&fixture.root);
@@ -113,7 +113,7 @@ async fn lists_worktrees_with_current_branch_and_permissions() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn creates_a_named_managed_branch_and_rejects_duplicate_or_invalid_names() {
     let fixture = ToolFixture::new();
     init_repository(&fixture.root);
@@ -276,7 +276,7 @@ async fn settle_pending(
         if let Some((_, request)) = guardrails.list_ordered().into_iter().next() {
             break request;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
     };
     if human {
         guardrails
@@ -321,7 +321,7 @@ async fn settle_pending(
     assert!(settled.settled);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn worktree_creation_reports_coordinator_feedback_and_keeps_a_human_decline_generic() {
     for scenario in ["coordinator", "human"] {
         let fixture = ToolFixture::new().with_guardrail_rule(
@@ -350,7 +350,7 @@ async fn worktree_creation_reports_coordinator_feedback_and_keeps_a_human_declin
                 .await
                 .unwrap()
         };
-        let output = tokio::join!(
+        let output = futures_util::join!(
             create,
             settle_pending(&guardrails, &session, scenario == "human")
         )

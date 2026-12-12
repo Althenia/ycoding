@@ -4,7 +4,7 @@ use std::sync::{
     Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::{Notify, Semaphore};
+use maitake_sync::{Semaphore, WaitQueue};
 use ycoding_core::{
     cca::error::{AuthorizationDenied, AuthorizationInput, Authorize, Grant},
     dots::native::executor_scope::LibraryPrincipal,
@@ -177,7 +177,7 @@ impl Fixture {
 }
 
 fn owned<T: Send + 'static>(
-    runtime: &tokio::runtime::Runtime,
+    runtime: &compio::runtime::Runtime,
     test: impl FnOnce(Context) -> BoxFuture<'static, T>,
 ) -> (T, Report) {
     let joined = crate::production::owner::ProductionOwner::scope(runtime, |root| {
@@ -210,10 +210,8 @@ async fn library_context(context: &Context) -> Context {
 fn owned_fixture(
     test: impl FnOnce(Context, Fixture) -> BoxFuture<'static, ()> + Send + 'static,
 ) -> Report {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let entered = runtime.enter();
-    let (_store, fixture) = Fixture::new();
-    drop(entered);
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let (_store, fixture) = runtime.enter(Fixture::new);
     let ((), report) = owned(&runtime, move |production| {
         Box::pin(async move {
             let context = library_context(&production).await;
@@ -239,39 +237,58 @@ fn current() -> CurrentCheck {
 
 #[test]
 fn selected_location_supplies_its_actual_managed_store() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let first = crate::production::tests::fixture("{}", "{}");
     let second = crate::production::tests::fixture("{}", "{}");
-    let entered = runtime.enter();
-    let first_locations = first.locations();
-    let second_locations = second.locations();
-    let first_lease = first.services(&first_locations);
-    let second_lease = second.services(&second_locations);
-    let first_session = first
-        .sessions()
-        .get(&session::Id::new("ses_one").unwrap())
-        .unwrap()
-        .unwrap();
-    let second_session = second
-        .sessions()
-        .get(&session::Id::new("ses_one").unwrap())
-        .unwrap()
-        .unwrap();
-    let first_fence = Fence {
-        locations: first_locations.downgrade(),
-        sessions: first.sessions(),
-        expected: first_session.clone(),
-        lease: Arc::downgrade(&first_lease),
-        original: current(),
-    };
-    let second_fence = Fence {
-        locations: second_locations.downgrade(),
-        sessions: second.sessions(),
-        expected: second_session.clone(),
-        lease: Arc::downgrade(&second_lease),
-        original: current(),
-    };
-    drop(entered);
+    let (
+        first_locations,
+        second_locations,
+        first_lease,
+        second_lease,
+        first_session,
+        second_session,
+        first_fence,
+        second_fence,
+    ) = runtime.enter(|| {
+        let first_locations = first.locations();
+        let second_locations = second.locations();
+        let first_lease = first.services(&first_locations);
+        let second_lease = second.services(&second_locations);
+        let first_session = first
+            .sessions()
+            .get(&session::Id::new("ses_one").unwrap())
+            .unwrap()
+            .unwrap();
+        let second_session = second
+            .sessions()
+            .get(&session::Id::new("ses_one").unwrap())
+            .unwrap()
+            .unwrap();
+        let first_fence = Fence {
+            locations: first_locations.downgrade(),
+            sessions: first.sessions(),
+            expected: first_session.clone(),
+            lease: Arc::downgrade(&first_lease),
+            original: current(),
+        };
+        let second_fence = Fence {
+            locations: second_locations.downgrade(),
+            sessions: second.sessions(),
+            expected: second_session.clone(),
+            lease: Arc::downgrade(&second_lease),
+            original: current(),
+        };
+        (
+            first_locations,
+            second_locations,
+            first_lease,
+            second_lease,
+            first_session,
+            second_session,
+            first_fence,
+            second_fence,
+        )
+    });
     let ((), report) = owned(&runtime, move |_production| {
         Box::pin(async move {
             let first_input =
@@ -356,7 +373,7 @@ struct Backend {
     failure: Option<ExecutorError>,
     denied: bool,
     after_call: Option<Arc<dyn Fn() + Send + Sync>>,
-    close_entered: Notify,
+    close_entered: WaitQueue,
     after_close: Option<Arc<dyn Fn() + Send + Sync>>,
     values: Mutex<Vec<Value>>,
 }
@@ -369,7 +386,7 @@ impl Backend {
             failure,
             denied: false,
             after_call: None,
-            close_entered: Notify::new(),
+            close_entered: WaitQueue::new(),
             after_close: None,
             values: Mutex::new(vec![]),
         })
@@ -404,8 +421,8 @@ impl LibraryProcess for Backend {
     fn close(&self) -> BoxFuture<'_, Result<(), ExecutorError>> {
         Box::pin(async move {
             self.closes.fetch_add(1, Ordering::AcqRel);
-            self.close_entered.notify_one();
-            self.close_gate.acquire().await.unwrap().forget();
+            self.close_entered.wake();
+            self.close_gate.acquire(1).await.unwrap().forget();
             if let Some(after_close) = &self.after_close {
                 after_close();
             }
@@ -418,7 +435,7 @@ struct BackendFactory {
     process: Arc<Backend>,
     gate: Semaphore,
     after_open: Option<Arc<dyn Fn() + Send + Sync>>,
-    entered: Notify,
+    entered: WaitQueue,
 }
 
 impl LibraryFactory for BackendFactory {
@@ -427,8 +444,8 @@ impl LibraryFactory for BackendFactory {
         _: LibraryOpenInput,
     ) -> BoxFuture<'_, Result<Arc<dyn LibraryProcess>, ExecutorError>> {
         Box::pin(async move {
-            self.entered.notify_one();
-            self.gate.acquire().await.unwrap().forget();
+            self.entered.wake();
+            self.gate.acquire(1).await.unwrap().forget();
             if let Some(after_open) = &self.after_open {
                 after_open();
             }
@@ -658,7 +675,7 @@ fn process_preserves_lossless_tools_arguments_results_and_denials() {
                 close_gate: Semaphore::new(1),
                 failure: None,
                 after_call: None,
-                close_entered: Notify::new(),
+                close_entered: WaitQueue::new(),
                 after_close: None,
                 values: Mutex::new(vec![]),
             });
@@ -693,7 +710,7 @@ fn factory_and_process_retain_location_without_global_cycle() {
                 process: backend,
                 gate: Semaphore::new(0),
                 after_open: None,
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
             });
             let factory = Arc::new(Factory::new(
                 &context,
@@ -786,7 +803,7 @@ fn retirement_during_open_cleans_up_before_refusing_publication() {
             let core = Arc::new(BackendFactory {
                 process: backend.clone(),
                 gate: Semaphore::new(1),
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
                 after_open: Some(Arc::new(move || {
                     locations.evict(info.directory.as_lossless(), None).unwrap();
                 })),
@@ -811,7 +828,7 @@ fn retirement_during_call_withholds_the_result() {
                 failure: None,
                 denied: false,
                 values: Mutex::new(vec![]),
-                close_entered: Notify::new(),
+                close_entered: WaitQueue::new(),
                 after_close: None,
                 after_call: Some(Arc::new(move || {
                     locations.evict(info.directory.as_lossless(), None).unwrap();
@@ -847,18 +864,18 @@ fn cancelled_unacquired_open_drains_its_eventual_process() {
                 process: backend.clone(),
                 gate: Semaphore::new(0),
                 after_open: None,
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
             });
             let factory = Factory::new(&context, core.clone(), f.lease.clone(), f.fence(current()));
             drop(f.lease);
             let mut opening = factory.open(input());
             assert!(futures_util::poll!(&mut opening).is_pending());
             assert!(weak.upgrade().is_some());
-            core.entered.notified().await;
+            let _ = core.entered.wait().await;
             drop(opening);
             drop(factory);
             core.gate.add_permits(1);
-            backend.close_entered.notified().await;
+            let _ = backend.close_entered.wait().await;
             assert!(context.drain_library().await.failures.is_empty());
             assert!(weak.upgrade().is_none());
             assert_eq!(backend.closes.load(Ordering::Acquire), 1);
@@ -917,7 +934,7 @@ fn retired_close_preserves_actual_cleanup_failure_for_all_waiters() {
             f.locations
                 .evict(f.session.location.directory.as_lossless(), None)
                 .unwrap();
-            let (first, second) = tokio::join!(process.close(), process.close());
+            let (first, second) = futures_util::join!(process.close(), process.close());
             assert_eq!(first, Err(failure.clone()));
             assert_eq!(second, Err(failure));
             assert_eq!(backend.closes.load(Ordering::Acquire), 1);
@@ -939,7 +956,7 @@ fn stale_open_retains_its_refusal_and_actual_cleanup_failure() {
             let core = Arc::new(BackendFactory {
                 process: backend.clone(),
                 gate: Semaphore::new(1),
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
                 after_open: Some(Arc::new(move || {
                     locations.evict(info.directory.as_lossless(), None).unwrap();
                 })),
@@ -960,7 +977,7 @@ fn stale_open_retains_its_refusal_and_actual_cleanup_failure() {
 fn cancelled_open_after_backend_publication_is_driven_to_cleanup() {
     let report = owned_fixture(|context, f| {
         Box::pin(async move {
-            let entered = Arc::new(Notify::new());
+            let entered = Arc::new(WaitQueue::new());
             let release = Arc::new(Semaphore::new(0));
             let count = Arc::new(AtomicUsize::new(0));
             let (notice, gate, calls) = (entered.clone(), release.clone(), count.clone());
@@ -969,8 +986,8 @@ fn cancelled_open_after_backend_publication_is_driven_to_cleanup() {
                 let after_open = calls.fetch_add(1, Ordering::AcqRel) == 1;
                 Box::pin(async move {
                     if after_open {
-                        notice.notify_one();
-                        gate.acquire().await.unwrap().forget();
+                        notice.wake();
+                        gate.acquire(1).await.unwrap().forget();
                     }
                     Ok(())
                 })
@@ -980,7 +997,7 @@ fn cancelled_open_after_backend_publication_is_driven_to_cleanup() {
                 process: backend.clone(),
                 gate: Semaphore::new(1),
                 after_open: None,
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
             });
             let factory = Arc::new(Factory::new(
                 &context,
@@ -990,17 +1007,21 @@ fn cancelled_open_after_backend_publication_is_driven_to_cleanup() {
             ));
             let weak = Arc::downgrade(&f.lease);
             let mut opening = factory.open(input());
-            tokio::select! {
-                biased;
-                result = &mut opening => panic!("post-open fence escaped: {}", result.is_ok()),
-                _ = entered.notified() => {},
+            {
+                use futures_util::FutureExt;
+                let mut open_fut = std::pin::pin!((&mut opening).fuse());
+                let mut wait = std::pin::pin!(entered.wait().fuse());
+                futures_util::select_biased! {
+                    result = open_fut => panic!("post-open fence escaped: {}", result.is_ok()),
+                    _ = wait => {},
+                }
             }
             drop(opening);
             drop(factory);
             drop(f.lease);
             assert!(weak.upgrade().is_some());
             release.add_permits(1);
-            backend.close_entered.notified().await;
+            let _ = backend.close_entered.wait().await;
             assert!(weak.upgrade().is_some());
             backend.close_gate.add_permits(1);
             assert!(context.drain_library().await.failures.is_empty());
@@ -1025,7 +1046,7 @@ fn final_process_token_drop_is_independently_driven() {
             let weak = Arc::downgrade(&f.lease);
             drop(f.lease);
             drop(process);
-            backend.close_entered.notified().await;
+            let _ = backend.close_entered.wait().await;
             assert!(weak.upgrade().is_some());
             backend.close_gate.add_permits(1);
             assert!(context.drain_library().await.failures.is_empty());
@@ -1062,8 +1083,8 @@ fn completed_close_releases_lease_while_wrapper_is_alive() {
 
 #[test]
 fn production_cleanup_waits_for_library_join_with_wrappers_alive() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let (_store, f) = Fixture::new();
+    let runtime = compio::runtime::Runtime::new().unwrap();
+    let (_store, f) = runtime.enter(Fixture::new);
     let order = Arc::new(Mutex::new(Vec::new()));
     let library_order = order.clone();
     let core_order = order.clone();
@@ -1078,7 +1099,7 @@ fn production_cleanup_waits_for_library_join_with_wrappers_alive() {
                 denied: false,
                 after_call: None,
                 values: Mutex::new(vec![]),
-                close_entered: Notify::new(),
+                close_entered: WaitQueue::new(),
                 after_close: Some(Arc::new(move || {
                     library_order.lock().unwrap().push("library");
                 })),
@@ -1139,7 +1160,7 @@ fn cleanup_panic_returns_sanitized_join_failure_and_releases_lease() {
                 denied: false,
                 after_call: None,
                 values: Mutex::new(vec![]),
-                close_entered: Notify::new(),
+                close_entered: WaitQueue::new(),
                 after_close: Some(Arc::new(|| panic!("synthetic native cleanup panic"))),
             });
             let process = Process::new(&context, backend, f.lease.clone(), f.fence(current()));
@@ -1173,7 +1194,7 @@ fn equal_stale_operation_and_cleanup_failures_preserve_both_boundaries() {
             let core = Arc::new(BackendFactory {
                 process: backend.clone(),
                 gate: Semaphore::new(1),
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
                 after_open: Some(Arc::new(move || {
                     locations.evict(info.directory.as_lossless(), None).unwrap();
                 })),
@@ -1205,7 +1226,7 @@ fn registered_factory_orphan_settlement_joins_its_resource_close() {
                 process: backend,
                 gate: Semaphore::new(1),
                 after_open: None,
-                entered: Notify::new(),
+                entered: WaitQueue::new(),
             });
             let factory = Arc::new(Factory::new(
                 &context,
@@ -1214,17 +1235,17 @@ fn registered_factory_orphan_settlement_joins_its_resource_close() {
                 f.fence(current()),
             ));
             let lease = Arc::downgrade(&f.lease);
-            let created = Arc::new(Notify::new());
+            let created = Arc::new(WaitQueue::new());
             let output = Arc::new(Semaphore::new(0));
             let (notice, gate) = (created.clone(), output.clone());
-            let (completed, completion) = tokio::sync::oneshot::channel();
+            let (completed, completion) = futures_channel::oneshot::channel();
             let request = context
                 .handle()
                 .register(
                     move |_| {
                         Box::pin(async move {
-                            notice.notify_one();
-                            gate.acquire().await.unwrap().forget();
+                            notice.wake();
+                            gate.acquire(1).await.unwrap().forget();
                             Ok(factory)
                         })
                     },
@@ -1238,7 +1259,7 @@ fn registered_factory_orphan_settlement_joins_its_resource_close() {
                 )
                 .unwrap();
             drop(f.lease);
-            created.notified().await;
+            let _ = created.wait().await;
             drop(request);
             output.add_permits(1);
             assert!(completion.await.unwrap());
@@ -1260,10 +1281,10 @@ fn registered_process_orphan_settlement_joins_failure_without_rerecording() {
             let lease = f.lease.clone();
             let weak = Arc::downgrade(&lease);
             let released = weak.clone();
-            let created = Arc::new(Notify::new());
+            let created = Arc::new(WaitQueue::new());
             let output = Arc::new(Semaphore::new(0));
             let (notice, gate) = (created.clone(), output.clone());
-            let (completed, completion) = tokio::sync::oneshot::channel();
+            let (completed, completion) = futures_channel::oneshot::channel();
             let request = context
                 .handle()
                 .register(
@@ -1271,8 +1292,8 @@ fn registered_process_orphan_settlement_joins_failure_without_rerecording() {
                         Box::pin(async move {
                             let process = Arc::new(Process::new(&context, native, lease, fence))
                                 as Arc<dyn LibraryProcess>;
-                            notice.notify_one();
-                            gate.acquire().await.unwrap().forget();
+                            notice.wake();
+                            gate.acquire(1).await.unwrap().forget();
                             Ok(process)
                         })
                     },
@@ -1286,10 +1307,10 @@ fn registered_process_orphan_settlement_joins_failure_without_rerecording() {
                 )
                 .unwrap();
             drop(f.lease);
-            created.notified().await;
+            let _ = created.wait().await;
             drop(request);
             output.add_permits(1);
-            backend.close_entered.notified().await;
+            let _ = backend.close_entered.wait().await;
             let held = weak.upgrade().is_some();
             let mut completion = Box::pin(completion);
             let premature = match futures_util::poll!(&mut completion) {

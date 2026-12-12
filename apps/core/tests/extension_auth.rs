@@ -106,15 +106,15 @@ async fn connect(auth: &Auth, time: i64) -> Result<integration::Attempt, Credent
         )
         .await
 }
-async fn connected(events: &mut tokio::sync::broadcast::Receiver<Event>) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+async fn connected(events: &mut async_broadcast::Receiver<Event>) {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while events.recv().await.unwrap() != Event::ConnectionUpdated("acme".into()) {}
     })
     .await
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_method_authorizes_exchanges_labels_and_persists_through_the_registry() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -153,7 +153,7 @@ async fn code_method_authorizes_exchanges_labels_and_persists_through_the_regist
     auth.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn automatic_method_completes_from_the_child_callback_and_accepts_a_manual_code() {
     for (mode, manual) in [("auth_auto", false), ("auth_auto_pending", true)] {
         let fixture = ToolFixture::new();
@@ -178,7 +178,7 @@ async fn automatic_method_completes_from_the_child_callback_and_accepts_a_manual
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expired_credentials_refresh_through_the_child() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -220,7 +220,7 @@ async fn expired_credentials_refresh_through_the_child() {
     auth.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ungranted_or_unhosted_registrations_fail_before_any_method_is_installed() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -238,7 +238,7 @@ async fn ungranted_or_unhosted_registrations_fail_before_any_method_is_installed
     auth.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mismatched_or_unsolicited_replies_close_and_revoke_the_generation() {
     for mode in ["auth_wrong_kind", "auth_unknown_reply"] {
         let fixture = ToolFixture::new();
@@ -251,7 +251,7 @@ async fn mismatched_or_unsolicited_replies_close_and_revoke_the_generation() {
                 "the pending request fails visibly"
             );
         }
-        tokio::time::timeout(Duration::from_secs(3), extension.closed())
+        ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
             .await
             .unwrap_or_else(|_| panic!("{mode}: the generation must close"));
         assert_eq!(
@@ -274,7 +274,7 @@ async fn mismatched_or_unsolicited_replies_close_and_revoke_the_generation() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn silent_children_close_the_generation_at_the_execution_deadline() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -290,7 +290,7 @@ async fn silent_children_close_the_generation_at_the_execution_deadline() {
         connect(&auth, 0).await.unwrap_err(),
         CredentialError::UnknownOutcome
     );
-    tokio::time::timeout(Duration::from_secs(3), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
         .await
         .unwrap();
     assert_eq!(

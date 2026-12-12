@@ -639,39 +639,49 @@ mod responses_parity {
         route::Executor,
     };
 
-    #[tokio::test]
+    #[compio::test]
     async fn assistant_phases_and_route_specific_media_are_encoded_on_the_wire() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
+        use compio::{
+            BufResult,
+            io::{AsyncRead, AsyncWriteExt},
             net::TcpListener,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut route = Route::openai_responses();
         route.endpoint.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
+        let server = compio::runtime::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut reader = tokio::io::BufReader::new(&mut socket);
-            use tokio::io::AsyncBufReadExt;
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            assert_eq!(line, "POST /v1/responses HTTP/1.1\r\n");
-            let mut length = None;
-            loop {
-                line.clear();
-                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
+            let mut bytes = Vec::new();
+            let (head_end, length) = loop {
+                let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                let count = res.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]);
+                    assert!(headers.starts_with("POST /v1/responses HTTP/1.1\r\n"));
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    if bytes.len() >= end + 4 + length {
+                        break (end + 4, length);
+                    }
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            reader.read_exact(&mut body).await.unwrap();
-            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            };
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[head_end..head_end + length]).unwrap();
             let event = "data: {\"type\":\"response.completed\"}\n\n";
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}", event.len()).as_bytes()).await.unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{event}", event.len()))
+                .await
+                .0
+                .unwrap();
             body
         });
         let mut request = Request::new(route.model("gpt-5.6"));

@@ -138,13 +138,13 @@ fn production_goal_decisions_start_and_stop_with_the_core() {
                 "the Project worker and the Goal decisions must both subscribe: {subscribers}"
             );
             fixture.finish().await;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while events.subscribers() >= subscribers {
                 assert!(
-                    tokio::time::Instant::now() < deadline,
+                    std::time::Instant::now() < deadline,
                     "Core shutdown must release the Goal decision subscription"
                 );
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(20)).await;
             }
         })
     });

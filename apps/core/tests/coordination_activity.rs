@@ -94,7 +94,7 @@ async fn append(client: &Client, member: &session::Id, name: &str, kind: &str, c
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn member_last_activity_follows_its_newest_session_event_after_the_row_update() {
     let store = Store::disposable(
         Options::core(),

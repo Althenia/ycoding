@@ -4,7 +4,9 @@ use super::{
     ports::{Borrowed, Boxed},
 };
 use crate::dots::carrier::Clock;
+use futures_channel::oneshot;
 use futures_util::{FutureExt, future::Shared};
+use see::sync as watch;
 use std::{
     any::Any,
     collections::HashMap,
@@ -13,11 +15,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::{
-    sync::{oneshot, watch},
-    task::{AbortHandle, JoinSet},
+use ycoding_core::{
+    exec::{CancellationToken, JoinSet},
+    ycoding_schema::LosslessString,
 };
-use ycoding_core::ycoding_schema::LosslessString;
 
 pub(crate) const DETACHED_TTL_MS: u64 = 30_000;
 pub(crate) const ALREADY_ATTACHED: i64 = -32010;
@@ -99,7 +100,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Detached {
     connection: u64,
     expires_at: u64,
-    timer: AbortHandle,
+    timer: CancellationToken,
 }
 
 struct Attachment {
@@ -186,11 +187,11 @@ impl Registry {
             let mut attachment = locked(&entry.attachment);
             let first = !*entry.retire.borrow();
             if let Some(detached) = attachment.detached.take() {
-                detached.timer.abort();
+                detached.timer.cancel();
             }
             attachment.connection = None;
             let peer = locked(&entry.slot).take();
-            entry.retire.send_replace(true);
+            let _ = entry.retire.send_replace(true);
             (first, peer)
         };
         let closed = if first {
@@ -227,7 +228,7 @@ impl Registry {
         let entries = {
             let mut state = locked(&self.state);
             state.shut = true;
-            self.stop.send_replace(true);
+            let _ = self.stop.send_replace(true);
             state.sessions.values().cloned().collect::<Vec<_>>()
         };
         for entry in &entries {
@@ -245,6 +246,11 @@ impl Registry {
                     let drain: Boxed<Result<(), CleanupError>> = Box::pin(async move {
                         let mut failures = Vec::new();
                         let mut timers = std::mem::take(&mut *locked(&timers));
+                        while let Some(result) = timers.try_join_next() {
+                            if result.is_err_and(|error| !error.is_cancelled()) {
+                                failures.push(CleanupFailure::TimerJoin);
+                            }
+                        }
                         timers.abort_all();
                         while let Some(result) = timers.join_next().await {
                             if result.is_err_and(|error| !error.is_cancelled()) {
@@ -363,11 +369,14 @@ impl Connection {
             Err(Rejection::shut_down())
         } else {
             let mut stopped = registry.stop.subscribe();
-            tokio::select! {
-                biased;
-                _ = crate::dots::carrier::cancelled(&mut cancelled) => Err(Rejection::shut_down()),
-                _ = crate::dots::carrier::cancelled(&mut stopped) => Err(Rejection::shut_down()),
-                result = resources.initialize(&client_name, link) => result,
+            let mut cancel_fut =
+                std::pin::pin!(crate::dots::carrier::cancelled(&mut cancelled).fuse());
+            let mut stop_fut = std::pin::pin!(crate::dots::carrier::cancelled(&mut stopped).fuse());
+            let mut init_fut = std::pin::pin!(resources.initialize(&client_name, link).fuse());
+            futures_util::select_biased! {
+                _ = cancel_fut => Err(Rejection::shut_down()),
+                _ = stop_fut => Err(Rejection::shut_down()),
+                result = init_fut => result,
             }
         };
         let session_id = match initialized {
@@ -377,7 +386,7 @@ impl Connection {
         let session_id = match session_id {
             Ok(session_id) => session_id,
             Err(rejection) => {
-                retire.send_replace(true);
+                let _ = retire.send_replace(true);
                 owned.armed = false;
                 let _ = registry.close(resources).await;
                 return Err(rejection);
@@ -408,7 +417,7 @@ impl Connection {
         };
         if let Some(rejection) = refusal {
             *locked(&entry.slot) = None;
-            entry.retire.send_replace(true);
+            let _ = entry.retire.send_replace(true);
             owned.armed = false;
             let _ = registry.close(entry.resources.clone()).await;
             return Err(rejection);
@@ -449,7 +458,7 @@ impl Connection {
                 ));
             }
             if let Some(detached) = attachment.detached.take() {
-                detached.timer.abort();
+                detached.timer.cancel();
             }
             attachment.connection = Some(self.id);
             *locked(&found.slot) = Some(peer);
@@ -484,9 +493,15 @@ impl Connection {
         let peer = locked(&entry.slot).take();
         let expires_at = self.registry.clock.now() + self.registry.ttl_ms;
         let (registry, expiring, connection) = (self.registry.clone(), entry.clone(), self.id);
-        let timer = locked(&self.registry.timers).spawn(async move {
-            registry.clock.sleep_until(expires_at).await;
-            registry.expire(&expiring, connection);
+        let timer = CancellationToken::new();
+        let cancel = timer.clone();
+        locked(&self.registry.timers).spawn(async move {
+            let mut sleep = std::pin::pin!(registry.clock.sleep_until(expires_at).fuse());
+            let mut cancelled = std::pin::pin!(cancel.cancelled().fuse());
+            futures_util::select_biased! {
+                _ = cancelled => {}
+                _ = sleep => registry.expire(&expiring, connection),
+            }
         });
         attachment.detached = Some(Detached {
             connection: self.id,
@@ -503,7 +518,7 @@ struct Request(watch::Sender<bool>);
 
 impl Drop for Request {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        let _ = self.0.send_replace(true);
     }
 }
 
@@ -523,7 +538,9 @@ impl Drop for Opening {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if compio::runtime::Runtime::try_current().is_some()
+            || ycoding_core::exec::CorePool::global().is_some()
+        {
             self.detach();
         }
     }

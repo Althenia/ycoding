@@ -1,5 +1,4 @@
-use crate::resources::mcp::skills as mcp_skills;
-use rmcp::model::Resource;
+use crate::resources::mcp::{protocol::Resource, skills as mcp_skills};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 

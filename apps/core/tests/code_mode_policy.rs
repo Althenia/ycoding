@@ -112,7 +112,10 @@ impl ToolHost for Host {
                 self.invoked.fetch_add(1, Ordering::AcqRel);
                 Ok(Some(JsonValue::String(resource)))
             };
-            tokio::select! { biased; _ = cancellation.cancelled() => Err(ToolFailure::Cancelled), result = run => result }
+            futures_util::select_biased! {
+                _ = futures_util::FutureExt::fuse(cancellation.cancelled()) => Err(ToolFailure::Cancelled),
+                result = futures_util::FutureExt::fuse(run) => result,
+            }
         })
     }
     fn decode_output(
@@ -173,20 +176,20 @@ fn runtime(host: Arc<Host>) -> Runtime {
 }
 fn publisher() -> (
     Publisher,
-    tokio::sync::mpsc::UnboundedReceiver<ycoding_core::tools::policy::Event>,
+    async_channel::Receiver<ycoding_core::tools::policy::Event>,
 ) {
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     (
         Arc::new(move |event| {
             sender
-                .send(event)
+                .try_send(event)
                 .map_err(|_| "Closed test observer".into())
         }),
         receiver,
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn captured_leaves_enforce_real_session_permission_ceiling_before_side_effects() {
     let fixture = Fixture::default();
     fixture.rules.lock().unwrap().push(permission::Rule {
@@ -215,14 +218,14 @@ async fn captured_leaves_enforce_real_session_permission_ceiling_before_side_eff
     assert!(host.permissions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_mode_permission_asks_preserve_outer_source_and_rejection_does_not_invoke() {
     let fixture = Fixture::default();
     let session = fixture.session("ses_ask", None, 0, false, None);
-    let (publisher, mut events) = publisher();
+    let (publisher, events) = publisher();
     let host = host(&fixture, session, publisher);
     let execution_host = host.clone();
-    let execution = tokio::spawn(async move {
+    let execution = ycoding_core::exec::spawn(async move {
         runtime(execution_host)
             .execute(
                 "return await tools.leaf.read('/workspace/project/file')",
@@ -249,7 +252,7 @@ async fn code_mode_permission_asks_preserve_outer_source_and_rejection_does_not_
     assert!(host.permissions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hard_guardrail_review_is_not_bypassed_by_goal_or_yolo_code_mode_execution() {
     let fixture = Fixture::default();
     fixture.rules.lock().unwrap().push(permission::Rule {
@@ -258,10 +261,10 @@ async fn hard_guardrail_review_is_not_bypassed_by_goal_or_yolo_code_mode_executi
         effect: permission::Effect("allow".into()),
     });
     let session = fixture.session("ses_hard", None, 1, true, None);
-    let (publisher, mut events) = publisher();
+    let (publisher, events) = publisher();
     let host = host(&fixture, session.clone(), publisher);
     let execution_host = host.clone();
-    let execution = tokio::spawn(async move {
+    let execution = ycoding_core::exec::spawn(async move {
         runtime(execution_host)
             .execute(
                 "return await tools.leaf.shell('rm -rf ~/notes')",
@@ -286,16 +289,16 @@ async fn hard_guardrail_review_is_not_bypassed_by_goal_or_yolo_code_mode_executi
     assert_eq!(host.invoked.load(Ordering::Acquire), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_code_mode_permission_wait_removes_the_real_pending_request() {
     let fixture = Fixture::default();
     let session = fixture.session("ses_cancel", None, 0, false, None);
-    let (publisher, mut events) = publisher();
+    let (publisher, events) = publisher();
     let host = host(&fixture, session, publisher);
     let cancellation = Cancellation::default();
     let cancel_execution = cancellation.clone();
     let execution_host = host.clone();
-    let execution = tokio::spawn(async move {
+    let execution = ycoding_core::exec::spawn(async move {
         runtime(execution_host)
             .execute(
                 "return await tools.leaf.read('/workspace/project/file')",

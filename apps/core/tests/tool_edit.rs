@@ -33,7 +33,7 @@ fn register_edit(
     (registry, registration)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replaces_unique_exact_text_and_rejects_ambiguous_matches_without_writing() {
     let fixture = ToolFixture::new();
     let target = fixture.root.join("match.txt");
@@ -92,7 +92,7 @@ async fn replaces_unique_exact_text_and_rejects_ambiguous_matches_without_writin
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replace_all_preserves_bom_and_crlf_and_permission_denial_has_no_effect() {
     let fixture = ToolFixture::new();
     let target = fixture.root.join("match.txt");
@@ -164,7 +164,7 @@ async fn replace_all_preserves_bom_and_crlf_and_permission_denial_has_no_effect(
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_no_op_empty_and_missing_matches_without_modifying_file() {
     let fixture = ToolFixture::new();
     let target = fixture.root.join("match.txt");
@@ -198,7 +198,7 @@ async fn rejects_no_op_empty_and_missing_matches_without_modifying_file() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn edit_patch_matches_npm_diff_for_distant_hunks_and_unterminated_lines() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_edit(&fixture);

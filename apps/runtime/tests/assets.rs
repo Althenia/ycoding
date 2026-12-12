@@ -4,7 +4,7 @@ use support::*;
 use ycoding_protocol::{Asset, connection::Outcome, v5};
 use ycoding_runtime::Failure;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn typed_asset_registration_delivers_metadata_and_exact_raw_bytes_including_empty_body() {
     let mut dispatcher = ycoding_runtime::Dispatcher::new(ycoding_protocol::OPERATIONS.clone());
     dispatcher
@@ -61,7 +61,7 @@ async fn typed_asset_registration_delivers_metadata_and_exact_raw_bytes_includin
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn inline_asset_success_is_an_established_adapter_protocol_failure() {
     let mut dispatcher = bare_dispatcher();
     dispatcher

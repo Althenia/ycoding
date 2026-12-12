@@ -1,5 +1,5 @@
+use maitake_sync::{Semaphore, WaitQueue};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::session::{
     execution::{Execution, Locations, Runner},
     pending::Request,
@@ -16,7 +16,7 @@ mod support;
 struct Failing {
     drains: Arc<Mutex<Vec<String>>>,
     gate: Arc<Semaphore>,
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     blocked: Arc<Mutex<bool>>,
 }
 
@@ -35,8 +35,8 @@ impl Runner for Failing {
                     .unwrap_or_default(),
             );
             if blocked {
-                entered.notify_one();
-                gate.acquire().await.unwrap().forget();
+                entered.wake();
+                gate.acquire(1).await.unwrap().forget();
             }
             Err(Error::Runner(session_error::Error {
                 r#type: "provider.test".into(),
@@ -76,14 +76,14 @@ async fn prompt(execution: &Execution, session_id: &str, name: &str, created: i6
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
     let store = support::store();
     let service = Service::new(store.client());
     let drains = Arc::new(Mutex::new(Vec::new()));
     let gate = Arc::new(Semaphore::new(0));
     let blocked = Arc::new(Mutex::new(false));
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let runner = Arc::new(Failing {
         drains: drains.clone(),
         gate: gate.clone(),
@@ -124,7 +124,7 @@ async fn pre_promotion_failure_reschedules_a_bounded_successor_drain() {
     *blocked.lock().unwrap() = true;
     prompt(execution, "ses_two", "third", 30).await;
     execution.wake(&two).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+    let _ = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.wait())
         .await
         .expect("the blocked runner must enter its drain");
     assert_eq!(count("ses_two"), 1);

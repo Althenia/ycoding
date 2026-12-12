@@ -1,5 +1,10 @@
 #![cfg(unix)]
 mod support;
+use compio::{
+    BufResult,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use std::{
     fs,
     path::PathBuf,
@@ -11,11 +16,7 @@ use std::{
 };
 use support::wire::{ask, location_scope, query, refuse};
 use support::*;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::JoinHandle,
-};
+use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     platform::{filesystem, git, project_copy, pty, shell},
     resources::config::{Configuration, LoadOptions, Roots},
@@ -88,7 +89,7 @@ impl Fixture {
         );
         let scanned = search.clone();
         assert!(
-            tokio::task::spawn_blocking(move || scanned.wait_for_scan(WAIT))
+            ycoding_core::exec::spawn_blocking(move || scanned.wait_for_scan(WAIT))
                 .await
                 .unwrap()
         );
@@ -244,7 +245,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shell_wire_pages_utf8_and_malformed_capture_by_bytes_and_removes_exited_shell() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -414,7 +415,7 @@ async fn shell_wire_pages_utf8_and_malformed_capture_by_bytes_and_removes_exited
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shell_wire_timeout_clear_replace_and_running_removal_share_tool_service() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -450,7 +451,7 @@ async fn shell_wire_timeout_clear_replace_and_running_removal_share_tool_service
     )
     .await;
     assert_eq!(
-        tokio::time::timeout(WAIT, fixture.platform.shell.wait(&id))
+        ycoding_core::exec::timeout(WAIT, fixture.platform.shell.wait(&id))
             .await
             .unwrap()
             .unwrap()
@@ -483,7 +484,7 @@ async fn shell_wire_timeout_clear_replace_and_running_removal_share_tool_service
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shell_create_confines_default_sandboxed_writes_outside_workspace() {
     let fixture = Fixture::new().await;
     let outside = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(format!(
@@ -524,7 +525,7 @@ async fn shell_create_confines_default_sandboxed_writes_outside_workspace() {
     let _ = std::fs::remove_dir_all(&outside);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn fs_rejects_scope_mismatch_and_symlink_escape_while_shell_preserves_explicit_cwd() {
     let fixture = Fixture::new().await;
     std::os::unix::fs::symlink(fixture.root.parent().unwrap(), fixture.root.join("outside"))
@@ -586,7 +587,7 @@ async fn fs_rejects_scope_mismatch_and_symlink_escape_while_shell_preserves_expl
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn fs_wire_lists_sorted_direct_children_and_find_honors_type_limit_and_ignores() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -646,7 +647,7 @@ async fn fs_wire_lists_sorted_direct_children_and_find_honors_type_limit_and_ign
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn vcs_wire_empty_nonrepository_and_git_status_branch_context_and_branch_diff() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -765,7 +766,7 @@ async fn vcs_wire_empty_nonrepository_and_git_status_branch_context_and_branch_d
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn project_copy_wire_persists_suffixes_force_error_and_refresh() {
     let fixture = Fixture::new().await;
     fixture.repository();
@@ -894,7 +895,7 @@ async fn project_copy_wire_persists_suffixes_force_error_and_refresh() {
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn project_copy_refresh_discovers_external_worktrees_prunes_missing_and_preserves_unknown_strategy()
  {
     let fixture = Fixture::new().await;
@@ -1003,7 +1004,7 @@ async fn project_copy_refresh_discovers_external_worktrees_prunes_missing_and_pr
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pty_create_validates_session_location_and_reports_active_limit() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -1044,7 +1045,7 @@ async fn pty_create_validates_session_location_and_reports_active_limit() {
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pty_wire_ownership_resize_control_stale_fences_exit_and_cleanup() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -1228,15 +1229,16 @@ async fn external(
     address: std::net::SocketAddr,
     path: String,
     headers: &[(&str, String)],
-) -> (Result<RawSocket, u16>, JoinHandle<()>) {
+) -> (Result<RawSocket, u16>, TaskHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         let (mut input, _) = listener.accept().await.unwrap();
         let mut header = Vec::new();
         loop {
-            let byte = input.read_u8().await.unwrap();
-            header.push(byte);
+            let BufResult(res, byte) = input.read_exact([0u8; 1]).await;
+            res.unwrap();
+            header.push(byte[0]);
             if header.ends_with(b"\r\n\r\n") {
                 break;
             }
@@ -1246,13 +1248,13 @@ async fn external(
                 .unwrap()
                 .replacen("GET / ", &format!("GET {path} "), 1);
         let mut output = TcpStream::connect(address).await.unwrap();
-        output.write_all(header.as_bytes()).await.unwrap();
-        let _ = tokio::io::copy_bidirectional(&mut input, &mut output).await;
+        output.write_all(header).await.0.unwrap();
+        let _ = compio::io::util::copy_bidirectional(input, output).await;
     });
     (RawSocket::connect(proxy, headers).await, task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pty_external_ticket_auth_single_use_origin_byte_stream_and_shutdown() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -1355,7 +1357,7 @@ async fn pty_external_ticket_auth_single_use_origin_byte_stream_and_shutdown() {
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pty_external_expired_ticket_and_stale_control_are_rejected() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;
@@ -1377,7 +1379,7 @@ async fn pty_external_expired_ticket_and_stale_control_are_rejected() {
     fixture.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shell_wire_lists_concurrent_running_commands_and_removes_them_independently() {
     let fixture = Fixture::new().await;
     let (server, mut client) = fixture.open().await;

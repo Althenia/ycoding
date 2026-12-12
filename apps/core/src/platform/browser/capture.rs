@@ -1,7 +1,7 @@
 use super::{Error, cdp::Client};
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use tokio::sync::watch;
 use ycoding_schema::{JsonPath, JsonValue, LosslessString, ObjectDecoder};
 
 const INCOMPLETE: &str = "Capture is disabled because the page could not be completely inspected";

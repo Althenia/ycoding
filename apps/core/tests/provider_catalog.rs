@@ -9,7 +9,7 @@ use ycoding_core::resources::{
 };
 use ycoding_schema::{DomainDecode, model, parse_json, provider};
 
-#[tokio::test]
+#[compio::test]
 async fn unexpired_device_and_key_credentials_are_prepared_without_refresh() {
     let (store, credentials) = store();
     let device = credentials
@@ -106,7 +106,7 @@ fn external_records_retain_normalized_variants() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_models_discovery_is_retained_and_uses_prepared_selected_credentials() {
     let fixture = Fixture::new(vec![
         (
@@ -149,7 +149,7 @@ async fn configured_models_discovery_is_retained_and_uses_prepared_selected_cred
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_openai_discovery_uses_the_endpoint_without_a_snapshot() {
     let fixture = Fixture::new(vec![
         (

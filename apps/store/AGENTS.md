@@ -22,7 +22,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 | `src/session/` | Event, Session, message, pending, task, context and instruction tables ([guide](./src/session/AGENTS.md)) |
 | `src/project/`, `src/coordination/`, `src/resources/`, `src/model_incident/`, `src/mcp_events.rs`, `src/usage_cells.rs`, `src/workspace_view/` | Other domain tables and their operations |
 | `src/meeting/` | The separate `meetings.redb` catalog |
-| `src/analytics/` | Intent and delivery tables, DuckDB facts and reports, rebuild worker |
+| `src/analytics/` | Intent and delivery tables, monotonic `usage_fact` journal, `usage_fact_backfill`, `consumer_cursor`, DuckDB facts and reports, rebuild worker |
 | `src/backup.rs`, `src/budget.rs` | Pre-prune backup with its sidecar, storage budget admission |
 | `src/bun_import.rs`, `src/bun_import/` | Copy of a Bun-edition SQLite database into an empty native store; the runtime launch path does not call it |
 | `tests/` | One Cargo target per file, helpers in `tests/common` |
@@ -37,7 +37,7 @@ It does not own the events' meaning (`apps/schema`), projection, retention eligi
 - A failed typed operation latches rollback even when the closure catches it. Use `Write::reject` with `Error::Domain { kind, message }` constants for cross-record checks.
 - The compiled catalog manifest is part of the file. Adding, removing or reindexing a table changes the manifest, so an existing file opens only through a pinned `Predecessor` in `upgrade.rs`. Open errors fail closed: never reset data, never fall back to memory.
 - Key strings order by UTF-16 code units and keep lone surrogates. Do not compare IDs through `str` ordering where a tuple key is used.
-- Analytics is derived and rebuildable. Source of truth stays in the redb tables; close the analytics engine before the store.
+- Analytics is derived and rebuildable. Source of truth stays in the redb tables; source mutations append to `usage_fact` in the same write transaction, downstream consumers (`usage_cells`, `workspace_view`) advance durable positions in `consumer_cursor`, and `facts::retire_batch` retires entries only up to the minimum cursor across all registered consumers. Close the analytics engine before the store.
 - Keep each domain cascade in its single delete entry point (`project::delete`, `session::delete`); do not add parallel cleanup paths.
 
 ## Changing it

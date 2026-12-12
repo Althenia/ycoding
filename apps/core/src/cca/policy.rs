@@ -410,7 +410,7 @@ pub fn io_error_code(error: &io::Error) -> i32 {
 }
 
 pub async fn real_path(path: &str) -> io::Result<String> {
-    tokio::fs::canonicalize(path)
+    crate::exec::fs::canonicalize(path)
         .await
         .map(|resolved| resolved.to_string_lossy().into_owned())
 }
@@ -423,7 +423,7 @@ async fn failure_inside_roots(failed: &str, canonical_roots: &[String]) -> bool 
             if !inside_roots(&real, canonical_roots) {
                 return false;
             }
-            return !tokio::fs::symlink_metadata(&child)
+            return !crate::exec::fs::symlink_metadata(&child)
                 .await
                 .map(|meta| meta.file_type().is_symlink())
                 .unwrap_or(false);
@@ -1643,7 +1643,7 @@ mod lossless_tests {
         assert_eq!(error.message.code_units().last(), Some(0xd83d));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn sandbox_authorization_metadata_keeps_canonical_insertion_order() {
         let sandbox = parse_json(r#"{"permissions":{"type":"disabled"}}"#).unwrap();
         let proxy = parse_json(r#"{"proxy":{}}"#).unwrap();
@@ -1676,7 +1676,7 @@ mod lossless_tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn sandbox_numbers_use_canonical_integer_bounds() {
         for (ports, valid) in [
             ("[0,65535]", true),

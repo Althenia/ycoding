@@ -6,6 +6,7 @@ use super::{
     json::{self, MAX_MESSAGE_BYTES, RequestId, notification_frame},
     session::{CONTROL_METHODS, FrameSink, RpcSession, SessionOptions},
 };
+use maitake_sync::WaitQueue;
 use std::{
     fmt,
     sync::{
@@ -13,11 +14,10 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use tokio::{
-    sync::Notify,
-    task::{AbortHandle, JoinSet},
+use ycoding_core::{
+    exec::{self, JoinSet, TaskHandle},
+    ycoding_schema::JsonValue,
 };
-use ycoding_core::ycoding_schema::JsonValue;
 
 pub const MAX_ORDINARY_IN_FLIGHT: usize = 64;
 pub const MAX_CONTROL_IN_FLIGHT: usize = 64;
@@ -288,11 +288,11 @@ fn response_outcome(bytes: &[u8]) -> RpcOutcome {
     }
 }
 
-struct Forwarders(Vec<AbortHandle>);
+struct Forwarders(Vec<TaskHandle<()>>);
 
 impl Drop for Forwarders {
     fn drop(&mut self) {
-        for forwarder in &self.0 {
+        for forwarder in &mut self.0 {
             forwarder.abort();
         }
     }
@@ -327,7 +327,7 @@ struct Shared {
     combined: Signal,
     failure: Mutex<Option<ChannelRpcError>>,
     failed: Abort,
-    changed: Notify,
+    changed: WaitQueue,
     ordinary: AtomicUsize,
     control: AtomicUsize,
     requests: AtomicU64,
@@ -357,7 +357,7 @@ impl Shared {
             });
         }
         self.failed.abort();
-        self.changed.notify_waiters();
+        self.changed.wake_all();
     }
 
     fn failed_outcome(&self) -> RpcOutcome {
@@ -397,7 +397,7 @@ impl Drop for Slot {
             &self.shared.ordinary
         };
         counter.fetch_sub(1, Ordering::SeqCst);
-        self.shared.changed.notify_waiters();
+        self.shared.changed.wake_all();
     }
 }
 
@@ -447,13 +447,10 @@ pub async fn run_channel_rpc<C: RpcChannel>(
             combined.abort();
         } else {
             let target = combined.clone();
-            forwarders.0.push(
-                tokio::spawn(async move {
-                    signal.aborted().await;
-                    target.abort();
-                })
-                .abort_handle(),
-            );
+            forwarders.0.push(exec::spawn(async move {
+                signal.aborted().await;
+                target.abort();
+            }));
         }
     }
 
@@ -462,7 +459,7 @@ pub async fn run_channel_rpc<C: RpcChannel>(
         combined: combined_signal.clone(),
         failure: Mutex::new(None),
         failed: Abort::new(),
-        changed: Notify::new(),
+        changed: WaitQueue::new(),
         ordinary: AtomicUsize::new(0),
         control: AtomicUsize::new(0),
         requests: AtomicU64::new(0),
@@ -556,10 +553,16 @@ pub async fn run_channel_rpc<C: RpcChannel>(
             stop_requested = true;
             break;
         }
-        let message = tokio::select! {
-            message = channel.next() => Some(message),
-            _ = combined_signal.aborted() => None,
-            _ = failed_signal.aborted() => None,
+        let message = {
+            use futures_util::FutureExt;
+            let mut next = std::pin::pin!(channel.next().fuse());
+            let mut combined = std::pin::pin!(combined_signal.aborted().fuse());
+            let mut failed = std::pin::pin!(failed_signal.aborted().fuse());
+            futures_util::select! {
+                message = next => Some(message),
+                _ = combined => None,
+                _ = failed => None,
+            }
         };
         let bytes = match message {
             Some(Some(bytes)) => bytes,
@@ -586,9 +589,8 @@ pub async fn run_channel_rpc<C: RpcChannel>(
         }
         let control = is_control_frame(&bytes);
         loop {
-            let notified = shared.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let mut notified = std::pin::pin!(shared.changed.wait());
+            let _ = notified.as_mut().subscribe();
             let (in_flight, capacity) = if control {
                 (shared.control.load(Ordering::SeqCst), MAX_CONTROL_IN_FLIGHT)
             } else {
@@ -600,10 +602,16 @@ pub async fn run_channel_rpc<C: RpcChannel>(
             if in_flight < capacity {
                 break;
             }
-            let changed = tokio::select! {
-                _ = &mut notified => true,
-                _ = combined_signal.aborted() => false,
-                _ = failed_signal.aborted() => false,
+            let changed = {
+                use futures_util::FutureExt;
+                let mut wait = std::pin::pin!((&mut notified).fuse());
+                let mut combined = std::pin::pin!(combined_signal.aborted().fuse());
+                let mut failed = std::pin::pin!(failed_signal.aborted().fuse());
+                futures_util::select! {
+                    _ = wait => true,
+                    _ = combined => false,
+                    _ = failed => false,
+                }
             };
             if !changed || combined_signal.is_aborted() || shared.has_failure() {
                 stop_requested = true;
@@ -655,7 +663,7 @@ pub async fn run_channel_rpc<C: RpcChannel>(
     }
 
     if stop_requested || combined_signal.is_aborted() || shared.has_failure() {
-        tokio::join!(session.close(), drain(&mut tasks, &shared));
+        futures_util::join!(session.close(), drain(&mut tasks, &shared));
     } else {
         drain(&mut tasks, &shared).await;
         session.close().await;

@@ -9,7 +9,7 @@ use ycoding_core::{
 };
 use ycoding_schema::{DomainDecode, parse_json, permission, provider, session_message};
 
-#[tokio::test]
+#[compio::test]
 async fn repository_references_obey_current_authority_and_never_modify_the_stable_prefix() {
     let root = filesystem_fixture::Fixture::new();
     let path = &root.0;

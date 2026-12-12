@@ -3,9 +3,10 @@ mod production_owner;
 
 mod support;
 
+use compio::net::TcpListener;
 use std::{collections::BTreeMap, time::Duration};
 use support::wire::ask;
-use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     ycoding_schema::{session, session_message},
@@ -28,14 +29,14 @@ fn two_phase_prompt_and_command_wake_after_model_switch_with_failed_mcp() {
 async fn flow(host: &production_owner::Host) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (requests, mut received) = mpsc::unbounded_channel();
+    let (requests, received) = async_channel::unbounded();
     let router = axum::Router::new().route(
         "/chat/completions",
         axum::routing::post(move |body: axum::body::Bytes| {
             let requests = requests.clone();
             async move {
                 requests
-                    .send(String::from_utf8(body.to_vec()).unwrap())
+                    .try_send(String::from_utf8(body.to_vec()).unwrap())
                     .unwrap();
                 axum::http::Response::builder()
                     .status(200)
@@ -45,10 +46,10 @@ async fn flow(host: &production_owner::Host) {
             }
         }),
     );
-    let (stop_provider, stopped_provider) = tokio::sync::watch::channel(false);
-    let provider = tokio::spawn(async move {
+    let (stop_provider, stopped_provider) = see::sync::channel(false);
+    let provider = ycoding_core::exec::spawn_local(async move {
         let mut stopped = stopped_provider;
-        axum::serve(listener, router)
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 let _ = stopped.wait_for(|stopped| *stopped).await;
             })

@@ -974,7 +974,7 @@ pub(crate) async fn perform(client: &Client, location: &Location, request: Reque
             Response::Antigravity(request, result)
         }
         Request::Load => {
-            let (list, ids) = tokio::join!(
+            let (list, ids) = futures_util::join!(
                 call(
                     client,
                     "integration.list",

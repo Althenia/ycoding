@@ -8,9 +8,9 @@ use super::{
     policy::{SEP, basename, dirname, join, parse_path_uri, real_path, to_path_uri},
     signal::HandlerContext,
 };
+use maitake_sync::Semaphore;
 use serde_json::{Map, Value, json};
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
-use tokio::sync::Semaphore;
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
 
 pub const MAX_CAPABILITY_ROOTS_PER_REQUEST: usize = 128;
@@ -621,8 +621,8 @@ pub async fn discover_capability_roots(
     let mut tasks = vec![];
     for request in roots {
         let (source, ctx, permits) = (source.clone(), ctx.clone(), permits.clone());
-        tasks.push(tokio::spawn(async move {
-            let _permit = permits.acquire().await.map_err(|_| cancelled())?;
+        tasks.push(crate::exec::spawn(async move {
+            let _permit = permits.acquire(1).await.map_err(|_| cancelled())?;
             check_cancelled(&ctx)?;
             discover_root(source, request, ctx).await
         }));
@@ -1861,7 +1861,7 @@ async fn resolve_location_request(
     {
         Some(value) => {
             let quoted = Value::String(value.to_owned()).to_string();
-            let info = tokio::fs::metadata(value).await.map_err(|error| {
+            let info = crate::exec::fs::metadata(value).await.map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     format!("CODEX_HOME points to {quoted}, but that path does not exist")
                 } else {
@@ -2536,7 +2536,7 @@ async fn load_capability_discoveries(
         truncated: false,
     };
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_LOCATIONS));
-    let mut tasks: Vec<tokio::task::JoinHandle<Result<CapabilityDiscovery, ExecutorError>>> =
+    let mut tasks: Vec<crate::exec::TaskHandle<Result<CapabilityDiscovery, ExecutorError>>> =
         vec![];
     for location in &locations.locations {
         let (source, location, sandbox, ctx, permits) = (
@@ -2546,9 +2546,9 @@ async fn load_capability_discoveries(
             ctx.clone(),
             permits.clone(),
         );
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::exec::spawn(async move {
             let _permit = permits
-                .acquire()
+                .acquire(1)
                 .await
                 .map_err(|_| ExecutorError::internal())?;
             load_capability_discovery(&source, &location, sandbox, &ctx).await
@@ -2556,7 +2556,7 @@ async fn load_capability_discoveries(
     }
     let total = tasks.len();
     let mut stopped = false;
-    for (index, task) in tasks.into_iter().enumerate() {
+    for (index, mut task) in tasks.into_iter().enumerate() {
         if stopped {
             task.abort();
             continue;

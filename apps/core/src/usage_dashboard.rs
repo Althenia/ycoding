@@ -64,7 +64,7 @@ impl Service {
         }))
     }
 
-    pub async fn shutdown(&self) -> Result<(), tokio::task::JoinError> {
+    pub async fn shutdown(&self) -> Result<(), crate::exec::TaskError> {
         self.closed.store(true, Ordering::Release);
         Ok(())
     }

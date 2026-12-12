@@ -9,11 +9,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use compio::process::Command;
+use futures_util::io::AsyncReadExt as _;
 use serde::Deserialize;
-use tokio::{
-    io::{self, AsyncRead, AsyncReadExt as _},
-    process::Command,
-};
 use ycoding_schema::{model, provider, session_event::ProfileBinding};
 
 use crate::resources::credential;
@@ -419,7 +417,7 @@ struct Executable {
 
 #[derive(Default)]
 struct CatalogState {
-    refresh: Arc<tokio::sync::Mutex<()>>,
+    refresh: Arc<maitake_sync::Mutex<()>>,
     observation: Mutex<Observation>,
 }
 
@@ -563,14 +561,16 @@ impl CatalogSource {
             return self.refresh(executable, previous).await;
         }
         let source = self.clone();
-        let producer = tokio::spawn(async move {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        crate::exec::spawn(async move {
             let _refresh = refresh;
-            source.refresh(executable, previous).await
-        });
+            let _ = tx.send(source.refresh(executable, previous).await);
+        })
+        .detach();
         if let Some(cached) = cached {
             return cached;
         }
-        producer.await.unwrap_or_else(|_| Observation {
+        rx.await.unwrap_or_else(|_| Observation {
             failure: Some(Error::CatalogUnavailable),
             ..Default::default()
         })
@@ -973,11 +973,9 @@ async fn output(
     command: &mut Command,
     deadline: Duration,
 ) -> Result<(bool, Vec<u8>, Vec<u8>), Error> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    let _ = command.stdin(Stdio::null());
+    let _ = command.stdout(Stdio::piped());
+    let _ = command.stderr(Stdio::piped());
     #[cfg(unix)]
     command.process_group(0);
     let mut child = crate::platform::process::tree::Owned::new(
@@ -987,10 +985,12 @@ async fn output(
     let stdout = child.stdout.take().ok_or(Error::ExecutionFailed)?;
     let stderr = child.stderr.take().ok_or(Error::ExecutionFailed)?;
 
-    let settled = tokio::time::timeout(deadline, async {
-        tokio::try_join!(read_bounded(stdout), read_bounded(stderr), async {
-            child.wait().await.map_err(|_| Error::ExecutionFailed)
-        })
+    let settled = crate::exec::timeout(deadline, async {
+        futures_util::try_join!(
+            read_bounded(pipe_reader(stdout)),
+            read_bounded(pipe_reader(stderr)),
+            async { child.wait().await.map_err(|_| Error::ExecutionFailed) }
+        )
     })
     .await;
 
@@ -1005,14 +1005,94 @@ async fn output(
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-    let _ = child.kill().await;
+    #[cfg(windows)]
+    {
+        let _ = child.start_kill();
+    }
     let _ = child.wait().await;
     Err(error)
 }
 
-async fn read_bounded(stream: impl AsyncRead + Unpin) -> Result<Vec<u8>, Error> {
+struct PipeReader {
+    rx: futures_channel::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    buf: Vec<u8>,
+    pos: usize,
+    eof: bool,
+}
+
+fn pipe_reader<R: compio::io::AsyncRead + 'static>(mut stream: R) -> PipeReader {
+    use futures_util::SinkExt as _;
+    let (mut tx, rx) = futures_channel::mpsc::channel(16);
+    compio::runtime::spawn(async move {
+        loop {
+            let compio::BufResult(res, buf) = stream.read(Vec::with_capacity(8192)).await;
+            match res {
+                Ok(0) => break,
+                Ok(_) => {
+                    if tx.send(Ok(buf)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = tx.send(Err(error)).await;
+                    break;
+                }
+            }
+        }
+    })
+    .detach();
+    PipeReader {
+        rx,
+        buf: Vec::new(),
+        pos: 0,
+        eof: false,
+    }
+}
+
+impl futures_util::io::AsyncRead for PipeReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use futures_util::Stream as _;
+        loop {
+            if self.pos < self.buf.len() {
+                let available = &self.buf[self.pos..];
+                let n = available.len().min(buf.len());
+                buf[..n].copy_from_slice(&available[..n]);
+                self.pos += n;
+                if self.pos == self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return std::task::Poll::Ready(Ok(n));
+            }
+            if self.eof {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            match std::pin::Pin::new(&mut self.rx).poll_next(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => {
+                    self.eof = true;
+                    return std::task::Poll::Ready(Ok(0));
+                }
+                std::task::Poll::Ready(Some(Err(error))) => {
+                    self.eof = true;
+                    return std::task::Poll::Ready(Err(error));
+                }
+                std::task::Poll::Ready(Some(Ok(chunk))) => {
+                    self.buf = chunk;
+                    self.pos = 0;
+                }
+            }
+        }
+    }
+}
+
+async fn read_bounded(stream: impl futures_util::io::AsyncRead + Unpin) -> Result<Vec<u8>, Error> {
     let mut output = Vec::new();
-    io::copy(&mut stream.take(MAX_STREAM_BYTES + 1), &mut output)
+    futures_util::io::copy(stream.take(MAX_STREAM_BYTES + 1), &mut output)
         .await
         .map_err(|_| Error::ExecutionFailed)?;
     if output.len() as u64 > MAX_STREAM_BYTES {
@@ -1047,6 +1127,7 @@ fn response(exit_success: bool, stdout: &[u8], stderr: &[u8]) -> Result<String, 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use std::{
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt as _},
@@ -1274,7 +1355,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalog_runs_only_models_and_preserves_exact_choices() {
         let fixture = Fixture::new();
         let executable = fixture.executable(
@@ -1312,7 +1393,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         )
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn backend_runner_catalog_shares_one_listing_across_callers() {
         let fixture = Fixture::new();
         let script = acp_fixture_script();
@@ -1328,7 +1409,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         ));
         assert!(!fixture.0.join("calls").exists());
         backend.discover().await.unwrap();
-        let (first, second) = tokio::join!(
+        let (first, second) = futures_util::join!(
             backend.selection(&selection),
             other_location.selection(&selection),
         );
@@ -1342,7 +1423,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn dropping_a_cold_catalog_reader_does_not_restart_backend_discovery() {
         let fixture = Fixture::new();
         let script = acp_fixture_script();
@@ -1351,16 +1432,15 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         ));
         let backend = CatalogSource::new(Some(executable), Some(fixture.0.clone()));
         let calls = fixture.0.join("calls");
-        let mut reader = Box::pin(backend.discover());
+        let mut reader = Box::pin(backend.discover().fuse());
         let began = async {
             while !calls.exists() {
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         };
-        tokio::select! {
-            biased;
-            result = &mut reader => panic!("reader settled before the fixture started: {}", result.is_some()),
-            result = tokio::time::timeout(Duration::from_secs(2), began) => result.unwrap(),
+        futures_util::select_biased! {
+            result = reader => panic!("reader settled before the fixture started: {}", result.is_some()),
+            result = crate::exec::timeout(Duration::from_secs(2), began).fuse() => result.unwrap(),
         }
         drop(reader);
         assert!(backend.discover().await.is_some());
@@ -1371,7 +1451,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn verified_catalog_read_keeps_the_private_execution_link_until_observed_loss() {
         let fixture = Fixture::new();
         let script = acp_fixture_script();
@@ -1393,7 +1473,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         assert!(!Arc::ptr_eq(&first.link, &reconnected.link));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn connection_requires_a_reported_subscription_after_catalog() {
         let fixture = Fixture::new();
         let script = acp_fixture_script();
@@ -1426,7 +1506,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalog_accepts_tab_rows_and_official_progress_only() {
         let fixture = Fixture::new();
         let executable = fixture.executable(
@@ -1458,7 +1538,7 @@ printf '%s\n' 'fixture-1.2-high   Fixture 1.2 (High)' 'fixture-1.2-low    Fixtur
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalog_overrides_gemini_provider_without_a_key_or_persistent_changes() {
         let fixture = Fixture::new();
         fs::write(
@@ -1490,7 +1570,7 @@ printf '%s\n' 'account-model    Account Model'
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalog_reports_known_sign_in_diagnostic_without_exposing_stderr() {
         let fixture = Fixture::new();
         for script in [
@@ -1529,7 +1609,7 @@ printf '%s\n' 'account-model    Account Model'
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalog_rejects_relative_paths_and_unconfirmed_process_results() {
         let fixture = Fixture::new();
         let executable = fixture.executable("printf '%s\\n' 'fixture    Model'; exit 1");
@@ -1554,7 +1634,7 @@ printf '%s\n' 'account-model    Account Model'
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn missing_official_binding_is_unavailable_without_dispatch() {
         assert_eq!(
             advise(&binding("personal-a", 3), "Describe a harmless color.").await,
@@ -1562,7 +1642,7 @@ printf '%s\n' 'account-model    Account Model'
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn actual_runner_uses_exact_one_shot_argv_for_the_verified_profile() {
         let fixture = Fixture::new();
         let executable = fixture.executable(
@@ -1589,7 +1669,7 @@ printf '%s\n' '{"status":"SUCCESS","response":"Blue."}'
         assert_eq!(output, Ok("Blue.".into()));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn mismatched_profile_generation_auth_and_confinement_prevent_dispatch() {
         let fixture = Fixture::new();
         let sentinel = fixture.0.join("executed");
@@ -1617,7 +1697,7 @@ printf '%s\n' '{"status":"SUCCESS","response":"Blue."}'
         assert!(!sentinel.exists());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn process_exit_zero_with_tool_denial_is_unconfirmed() {
         let fixture = Fixture::new();
         let executable = fixture.executable(
@@ -1632,27 +1712,27 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
         assert_eq!(output, Err(Error::Unconfirmed));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn bounded_stream_rejects_excess_output_and_preserves_exact_maximum() {
         assert_eq!(
-            read_bounded(tokio::io::repeat(b'x')).await,
+            read_bounded(futures_util::io::repeat(b'x')).await,
             Err(Error::OutputLimit)
         );
-        let exact = tokio::io::repeat(b'x').take(MAX_STREAM_BYTES);
+        let exact = futures_util::io::repeat(b'x').take(MAX_STREAM_BYTES);
         assert_eq!(
             read_bounded(exact).await.unwrap().len() as u64,
             MAX_STREAM_BYTES
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn cancellation_reaps_the_active_cli_process() {
         const WAIT: Duration = Duration::from_secs(3);
         let fixture = Fixture::new();
         let executable =
             fixture.executable(r#"printf '%s\n' "$$" > child-pid; while :; do :; done"#);
         let receipt = fixture.verified(binding("personal-a", 3), executable);
-        let task = tokio::spawn(async move {
+        let mut task = crate::exec::spawn(async move {
             run(
                 &binding("personal-a", 3),
                 "Describe a harmless color.",
@@ -1660,7 +1740,7 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
             )
             .await
         });
-        let pid = tokio::time::timeout(WAIT, async {
+        let pid = crate::exec::timeout(WAIT, async {
             loop {
                 if let Some(pid) = fs::read_to_string(fixture.0.join("child-pid"))
                     .ok()
@@ -1669,14 +1749,14 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
                 {
                     break pid;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                crate::exec::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         let pid = pid.expect("fixture CLI did not start");
-        let gone = tokio::time::timeout(WAIT, async {
+        let gone = crate::exec::timeout(WAIT, async {
             loop {
                 // Signal zero observes only the private fixture process.
                 if unsafe { libc::kill(pid, 0) } != 0
@@ -1684,7 +1764,7 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
                 {
                     return;
                 }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                crate::exec::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
@@ -1732,7 +1812,7 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn output_timeout_kills_forked_descendant_process_group() {
         let fixture = Fixture::new();
         let pid_file = fixture.0.join("descendant-pid");
@@ -1749,9 +1829,9 @@ printf '%s\n' 'Permission denied for fixture action.' >&2"#,
             .trim()
             .parse()
             .expect("valid descendant pid");
-        let gone = tokio::time::timeout(Duration::from_secs(3), async {
+        let gone = crate::exec::timeout(Duration::from_secs(3), async {
             while crate::platform::process::is_alive(descendant).unwrap_or(false) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                crate::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await;

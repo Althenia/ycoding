@@ -321,9 +321,9 @@ async fn group_fencing(
     }
     assert_eq!(coordination.get(&group.id).unwrap(), group);
     assert_eq!(coordination.get(&other.id).unwrap(), other);
-    let (entered, held) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
-    let holder = tokio::spawn({
+    let (entered, held) = futures_channel::oneshot::channel();
+    let (release, released) = futures_channel::oneshot::channel();
+    let holder = ycoding_core::exec::spawn({
         let coordination = coordination.clone();
         let group_id = other.id.clone();
         async move {
@@ -468,7 +468,7 @@ async fn group_fencing(
     coordination.delete(&other.id).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_activity_capacity_and_completion_barriers() {
     let store = Store::disposable(
         Options::core(),
@@ -674,7 +674,7 @@ async fn coordination_activity_capacity_and_completion_barriers() {
             && settled.master.state == c::MemberState::Idle,
         "L2-A3: completed descendants and Supervising ownership must not make members Running",
     );
-    let (release, held) = tokio::sync::oneshot::channel();
+    let (release, held) = futures_channel::oneshot::channel();
     let shell = jobs
         .start(job::StartInput {
             id: Some("job_parity_shell".into()),

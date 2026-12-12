@@ -53,7 +53,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ajv_compilable_output_schemas_validate_through_paginated_client_calls_and_refresh() {
     let cases = [
         (
@@ -290,7 +290,7 @@ for await (const chunk of Bun.stdin.stream()) {{
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_refresh_replaces_schema_ids_without_changing_in_flight_validation() {
     let fixture = Fixture::new();
     let source = fixture.0.join("schema-refresh.ts");
@@ -337,9 +337,10 @@ for await (const chunk of Bun.stdin.stream()) {
     assert_eq!(connection.tools().await.unwrap().len(), 2);
     let mut notifications = connection.subscribe();
     let running = connection.clone();
-    let held =
-        tokio::spawn(async move { running.call_tool("value", json!({"hold":true}), None).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let held = ycoding_core::exec::spawn(async move {
+        running.call_tool("value", json!({"hold":true}), None).await
+    });
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if notifications.recv().await.unwrap().params["data"] == "held" {
                 break;
@@ -382,7 +383,7 @@ for await (const chunk of Bun.stdin.stream()) {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_sdk_stdio_initializes_and_retains_paginated_output_schemas() {
     let fixture = Fixture::new();
     let connection = Connection::connect(
@@ -451,7 +452,7 @@ async fn real_sdk_stdio_initializes_and_retains_paginated_output_schemas() {
     assert!(!ycoding_core::platform::process::is_alive(pid).unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeouts_apply_to_catalog_tools_prompts_and_resource_reads() {
     let fixture = Fixture::new();
     let config=fixture.config("mcp-timeout",json!({"environment":{"MCP_TIMEOUT_TARGET":"catalog"},"timeout":{"catalog":10,"execution":10}}));
@@ -481,7 +482,7 @@ async fn timeouts_apply_to_catalog_tools_prompts_and_resource_reads() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_working_directories_do_not_spawn_a_server() {
     let fixture = Fixture::new();
     let marker = fixture.0.join("started");
@@ -538,7 +539,7 @@ async fn invalid_working_directories_do_not_spawn_a_server() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resource_catalog_uses_the_configured_catalog_timeout() {
     let fixture = Fixture::new();
     let config = fixture.config(
@@ -559,7 +560,7 @@ async fn resource_catalog_uses_the_configured_catalog_timeout() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_request_keeps_connection_usable() {
     let fixture = Fixture::new();
     let config = fixture.config("mcp-timeout", json!({}));
@@ -573,14 +574,14 @@ async fn cancelling_a_request_keeps_connection_usable() {
     )
     .await
     .unwrap();
-    let (cancel, signal) = tokio::sync::watch::channel(true);
+    let (cancel, signal) = see::sync::channel(true);
     assert!(matches!(
         connection.call_tool("slow", json!({}), Some(signal)).await,
         Err(Error::Cancelled)
     ));
     drop(cancel);
     assert_eq!(connection.tools().await.unwrap()[0]["name"], "slow");
-    let result = tokio::time::timeout(
+    let result = ycoding_core::exec::timeout(
         Duration::from_secs(2),
         connection.call_tool("slow", json!({}), None),
     )
@@ -620,7 +621,7 @@ fn mixed_tool_content_is_normalized_without_losing_errors_or_structured_output()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn in_flight_cancellation_and_progress_preserve_the_hard_timeout() {
     let fixture = Fixture::new();
     let source = fixture.0.join("mcp-progress.mjs");
@@ -674,11 +675,12 @@ for await (const chunk of Bun.stdin.stream()) {
         .unwrap(),
     );
     let mut notifications = connection.subscribe();
-    let (cancel, signal) = tokio::sync::watch::channel(false);
+    let (cancel, signal) = see::sync::channel(false);
     let running = connection.clone();
-    let call =
-        tokio::spawn(async move { running.call_tool("slow", json!({}), Some(signal)).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let call = ycoding_core::exec::spawn(async move {
+        running.call_tool("slow", json!({}), Some(signal)).await
+    });
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
         loop {
             let notification = notifications.recv().await.unwrap();
             if notification.params["data"] == "started" {
@@ -688,9 +690,9 @@ for await (const chunk of Bun.stdin.stream()) {
     })
     .await
     .unwrap();
-    cancel.send_replace(true);
+    let _ = cancel.send_replace(true);
     assert_eq!(call.await.unwrap(), Err(Error::Cancelled));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
         loop {
             let notification = notifications.recv().await.unwrap();
             if notification.params["data"] == "cancelled" {
@@ -723,8 +725,9 @@ for await (const chunk of Bun.stdin.stream()) {
     );
     let mut notifications = connection.subscribe();
     let running = connection.clone();
-    let call = tokio::spawn(async move { running.call_tool("slow", json!({}), None).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let call =
+        ycoding_core::exec::spawn(async move { running.call_tool("slow", json!({}), None).await });
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
         loop {
             let notification = notifications.recv().await.unwrap();
             if notification.method == "notifications/progress" {

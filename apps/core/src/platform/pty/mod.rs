@@ -1,14 +1,15 @@
-use crate::resources::config::Configuration;
+use crate::{exec::TaskHandle, resources::config::Configuration};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::{
     collections::{HashMap, VecDeque},
     io,
     path::PathBuf,
+    pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
-};
-use tokio::{
-    sync::{Notify, broadcast, mpsc, oneshot, watch},
-    task::JoinHandle,
 };
 use ycoding_schema::{
     DomainDecode, JsonValue,
@@ -62,7 +63,7 @@ struct Subscriber {
 }
 struct Subscription {
     state: Mutex<Subscriber>,
-    notify: Notify,
+    notify: WaitQueue,
 }
 pub struct Attachment {
     pub replay: Replay,
@@ -80,11 +81,12 @@ impl Attachment {
             .lock()
             .expect("subscriber lock poisoned")
             .active = true;
-        self.subscriber.notify.notify_one();
+        self.subscriber.notify.wake();
     }
     pub async fn recv(&mut self) -> io::Result<Delivery> {
         loop {
-            let notified = self.subscriber.notify.notified();
+            let mut notified = pin!(self.subscriber.notify.wait());
+            let _ = notified.as_mut().subscribe();
             {
                 let mut state = self.subscriber.state.lock().map_err(poison)?;
                 if state.active {
@@ -104,7 +106,7 @@ impl Attachment {
                     ));
                 }
             }
-            notified.await;
+            let _ = notified.await;
         }
     }
     pub async fn write(&self, data: &str) -> io::Result<bool> {
@@ -142,7 +144,7 @@ impl Attachment {
         if let Ok(mut state) = self.session.state.lock() {
             state.subscribers.remove(&self.token);
         }
-        self.subscriber.notify.notify_one();
+        self.subscriber.notify.wake();
     }
 }
 impl Drop for Attachment {
@@ -168,10 +170,10 @@ struct ActiveState {
 struct Active {
     state: Mutex<ActiveState>,
     terminal: Arc<Terminal>,
-    control: mpsc::Sender<Request>,
-    abandon: Notify,
+    control: async_channel::Sender<Request>,
+    abandon: WaitQueue,
     done: watch::Sender<Option<Result<Info, String>>>,
-    task: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
+    task: maitake_sync::Mutex<Option<TaskHandle<io::Result<()>>>>,
 }
 struct State {
     sessions: HashMap<Id, Arc<Active>>,
@@ -188,15 +190,19 @@ pub struct Pty {
     pub event_source: crate::event_feed::EventSource,
     directory: PathBuf,
     state: Arc<Mutex<State>>,
-    events: broadcast::Sender<Event>,
+    events: async_broadcast::Sender<Event>,
+    _events_inactive: async_broadcast::InactiveReceiver<Event>,
     selection: super::shell::select::Options,
-    creating: tokio::sync::Mutex<()>,
+    creating: maitake_sync::Mutex<()>,
 }
 impl Pty {
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
     }
     pub fn new(directory: PathBuf) -> Self {
+        let (mut events, events_rx) = async_broadcast::broadcast(128);
+        events.set_overflow(true);
+        let _events_inactive = events_rx.deactivate();
         Self {
             directory,
             event_source: Default::default(),
@@ -204,17 +210,18 @@ impl Pty {
                 sessions: HashMap::new(),
                 exited: VecDeque::new(),
             })),
-            events: broadcast::channel(128).0,
+            events,
+            _events_inactive,
             selection: super::shell::select::Options::default(),
-            creating: tokio::sync::Mutex::new(()),
+            creating: maitake_sync::Mutex::new(()),
         }
     }
     pub fn with_shell_options(mut self, selection: super::shell::select::Options) -> Self {
         self.selection = selection;
         self
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.events.subscribe()
+    pub fn subscribe(&self) -> async_broadcast::Receiver<Event> {
+        self.events.new_receiver()
     }
     pub async fn create(
         &self,
@@ -353,7 +360,7 @@ impl Pty {
                         .map_err(io::Error::other)?,
                 },
             };
-            let (control, requests) = mpsc::channel(16);
+            let (control, requests) = async_channel::bounded(16);
             let session = Arc::new(Active {
                 state: Mutex::new(ActiveState {
                     info: info.clone(),
@@ -362,9 +369,9 @@ impl Pty {
                 }),
                 terminal: native.terminal.clone(),
                 control,
-                abandon: Notify::new(),
+                abandon: WaitQueue::new(),
                 done: watch::channel(None).0,
-                task: tokio::sync::Mutex::new(None),
+                task: maitake_sync::Mutex::new(None),
             });
             let mut state = self.state.lock().map_err(poison)?;
             state.sessions.insert(info.id.clone(), session.clone());
@@ -375,16 +382,16 @@ impl Pty {
                 pty::InfoData { info: info.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Created(info.clone()));
+        let _ = self.events.try_broadcast(Event::Created(info.clone()));
         let weak = Arc::downgrade(&self.state);
         let events = self.events.clone();
         let event_source = self.event_source.clone();
         let active = session.clone();
-        *session.task.lock().await = Some(tokio::spawn(async move {
+        *session.task.lock().await = Some(crate::exec::spawn_local(async move {
             let result = drive(&active, native, requests).await;
             match result {
                 Ok(info) => {
-                    active.done.send_replace(Some(Ok(info.clone())));
+                    let _ = active.done.send_replace(Some(Ok(info.clone())));
                     if info.exit_reason != Some(pty::ExitReason::Terminated) {
                         let exited = pty::ExitedData {
                             id: info.id.clone(),
@@ -398,7 +405,7 @@ impl Pty {
                         event_source
                             .emit(crate::event_feed::Data::PtyExited(Box::new(exited.clone())))
                             .map_err(io::Error::other)?;
-                        let _ = events.send(Event::Exited(exited));
+                        let _ = events.try_broadcast(Event::Exited(exited));
                     }
                     if let Some(state) = weak.upgrade() {
                         let evicted = {
@@ -419,7 +426,7 @@ impl Pty {
                                     },
                                 )))
                                 .map_err(io::Error::other)?;
-                            let _ = events.send(Event::Deleted(
+                            let _ = events.try_broadcast(Event::Deleted(
                                 evicted.state.lock().map_err(poison)?.info.id.clone(),
                             ));
                         }
@@ -427,7 +434,7 @@ impl Pty {
                     Ok(())
                 }
                 Err(error) => {
-                    active.done.send_replace(Some(Err(error.to_string())));
+                    let _ = active.done.send_replace(Some(Err(error.to_string())));
                     Err(error)
                 }
             }
@@ -538,7 +545,7 @@ impl Pty {
                 bytes: 0,
                 end: None,
             }),
-            notify: Notify::new(),
+            notify: WaitQueue::new(),
         });
         let token = super::identifier("attachment_")?;
         state.subscribers.insert(token.clone(), subscriber.clone());
@@ -556,10 +563,15 @@ impl Pty {
     pub async fn wait(&self, id: &Id, owner: &SessionId) -> io::Result<Info> {
         let mut done = self.owned(id, owner)?.done.subscribe();
         loop {
-            if let Some(result) = done.borrow().clone() {
+            if let Some(result) = done.borrow_and_update().clone() {
                 return result.map_err(io::Error::other);
             }
-            done.changed().await.map_err(io::Error::other)?;
+            if let Err(error) = done.changed().await {
+                if let Some(result) = done.borrow_and_update().clone() {
+                    return result.map_err(io::Error::other);
+                }
+                return Err(io::Error::other(error));
+            }
         }
     }
     pub async fn update(&self, id: &Id, input: UpdateInput) -> io::Result<Info> {
@@ -590,7 +602,7 @@ impl Pty {
                 pty::InfoData { info: info.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Updated(info.clone()));
+        let _ = self.events.try_broadcast(Event::Updated(info.clone()));
         Ok(info)
     }
     pub fn control(&self, id: &Id, input: ControlInput) -> io::Result<Info> {
@@ -618,7 +630,7 @@ impl Pty {
                 pty::InfoData { info: info.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Updated(info.clone()));
+        let _ = self.events.try_broadcast(Event::Updated(info.clone()));
         Ok(info)
     }
     pub async fn write(
@@ -659,7 +671,7 @@ impl Pty {
                 pty::DeletedData { id: id.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Deleted(id.clone()));
+        let _ = self.events.try_broadcast(Event::Deleted(id.clone()));
         Ok(())
     }
     pub async fn shutdown(&self) -> io::Result<()> {
@@ -697,7 +709,7 @@ impl Drop for Pty {
                     .lock()
                     .is_ok_and(|state| state.info.status == Status::Running)
                 {
-                    session.abandon.notify_one();
+                    session.abandon.wake();
                 }
             }
         }
@@ -766,15 +778,16 @@ fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
 async fn drive(
     session: &Arc<Active>,
     mut native: Native,
-    mut requests: mpsc::Receiver<Request>,
+    requests: async_channel::Receiver<Request>,
 ) -> io::Result<Info> {
     let terminal = native.terminal.clone();
+    let mut writer = terminal.writer()?;
+    let mut reader = terminal.reader()?;
     type Input = (u64, u64, Actor, Vec<u8>, oneshot::Sender<io::Result<()>>);
-    let (input, mut input_requests) = mpsc::channel::<Input>(16);
-    let input_terminal = terminal.clone();
+    let (input, input_requests) = async_channel::bounded::<Input>(16);
     let input_session = Arc::downgrade(session);
-    let input_task = tokio::spawn(async move {
-        while let Some((generation, fence, actor, bytes, reply)) = input_requests.recv().await {
+    let mut input_task = crate::exec::spawn_local(async move {
+        while let Ok((generation, fence, actor, bytes, reply)) = input_requests.recv().await {
             let valid = input_session.upgrade().is_some_and(|session| {
                 session
                     .state
@@ -782,11 +795,29 @@ async fn drive(
                     .is_ok_and(|state| valid_fence(&state.info, generation, fence, actor))
             });
             let result = if valid {
-                input_terminal.write(&bytes).await
+                writer.write(&bytes).await
             } else {
                 Err(fence_error())
             };
             let _ = reply.send(result);
+        }
+    });
+    let (out_tx, out_rx) = async_channel::bounded::<io::Result<Vec<u8>>>(1);
+    let mut read_task = crate::exec::spawn_local(async move {
+        let mut buffer = vec![0; 65536];
+        loop {
+            match reader.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(count) => {
+                    if out_tx.send(Ok(buffer[..count].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    let _ = out_tx.send(Err(error)).await;
+                    break;
+                }
+            }
         }
     });
     let duration = Duration::from_secs(
@@ -799,52 +830,173 @@ async fn drive(
             .max_runtime_seconds
             .get() as u64,
     );
-    let deadline = tokio::time::sleep(duration);
-    tokio::pin!(deadline);
-    let mut buffer = vec![0; 65536];
+    let mut deadline = pin!(crate::exec::sleep(duration).fuse());
     let mut held = Vec::new();
     let mut exit = None;
     let mut reading = true;
     let mut reason = "exit";
     let result = async {
         while exit.is_none() || reading {
-            tokio::select! {
-                read = terminal.read(&mut buffer), if reading => {
-                    let count = read?; reading = count != 0;
-                    held.extend_from_slice(&buffer[..count]);
-                    let end = super::shell::paging::page_end(&held, held.len(), !reading);
-                    let data = String::from_utf8_lossy(&held[..end]).into_owned().into_bytes();
-                    held.drain(..end);
-                    if !data.is_empty() { append(session, data)?; }
-                }
-                code = native.wait(), if exit.is_none() => { exit = Some(code?); }
-                request = requests.recv(), if exit.is_none() => {
-                    match request {
-                        Some(Request::Write { generation, fence, actor, bytes, reply }) => {
-                            let valid = valid_fence(&session.state.lock().map_err(poison)?.info, generation, fence, actor);
-                            if !valid { let _ = reply.send(Err(fence_error())); continue; }
-                            if let Err(error) = input.try_send((generation, fence, actor, bytes, reply)) { let (_, _, _, _, reply) = error.into_inner(); let _ = reply.send(Err(limit("input"))); }
+            enum DriveEvent {
+                Read(Result<io::Result<Vec<u8>>, async_channel::RecvError>),
+                Exit(io::Result<i32>),
+                Request(Result<Request, async_channel::RecvError>),
+                Timeout,
+                Abandon,
+            }
+            let event = {
+                let mut read_fut = pin!(
+                    async {
+                        if reading {
+                            out_rx.recv().await
+                        } else {
+                            std::future::pending().await
                         }
-                        Some(Request::Kill(termination)) => { reason = termination; exit = Some(native.kill().await?); }
-                        None => { reason = "service_shutdown"; exit = Some(native.kill().await?); }
+                    }
+                    .fuse()
+                );
+                let mut wait_fut = pin!(
+                    async {
+                        if exit.is_none() {
+                            native.wait().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut req_fut = pin!(
+                    async {
+                        if exit.is_none() {
+                            requests.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut timeout_fut = pin!(
+                    async {
+                        if exit.is_none() {
+                            (&mut deadline).await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut abandon_fut = pin!(
+                    async {
+                        if exit.is_none() {
+                            let _ = session.abandon.wait().await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                futures_util::select! {
+                    read = read_fut => DriveEvent::Read(read),
+                    code = wait_fut => DriveEvent::Exit(code),
+                    request = req_fut => DriveEvent::Request(request),
+                    () = timeout_fut => DriveEvent::Timeout,
+                    () = abandon_fut => DriveEvent::Abandon,
+                }
+            };
+            match event {
+                DriveEvent::Read(read) => {
+                    match read {
+                        Ok(chunk) => {
+                            held.extend_from_slice(&chunk?);
+                        }
+                        Err(_) => {
+                            reading = false;
+                        }
+                    }
+                    let end = super::shell::paging::page_end(&held, held.len(), !reading);
+                    let data = String::from_utf8_lossy(&held[..end])
+                        .into_owned()
+                        .into_bytes();
+                    held.drain(..end);
+                    if !data.is_empty() {
+                        append(session, data)?;
                     }
                 }
-                () = &mut deadline, if exit.is_none() => { reason = "timeout"; exit = Some(native.kill().await?); }
-                () = session.abandon.notified(), if exit.is_none() => { reason = "service_shutdown"; exit = Some(native.kill().await?); }
+                DriveEvent::Exit(code) => {
+                    exit = Some(code?);
+                }
+                DriveEvent::Request(request) => match request {
+                    Ok(Request::Write {
+                        generation,
+                        fence,
+                        actor,
+                        bytes,
+                        reply,
+                    }) => {
+                        let valid = valid_fence(
+                            &session.state.lock().map_err(poison)?.info,
+                            generation,
+                            fence,
+                            actor,
+                        );
+                        if !valid {
+                            let _ = reply.send(Err(fence_error()));
+                            continue;
+                        }
+                        if let Err(error) = input.try_send((generation, fence, actor, bytes, reply))
+                        {
+                            let (_, _, _, _, reply) = error.into_inner();
+                            let _ = reply.send(Err(limit("input")));
+                        }
+                    }
+                    Ok(Request::Kill(termination)) => {
+                        reason = termination;
+                        exit = Some(native.kill().await?);
+                    }
+                    Err(_) => {
+                        reason = "service_shutdown";
+                        exit = Some(native.kill().await?);
+                    }
+                },
+                DriveEvent::Timeout => {
+                    reason = "timeout";
+                    exit = Some(native.kill().await?);
+                }
+                DriveEvent::Abandon => {
+                    reason = "service_shutdown";
+                    exit = Some(native.kill().await?);
+                }
             }
         }
         let exit = exit.ok_or_else(|| io::Error::other("PTY exit settlement missing"))?;
         native.finish().await?;
         let mut state = session.state.lock().map_err(poison)?;
-        state.info.status = Status::Exited; state.info.exit_code = Some(NonNegativeInt::new(i64::from(exit)).map_err(io::Error::other)?);
-        state.info.exit_reason = Some(match reason { "timeout" => pty::ExitReason::Timeout, "terminated" | "service_shutdown" => pty::ExitReason::Terminated, _ => pty::ExitReason::Exit });
-        let end = EndEvent { generation: state.info.generation.get() as u64, reason: reason.into(), exit_code: (reason == "exit" || reason == "timeout").then_some(exit) };
-        for subscriber in state.subscribers.values() { subscriber.state.lock().map_err(poison)?.end = Some(end.clone()); subscriber.notify.notify_one(); }
-        state.subscribers.clear(); Ok(state.info.clone())
-    }.await;
+        state.info.status = Status::Exited;
+        state.info.exit_code =
+            Some(NonNegativeInt::new(i64::from(exit)).map_err(io::Error::other)?);
+        state.info.exit_reason = Some(match reason {
+            "timeout" => pty::ExitReason::Timeout,
+            "terminated" | "service_shutdown" => pty::ExitReason::Terminated,
+            _ => pty::ExitReason::Exit,
+        });
+        let end = EndEvent {
+            generation: state.info.generation.get() as u64,
+            reason: reason.into(),
+            exit_code: (reason == "exit" || reason == "timeout").then_some(exit),
+        };
+        for subscriber in state.subscribers.values() {
+            subscriber.state.lock().map_err(poison)?.end = Some(end.clone());
+            subscriber.notify.wake();
+        }
+        state.subscribers.clear();
+        Ok(state.info.clone())
+    }
+    .await;
     if result.is_err() {
         native.kill().await?;
     }
+    read_task.abort();
+    let _ = read_task.await;
     input_task.abort();
     if let Err(error) = input_task.await
         && !error.is_cancelled()
@@ -880,11 +1032,11 @@ fn append(session: &Active, data: Vec<u8>) -> io::Result<()> {
                 reason: "overflow".into(),
                 exit_code: None,
             });
-            subscriber.notify.notify_one();
+            subscriber.notify.wake();
             return false;
         }
         subscriber_state.pending.push_back(chunk.clone());
-        subscriber.notify.notify_one();
+        subscriber.notify.wake();
         true
     });
     state.retained.extend(chunk.data);

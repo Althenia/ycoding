@@ -7,23 +7,26 @@ use super::{
     service::{CloseFn, SessionBackend},
     types::*,
 };
+use maitake_sync::WaitQueue;
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::Notify, task::JoinHandle};
-use ycoding_core::cca::{
-    connection::Connection,
-    discovery::CapabilityRootRequest as CoreRootRequest,
-    environment_config::EnvironmentConfigReadParams as CoreEnvironmentConfigReadParams,
-    error::{BoxFuture, ExecutorError},
-    executor::{self as cx, Executor},
-    fs_extended as core_fs, http as core_http, network_proxy as core_proxy,
-    shell_snapshot as core_snapshot,
-    signal::{HandlerContext as CoreContext, Signal as CoreSignal},
-    value::{JsonObject, Value},
+use ycoding_core::{
+    cca::{
+        connection::Connection,
+        discovery::CapabilityRootRequest as CoreRootRequest,
+        environment_config::EnvironmentConfigReadParams as CoreEnvironmentConfigReadParams,
+        error::{BoxFuture, ExecutorError},
+        executor::{self as cx, Executor},
+        fs_extended as core_fs, http as core_http, network_proxy as core_proxy,
+        shell_snapshot as core_snapshot,
+        signal::{HandlerContext as CoreContext, Signal as CoreSignal},
+        value::{JsonObject, Value},
+    },
+    exec::{self, TaskHandle},
 };
 
 pub const CREDENTIAL_MASKING_BACKED: bool = true;
@@ -122,11 +125,11 @@ pub fn backend_features() -> BackendFeatures {
     }
 }
 
-pub struct Bridge(Option<JoinHandle<()>>);
+pub struct Bridge(Option<TaskHandle<()>>);
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
+        if let Some(mut task) = self.0.take() {
             task.abort();
         }
     }
@@ -140,7 +143,7 @@ pub fn to_core_signal(signal: &Signal) -> (CoreSignal, Bridge) {
     }
     let source = signal.clone();
     let target = core.clone();
-    let task = tokio::spawn(async move {
+    let task = exec::spawn(async move {
         source.aborted().await;
         target.cancel();
     });
@@ -155,7 +158,7 @@ pub fn from_core_signal(core: &CoreSignal) -> (Signal, Bridge) {
         return (signal, Bridge(None));
     }
     let source = core.clone();
-    let task = tokio::spawn(async move {
+    let task = exec::spawn(async move {
         source.cancelled().await;
         abort.abort();
     });
@@ -556,15 +559,15 @@ struct StdioState {
     exited: bool,
     closed: bool,
     exit_code: Option<i64>,
-    event_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, Value)>>,
-    tasks: Vec<JoinHandle<()>>,
+    event_tx: Option<async_channel::Sender<(String, Value)>>,
+    tasks: Vec<TaskHandle<()>>,
 }
 
 struct StdioMcpProcess {
     process_id: Text,
     context: StdioContext,
     endpoint: Arc<dyn DirectMcpEndpoint>,
-    changed: Notify,
+    changed: WaitQueue,
     state: Mutex<StdioState>,
 }
 
@@ -578,12 +581,13 @@ impl StdioMcpProcess {
     ) -> Arc<Self> {
         let connection_id = format!("{}:{}", session_id, process_id.as_str().unwrap_or("stdio"));
         let event_tx = notifier.map(|notifier| {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
-            tokio::spawn(async move {
-                while let Some((method, params)) = rx.recv().await {
+            let (tx, rx) = async_channel::unbounded::<(String, Value)>();
+            exec::spawn(async move {
+                while let Ok((method, params)) = rx.recv().await {
                     let _ = notifier.notify(method, params).await;
                 }
-            });
+            })
+            .detach();
             tx
         });
         Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
@@ -611,7 +615,7 @@ impl StdioMcpProcess {
                 process_id,
                 context,
                 endpoint,
-                changed: Notify::new(),
+                changed: WaitQueue::new(),
                 state: Mutex::new(StdioState {
                     accepted: VecDeque::new(),
                     pending_stdin: Vec::new(),
@@ -637,7 +641,7 @@ impl StdioMcpProcess {
         for (key, value) in fields {
             params.insert(key.into(), value);
         }
-        let _ = tx.send((method.to_owned(), Value::Object(params)));
+        let _ = tx.try_send((method.to_owned(), Value::Object(params)));
     }
 
     fn push_stdout(&self, data: &[u8]) -> bool {
@@ -671,7 +675,7 @@ impl StdioMcpProcess {
                 );
             }
         }
-        self.changed.notify_waiters();
+        self.changed.wake_all();
         true
     }
 
@@ -705,7 +709,7 @@ impl StdioMcpProcess {
         };
         for line in lines {
             let process = self.clone();
-            let handle = tokio::spawn(async move {
+            let handle = exec::spawn(async move {
                 if let Some(reply) = process
                     .endpoint
                     .stdio_message(line, process.context.clone())
@@ -730,11 +734,10 @@ impl StdioMcpProcess {
             .and_then(|value| usize::try_from(value).ok())
             .unwrap_or(STDIO_MAX_BUFFER_BYTES);
         let wait = Duration::from_millis(params.wait_ms.unwrap_or(0));
-        let deadline = tokio::time::Instant::now() + wait;
+        let deadline = std::time::Instant::now() + wait;
         loop {
-            let notified = self.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let mut notified = std::pin::pin!(self.changed.wait());
+            let _ = notified.as_mut().subscribe();
             let snapshot = {
                 let state = locked(&self.state);
                 let mut chunks = Vec::new();
@@ -772,7 +775,7 @@ impl StdioMcpProcess {
             if let Some(result) = snapshot {
                 return result;
             }
-            let now = tokio::time::Instant::now();
+            let now = std::time::Instant::now();
             if now >= deadline || signal.is_aborted() {
                 let state = locked(&self.state);
                 return ReadResult {
@@ -785,10 +788,14 @@ impl StdioMcpProcess {
                     sandbox_denied: Some(false),
                 };
             }
-            tokio::select! {
-                _ = &mut notified => {}
-                _ = signal.aborted() => {}
-                _ = tokio::time::sleep_until(deadline) => {}
+            use futures_util::FutureExt;
+            let mut wait_fut = std::pin::pin!((&mut notified).fuse());
+            let mut abort_fut = std::pin::pin!(signal.aborted().fuse());
+            let mut timer_fut = std::pin::pin!(exec::sleep_until(deadline).fuse());
+            futures_util::select! {
+                _ = wait_fut => {}
+                _ = abort_fut => {}
+                _ = timer_fut => {}
             }
         }
     }
@@ -802,7 +809,7 @@ impl StdioMcpProcess {
             state.exited = true;
             state.closed = true;
             state.exit_code = Some(0);
-            for task in state.tasks.drain(..) {
+            for mut task in state.tasks.drain(..) {
                 task.abort();
             }
             let exited_seq = state.next_seq;
@@ -823,7 +830,7 @@ impl StdioMcpProcess {
             );
             state.event_tx.take();
         }
-        self.changed.notify_waiters();
+        self.changed.wake_all();
         TerminateResult { running: false }
     }
 }

@@ -23,7 +23,7 @@ fn request(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_requests_reply_rejection_and_saved_rules_use_real_store() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -137,7 +137,7 @@ async fn permission_requests_reply_rejection_and_saved_rules_use_real_store() {
     third.wait.unwrap().await.unwrap().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_scoped_rejection_settles_only_the_named_request() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);
@@ -175,7 +175,7 @@ async fn request_scoped_rejection_settles_only_the_named_request() {
     assert!(service.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ask_retains_pending_assert_cancellation_and_agent_switch_clear_it() {
     let fixture = Fixture::default();
     let root = fixture.session("ses_root", None, 0, false, None);

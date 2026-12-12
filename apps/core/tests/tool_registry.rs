@@ -35,7 +35,7 @@ impl Tool for SuppliedPath {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_supplied_code_path_preserves_catalog_invocation_permission_owner_and_default_path()
 {
     let registry = configured_registry(r#"{}"#);
@@ -133,7 +133,7 @@ fn configured_registry(capabilities: &str) -> Registry {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capabilities_share_available_and_materialized_visibility() {
     let registry = configured_registry(r#"{"tools":{"deny":["shell","docs_private"]}}"#);
     let _direct = registry
@@ -211,7 +211,7 @@ async fn capabilities_share_available_and_materialized_visibility() {
     assert_eq!(text.text.as_str(), Some("lookup"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_allowlist_exception_and_unknown_hidden_call() {
     for (capabilities, rules, expected) in [
         (
@@ -369,7 +369,7 @@ fn tool(text: &'static str) -> Arc<dyn Tool> {
     ))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_registration_is_callable_through_execute() {
     let registry = registry();
     let calls = Arc::new(AtomicU64::new(0));
@@ -443,7 +443,7 @@ async fn direct_registration_is_callable_through_execute() {
     assert!(output.output_paths.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_tool_codemode_visibility_obeys_leaf_and_execute_denies() {
     for (capabilities, denied) in [
         (r#"{}"#, "echo"),
@@ -673,7 +673,7 @@ fn names_are_normalized_sorted_and_last_action_rule_controls_visibility() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snapshots_execute_advertised_handlers_and_unknown_calls_are_typed() {
     let registry = registry();
     let scope = registry
@@ -706,7 +706,7 @@ async fn snapshots_execute_advertised_handlers_and_unknown_calls_are_typed() {
     assert_eq!(missing.error.unwrap().r#type.as_str(), Some("tool.unknown"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn finalized_reservations_keep_registration_precedence_and_cleanup() {
     let registry = registry();
     let reservation = registry.reserve();
@@ -766,7 +766,7 @@ async fn finalized_reservations_keep_registration_precedence_and_cleanup() {
     assert!(registry.available(&[]).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_failure_has_canonical_session_error_and_defects_propagate() {
     let registry = registry();
     let _scope = registry
@@ -807,7 +807,7 @@ async fn tool_failure_has_canonical_session_error_and_defects_propagate() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn no_question_ask_hides_question_from_registry_and_catalog() {
     for codemode in [false, true] {
         let registry = configured_registry(r#"{"no_question_ask":true}"#);

@@ -134,7 +134,7 @@ impl Service {
                 let client = self.client.clone();
                 let session = id.clone();
                 let seq = end.seq;
-                if tokio::task::spawn_blocking(move || {
+                if crate::exec::spawn_blocking(move || {
                     crate::session::completion::unchecked_declaration(
                         &client.snapshot()?,
                         &session,
@@ -155,7 +155,7 @@ impl Service {
                     let client = self.client.clone();
                     let session = id.as_lossless().clone();
                     Arc::new(
-                        tokio::task::spawn_blocking(move || {
+                        crate::exec::spawn_blocking(move || {
                             let snapshot = client.snapshot()?;
                             let mut result = BTreeMap::new();
                             let mut after = None;
@@ -249,7 +249,7 @@ impl Service {
                 if let Some(directory) = batch.configure {
                     let limit = limit.clone();
                     configured = Some(
-                        tokio::task::spawn_blocking(move || {
+                        crate::exec::spawn_blocking(move || {
                             limit(&directory).map(|bytes| (directory, bytes))
                         })
                         .await
@@ -265,7 +265,7 @@ impl Service {
                 result.messages += batch.images;
                 let Some(next) = batch.next else { break };
                 after = Some(next);
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         }
         if result != Pruned::default() {

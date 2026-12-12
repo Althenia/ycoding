@@ -5,18 +5,18 @@ use std::{os::unix::fs::PermissionsExt, path::Path, process::Command, time::Dura
 use ycoding_client::{Client, Endpoint, Location, Scope};
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires an active paid Antigravity CLI subscription and sends one synthetic prompt"]
 async fn native_antigravity_subscription_read_smoke() {
-    tokio::time::timeout(Duration::from_secs(120), exercise(false))
+    ycoding_core::exec::timeout(Duration::from_secs(120), exercise(false))
         .await
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "sends a synthetic delegation prompt through a paid Antigravity account; child inference stays on loopback"]
 async fn native_antigravity_subscription_spawns_a_ycoding_child() {
-    tokio::time::timeout(Duration::from_secs(120), exercise(true))
+    ycoding_core::exec::timeout(Duration::from_secs(120), exercise(true))
         .await
         .unwrap();
 }
@@ -85,9 +85,9 @@ HOME={} exec {} "$@"
     );
     let mut configuration = parse_json(&configuration).unwrap();
     let child = if delegate {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (sent, received) = tokio::sync::oneshot::channel();
+        let (sent, received) = futures_channel::oneshot::channel();
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Some(sent)));
         let router = axum::Router::new().route("/chat/completions", axum::routing::post(move |body: axum::body::Bytes| {
             let request = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
@@ -107,7 +107,9 @@ HOME={} exec {} "$@"
         fields.insert("agents".into(), parse_json(r#"{"fixture-worker":{"mode":"subagent","description":"Synthetic worker for the delegation check","model":"openai/fixture-worker"}}"#).unwrap());
         fields.insert("providers".into(), parse_json(&format!(r#"{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"synthetic-only","baseURL":{}}},"models":{{"fixture-worker":{{"name":"Fixture worker","limit":{{"context":128000,"output":1024}},"capabilities":{{"input":["text"],"output":["text"]}}}}}}}}}}"#, quoted(&endpoint))).unwrap());
         Some((
-            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+            ycoding_core::exec::spawn_local(async move {
+                cyper_axum::serve(listener, router).await.unwrap()
+            }),
             received,
         ))
     } else {
@@ -178,7 +180,7 @@ HOME={} exec {} "$@"
             .any(|event| kind(event) == Some("session.tool.success")
                 && field(field(event, "data"), "callID") == call_id)
     );
-    if let Some((server, received)) = child {
+    if let Some((mut server, received)) = child {
         received.await.unwrap();
         let page = call(
             &client,

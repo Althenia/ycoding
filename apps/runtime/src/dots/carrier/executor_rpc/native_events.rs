@@ -17,8 +17,8 @@ pub struct Runtime {
 
 pub struct Connection {
     runtime: Runtime,
-    base: tokio::sync::OnceCell<Arc<NativeRegistration>>,
-    targets: tokio::sync::Mutex<BTreeMap<String, Arc<NativeRegistration>>>,
+    base: async_lock::OnceCell<Arc<NativeRegistration>>,
+    targets: maitake_sync::Mutex<BTreeMap<String, Arc<NativeRegistration>>>,
 }
 
 impl Runtime {
@@ -33,8 +33,8 @@ impl Runtime {
     pub fn connection(&self) -> Connection {
         Connection {
             runtime: self.clone(),
-            base: tokio::sync::OnceCell::new(),
-            targets: tokio::sync::Mutex::new(BTreeMap::new()),
+            base: async_lock::OnceCell::new(),
+            targets: maitake_sync::Mutex::new(BTreeMap::new()),
         }
     }
 }

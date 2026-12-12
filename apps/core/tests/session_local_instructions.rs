@@ -36,7 +36,7 @@ fn update_text(service: &Service, id: &session::Id) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn api_entry_changes_announce_only_at_instruction_boundaries_and_replay_hash_only_facts() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -205,7 +205,7 @@ async fn api_entry_changes_announce_only_at_instruction_boundaries_and_replay_ha
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn entry_scans_cross_pages_in_key_order_and_noop_removal_does_not_create_an_entry() {
     let store = support::store();
     let service = Service::new(store.client());

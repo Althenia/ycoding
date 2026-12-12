@@ -5,6 +5,12 @@ mod launcher;
 #[path = "support/production_owner.rs"]
 mod production_owner;
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    process::Command as AsyncCommand,
+};
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -17,13 +23,8 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::Command as AsyncCommand,
-    sync::{mpsc, watch},
-    time::timeout,
-};
 use ycoding_client::{Client, Endpoint, Location, Scope, Subscription, from_json, to_json};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     meeting::store::MeetingDatabase,
     platform::interaction::Value,
@@ -478,7 +479,7 @@ async fn verify_provider_protocol_conformance(
                 .reply_value(expected_reply.clone())
                 .unwrap_or_else(|_| panic!("{kind:?}: failed to send reply for {mcp_name}"));
         };
-        let (result, ()) = tokio::join!(call_fut, handle_fut);
+        let (result, ()) = futures_util::join!(call_fut, handle_fut);
         let result = result.unwrap_or_else(|error| {
             panic!("{kind:?}: tools/call failed for {mcp_name} with args {args}: {error}")
         });
@@ -595,7 +596,7 @@ async fn verify_provider_protocol_conformance(
         assert_eq!(proposal.arguments, dynamic_args);
         proposal.reply_value(dynamic_reply.clone()).unwrap();
     };
-    let (dyn_result, ()) = tokio::join!(dyn_call, dyn_handle);
+    let (dyn_result, ()) = futures_util::join!(dyn_call, dyn_handle);
     let dyn_result = dyn_result.unwrap();
     assert!(!dyn_result.is_error);
     assert_eq!(dyn_result.structured, Some(dynamic_reply));
@@ -643,32 +644,44 @@ async fn verify_provider_protocol_conformance(
 async fn verify_server_discover_wire(bridge: &Bridge) {
     let relay = bridge.relay();
     let mut command = AsyncCommand::new(&relay.command);
-    command
-        .args(&relay.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    command.args(&relay.args);
+    command.stdin(Stdio::piped()).unwrap();
+    command.stdout(Stdio::piped()).unwrap();
+    command.stderr(Stdio::null()).unwrap();
     for (key, value) in &relay.env {
         command.env(key, value);
     }
     let mut child = command.spawn().expect("failed to spawn provider MCP relay");
+    let pid = child.id();
     let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
+    let mut stdout = child.stdout.take().unwrap();
 
     let request = r#"{"jsonrpc":"2.0","id":"conformance-discover","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"roots":{}},"io.modelcontextprotocol/clientInfo":{"name":"ycoding-conformance","version":"1.0.0"}}}}"#;
-    stdin
-        .write_all(format!("{request}\n").as_bytes())
-        .await
-        .unwrap();
+    stdin.write_all(format!("{request}\n")).await.0.unwrap();
     stdin.flush().await.unwrap();
 
-    let mut line = String::new();
-    let bytes = timeout(Duration::from_secs(10), reader.read_line(&mut line))
-        .await
-        .expect("server/discover timed out")
-        .unwrap();
-    assert!(bytes > 0, "server/discover returned EOF");
+    let line = timeout(Duration::from_secs(10), async {
+        let mut raw = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            let BufResult(res, next) = stdout.read(buf).await;
+            buf = next;
+            let count = res.unwrap();
+            if count == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..count]);
+            if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+                raw.truncate(pos + 1);
+                break;
+            }
+        }
+        String::from_utf8(raw).unwrap()
+    })
+    .await
+    .expect("server/discover timed out");
+    assert!(!line.is_empty(), "server/discover returned EOF");
 
     let response: Value = line
         .trim()
@@ -701,8 +714,12 @@ async fn verify_server_discover_wire(bridge: &Bridge) {
     );
 
     drop(stdin);
-    let _ = timeout(Duration::from_secs(5), child.wait()).await;
-    let _ = child.kill().await;
+    if timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
 }
 
 fn prepare_provider_definitions(
@@ -765,7 +782,7 @@ fn prepare_provider_definitions(
     (name_map, prepared, schema_compatible)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn end_to_end_synthetic_harness_conformance() {
     timeout(Duration::from_secs(90), run_synthetic_harness_conformance())
         .await
@@ -786,7 +803,7 @@ async fn run_synthetic_harness_conformance() {
     let (cancel_release_tx, cancel_release_rx) = watch::channel(false);
     let recorded_for_server = recorded_bodies.clone();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let router = axum::Router::new().route(
         "/chat/completions",
@@ -859,8 +876,8 @@ async fn run_synthetic_harness_conformance() {
             }
         }),
     );
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router).await.unwrap();
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router).await.unwrap();
     });
 
     let configuration = format!(
@@ -1028,7 +1045,7 @@ async fn run_synthetic_harness_conformance() {
 // Tier 2: Live Subscription-Backed Conformance Tests
 // ============================================================================
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires live subscription"]
 async fn live_antigravity_subscription_conformance() {
     timeout(
@@ -1118,7 +1135,7 @@ HOME={} exec {} "$@"
     println!("LIVE_ANTIGRAVITY_CONFORMANCE_REPORT:\n{report:#}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "requires live subscription"]
 async fn live_claude_subscription_conformance() {
     timeout(
@@ -1314,16 +1331,16 @@ async fn run_live_subscription_conformance(setup: LiveProviderSetup) -> Value {
     let python3_bin = find_python3();
 
     // Local axum loopback mock OpenAI server for the configured subagent (`parity-worker`).
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let subagent_endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (worker_req_tx, mut worker_req_rx) = mpsc::unbounded_channel::<String>();
+    let (worker_req_tx, worker_req_rx) = async_channel::unbounded::<String>();
     let worker_router = axum::Router::new().route(
         "/chat/completions",
         axum::routing::post(move |body: axum::body::Bytes| {
             let tx = worker_req_tx.clone();
             async move {
                 let raw = std::str::from_utf8(&body).unwrap_or_default().to_owned();
-                let _ = tx.send(raw);
+                let _ = tx.try_send(raw);
                 (
                     [("content-type", "text/event-stream")],
                     sse_text("PARITY_WORKER_CHILD_COMPLETE"),
@@ -1331,8 +1348,8 @@ async fn run_live_subscription_conformance(setup: LiveProviderSetup) -> Value {
             }
         }),
     );
-    let worker_server = tokio::spawn(async move {
-        axum::serve(listener, worker_router).await.unwrap();
+    let mut worker_server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, worker_router).await.unwrap();
     });
 
     // Build permissions: allow explicit tools + provider shell, explicitly DENY write/edit.
@@ -1451,7 +1468,7 @@ async fn run_live_subscription_conformance(setup: LiveProviderSetup) -> Value {
     };
 
     // Wait briefly for the local external MCP server (`extmcp`) to finish connecting and expose tools.
-    let mcp_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mcp_deadline = std::time::Instant::now() + Duration::from_secs(15);
     loop {
         let status = rpc_call(
             &client,
@@ -1469,14 +1486,14 @@ async fn run_live_subscription_conformance(setup: LiveProviderSetup) -> Value {
             );
             break;
         }
-        if tokio::time::Instant::now() >= mcp_deadline {
+        if std::time::Instant::now() >= mcp_deadline {
             eprintln!(
                 "[{}] extmcp status after deadline: {}",
                 setup.provider_label, status_text
             );
             break;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(200)).await;
     }
 
     let session_1 = create_session(&client, &project_dir, "Live Conformance Session 1").await;
@@ -2653,7 +2670,7 @@ async fn wait_for_execution_outcome(subscription: &mut Subscription) -> JsonValu
 }
 
 async fn poll_session_usage_ready(client: &Client, session_id: &str) -> JsonValue {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     let payload = format!(r#"{{"params":{{"sessionID":{}}}}}"#, quoted(session_id));
     loop {
         match timeout(
@@ -2668,10 +2685,10 @@ async fn poll_session_usage_ready(client: &Client, session_id: &str) -> JsonValu
         {
             Ok(Ok(response)) => return to_json(response).unwrap(),
             Ok(Err(error))
-                if tokio::time::Instant::now() < deadline
+                if std::time::Instant::now() < deadline
                     && format!("{error:?}").contains("InvalidRequestError") =>
             {
-                tokio::time::sleep(Duration::from_millis(150)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(150)).await;
             }
             Ok(Err(error)) => panic!("session.usage failed: {error:?}"),
             Err(_) => panic!("session.usage timed out"),
@@ -2680,7 +2697,7 @@ async fn poll_session_usage_ready(client: &Client, session_id: &str) -> JsonValu
 }
 
 async fn poll_usage_dashboard_ready(client: &Client) -> JsonValue {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         let response = rpc_call(
             client,
@@ -2694,10 +2711,10 @@ async fn poll_usage_dashboard_ready(client: &Client) -> JsonValue {
             Some("ready") => return response,
             Some("preparing") => {
                 assert!(
-                    tokio::time::Instant::now() < deadline,
+                    std::time::Instant::now() < deadline,
                     "usage.dashboard stayed preparing past deadline"
                 );
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(100)).await;
             }
             other => panic!(
                 "unexpected usage.dashboard status {other:?}: {}",

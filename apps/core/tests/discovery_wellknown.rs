@@ -1,3 +1,10 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -5,11 +12,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
 };
 use ycoding_core::resources::discovery::wellknown::{self, Service};
 use ycoding_schema::{parse_json, stringify_json};
@@ -21,7 +23,7 @@ struct Server {
     manifest: Arc<Mutex<String>>,
     requests: Arc<Mutex<Vec<String>>>,
     stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 impl Server {
     async fn new() -> Self {
@@ -34,14 +36,14 @@ impl Server {
         let (stop, mut stopped) = oneshot::channel();
         let state = manifest.clone();
         let recorded = requests.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             loop {
-                let accepted = tokio::select! { _ = &mut stopped => break, accepted = listener.accept() => accepted.unwrap() };
+                let accepted = futures_util::select! { _ = &mut stopped => break, accepted = listener.accept().fuse() => accepted.unwrap() };
                 let (mut socket, _) = accepted;
                 let mut request = Vec::new();
                 loop {
-                    let mut chunk = [0; 4096];
-                    let read = socket.read(&mut chunk).await.unwrap();
+                    let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                    let read = res.unwrap();
                     request.extend_from_slice(&chunk[..read]);
                     if read == 0 || request.windows(4).any(|p| p == b"\r\n\r\n") {
                         break;
@@ -60,7 +62,7 @@ impl Server {
                 } else {
                     (404, "Not found".into())
                 };
-                socket.write_all(format!("HTTP/1.1 {status} response\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} response\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}", body.len())).await.0.unwrap();
             }
         });
         Self {
@@ -104,7 +106,7 @@ impl Drop for Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wellknown_resolves_embedded_then_remote_configs_with_explicit_variables_before_environment()
  {
     let server = Server::new().await;
@@ -151,7 +153,7 @@ async fn wellknown_resolves_embedded_then_remote_configs_with_explicit_variables
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wellknown_persists_sources_caches_entries_refreshes_atomically_and_signals_revisions() {
     let server = Server::new().await;
     let f = Fixture::new();
@@ -222,7 +224,7 @@ async fn wellknown_persists_sources_caches_entries_refreshes_atomically_and_sign
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wellknown_obsolete_plugin_declaration_keeps_runtime_plugins_and_other_settings_with_the_config_diagnostic()
  {
     let server = Server::new().await;
@@ -256,7 +258,7 @@ async fn wellknown_obsolete_plugin_declaration_keeps_runtime_plugins_and_other_s
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wellknown_remote_headers_are_case_insensitive_last_write_wins_and_override_accept() {
     let server = Server::new().await;
     let f = Fixture::new();
@@ -278,7 +280,7 @@ async fn wellknown_remote_headers_are_case_insensitive_last_write_wins_and_overr
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wellknown_refresh_preserves_null_presence_and_json_semantic_equality() {
     let server = Server::new().await;
     let f = Fixture::new();

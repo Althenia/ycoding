@@ -1,18 +1,19 @@
 use super::{Future, types::*};
+use crate::exec::TaskHandle;
+use futures_channel::oneshot;
+use see::sync as watch;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    sync::{oneshot, watch},
-    task::JoinHandle,
-};
 
 #[cfg(unix)]
-use tokio::{io::AsyncWriteExt, net::UnixStream};
+use compio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -26,6 +27,45 @@ pub trait Launcher: Send + Sync {
         response: Option<&'a Path>,
     ) -> Future<'a, Result<(), NativeError>>;
 }
+async fn run_status_with_timeout(
+    program: &'static str,
+    args: Vec<std::ffi::OsString>,
+    timeout: Duration,
+) -> bool {
+    crate::exec::spawn_local(async move {
+        let mut command = compio::process::Command::new(program);
+        command.args(args);
+        let _ = command.stdin(std::process::Stdio::null());
+        let _ = command.stdout(std::process::Stdio::null());
+        let _ = command.stderr(std::process::Stdio::null());
+        let Ok(child) = command.spawn() else {
+            return false;
+        };
+        #[cfg(unix)]
+        struct KillOnDrop(Option<u32>);
+        #[cfg(unix)]
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        let mut guard = KillOnDrop(Some(child.id()));
+        let result = crate::exec::timeout(timeout, child.wait()).await;
+        #[cfg(unix)]
+        if result.is_ok() {
+            guard.0 = None;
+        }
+        matches!(result, Ok(Ok(status)) if status.success())
+    })
+    .await
+    .unwrap_or(false)
+}
+
 pub struct LaunchServices;
 impl Launcher for LaunchServices {
     fn launch<'a>(
@@ -36,11 +76,12 @@ impl Launcher for LaunchServices {
     ) -> Future<'a, Result<(), NativeError>> {
         Box::pin(async move {
             use super::super::interaction::macos::{BUNDLE_ID, EXECUTABLE, SIGNING_SHA1};
+            use std::ffi::OsString;
 
             let failure =
                 |message| NativeError::new(Code::NativeFailure, message, Outcome::NotStarted);
             let executable = application.join("Contents/MacOS").join(EXECUTABLE);
-            match tokio::fs::metadata(executable).await {
+            match crate::exec::fs::metadata(executable).await {
                 Ok(metadata) if metadata.is_file() => {}
                 Ok(_) => return Err(failure("Native computer helper executable is not a file")),
                 Err(error)
@@ -63,35 +104,33 @@ impl Launcher for LaunchServices {
             }
             let requirement =
                 format!("=identifier \"{BUNDLE_ID}\" and certificate leaf = H\"{SIGNING_SHA1}\"");
-            let verification = tokio::process::Command::new("/usr/bin/codesign")
-                .args(["--verify", "--strict", "-R", &requirement])
-                .arg(application)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status();
-            if !matches!(tokio::time::timeout(Duration::from_secs(5), verification).await, Ok(Ok(status)) if status.success())
+            let verify_args = vec![
+                OsString::from("--verify"),
+                OsString::from("--strict"),
+                OsString::from("-R"),
+                OsString::from(requirement),
+                application.as_os_str().to_owned(),
+            ];
+            if !run_status_with_timeout("/usr/bin/codesign", verify_args, Duration::from_secs(5))
+                .await
             {
                 return Err(failure(
                     "Native computer helper signature verification failed",
                 ));
             }
-            let mut command = tokio::process::Command::new("/usr/bin/open");
-            command
-                .args(["-n", "-g", "-a"])
-                .arg(application)
-                .args(["--args", "--computer-control"])
-                .arg(request)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
+            let mut open_args = vec![
+                OsString::from("-n"),
+                OsString::from("-g"),
+                OsString::from("-a"),
+                application.as_os_str().to_owned(),
+                OsString::from("--args"),
+                OsString::from("--computer-control"),
+                request.as_os_str().to_owned(),
+            ];
             if let Some(response) = response {
-                command.arg(response);
+                open_args.push(response.as_os_str().to_owned());
             }
-            let result = tokio::time::timeout(Duration::from_secs(10), command.status()).await;
-            if matches!(result,Ok(Ok(status)) if status.success()) {
+            if run_status_with_timeout("/usr/bin/open", open_args, Duration::from_secs(10)).await {
                 return Ok(());
             }
             Err(failure("Native computer helper launch failed"))
@@ -99,13 +138,30 @@ impl Launcher for LaunchServices {
     }
 }
 
+enum ServiceCommand {
+    Invoke {
+        launcher: Arc<dyn Launcher>,
+        application: PathBuf,
+        request: Box<Request>,
+        signal: watch::Receiver<bool>,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<Success, NativeError>>,
+    },
+    Stop(oneshot::Sender<()>),
+}
+
+struct ServiceActor {
+    sender: async_channel::Sender<ServiceCommand>,
+    task: TaskHandle<()>,
+}
+
 pub struct NativeClient {
     platform: String,
     application: PathBuf,
     launcher: Arc<dyn Launcher>,
     timeout: Duration,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
-    service: Arc<tokio::sync::Mutex<Service>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
+    actor: Mutex<Option<ServiceActor>>,
 }
 impl NativeClient {
     pub fn new(
@@ -120,8 +176,50 @@ impl NativeClient {
             launcher,
             timeout,
             tasks: Mutex::new(Vec::new()),
-            service: Arc::new(tokio::sync::Mutex::new(Service::default())),
+            actor: Mutex::new(None),
         }
+    }
+    fn service_sender(&self) -> async_channel::Sender<ServiceCommand> {
+        let mut actor = self.actor.lock().unwrap_or_else(|e| e.into_inner());
+        actor
+            .get_or_insert_with(|| {
+                let (sender, receiver) = async_channel::unbounded();
+                let task = crate::exec::spawn_local(async move {
+                    let mut service = Service::default();
+                    while let Ok(command) = receiver.recv().await {
+                        match command {
+                            ServiceCommand::Invoke {
+                                launcher,
+                                application,
+                                request,
+                                signal,
+                                timeout,
+                                reply,
+                            } => {
+                                let result = service
+                                    .invoke(
+                                        launcher.as_ref(),
+                                        &application,
+                                        *request,
+                                        signal,
+                                        timeout,
+                                    )
+                                    .await;
+                                let _ = reply.send(result);
+                            }
+                            ServiceCommand::Stop(reply) => {
+                                service.stop().await;
+                                let _ = reply.send(());
+                                return;
+                            }
+                        }
+                    }
+                    service.stop().await;
+                });
+                ServiceActor { sender, task }
+            })
+            .sender
+            .clone()
     }
     pub async fn invoke(&self, request: Request) -> Result<Success, NativeError> {
         let (_, signal) = watch::channel(false);
@@ -142,19 +240,45 @@ impl NativeClient {
         let launcher = self.launcher.clone();
         let application = self.application.clone();
         let timeout = self.timeout;
-        let service = self.service.clone();
         let (sender, receiver) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            let result = if request.operation == Operation::DisplayHold {
-                handoff(launcher.as_ref(), &application, request, timeout).await
-            } else {
-                let mut service = service.lock().await;
-                service
-                    .invoke(launcher.as_ref(), &application, request, signal, timeout)
+        let task = if request.operation == Operation::DisplayHold {
+            crate::exec::spawn(async move {
+                let result = handoff(launcher.as_ref(), &application, request, timeout).await;
+                let _ = sender.send(result);
+            })
+        } else {
+            let service = self.service_sender();
+            crate::exec::spawn(async move {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let result = if service
+                    .send(ServiceCommand::Invoke {
+                        launcher,
+                        application,
+                        request: Box::new(request),
+                        signal,
+                        timeout,
+                        reply: reply_tx,
+                    })
                     .await
-            };
-            let _ = sender.send(result);
-        });
+                    .is_ok()
+                {
+                    reply_rx.await.unwrap_or_else(|_| {
+                        Err(NativeError::new(
+                            Code::UnknownOutcome,
+                            "Native helper settlement task failed",
+                            Outcome::Unknown,
+                        ))
+                    })
+                } else {
+                    Err(NativeError::new(
+                        Code::UnknownOutcome,
+                        "Native helper settlement task failed",
+                        Outcome::Unknown,
+                    ))
+                };
+                let _ = sender.send(result);
+            })
+        };
         self.tasks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -178,7 +302,13 @@ impl NativeClient {
                 )
             })?;
         }
-        self.service.lock().await.stop().await;
+        let actor = self.actor.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(actor) = actor {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let _ = actor.sender.send(ServiceCommand::Stop(reply_tx)).await;
+            let _ = reply_rx.await;
+            let _ = actor.task.await;
+        }
         Ok(())
     }
 }
@@ -209,24 +339,20 @@ impl Service {
         self.directory = None;
     }
 
+    #[cfg(unix)]
     async fn terminate(&mut self) {
-        #[cfg(unix)]
-        {
-            self.socket = None;
-        }
+        self.socket = None;
         if let Some(directory) = &self.directory
-            && let Ok(pid) = tokio::fs::read_to_string(directory.0.join("pid")).await
+            && let Ok(pid) = crate::exec::fs::read_to_string(directory.0.join("pid")).await
             && let Ok(pid) = pid.trim().parse::<i32>()
             && pid > 0
         {
-            let _ = tokio::process::Command::new("/bin/kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await;
+            let mut command = compio::process::Command::new("/bin/kill");
+            command.args(["-TERM", &pid.to_string()]);
+            let _ = command.stdin(std::process::Stdio::null());
+            let _ = command.stdout(std::process::Stdio::null());
+            let _ = command.stderr(std::process::Stdio::null());
+            let _ = command.status().await;
         }
         self.directory = None;
     }
@@ -267,12 +393,12 @@ impl Service {
                 private_write(&handoff, &serde_json::json!({"action":"service","controlDirectory":directory,"ownerPID":std::process::id()}).to_string()).map_err(|_| launch_failed())?;
                 launcher.launch(application, &handoff, None).await?;
                 let path = directory.join("computer-use.sock");
-                tokio::time::timeout(Duration::from_secs(5), async {
+                crate::exec::timeout(Duration::from_secs(5), async {
                     loop {
                         if let Ok(socket) = UnixStream::connect(&path).await {
                             return socket;
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        crate::exec::sleep(Duration::from_millis(100)).await;
                     }
                 })
                 .await
@@ -320,14 +446,16 @@ impl Service {
             return Err(ExchangeError::Transport);
         }
         let socket = self.socket.as_mut().ok_or(ExchangeError::Transport)?;
-        let result = tokio::time::timeout(timeout, async {
+        let result = crate::exec::timeout(timeout, async {
             socket
-                .write_all(&(bytes.len() as u32).to_le_bytes())
+                .write_all((bytes.len() as u32).to_le_bytes().to_vec())
                 .await
+                .0
                 .map_err(|_| ExchangeError::Transport)?;
             socket
-                .write_all(&bytes)
+                .write_all(bytes)
                 .await
+                .0
                 .map_err(|_| ExchangeError::Transport)?;
             let length = socket
                 .read_u32_le()
@@ -336,11 +464,8 @@ impl Service {
             if length == 0 || length > MAX_FRAME_BYTES {
                 return Err(ExchangeError::Invalid);
             }
-            let mut bytes = vec![0; length];
-            socket
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|_| ExchangeError::Transport)?;
+            let compio::BufResult(res, bytes) = socket.read_exact(Vec::with_capacity(length)).await;
+            res.map_err(|_| ExchangeError::Transport)?;
             let response: Value =
                 serde_json::from_slice(&bytes).map_err(|_| ExchangeError::Invalid)?;
             if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
@@ -513,7 +638,7 @@ async fn handoff(
     let request_path = directory.0.join("request.json");
     let response_path = directory.0.join("response.json");
     private_write(&request_path, &request.encode().to_string()).map_err(|_| failure())?;
-    let (changes, mut events) = tokio::sync::mpsc::channel(16);
+    let (changes, events) = async_channel::bounded(16);
     let mut watcher =
         notify::recommended_watcher(move |event: Result<notify::Event, notify::Error>| {
             let _ = changes.try_send(event);
@@ -531,13 +656,19 @@ async fn handoff(
         .map_err(|_| failure())?;
     let read = async {
         loop {
-            match tokio::fs::File::open(&response_path).await {
-                Ok(file) => {
-                    let mut bytes = Vec::new();
-                    file.take((MAX_RESPONSE_BYTES + 1) as u64)
-                        .read_to_end(&mut bytes)
-                        .await
-                        .map_err(|_| failure())?;
+            let path = response_path.clone();
+            let opened = crate::exec::spawn_blocking(move || {
+                use std::io::Read;
+                let file = std::fs::File::open(&path)?;
+                let mut bytes = Vec::new();
+                file.take((MAX_RESPONSE_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)?;
+                std::io::Result::Ok(bytes)
+            })
+            .await
+            .map_err(|_| failure())?;
+            match opened {
+                Ok(bytes) => {
                     if bytes.len() > MAX_RESPONSE_BYTES {
                         return Err(failure());
                     }
@@ -547,12 +678,12 @@ async fn handoff(
                 Err(_) => return Err(failure()),
             }
             match events.recv().await {
-                Some(Ok(_)) => {}
+                Ok(Ok(_)) => {}
                 _ => return Err(failure()),
             }
         }
     };
-    let output = tokio::time::timeout(timeout, read)
+    let output = crate::exec::timeout(timeout, read)
         .await
         .map_err(|_| failure())??;
     decode_response(&output, request.operation).map_err(|error| {

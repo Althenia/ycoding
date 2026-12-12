@@ -1,5 +1,6 @@
+use futures_channel::oneshot;
+use see::sync as watch;
 use std::sync::{Mutex, MutexGuard};
-use tokio::sync::{oneshot, watch};
 
 pub fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
@@ -32,6 +33,9 @@ impl Signal {
                 return;
             }
             if receiver.changed().await.is_err() {
+                if *receiver.borrow_and_update() {
+                    return;
+                }
                 return std::future::pending::<()>().await;
             }
         }
@@ -50,7 +54,7 @@ impl Abort {
     }
 
     pub fn abort(&self) {
-        self.0.send_replace(true);
+        let _ = self.0.send_replace(true);
     }
 }
 

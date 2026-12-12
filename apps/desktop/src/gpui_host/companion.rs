@@ -682,7 +682,7 @@ impl Desktop {
             description,
             Some(self.companion.state.open && self.visible_companion_tab() == Tab::Context),
             Rc::new(move || {
-                let _ = sender.send(super::Action::Companion(Action::Context));
+                let _ = sender.try_send(super::Action::Companion(Action::Context));
             }),
         )
         .flex()
@@ -790,7 +790,7 @@ impl Desktop {
             },
             content,
             Rc::new(move |action| {
-                let _ = sender.send(super::Action::Companion(action));
+                let _ = sender.try_send(super::Action::Companion(action));
             }),
         )
     }
@@ -1193,7 +1193,7 @@ impl Desktop {
             prefs,
             full,
             Rc::new(move |change| {
-                let _ = sender.send(super::Action::Presentation(change));
+                let _ = sender.try_send(super::Action::Presentation(change));
             }),
         ));
         let mut filters = column();
@@ -1566,7 +1566,8 @@ impl Desktop {
                 detail.clone(),
                 Some(open),
                 Rc::new(move || {
-                    let _ = sender.send(super::Action::Companion(Action::Disclosure(POLICY_TITLE)));
+                    let _ =
+                        sender.try_send(super::Action::Companion(Action::Disclosure(POLICY_TITLE)));
                 }),
             ))
             .child(gpui_view::action_button(
@@ -1576,7 +1577,7 @@ impl Desktop {
                 Some(open),
                 Rc::new(move || {
                     let _ = execution_sender
-                        .send(super::Action::Companion(Action::Disclosure(POLICY_TITLE)));
+                        .try_send(super::Action::Companion(Action::Disclosure(POLICY_TITLE)));
                 }),
             ));
         let mut body = body.child(footer);
@@ -1732,19 +1733,18 @@ impl Desktop {
             ] {
                 let sender = self.sender.clone();
                 let owner = owner.clone();
-                row = row.child(gpui_view::action_button(
-                    format!("companion-policy-{label}-{}", mode.value()),
-                    mode_label.into(),
-                    format!("{label} {mode_label}"),
-                    Some(modes.0[index] == mode),
-                    Rc::new(move || {
-                        let _ = sender.send(super::Action::Companion(Action::StageAutonomy(
-                            owner.clone(),
-                            index,
-                            mode,
-                        )));
-                    }),
-                ));
+                row =
+                    row.child(gpui_view::action_button(
+                        format!("companion-policy-{label}-{}", mode.value()),
+                        mode_label.into(),
+                        format!("{label} {mode_label}"),
+                        Some(modes.0[index] == mode),
+                        Rc::new(move || {
+                            let _ = sender.try_send(super::Action::Companion(
+                                Action::StageAutonomy(owner.clone(), index, mode),
+                            ));
+                        }),
+                    ));
             }
             let saved = self.companion_data().and_then(|data| match &data.context {
                 Read::Ready(context) => context.defaults.as_ref().ok().copied(),

@@ -1,5 +1,5 @@
 use std::{ops::Bound, path::PathBuf, process::Command, sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     job,
     process::guardrails::{Guardrails, Limits, Settings},
@@ -28,7 +28,7 @@ mod support;
 
 struct Consumer {
     store: store::Service,
-    started: mpsc::UnboundedSender<session::Id>,
+    started: async_channel::Sender<session::Id>,
     restarting: bool,
 }
 
@@ -38,7 +38,7 @@ impl Runner for Consumer {
         let started = self.started.clone();
         let restarting = self.restarting;
         Box::pin(async move {
-            started.send(request.session_id.clone()).unwrap();
+            started.try_send(request.session_id.clone()).unwrap();
             if !restarting {
                 return Err(Error::Interrupted(request.cancellation.cancelled().await));
             }
@@ -129,7 +129,7 @@ fn cancelled_child_notification_survives_closed_execution_and_process_restart_ex
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 #[ignore = "invoked in two fresh processes by the notification restart boundary test"]
 async fn notification_shutdown_phase() {
     timeout(Duration::from_secs(30), phase()).await.unwrap();
@@ -184,7 +184,7 @@ async fn phase() {
             .unwrap();
     }
     let sessions = store::Service::new(store.client());
-    let (started, mut received) = mpsc::unbounded_channel();
+    let (started, received) = async_channel::unbounded();
     let execution = execution::Execution::install(
         sessions.clone(),
         Arc::new(Placement(Arc::new(Consumer {

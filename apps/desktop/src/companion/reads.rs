@@ -189,7 +189,7 @@ pub(crate) async fn read(
         Query::Bridges => Output::Bridges(
             async {
                 let lease = lease?;
-                let (dots, remote) = tokio::join!(
+                let (dots, remote) = futures_util::join!(
                     workspace.read(&lease, "dots.get", machine(), json!({})),
                     workspace.read(&lease, "remote.get", machine(), json!({})),
                 );
@@ -274,7 +274,7 @@ async fn context(
         }
         Ok(json!({"tasks":values,"history":if partial { "partial" } else { "retained" }}))
     };
-    let (todos, diagnostics, usage, tasks, compact, guardrails, policy, defaults) = tokio::join!(
+    let (todos, diagnostics, usage, tasks, compact, guardrails, policy, defaults) = futures_util::join!(
         load("session.todo.list"),
         load("session.diagnostics"),
         load("session.usage"),

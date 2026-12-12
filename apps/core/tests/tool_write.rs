@@ -12,7 +12,7 @@ use ycoding_core::{
 };
 use ycoding_schema::{JsonValue, parse_json, permission};
 
-#[tokio::test]
+#[compio::test]
 async fn creates_overwrites_preserves_bom_and_permission_denial_has_no_effect() {
     let fixture = Fixture::default();
     fixture.session("ses_write", None, 2, false, None);

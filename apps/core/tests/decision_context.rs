@@ -508,16 +508,16 @@ fn reconsider<T>(fingerprint: &LosslessString) -> Reconsider<T> {
 }
 
 async fn until(condition: impl Fn() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .expect("condition holds");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_reconsideration_ignores_a_durable_rejection_and_settles_once() {
     let harness = Harness::new();
     let fixture = &harness.fixture;
@@ -540,7 +540,7 @@ async fn auto_reconsideration_ignores_a_durable_rejection_and_settles_once() {
     );
 
     let permissions = fixture.permissions();
-    let waiting = tokio::spawn({
+    let waiting = ycoding_core::exec::spawn({
         let permissions = permissions.clone();
         let request = request(&session, "per_member");
         async move { permissions.assert(request, None).await }
@@ -564,7 +564,7 @@ async fn auto_reconsideration_ignores_a_durable_rejection_and_settles_once() {
     assert!(settled.settled);
     assert_eq!(settled.outcome, DecisionOutcome::Allowed);
     assert_eq!(settled.via, Some("auto-permission"));
-    tokio::time::timeout(BOUND, waiting)
+    ycoding_core::exec::timeout(BOUND, waiting)
         .await
         .unwrap()
         .unwrap()
@@ -619,7 +619,7 @@ fn invalid<T>(fingerprint: &LosslessString) -> Reconsider<T> {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enabling_auto_settles_a_manual_ask_without_coordinator_attribution() {
     let harness = Harness::new();
     let fixture = &harness.fixture;
@@ -632,7 +632,7 @@ async fn enabling_auto_settles_a_manual_ask_without_coordinator_attribution() {
         None,
     );
     let permissions = fixture.permissions();
-    let waiting = tokio::spawn({
+    let waiting = ycoding_core::exec::spawn({
         let permissions = permissions.clone();
         let request = request(&session, "per_member");
         async move { permissions.assert(request, None).await }
@@ -662,7 +662,7 @@ async fn enabling_auto_settles_a_manual_ask_without_coordinator_attribution() {
     );
     let before = stored_autonomy(fixture, "ses_member");
     permissions.reconcile_autonomy(&session).unwrap();
-    tokio::time::timeout(BOUND, waiting)
+    ycoding_core::exec::timeout(BOUND, waiting)
         .await
         .unwrap()
         .unwrap()
@@ -753,13 +753,13 @@ async fn settled(
     >,
 ) -> Result<ycoding_core::process::guardrails::Reservation, ycoding_core::process::guardrails::Error>
 {
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .expect("guardrail settlement timed out")
         .expect("guardrail sender dropped")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enabling_auto_settles_a_manual_review_without_coordinator_attribution() {
     let harness = Harness::new();
     let root = harness.fixture.session_with(
@@ -823,7 +823,7 @@ async fn enabling_auto_settles_a_manual_review_without_coordinator_attribution()
     assert_eq!(second.outcome, DecisionOutcome::Stale);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_reconsideration_approves_a_pending_guardrail_review_even_after_prior_rejection() {
     let harness = Harness::new();
     let root = harness.fixture.session_with(
@@ -863,7 +863,7 @@ async fn auto_reconsideration_approves_a_pending_guardrail_review_even_after_pri
     settled(second.wait.unwrap()).await.unwrap().release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_requests_concatenate_by_kind_before_truncating() {
     let harness = Harness::new();
     let fixture = &harness.fixture;
@@ -891,7 +891,7 @@ async fn pending_requests_concatenate_by_kind_before_truncating() {
     )
     .unwrap();
     let _waiting_form = forms.ask(question).unwrap();
-    let waiting = tokio::spawn({
+    let mut waiting = ycoding_core::exec::spawn({
         let permissions = permissions.clone();
         let mut request = request(&member, "per_newer");
         request.action = "read".into();

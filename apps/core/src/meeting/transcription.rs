@@ -1,15 +1,19 @@
 use super::BoxFuture;
 use super::config::{TranscriptionConfig, number};
 use super::pcm::{AudioChunk, samples_base64};
-use crate::platform::process::{self, Chunk, Control, KillOptions, KillSignal, StreamKind};
+use crate::exec::TaskHandle;
+use crate::platform::process::{
+    self, Control, KillOptions, KillSignal, OutputReceiver, StreamKind,
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 
 const WORKER_SOURCE: &str = include_str!("../../../../extensions/meeting/python/worker.py");
 const MAX_REQUEST_BYTES: usize = 12 * 1024 * 1024;
@@ -570,13 +574,13 @@ impl Shared {
 struct Live {
     control: Control,
     exit: watch::Receiver<bool>,
-    monitor: JoinHandle<()>,
+    monitor: TaskHandle<()>,
 }
 
 struct Worker {
     config: TranscriptionConfig,
     shared: Arc<Shared>,
-    live: tokio::sync::Mutex<Option<Live>>,
+    live: maitake_sync::Mutex<Option<Live>>,
 }
 
 impl Worker {
@@ -589,7 +593,7 @@ impl Worker {
                 pending: Mutex::new(HashMap::new()),
                 stderr_tail: Mutex::new(String::new()),
             }),
-            live: tokio::sync::Mutex::new(None),
+            live: maitake_sync::Mutex::new(None),
         }
     }
 
@@ -619,9 +623,9 @@ impl Worker {
             )));
         };
         let (exited, exit) = watch::channel(false);
-        let reader = tokio::spawn(read_output(self.shared.clone(), control.clone(), output));
+        let reader = crate::exec::spawn(read_output(self.shared.clone(), control.clone(), output));
         let shared = self.shared.clone();
-        let monitor = tokio::spawn(async move {
+        let monitor = crate::exec::spawn(async move {
             let status = child.wait().await.ok().and_then(|exit| exit.code);
             let _ = reader.await;
             shared.fail_all(TranscriptionError::failure(format!(
@@ -682,9 +686,13 @@ impl Worker {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
-            result = &mut response => result.unwrap_or_else(|_| Err(TranscriptionError::failure("Transcription worker is unavailable"))),
-            _ = tokio::time::sleep(Duration::from_millis(self.config.request_timeout_ms)) => {
+        let sleep =
+            crate::exec::sleep(Duration::from_millis(self.config.request_timeout_ms)).fuse();
+        let cancelled = cancelled.fuse();
+        futures_util::pin_mut!(sleep, cancelled);
+        futures_util::select! {
+            result = response => result.unwrap_or_else(|_| Err(TranscriptionError::failure("Transcription worker is unavailable"))),
+            _ = sleep => {
                 let error = self.shared.fail_all(TranscriptionError::failure("Transcription worker request timed out"));
                 let _ = control.kill(KillOptions { signal: KillSignal::Kill, force_kill_after: Some(Duration::ZERO) }).await;
                 Err(error)
@@ -711,7 +719,7 @@ impl Worker {
                 force_kill_after: Some(TERMINATE_GRACE),
             })
             .await;
-        if tokio::time::timeout(EXIT_WAIT, live.exit.wait_for(|exited| *exited))
+        if crate::exec::timeout(EXIT_WAIT, live.exit.wait_for(|exited| *exited))
             .await
             .is_err()
         {
@@ -723,7 +731,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if let Ok(live) = self.live.try_lock()
+        if let Some(live) = self.live.try_lock()
             && let Some(live) = live.as_ref()
         {
             live.control.terminate_now();
@@ -731,9 +739,9 @@ impl Drop for Worker {
     }
 }
 
-async fn read_output(shared: Arc<Shared>, control: Control, mut output: mpsc::Receiver<Chunk>) {
+async fn read_output(shared: Arc<Shared>, control: Control, output: OutputReceiver) {
     let mut buffer: Vec<u8> = Vec::new();
-    while let Some(chunk) = output.recv().await {
+    while let Ok(chunk) = output.recv().await {
         match chunk.kind {
             StreamKind::Stderr => shared.append_stderr(&chunk.bytes),
             StreamKind::Stdout => {

@@ -147,7 +147,7 @@ async fn update(
     }).unwrap().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_active_list_resolves_workspace_roots_limit_and_bidirectional_cursors() {
     let fixture = Fixture::new().await;
     let third = format!("{}_third", fixture.root);
@@ -225,7 +225,7 @@ async fn remote_active_list_resolves_workspace_roots_limit_and_bidirectional_cur
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_pinned_list_orders_pinned_first_then_newest() {
     let fixture = Fixture::new().await;
     update(&fixture.root, 100, None, "build", false, false).await;
@@ -261,7 +261,7 @@ async fn remote_pinned_list_orders_pinned_first_then_newest() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn identical_local_and_remote_queries_keep_their_distinct_cursor_boundaries() {
     let fixture = Fixture::new().await;
     let query = v5::SessionsQuery {
@@ -299,7 +299,7 @@ async fn identical_local_and_remote_queries_keep_their_distinct_cursor_boundarie
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_summary_search_matches_agent_and_model_fields_without_changing_title_search() {
     let fixture = Fixture::new().await;
     update(&fixture.root, 100, None, "NeedleAgent", false, false).await;
@@ -592,7 +592,7 @@ fn base64url(bytes: &[u8]) -> String {
     output
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn active_pages_classify_roots_by_request_attention_running_and_loss() {
     let fixture = Fixture::new().await;
     let mixed = mixed(&fixture).await;
@@ -688,7 +688,7 @@ async fn active_pages_classify_roots_by_request_attention_running_and_loss() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn page_status_is_computed_only_for_active_order_or_a_status_filter() {
     let fixture = Fixture::new().await;
     let workspace = workspace(&fixture).await;
@@ -729,7 +729,7 @@ async fn page_status_is_computed_only_for_active_order_or_a_status_filter() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn cursor_walks_cross_waiting_running_and_idle_without_skips_and_status_names_only_page_roots()
  {
     let fixture = Fixture::new().await;
@@ -806,7 +806,7 @@ async fn cursor_walks_cross_waiting_running_and_idle_without_skips_and_status_na
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn active_cursors_go_stale_when_classification_or_filters_change() {
     let fixture = Fixture::new().await;
     let mixed = mixed(&fixture).await;
@@ -856,7 +856,7 @@ async fn active_cursors_go_stale_when_classification_or_filters_change() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn around_refreshes_a_window_of_the_active_list_and_keeps_bidirectional_cursors() {
     let fixture = Fixture::new().await;
     let mixed = mixed(&fixture).await;
@@ -951,7 +951,7 @@ async fn around_refreshes_a_window_of_the_active_list_and_keeps_bidirectional_cu
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn invalid_status_window_and_active_cursor_combinations_are_rejected() {
     let fixture = Fixture::new().await;
     let query = roots(workspace(&fixture).await);
@@ -1076,7 +1076,7 @@ async fn invalid_status_window_and_active_cursor_combinations_are_rejected() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn live_waiters_and_open_reviews_make_roots_wait_until_they_settle() {
     let fixture = Fixture::new().await;
     let query = roots(workspace(&fixture).await);

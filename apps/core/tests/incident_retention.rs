@@ -149,7 +149,7 @@ fn model_guidance_is_a_built_in_instruction_that_capabilities_can_turn_off() {
     let _ = fs::remove_dir_all(root);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn incident_cleanup_deletes_bounded_batches_before_the_cutoff_and_keeps_the_boundary() {
     let store = harness::store();
     let h = Harness::new();
@@ -175,7 +175,7 @@ async fn incident_cleanup_deletes_bounded_batches_before_the_cutoff_and_keeps_th
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn incidents_outlive_session_record_cleanup_until_their_own_retention() {
     let store = harness::store();
     let h = Harness::new();
@@ -190,7 +190,7 @@ async fn incidents_outlive_session_record_cleanup_until_their_own_retention() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_blocked_backup_prevents_incident_deletion_until_a_verified_backup_exists() {
     let h = Harness::new();
     std::fs::create_dir_all(&h.root).unwrap();

@@ -818,7 +818,7 @@ test("one release run gates publication and deployment on its own verification a
   ])
   expect(workflow).toContain("permissions:\n  contents: read\n")
   const verify = workflowJob(workflow, "verify-source")
-  expect(verify).not.toContain("secrets.")
+  expect(verify.replace(/secrets\.SCCACHE_R2_(READ_)?(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toContain("secrets.")
   expect(verify).not.toContain("token:")
   expect(verify).not.toContain("permissions:")
   expect(verify).toContain("persist-credentials: false")
@@ -888,7 +888,7 @@ test("Apple Silicon runtime compilation always embeds current identity and uploa
   expect(compile.run).toContain('cargo build --timings --locked --manifest-path Cargo.toml --release -p ycoding-runtime --bin ycoding-runtime')
   expect(jobStep(darwinJob, "Compile native release launchers").if).toBe(needsNativeCompile)
   expect(jobStep(darwinJob, "Verify unsigned Apple Silicon executables").if).toBeUndefined()
-  expect(darwinBuild).not.toMatch(/sccache|bin-ycoding-runtime\*|RUSTC_WRAPPER/i)
+  expect(darwinBuild).not.toMatch(/bin-ycoding-runtime\*/)
   const timings = jobStep(darwinJob, "Upload release build timings")
   expect(timings.if).toBe(`steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`)
   expect(timings.uses).toMatch(/^actions\/upload-artifact@[a-f0-9]{40}$/)
@@ -945,8 +945,8 @@ test("test workflow saves generic Rust dependency caches only after workspace ar
   expect(save).toContain("cache-hit: ${{ steps.native-rust.outputs.cargo-cache-hit }}")
   expect(save).toContain("build-succeeded: ${{ matrix.suite == 'tui-runtime' && steps.native-build.outcome == 'success' || steps.project-tests.outcome == 'success' }}")
   expect(verify).toContain("      - name: Setup Rust for native contracts\n        id: native-rust\n")
-  expect(verify).not.toContain("secrets.")
-  for (const job of ["build", "native-windows"]) expect(workflowJob(testWorkflow, job)).not.toContain("secrets.")
+  expect(verify.replace(/secrets\.SCCACHE_R2_(READ_)?(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toContain("secrets.")
+  for (const job of ["build", "native-windows"]) expect(workflowJob(testWorkflow, job).replace(/secrets\.SCCACHE_R2_(READ_)?(ACCESS_KEY_ID|SECRET_ACCESS_KEY)/g, "")).not.toContain("secrets.")
 })
 
 test("source and package jobs reject unsafe tags and missing notes before setup", () => {
@@ -1403,6 +1403,7 @@ test("preparation builds the full unsigned native set without running Desktop pa
     "Check prepared Apple Silicon executables": "steps.native-cache.outcome == 'success' && steps.native-cache.outputs.cache-hit == 'true'",
     "Compile native release launchers": needsNativeCompile,
     "Upload release build timings": `steps.compile-runtime.outcome == 'success' && (${packagesAppleRuntime})`,
+    "Report sccache statistics": "${{ always() }}",
     "Sign and stage Apple Silicon release runtime": packagesAppleRuntime,
     "Upload Apple Silicon release runtime": packagesAppleRuntime,
     "Stage native executables": targetIs("full"),
@@ -1411,11 +1412,11 @@ test("preparation builds the full unsigned native set without running Desktop pa
     "Upload native archive": targetIs("full"),
     "Save prepared Apple Silicon executables": `${defaultBranchDispatch} && steps.native-key.outcome == 'success' && steps.native-cache.outputs.cache-hit != 'true' && ${targetIs("prepare")}`,
     "Remove macOS signing keychain": `always() && (${packagesAppleRuntime})`,
+    ...Object.fromEntries(["Install Bun", "Import macOS signing identity"].map((name) => [name, packagesAppleRuntime])),
     ...Object.fromEntries([
-      "Install Bun", "Import macOS signing identity", "Build desktop app",
-      "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive", "Verify archived Desktop signatures",
-      "Upload desktop archive",
-    ].map((name) => [name, packagesAppleRuntime])),
+      "Build desktop app", "Verify desktop backend version", "Verify desktop signature", "Upload Desktop build receipt", "Create and validate desktop archive",
+      "Verify archived Desktop signatures", "Upload desktop archive",
+    ].map((name) => [name, targetIs("desktop")])),
   })
   const preparation = steps.filter((step) => step.name !== "Verify release tag provenance" &&
     step.if !== targetIs("full") && !step.if?.includes(targetIs("desktop")))

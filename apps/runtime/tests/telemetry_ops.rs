@@ -29,9 +29,9 @@ fn ordinal_at(ordinal: usize) -> String {
 fn current_operations() -> Vec<i32> {
     (1..=77).chain(86..=92).chain(105..=124).collect()
 }
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn authenticated_global_consent_append_page_opt_out_and_keep_awake_wire() {
-    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
         let mut settings = services(LocalAuth::with_password("telemetry-test"), true);
         settings.core.as_mut().unwrap().keep_awake =
             ycoding_core::platform::keep_awake::Service::with_command(

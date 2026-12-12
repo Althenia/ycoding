@@ -29,7 +29,7 @@ pub struct AccountCatalog {
     pub claude: Option<auth::claude::Store>,
     pub environment: BTreeMap<String, String>,
     pub endpoints: BTreeMap<String, String>,
-    http: reqwest::Client,
+    http: crate::exec::HttpClient,
     accounts: Vec<Inventory>,
     source: Option<String>,
     next_reconcile: i64,
@@ -45,12 +45,13 @@ impl AccountCatalog {
             environment,
             claude: None,
             endpoints: BTreeMap::new(),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(3))
-                .build()
-                .map_err(|_| models_dev::Error::Request)?,
+            http: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
             accounts: Vec::new(),
             source: None,
             next_reconcile: 0,
@@ -533,12 +534,15 @@ impl AccountCatalog {
                 .map_err(|_| models_dev::Error::InvalidSource)?;
             url.query_pairs_mut()
                 .append_pair("client_version", "0.157.1");
-            let response = async {
+            let response = crate::exec::timeout(std::time::Duration::from_secs(3), async {
                 json(
                     self.http
                         .get(url)
+                        .map_err(|_| models_dev::Error::Request)?
                         .bearer_auth(token)
+                        .map_err(|_| models_dev::Error::Request)?
                         .header("chatgpt-account-id", account)
+                        .map_err(|_| models_dev::Error::Request)?
                         .header(
                             "User-Agent",
                             self.preparation
@@ -549,14 +553,16 @@ impl AccountCatalog {
                                     format!("ycoding/{}", env!("CARGO_PKG_VERSION"))
                                 }),
                         )
+                        .map_err(|_| models_dev::Error::Request)?
                         .send()
                         .await
                         .map_err(|_| models_dev::Error::Request)?,
                 )
                 .await
-            }
+            })
             .await
-            .ok();
+            .ok()
+            .and_then(Result::ok);
             for model in &mut record.models {
                 model.daybreak = None;
             }
@@ -664,7 +670,7 @@ pub fn eligible(id: &str) -> bool {
         .unwrap_or(0);
     major > 5 || major == 5 && minor > 4
 }
-async fn json(response: reqwest::Response) -> Result<JsonValue, models_dev::Error> {
+async fn json(response: cyper::Response) -> Result<JsonValue, models_dev::Error> {
     if !response.status().is_success() {
         return Err(models_dev::Error::Request);
     }

@@ -22,7 +22,7 @@ fn extended_goal_state_survives_a_persistence_round_trip() {
     assert_eq!(State::read(Some(&value)).encode(), value);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn acceptance_time_is_recorded_on_set_and_resume_and_kept_through_iterations() {
     let now = || {
         std::time::SystemTime::now()
@@ -44,7 +44,7 @@ async fn acceptance_time_is_recorded_on_set_and_resume_and_kept_through_iteratio
         "{encoded}"
     );
 
-    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(3)).await;
     service.advance(&id).await.unwrap();
     service.report(&id).await.unwrap();
     service
@@ -78,7 +78,7 @@ async fn acceptance_time_is_recorded_on_set_and_resume_and_kept_through_iteratio
     assert!(resumed_at > accepted);
     assert_eq!((resumed.iteration, resumed.no_progress), (1, 1));
 
-    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    ycoding_core::exec::sleep(std::time::Duration::from_millis(3)).await;
     let replaced = service
         .change(
             &id,
@@ -104,7 +104,7 @@ async fn acceptance_time_is_recorded_on_set_and_resume_and_kept_through_iteratio
     assert_eq!(reread.goal.unwrap().accepted, replaced.accepted);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_recovery_interrupts_accepted_work_and_preserves_the_generation_fence() {
     use ycoding_core::session::autonomy::{RequestFailure, RequestStatus};
     let store = support::store();
@@ -167,7 +167,7 @@ async fn goal_recovery_interrupts_accepted_work_and_preserves_the_generation_fen
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failures_recover_once_per_fingerprint_and_condition_without_spending_retries() {
     use ycoding_core::session::autonomy::{FailureCause, GoalPhase, GoalWait};
     let store = support::store();
@@ -233,7 +233,7 @@ async fn failures_recover_once_per_fingerprint_and_condition_without_spending_re
     assert_eq!(resumed.stalls, Some(1));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rework_keeps_the_latest_sixteen_open_units_without_limiting_rework_count() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -257,7 +257,7 @@ async fn rework_keeps_the_latest_sixteen_open_units_without_limiting_rework_coun
     assert_eq!(goal.rework_open.unwrap()[0].unit.as_str(), Some("unit-4"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_active_goal_grants_no_permission_answer_or_review_authority() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -272,7 +272,7 @@ async fn an_active_goal_grants_no_permission_answer_or_review_authority() {
     assert!(!effective.can_auto_guardrail());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snapshot_fences_with_a_revision_and_canonical_digest() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -297,7 +297,7 @@ async fn snapshot_fences_with_a_revision_and_canonical_digest() {
     assert_eq!((back.sequence, back.digest), (2, initial.digest));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_report_spends_one_no_progress_attempt_and_advance_neither_spends_nor_resets() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -328,7 +328,7 @@ async fn every_report_spends_one_no_progress_attempt_and_advance_neither_spends_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_reports_serialize_without_losing_an_attempt() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -337,7 +337,7 @@ async fn concurrent_reports_serialize_without_losing_an_attempt() {
         .await
         .unwrap();
     let session = id("ses_one");
-    let (left, right) = tokio::join!(service.report(&session), service.report(&session));
+    let (left, right) = futures_util::join!(service.report(&session), service.report(&session));
     left.unwrap();
     right.unwrap();
     let snapshot = service.snapshot(&id("ses_one")).unwrap();
@@ -348,7 +348,7 @@ async fn concurrent_reports_serialize_without_losing_an_attempt() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn terminal_goals_are_retained_through_mode_changes_and_reactivated_only_by_replacement_or_resume()
  {
     let store = support::store();
@@ -400,7 +400,7 @@ async fn terminal_goals_are_retained_through_mode_changes_and_reactivated_only_b
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resume_without_a_retained_goal_and_unchanged_active_replacement_write_nothing() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -429,7 +429,7 @@ async fn resume_without_a_retained_goal_and_unchanged_active_replacement_write_n
     assert_eq!(service.snapshot(&id("ses_one")).unwrap(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guarded_calculations_apply_only_at_the_expected_revision_and_stop_fences_a_missing_goal() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -481,7 +481,7 @@ async fn guarded_calculations_apply_only_at_the_expected_revision_and_stop_fence
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_progress_survives_fifty_one_iterations() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -499,7 +499,7 @@ async fn goal_progress_survives_fifty_one_iterations() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unknown_sessions_are_not_found_and_corrupt_columns_read_as_the_default_state() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -563,7 +563,7 @@ fn terminal_and_active_goals_render_visible_reminders() {
     assert!(State::default().goal_reminder().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execution_mode_defaults_to_sandboxed_propagates_to_children_and_records_session_state() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -680,7 +680,7 @@ mod continuation {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn an_active_goal_admits_one_deterministic_steer_per_iteration_and_advances() {
         let store = support::store();
         let autonomy = Service::new(store.client());
@@ -745,7 +745,7 @@ mod continuation {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn an_open_review_item_pauses_goal_continuation_without_spending_the_budget() {
         let store = support::store();
         let autonomy = Service::new(store.client());
@@ -792,7 +792,7 @@ mod continuation {
         assert_eq!(autonomy.get(&id("ses_one")).unwrap(), expected);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_goal_steer_is_held_behind_a_staged_revert_without_waking() {
         let store = support::store();
         let autonomy = Service::new(store.client());
@@ -830,7 +830,7 @@ mod continuation {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn continuation_is_skipped_without_an_active_goal_idle_shells_and_a_steer() {
         let store = support::store();
         let autonomy = Service::new(store.client());
@@ -883,7 +883,7 @@ mod continuation {
         assert!(sessions.pending_list(&id("ses_one")).unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_goal_stopped_while_the_steer_was_calculated_is_never_continued() {
         let store = support::store();
         let autonomy = Service::new(store.client());

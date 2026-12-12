@@ -1,4 +1,4 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use http::header::{HeaderMap, HeaderValue};
 use ycoding_ai::{
     Error,
     auth::{Auth, Credential, Input, Secret},

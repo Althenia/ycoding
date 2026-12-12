@@ -1,3 +1,8 @@
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -5,11 +10,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Notify,
 };
 use ycoding_core::resources::{
     config::{Configuration, LoadOptions, Roots},
@@ -34,9 +34,9 @@ struct Provider {
     calls: Arc<AtomicUsize>,
     hold: Arc<AtomicBool>,
     fail: Arc<AtomicBool>,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
-    server: tokio::task::JoinHandle<()>,
+    entered: Arc<WaitQueue>,
+    release: Arc<WaitQueue>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Provider {
@@ -46,25 +46,24 @@ impl Provider {
         let calls = Arc::<AtomicUsize>::default();
         let hold = Arc::<AtomicBool>::default();
         let fail = Arc::<AtomicBool>::default();
-        let entered = Arc::<Notify>::default();
-        let release = Arc::<Notify>::default();
+        let entered = Arc::new(WaitQueue::new());
+        let release = Arc::new(WaitQueue::new());
         let server = {
             let calls = calls.clone();
             let hold = hold.clone();
             let fail = fail.clone();
             let entered = entered.clone();
             let release = release.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn_local(async move {
                 loop {
                     let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut bytes = vec![0; 4096];
-                    let size = socket.read(&mut bytes).await.unwrap();
+                    let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
                     let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
                     calls.fetch_add(1, Ordering::SeqCst);
                     let (status, body) = if request.starts_with("GET /key ") {
                         if hold.swap(false, Ordering::SeqCst) {
-                            entered.notify_one();
-                            release.notified().await;
+                            entered.wake();
+                            let _ = release.wait().await;
                         }
                         if fail.load(Ordering::SeqCst) {
                             (500, "{}")
@@ -80,9 +79,10 @@ impl Provider {
                                 "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                 body.len()
                             )
-                            .as_bytes(),
+                            .into_bytes(),
                         )
                         .await
+                        .0
                         .unwrap();
                 }
             })
@@ -98,7 +98,7 @@ impl Provider {
         }
     }
 
-    async fn shutdown(self) {
+    async fn shutdown(mut self) {
         self.server.abort();
         assert!(self.server.await.unwrap_err().is_cancelled());
     }
@@ -177,7 +177,7 @@ impl Harness {
 
     async fn stage(&self, providers: &[provider::Id], at: i64) {
         assert!(
-            tokio::time::timeout(
+            ycoding_core::exec::timeout(
                 Duration::from_secs(5),
                 self.usage.publish(
                     &self.views,
@@ -226,7 +226,7 @@ fn quotas(forecast: &usage_forecast::Info) -> &[usage_forecast::Quota] {
     forecast.quotas.as_deref().unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_cold_forecast_makes_no_provider_request() {
     let harness = Harness::start().await;
     assert!(harness.usage.prepared(&location(), 0).unwrap().is_none());
@@ -237,7 +237,7 @@ async fn a_cold_forecast_makes_no_provider_request() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unreported_profiles_keep_both_location_publications_current() {
     use ycoding_schema::DomainDecode;
 
@@ -298,7 +298,7 @@ async fn unreported_profiles_keep_both_location_publications_current() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_expired_cache_forecasts_from_the_last_snapshot_without_a_new_request() {
     let harness = Harness::start().await;
     harness.refresh(0).await;
@@ -317,7 +317,7 @@ async fn an_expired_cache_forecasts_from_the_last_snapshot_without_a_new_request
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_warm_forecast_does_not_wait_for_a_held_refresh() {
     let harness = Harness::start().await;
     harness.refresh(0).await;
@@ -328,13 +328,13 @@ async fn a_warm_forecast_does_not_wait_for_a_held_refresh() {
     let refreshing = {
         let usage = harness.usage.clone();
         let openrouter = harness.openrouter.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             usage
                 .get(openrouter, None, true, ORIGIN + 10 * MINUTE)
                 .await
         })
     };
-    harness.provider.entered.notified().await;
+    let _ = harness.provider.entered.wait().await;
     assert_eq!(harness.provider.calls(), 3);
     harness
         .stage(std::slice::from_ref(&harness.openrouter), 10 * MINUTE)
@@ -344,13 +344,13 @@ async fn a_warm_forecast_does_not_wait_for_a_held_refresh() {
     assert_eq!(quota.window_id, "key".into());
     assert_eq!(quota.updated_at.get(), ORIGIN);
     assert_eq!(harness.provider.calls(), 3);
-    harness.provider.release.notify_one();
+    harness.provider.release.wake();
     let refreshed = refreshing.await.unwrap();
     assert_eq!(refreshed.updated_at.get(), ORIGIN + 10 * MINUTE);
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_cold_forecast_does_not_join_a_held_refresh() {
     let harness = Harness::start().await;
     harness.stage(&[], 0).await;
@@ -358,18 +358,18 @@ async fn a_cold_forecast_does_not_join_a_held_refresh() {
     let refreshing = {
         let usage = harness.usage.clone();
         let openrouter = harness.openrouter.clone();
-        tokio::spawn(async move { usage.get(openrouter, None, true, ORIGIN).await })
+        ycoding_core::exec::spawn(async move { usage.get(openrouter, None, true, ORIGIN).await })
     };
-    harness.provider.entered.notified().await;
+    let _ = harness.provider.entered.wait().await;
     let forecast = harness.forecast();
     assert!(quotas(&forecast).is_empty());
     assert_eq!(harness.provider.calls(), 1);
-    harness.provider.release.notify_one();
+    harness.provider.release.wake();
     assert_eq!(refreshing.await.unwrap().status, "available".into());
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rotated_or_replaced_credential_omits_the_previous_cached_quota() {
     let harness = Harness::start().await;
     harness.refresh(0).await;
@@ -418,7 +418,7 @@ async fn a_rotated_or_replaced_credential_omits_the_previous_cached_quota() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_forecast_does_not_retry_a_failed_initial_load() {
     let harness = Harness::start().await;
     harness.provider.fail.store(true, Ordering::SeqCst);
@@ -430,7 +430,7 @@ async fn a_forecast_does_not_retry_a_failed_initial_load() {
     harness.shutdown().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_forecast_reads_the_app_server_cache_without_starting_the_process() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-quota-forecast-loading-{}",

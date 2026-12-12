@@ -16,7 +16,7 @@ fn project_settlement_completes_on_a_small_stack() {
     assert!(status.success(), "small-stack settlement failed: {status}");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn processing_project_settlement_dispatches_a_dependent_task_on_a_small_stack() {
     let fixture = fixture(["ses_alpha", "ses_next"]).await;
     fixture.coordination.activate(&fixture.group.id).unwrap();
@@ -63,10 +63,13 @@ async fn processing_project_settlement_dispatches_a_dependent_task_on_a_small_st
     fixture.script.release.add_permits(1);
     quiesce(fixture.execution, &alpha).await;
     let completed = subscriber.next().unwrap().expect("predecessor settles");
-    let executor = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .stack_size(384 * 1024)
-        .spawn(move || executor.block_on(runtime.handle(&completed.payload)))
+        .spawn(move || {
+            compio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(runtime.handle(&completed.payload))
+        })
         .unwrap()
         .join()
         .unwrap()

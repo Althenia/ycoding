@@ -175,9 +175,9 @@ impl Fixture {
             .unwrap()
     }
 
-    fn waiter(&self, id: &Id) -> tokio::task::JoinHandle<io::Result<Info>> {
+    fn waiter(&self, id: &Id) -> ycoding_core::exec::TaskHandle<io::Result<Info>> {
         let (shell, id) = (self.shell.clone(), id.clone());
-        tokio::spawn(async move { shell.wait(&id).await })
+        ycoding_core::exec::spawn(async move { shell.wait(&id).await })
     }
 }
 
@@ -195,7 +195,7 @@ impl Drop for Fixture {
 }
 
 async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), future)
+    ycoding_core::exec::timeout(Duration::from_secs(10), future)
         .await
         .expect("shell cleanup exceeded its bound")
 }
@@ -204,7 +204,7 @@ fn pid(info: &Info) -> u32 {
     info.pid.unwrap().get() as u32
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_removal_cleanup_keeps_the_live_command_tracked_and_a_retry_settles_it_killed() {
     for failure in [UNREADABLE, UNSIGNALLABLE] {
         let fixture = Fixture::new().await;
@@ -244,7 +244,7 @@ async fn failed_removal_cleanup_keeps_the_live_command_tracked_and_a_retry_settl
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enforcement_cleanup_failure_leaves_the_command_live_and_reports_an_error() {
     for memory in [None, Some(20)] {
         let fixture = Fixture::new().await;
@@ -276,7 +276,7 @@ async fn enforcement_cleanup_failure_leaves_the_command_live_and_reports_an_erro
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn teardown_reports_cleanup_failures_and_retains_process_identity_rows() {
     let fixture = Fixture::new().await;
     let info = fixture.create("exec tail -f /dev/null", None).await;
@@ -288,21 +288,21 @@ async fn teardown_reports_cleanup_failures_and_retains_process_identity_rows() {
 }
 
 async fn output_reaches(fixture: &Fixture, id: &Id, needle: &str) -> bool {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(page) = fixture.shell.output(id, 0, 4096).await
                 && page.output.contains(needle)
             {
                 return;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
     .is_ok()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_removal_cleanup_keeps_capturing_output_and_the_command_alive_until_a_retry_settles_it()
  {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};

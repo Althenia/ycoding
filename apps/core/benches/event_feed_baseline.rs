@@ -227,15 +227,14 @@ fn feed_baseline() {
 }
 
 #[test]
-fn tokio_primitives_baseline() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+fn async_primitives_baseline() {
+    let runtime = compio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
-        let (mpsc_tx, mut mpsc_rx) = tokio::sync::mpsc::channel(1);
-        let (broadcast_tx, mut broadcast_rx) = tokio::sync::broadcast::channel(1);
-        let (watch_tx, mut watch_rx) = tokio::sync::watch::channel(0usize);
-        let notify = tokio::sync::Notify::new();
+        let (mpsc_tx, mpsc_rx) = async_channel::bounded(1);
+        let (mut broadcast_tx, mut broadcast_rx) = async_broadcast::broadcast(1);
+        broadcast_tx.set_overflow(true);
+        let (watch_tx, mut watch_rx) = see::sync::channel(0usize);
+        let notify = maitake_sync::WaitQueue::new();
         for kind in ["mpsc", "broadcast", "watch", "notify"] {
             let mut times = Vec::new();
             for sample in 0..SAMPLES + 3 {
@@ -247,7 +246,7 @@ fn tokio_primitives_baseline() {
                             assert_eq!(mpsc_rx.try_recv().unwrap(), value);
                         }
                         "broadcast" => {
-                            broadcast_tx.send(value).unwrap();
+                            broadcast_tx.try_broadcast(value).unwrap();
                             assert_eq!(broadcast_rx.try_recv().unwrap(), value);
                         }
                         "watch" => {
@@ -255,8 +254,8 @@ fn tokio_primitives_baseline() {
                             assert_eq!(*watch_rx.borrow_and_update(), value);
                         }
                         "notify" => {
-                            notify.notify_one();
-                            notify.notified().await;
+                            notify.wake();
+                            let _ = notify.wait().await;
                         }
                         _ => unreachable!(),
                     }
@@ -266,7 +265,7 @@ fn tokio_primitives_baseline() {
                     times.push(elapsed);
                 }
             }
-            report(&format!("tokio_{kind}_same_task_send_receive_ns"), times);
+            report(&format!("async_{kind}_same_task_send_receive_ns"), times);
         }
     });
 }
@@ -291,24 +290,20 @@ fn event_feed_targets() {
     dispatch.sort_by(f64::total_cmp);
     let dispatch_p99 = dispatch[9_899];
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let wake_times = runtime.block_on(async {
-        let signal = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::new(maitake_sync::WaitQueue::new());
         let notify = signal.clone();
         let feed = Feed::attach(&store.client());
         let subscriber = feed
-            .subscribe(Scope::Global, None, move || notify.notify_one())
+            .subscribe(Scope::Global, None, move || notify.wake())
             .unwrap();
-        let (times, mut received) = tokio::sync::mpsc::channel(1);
-        let (ack, mut acknowledged) = tokio::sync::mpsc::channel(1);
-        let task = tokio::spawn(async move {
+        let (times, received) = async_channel::bounded(1);
+        let (ack, acknowledged) = async_channel::bounded(1);
+        let task = ycoding_core::exec::spawn(async move {
             let mut elapsed = Vec::with_capacity(1_000);
             for _ in 0..1_000 {
-                signal.notified().await;
+                let _ = signal.wait().await;
                 let started: Instant = received.recv().await.unwrap();
                 assert!(subscriber.next().unwrap().is_some());
                 elapsed.push(started.elapsed().as_secs_f64() * 1_000.0);

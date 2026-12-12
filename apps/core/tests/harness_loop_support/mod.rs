@@ -10,7 +10,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
 use ycoding_core::{
     event_feed::Feed,
     harness::{
@@ -310,10 +309,10 @@ pub struct Rig {
     pub scratch: Root,
     pub versions: PathBuf,
     pub workspace: PathBuf,
-    pub requests: mpsc::UnboundedReceiver<JsonValue>,
+    pub requests: async_channel::Receiver<JsonValue>,
     pub coordinator: Coordinator,
     _root: Root,
-    server: tokio::task::JoinHandle<()>,
+    server: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Drop for Rig {
@@ -415,7 +414,7 @@ impl Rig {
 
     pub async fn run(&self, id: &str, name: &str, text: &str) {
         admit(&self.sessions, id, name, text, "steer").await;
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_secs(20),
             self.coordinator.run(&session::Id::new(id).unwrap()),
         )
@@ -460,7 +459,7 @@ impl Rig {
     pub async fn settled_events(&self, id: &str) -> Vec<(String, JsonValue)> {
         let mut previous = self.events(id);
         for _ in 0..50 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(100)).await;
             let current = self.events(id);
             if !current.is_empty() && current.len() == previous.len() {
                 return current;

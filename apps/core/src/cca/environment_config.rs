@@ -198,7 +198,7 @@ fn text_array(values: &[&str]) -> TomlValue {
 }
 
 async fn read_text(file: &str) -> io::Result<Option<String>> {
-    match tokio::fs::read(file).await {
+    match crate::exec::fs::read(file).await {
         Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -228,14 +228,14 @@ async fn required_layer(file: &str) -> Load<TomlTable> {
 }
 
 async fn is_directory(file: &str) -> bool {
-    tokio::fs::metadata(file)
+    crate::exec::fs::metadata(file)
         .await
         .map(|info| info.is_dir())
         .unwrap_or(false)
 }
 
 async fn exists(file: &str) -> bool {
-    tokio::fs::metadata(file).await.is_ok()
+    crate::exec::fs::metadata(file).await.is_ok()
 }
 
 async fn canonical(file: &str) -> String {
@@ -348,7 +348,7 @@ async fn trust_keys(dir: &str) -> Vec<String> {
 
 async fn git_marker(dir: &str) -> bool {
     let marker = policy::join(dir, &[".git"]);
-    let Ok(info) = tokio::fs::metadata(&marker).await else {
+    let Ok(info) = crate::exec::fs::metadata(&marker).await else {
         return false;
     };
     !info.is_dir() || exists(&policy::join(&marker, &["HEAD"])).await
@@ -395,8 +395,8 @@ struct Meta {
 }
 
 async fn metadata(file: &str) -> Option<Meta> {
-    let info = tokio::fs::metadata(file).await.ok()?;
-    let link = tokio::fs::symlink_metadata(file).await.ok();
+    let info = crate::exec::fs::metadata(file).await.ok()?;
+    let link = crate::exec::fs::symlink_metadata(file).await.ok();
     Some(Meta {
         is_directory: info.is_dir(),
         is_file: info.is_file(),
@@ -414,7 +414,7 @@ async fn read_git_metadata_file(file: &str) -> Option<String> {
     if !info.is_file || info.is_symlink || info.size > MAX_GIT_METADATA_FILE_BYTES {
         return None;
     }
-    let bytes = tokio::fs::read(file).await.ok()?;
+    let bytes = crate::exec::fs::read(file).await.ok()?;
     if bytes.len() as u64 > MAX_GIT_METADATA_FILE_BYTES {
         return None;
     }
@@ -1163,7 +1163,7 @@ async fn codex_home(options: &EnvironmentConfigOptions) -> Result<String, Execut
         return Ok(home_join(&home, ".codex"));
     };
     let quoted = serde_json::Value::String(value.to_owned()).to_string();
-    let info = tokio::fs::metadata(value).await.map_err(|error| {
+    let info = crate::exec::fs::metadata(value).await.map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             ExecutorError::new(-32603, format!("failed to find Codex home: CODEX_HOME points to {quoted}, but that path does not exist"))
         } else {

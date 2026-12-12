@@ -1,9 +1,8 @@
-use std::sync::Arc;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use std::sync::Arc;
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -33,19 +32,18 @@ async fn scripted(
     replies: Vec<(u16, String)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -70,7 +68,7 @@ async fn scripted(
                 })
                 .unwrap_or_default();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -83,7 +81,7 @@ async fn scripted(
                     JsonValue::String(authorization.as_str().into()),
                 );
             }
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -93,14 +91,14 @@ async fn scripted(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
 }
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), future)
         .await
         .expect("operation did not finish within 30 seconds")
 }
@@ -309,7 +307,7 @@ async fn run_outcome(
         .await
         .unwrap();
     let count = replies.len();
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         scripted(replies.into_iter().map(|reply| (200, reply)).collect()).await;
     let tools = registry();
     let _registration = tools
@@ -412,7 +410,7 @@ fn aggregates_stay_zero(store: &ycoding_store::Store) {
     assert_eq!(session.cost, 0.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_reported_tokens_keep_a_sub_second_observed_window_and_no_estimate() {
     let usage = r#"{"prompt_tokens":3,"completion_tokens":12}"#;
     let (_, rows) = run(vec![stream(&["Answer"], Some(usage))]).await;
@@ -427,7 +425,7 @@ async fn provider_reported_tokens_keep_a_sub_second_observed_window_and_no_estim
     assert_eq!(number(&timing, "estimatedGenerationDurationNs"), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reported_reasoning_is_counted_with_the_visible_output() {
     let usage = r#"{"prompt_tokens":3,"completion_tokens":12,"completion_tokens_details":{"reasoning_tokens":4}}"#;
     let (_, rows) = run(vec![stream(&["Answer"], Some(usage))]).await;
@@ -437,20 +435,20 @@ async fn reported_reasoning_is_counted_with_the_visible_output() {
     assert_eq!(number(&timing, "estimatedTokens"), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streamed_text_without_provider_usage_is_estimated_and_never_becomes_actual_usage() {
     let (store, rows) = run(vec![stream(&["hello ", "world"], None)]).await;
     assert_estimated_only(&rows[0], 3.0);
     aggregates_stay_zero(&store);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn whitespace_only_deltas_count_toward_the_estimate_and_start_the_window() {
     let (_, rows) = run(vec![stream(&["        ", "ab"], None)]).await;
     assert_estimated_only(&rows[0], 3.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn estimates_count_utf16_code_units() {
     let (_, rows) = run(vec![stream(
         &["\u{1F600}\u{1F600}\u{1F600}\u{1F600}"],
@@ -460,7 +458,7 @@ async fn estimates_count_utf16_code_units() {
     assert_estimated_only(&rows[0], 2.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streamed_tool_input_without_provider_usage_is_estimated() {
     let (_, rows) = run(vec![
         tool_stream(&["{\"path\":", "\"a.ts\"}"]),
@@ -476,7 +474,7 @@ async fn streamed_tool_input_without_provider_usage_is_estimated() {
     assert_eq!(number(&second, "generatedTokens"), Some(2.0));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stream_without_usage_or_output_records_no_generation_timing() {
     let (_, rows) = run(vec![stream(&[], None), stream(&["recovered"], None)]).await;
     assert_eq!(rows.len(), 2);
@@ -491,7 +489,7 @@ async fn a_stream_without_usage_or_output_records_no_generation_timing() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stream_that_fails_after_output_without_a_terminal_event_still_records_its_estimate() {
     let chunk = serde_json::json!({"id": "reply", "choices": [{"index": 0, "delta": {"content": "hello world"}, "finish_reason": null}]});
     let (_, rows, outcome) = run_outcome(vec![format!(

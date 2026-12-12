@@ -41,7 +41,7 @@ YCoding durable outcomes such as `session.tool.called`, `session.tool.success`, 
 
 ## Subscriptions
 
-YCoding event routing has two scopes, `Global` and one Session, and `event.subscribe` starts at the current feed position and replays nothing.[^arch-doc] The YCoding event feed keeps the last 4,096 items in a ring, and every subscriber has a queue of 4,096 items.[^arch-doc] An `event.subscribe` queue is strict: when it is full the feed clears it, marks it overflowed and ends that stream with a `StreamEnd` frame, the connection and every other subscription stay open, and the client must resynchronize.[^arch-doc]
+YCoding event routing has two scopes, `Global` and one Session, and `event.subscribe` starts at the current feed position and replays nothing.[^arch-doc] The YCoding event feed keeps the last 4,096 items in a ring, delivers via per-subscriber bounded queues of 4,096 items without blocking publishers, and pairs with durable-position CQRS consumers (`consumer_cursor` and durable outboxes woken by the feed or store commits) so background projections lose no facts across crashes.[^arch-doc] An `event.subscribe` or dynamic track queue is strict: when it is full the feed clears it, marks it overflowed and ends only that track with `PUBLISH_DONE` `TOO_FAR_BEHIND` (or that legacy stream with `StreamEnd`), the connection and every other track or subscription stay open, and the client must resynchronize.[^arch-doc]
 
 ## Snapshots and Logs
 

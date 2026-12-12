@@ -6,21 +6,25 @@ use crate::{
     services::{Environment, Identity, Services, Subscriptions},
 };
 use axum::{
-    Router,
+    Extension, Router,
     body::Bytes,
-    extract::{
-        ConnectInfo, Path, State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, rejection::WebSocketUpgradeRejection},
-    },
+    extract::{Path, State},
     http::{
         HeaderMap, HeaderValue, StatusCode, Uri,
         header::{AUTHORIZATION, WWW_AUTHENTICATE},
     },
     response::{IntoResponse, Response},
     routing::{get, post},
-    serve::ListenerExt,
 };
+use compio::net::{TcpListener, TcpStream};
+use cyper_axum::ws::{
+    CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade,
+    rejection::WebSocketUpgradeRejection,
+};
+use futures_util::FutureExt as _;
+use see::sync as watch;
 use std::{
+    future::IntoFuture as _,
     io,
     net::SocketAddr,
     sync::{
@@ -29,13 +33,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    net::TcpListener,
-    runtime::{Handle, RuntimeFlavor},
-    sync::{mpsc, watch},
-    task::JoinHandle,
-    time::timeout,
-};
+use ycoding_core::exec::{JoinSet, TaskHandle, spawn, spawn_local, timeout};
 use ycoding_moq::{Carrier, LOCAL_PATH, Listener, SUBPROTOCOL};
 use ycoding_protocol::limits;
 
@@ -54,7 +52,7 @@ pub(crate) struct Shared {
     pub environment: Arc<Environment>,
     local_mcp: Arc<crate::dots::LocalMcp>,
     pub shutdown: watch::Sender<bool>,
-    drain: mpsc::Sender<()>,
+    drain: async_channel::Sender<()>,
     boot: u128,
     epochs: AtomicU64,
 }
@@ -72,9 +70,51 @@ impl Shared {
 pub struct Server {
     address: SocketAddr,
     shutdown: watch::Sender<bool>,
-    task: JoinHandle<io::Result<()>>,
-    moq: JoinHandle<()>,
-    drained: mpsc::Receiver<()>,
+    task: TaskHandle<io::Result<()>>,
+    moq: TaskHandle<()>,
+    drained: async_channel::Receiver<()>,
+}
+
+struct NoDelayListener(TcpListener);
+
+impl cyper_axum::Listener for NoDelayListener {
+    type Io = TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (socket, addr) = cyper_axum::Listener::accept(&mut self.0).await;
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::debug!(%error, "could not enable TCP_NODELAY on runtime connection");
+        }
+        (socket, addr)
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+struct MakePeerService(Router);
+
+impl tower_service::Service<cyper_axum::IncomingStream<'_, NoDelayListener>> for MakePeerService {
+    type Response = Router;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, stream: cyper_axum::IncomingStream<'_, NoDelayListener>) -> Self::Future {
+        let addr = *stream.remote_addr();
+        std::future::ready(Ok(self.0.clone().layer(Extension(PeerAddr(addr)))))
+    }
 }
 
 pub(crate) struct Managed {
@@ -88,7 +128,7 @@ pub(crate) struct Managed {
 }
 
 enum Stage {
-    Starting(mpsc::Sender<()>),
+    Starting(async_channel::Sender<()>),
     Ready(Arc<Shared>),
     Failed,
     Stopping,
@@ -161,7 +201,7 @@ pub(crate) async fn serve_managed(
     let address = listener.local_addr()?;
     let (moq, native) = bind_moq(address)?;
     let (shutdown, stopped) = watch::channel(false);
-    let (drain, drained) = mpsc::channel(1);
+    let (drain, drained) = async_channel::bounded(1);
     let managed = Arc::new(Managed {
         identity,
         auth,
@@ -171,7 +211,7 @@ pub(crate) async fn serve_managed(
         shutdown: shutdown.clone(),
         stage: Mutex::new(Stage::Starting(drain)),
     });
-    let accepting = tokio::spawn(accept_native(native, stopped.clone(), {
+    let accepting = spawn(accept_native(native, stopped.clone(), {
         let managed = managed.clone();
         move || managed.current().ok()
     }));
@@ -210,9 +250,9 @@ pub async fn serve_with(
     let address = listener.local_addr()?;
     let (moq, native) = bind_moq(address)?;
     let (shutdown, stopped) = watch::channel(false);
-    let (drain, drained) = mpsc::channel(1);
+    let (drain, drained) = async_channel::bounded(1);
     let shared = shared(services, dispatcher, address, moq, shutdown.clone(), drain)?;
-    let accepting = tokio::spawn(accept_native(native, stopped.clone(), {
+    let accepting = spawn(accept_native(native, stopped.clone(), {
         let shared = shared.clone();
         move || Some(shared.clone())
     }));
@@ -252,9 +292,13 @@ async fn accept_native(
     current: impl Fn() -> Option<Arc<Shared>> + Send + 'static,
 ) {
     loop {
-        let request = tokio::select! {
-            request = listener.accept() => request,
-            _ = stopped.wait_for(|stopped| *stopped) => None,
+        let request = {
+            let mut accept = std::pin::pin!(listener.accept().fuse());
+            let mut stop = std::pin::pin!(stopped.wait_for(|stopped| *stopped).fuse());
+            futures_util::select! {
+                request = accept => request,
+                _ = stop => None,
+            }
         };
         let Some(request) = request else {
             return;
@@ -274,34 +318,30 @@ async fn accept_native(
             request.reject(4401, "unauthorized");
             continue;
         }
-        tokio::spawn(async move {
+        spawn_local(async move {
             if let Ok(carrier) = request.accept(limits::CLIENT_FRAME_BYTES).await {
                 spawn_connection(carrier, shared);
             }
-        });
+        })
+        .detach();
     }
 }
 
 fn spawn_connection(carrier: Carrier, shared: Arc<Shared>) {
     let shutdown = shared.shutdown.subscribe();
     let drain = shared.drain.clone();
-    let runtime = Handle::current();
-    let spawned = std::thread::Builder::new()
-        .name("ycoding-v5-connection".into())
-        .spawn(move || {
-            runtime.block_on(connection::run(carrier, shared, shutdown));
-            drop(drain);
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "v5 connection thread was not started");
-    }
+    spawn_local(async move {
+        Box::pin(connection::run(carrier, shared, shutdown)).await;
+        drop(drain);
+    })
+    .detach();
 }
 
 fn check_runtime() -> io::Result<()> {
-    if Handle::current().runtime_flavor() != RuntimeFlavor::MultiThread {
+    if compio::runtime::Runtime::try_current().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "the v5 local bridge requires a multi-thread Tokio runtime",
+            "the v5 local bridge requires a compio runtime",
         ));
     }
     Ok(())
@@ -313,7 +353,7 @@ fn shared(
     address: SocketAddr,
     moq: Moq,
     shutdown: watch::Sender<bool>,
-    drain: mpsc::Sender<()>,
+    drain: async_channel::Sender<()>,
 ) -> io::Result<Arc<Shared>> {
     let interaction_origin =
         (address.ip() == std::net::Ipv4Addr::LOCALHOST).then(|| format!("http://{address}"));
@@ -325,17 +365,19 @@ fn shared(
             .and_then(|core| core.interaction.clone()),
     ) {
         let mut stopped = shutdown.subscribe();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = stopped.wait_for(|stopped| *stopped) => {}
-                result = authority.bind_chrome_async(&origin) => {
+        spawn(async move {
+            let mut stop = std::pin::pin!(stopped.wait_for(|stopped| *stopped).fuse());
+            let mut bind = std::pin::pin!(authority.bind_chrome_async(&origin).fuse());
+            futures_util::select_biased! {
+                _ = stop => {}
+                result = bind => {
                     if let Err(error) = result {
                         tracing::warn!(reason = error.0, "Interaction Chrome transport bind failed");
                     }
                 }
             }
-        });
+        })
+        .detach();
     }
     let dispatcher = Arc::new(dispatcher);
     let environment = Arc::new(Environment {
@@ -378,7 +420,7 @@ fn shared(
 #[cfg(test)]
 pub(crate) fn test_shared(services: Services, dispatcher: Dispatcher) -> Arc<Shared> {
     let (shutdown, _) = watch::channel(false);
-    let (drain, _) = mpsc::channel(1);
+    let (drain, _) = async_channel::bounded(1);
     shared(
         services,
         dispatcher,
@@ -399,22 +441,15 @@ fn start(
     address: SocketAddr,
     shutdown: watch::Sender<bool>,
     mut stopped: watch::Receiver<bool>,
-    moq: JoinHandle<()>,
-    drained: mpsc::Receiver<()>,
+    moq: TaskHandle<()>,
+    drained: async_channel::Receiver<()>,
 ) -> Server {
-    let task = tokio::spawn(
-        axum::serve(
-            listener.tap_io(|socket| {
-                if let Err(error) = socket.set_nodelay(true) {
-                    tracing::debug!(%error, "could not enable TCP_NODELAY on runtime connection");
-                }
-            }),
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            let _ = stopped.wait_for(|stopped| *stopped).await;
-        })
-        .into_future(),
+    let task = spawn_local(
+        cyper_axum::serve(NoDelayListener(listener), MakePeerService(router))
+            .with_graceful_shutdown(async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            })
+            .into_future(),
     );
     Server {
         address,
@@ -431,7 +466,7 @@ impl Server {
     }
 
     pub async fn shutdown(mut self) -> io::Result<()> {
-        let _ = self.shutdown.send(true);
+        let _ = self.shutdown.send_replace(true);
         let mut errors = Vec::new();
         let stopped = match timeout(SHUTDOWN_GRACE, &mut self.task).await {
             Ok(joined) => joined.map_err(io::Error::other).and_then(|result| result),
@@ -647,7 +682,7 @@ async fn managed_browser(
 }
 async fn managed_interaction(
     State(managed): State<Arc<Managed>>,
-    peer: ConnectInfo<SocketAddr>,
+    peer: Extension<PeerAddr>,
     uri: Uri,
     headers: HeaderMap,
     socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -659,7 +694,7 @@ async fn managed_interaction(
 }
 async fn interaction_upgrade(
     State(shared): State<Arc<Shared>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Extension(PeerAddr(peer)): Extension<PeerAddr>,
     uri: Uri,
     headers: HeaderMap,
     socket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -705,7 +740,7 @@ async fn interaction_upgrade(
         })
 }
 async fn interaction_socket(
-    mut socket: axum::extract::ws::WebSocket,
+    mut socket: WebSocket,
     shared: Arc<Shared>,
     transport: Arc<ycoding_core::platform::interaction::chrome::Transport>,
     url: String,
@@ -713,7 +748,7 @@ async fn interaction_socket(
     address: String,
 ) {
     use ycoding_core::platform::interaction::chrome::Peer;
-    let (send, mut receive) = mpsc::channel::<String>(32);
+    let (send, receive) = async_channel::bounded::<String>(32);
     let (closing, mut closed) = watch::channel(None);
     let overflow = closing.clone();
     let channel = match transport.connect(Peer {
@@ -724,12 +759,12 @@ async fn interaction_socket(
             if send.try_send(message).is_ok() {
                 true
             } else {
-                overflow.send_replace(Some(1008));
+                let _ = overflow.send_replace(Some(1008));
                 false
             }
         }),
         close: Arc::new(move |code| {
-            closing.send_replace(Some(code));
+            let _ = closing.send_replace(Some(code));
         }),
     }) {
         Ok(channel) => Arc::new(channel),
@@ -737,7 +772,7 @@ async fn interaction_socket(
             interaction_write(
                 &mut socket,
                 Message::Close(Some(CloseFrame {
-                    code: 1008,
+                    code: CloseCode::from(1008),
                     reason: "".into(),
                 })),
             )
@@ -746,34 +781,75 @@ async fn interaction_socket(
         }
     };
     let mut stopped = shared.shutdown.subscribe();
-    let mut pending = tokio::task::JoinSet::new();
+    let mut pending = JoinSet::new();
     let code = loop {
-        tokio::select! {
-            _ = async { let _ = stopped.wait_for(|v| *v).await; } => break 1012,
-            code = async {
-                closed.wait_for(|v| v.is_some()).await.ok()
-                    .and_then(|value| *value).unwrap_or(1008)
-            } => break code,
-            message = receive.recv() => match message {
-                Some(message) => {
-                    if !interaction_write(&mut socket, Message::Text(message.into())).await {
-                        break 1008;
+        enum Event {
+            Stop,
+            Closed(u16),
+            Outbound(Result<String, async_channel::RecvError>),
+            Joined(Option<Result<(), ycoding_core::exec::TaskError>>),
+            Inbound(Option<Result<Message, axum::Error>>),
+        }
+        let event = {
+            let mut stop = std::pin::pin!(
+                async {
+                    let _ = stopped.wait_for(|v| *v).await;
+                }
+                .fuse()
+            );
+            let mut close_wait = std::pin::pin!(
+                async {
+                    let _ = closed.wait_for(|v| v.is_some()).await;
+                    (*closed.borrow_and_update()).unwrap_or(1008)
+                }
+                .fuse()
+            );
+            let mut outbound = std::pin::pin!(receive.recv().fuse());
+            let has_pending = !pending.is_empty();
+            let mut joined = std::pin::pin!(
+                async {
+                    if has_pending {
+                        pending.join_next().await
+                    } else {
+                        std::future::pending().await
                     }
-                },
-                None => break 1008,
-            },
-            joined = pending.join_next(), if !pending.is_empty() => {
-                if !matches!(joined, Some(Ok(()))) { break 1011; }
-            },
-            message = socket.recv() => match message {
+                }
+                .fuse()
+            );
+            let mut inbound = std::pin::pin!(socket.recv().fuse());
+            futures_util::select! {
+                _ = stop => Event::Stop,
+                code = close_wait => Event::Closed(code),
+                message = outbound => Event::Outbound(message),
+                joined = joined => Event::Joined(joined),
+                message = inbound => Event::Inbound(message),
+            }
+        };
+        match event {
+            Event::Stop => break 1012,
+            Event::Closed(code) => break code,
+            Event::Outbound(Ok(message)) => {
+                if !interaction_write(&mut socket, Message::Text(message.into())).await {
+                    break 1008;
+                }
+            }
+            Event::Outbound(Err(_)) => break 1008,
+            Event::Joined(joined) => {
+                if !matches!(joined, Some(Ok(()))) {
+                    break 1011;
+                }
+            }
+            Event::Inbound(message) => match message {
                 Some(Ok(Message::Ping(bytes))) => {
                     if !interaction_write(&mut socket, Message::Pong(bytes)).await {
                         break 1008;
                     }
-                },
-                Some(Ok(Message::Pong(_))) => {},
+                }
+                Some(Ok(Message::Pong(_))) => {}
                 Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
-                    if pending.len() >= 16 { break 1008; }
+                    if pending.len() >= 16 {
+                        break 1008;
+                    }
                     let content = match message {
                         Message::Text(text) => text.to_string(),
                         Message::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
@@ -783,10 +859,12 @@ async fn interaction_socket(
                         _ => break 1008,
                     };
                     let channel = channel.clone();
-                    pending.spawn(async move { channel.receive(&content).await; });
-                },
+                    pending.spawn(async move {
+                        channel.receive(&content).await;
+                    });
+                }
                 _ => break 1008,
-            }
+            },
         }
     };
     channel.disconnect();
@@ -795,7 +873,7 @@ async fn interaction_socket(
     interaction_write(
         &mut socket,
         Message::Close(Some(CloseFrame {
-            code,
+            code: CloseCode::from(code),
             reason: "".into(),
         })),
     )
@@ -804,7 +882,7 @@ async fn interaction_socket(
         tracing::warn!("Interaction channel shutdown failed");
     }
 }
-async fn interaction_write(socket: &mut axum::extract::ws::WebSocket, message: Message) -> bool {
+async fn interaction_write(socket: &mut WebSocket, message: Message) -> bool {
     timeout(Duration::from_secs(1), socket.send(message))
         .await
         .is_ok_and(|r| r.is_ok())
@@ -844,8 +922,11 @@ async fn upgrade(
     upgrade
         .protocols([SUBPROTOCOL])
         .on_upgrade(move |socket| async move {
-            if let Ok(carrier) =
-                ycoding_moq::accept_websocket(socket, limits::CLIENT_FRAME_BYTES).await
+            if let Ok(carrier) = Box::pin(ycoding_moq::accept_websocket(
+                socket,
+                limits::CLIENT_FRAME_BYTES,
+            ))
+            .await
             {
                 spawn_connection(carrier, shared);
             }
@@ -912,7 +993,7 @@ fn registration_error(error: RegistrationError) -> io::Error {
 #[cfg(test)]
 mod mcp_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use compio::io::{AsyncRead, AsyncWriteExt};
     use ycoding_core::ycoding_schema::{JsonValue, ObjectEncoder, parse_json, stringify_json};
 
     fn basic_header(username: &str, password: &str) -> String {
@@ -937,7 +1018,7 @@ mod mcp_tests {
     }
 
     async fn post_mcp(address: SocketAddr, auth: Option<&str>, body: &str) -> (u16, String) {
-        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let mut stream = TcpStream::connect(address).await.unwrap();
         let mut request = format!(
             "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
@@ -947,9 +1028,19 @@ mod mcp_tests {
         }
         request.push_str("\r\n");
         request.push_str(body);
-        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.write_all(request.into_bytes()).await.0.unwrap();
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await.unwrap();
+        let mut buf = Vec::with_capacity(4096);
+        loop {
+            buf.clear();
+            let compio::BufResult(res, returned) = stream.read(buf).await;
+            buf = returned;
+            let n = res.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
         let response = String::from_utf8(raw).unwrap();
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         let status = head
@@ -964,7 +1055,7 @@ mod mcp_tests {
         (status, body.to_owned())
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn authenticated_local_mcp_endpoint_serves_initialize_list_call_and_rejects_unauthenticated()
      {
         let auth = crate::LocalAuth::with_password("secret-token");
@@ -1108,7 +1199,7 @@ mod mcp_tests {
         server.shutdown().await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn managed_router_exposes_authenticated_mcp_endpoint() {
         let auth = crate::LocalAuth::with_password("managed-secret");
         let identity = Identity {

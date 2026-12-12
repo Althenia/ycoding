@@ -235,7 +235,7 @@ fn catalog_version(dump: &Dump) -> Option<Vec<u8>> {
 }
 
 fn assert_only_sessions_gained_the_bound_scope(before: &Dump, after: &Dump) {
-    assert_eq!(common::retained(before) + 7, after.len());
+    assert_eq!(common::retained(before) + 12, after.len());
     for (name, rows) in before {
         if common::removed(name) {
             assert!(!after.contains_key(name), "{name}");

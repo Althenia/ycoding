@@ -1,13 +1,10 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::{Semaphore, oneshot};
+use futures_channel::oneshot;
+use maitake_sync::Semaphore;
 
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap()
+fn runtime() -> compio::runtime::Runtime {
+    compio::runtime::Runtime::new().unwrap()
 }
 
 fn failure(stage: &str) -> Failure {
@@ -79,7 +76,7 @@ fn cancelled_open_closes_a_late_success_without_publishing() {
                         move |context| {
                             Box::pin(async move {
                                 entered.send(()).unwrap();
-                                gate.acquire().await.unwrap().forget();
+                                gate.acquire(1).await.unwrap().forget();
                                 context.retain(
                                     Box::new(|| {}),
                                     Box::pin(async move {
@@ -170,7 +167,7 @@ fn last_wrapper_drop_drives_close_and_releases_the_lease_after_join() {
                                     Box::new(|| {}),
                                     Box::pin(async move {
                                         entered.send(()).unwrap();
-                                        gate.acquire().await.unwrap().forget();
+                                        gate.acquire(1).await.unwrap().forget();
                                         drop(lease);
                                         Report::default()
                                     }),
@@ -218,7 +215,7 @@ fn concurrent_repeated_and_cancelled_close_observe_one_outcome() {
                                     Box::pin(async move {
                                         calls.fetch_add(1, Ordering::SeqCst);
                                         entered.send(()).unwrap();
-                                        gate.acquire().await.unwrap().forget();
+                                        gate.acquire(1).await.unwrap().forget();
                                         Report::runtime(Err(failure("one close")))
                                     }),
                                 )
@@ -238,7 +235,7 @@ fn concurrent_repeated_and_cancelled_close_observe_one_outcome() {
             ready.await.unwrap();
             drop(first);
             gate.add_permits(1);
-            let (second, third) = tokio::join!(resource.close(), resource.close());
+            let (second, third) = futures_util::join!(resource.close(), resource.close());
             assert_eq!(second, third);
             assert_eq!(second.result(), Err(failure("one close")));
         })
@@ -296,12 +293,12 @@ fn production_release_waits_for_admitted_library_jobs_and_late_resource_cleanup(
                         move |context| {
                             Box::pin(async move {
                                 entered.send(()).unwrap();
-                                open_gate.acquire().await.unwrap().forget();
+                                open_gate.acquire(1).await.unwrap().forget();
                                 context.retain(
                                     Box::new(|| {}),
                                     Box::pin(async move {
                                         closing.send(()).unwrap();
-                                        close_gate.acquire().await.unwrap().forget();
+                                        close_gate.acquire(1).await.unwrap().forget();
                                         order.lock().unwrap().push("library");
                                         Report::runtime(Err(failure("library dependency")))
                                     }),
@@ -378,16 +375,16 @@ fn racing_library_admission_and_retirement_settle_before_production_release() {
                 let (library, production) = request.await.unwrap();
                 let gate = Arc::new(Semaphore::new(0));
                 let (entered, ready) = oneshot::channel();
-                let (start, starting) = oneshot::channel();
+                let (start, starting) = async_channel::bounded::<()>(1);
                 let worker = {
                     let (library, gate, order) = (library.clone(), gate.clone(), order.clone());
                     std::thread::spawn(move || {
                         entered.send(()).unwrap();
-                        starting.blocking_recv().unwrap();
+                        starting.recv_blocking().unwrap();
                         library.register(
                             move |context| {
                                 Box::pin(async move {
-                                    gate.acquire().await.unwrap().forget();
+                                    gate.acquire(1).await.unwrap().forget();
                                     assert!(order.lock().unwrap().is_empty());
                                     context.retain(
                                         Box::new(|| {}),
@@ -410,7 +407,7 @@ fn racing_library_admission_and_retirement_settle_before_production_release() {
                     })
                 };
                 ready.await.unwrap();
-                start.send(()).unwrap();
+                start.try_send(()).unwrap();
                 let release = production.close();
                 let pending = worker.join().unwrap();
                 assert!(!library.admitting());
@@ -562,7 +559,7 @@ fn cleanup_joins_real_composition_from_outside_its_host() {
                                 Arc::new(super::super::composition::Composition::start().unwrap());
                             let composition_thread = composition
                                 .run(async {
-                                    Ok(tokio::spawn(async { std::thread::current().id() })
+                                    Ok(ycoding_core::exec::spawn(async { std::thread::current().id() })
                                         .await
                                         .unwrap())
                                 })
@@ -817,7 +814,7 @@ fn retiring_a_pending_native_refusal_is_not_a_cleanup_failure() {
                         move |_| {
                             Box::pin(async move {
                                 entered.send(()).unwrap();
-                                gate.acquire().await.unwrap().forget();
+                                gate.acquire(1).await.unwrap().forget();
                                 Err::<(), ExecutorError>(ExecutorError::new(
                                     -32603,
                                     "synthetic retired authority",

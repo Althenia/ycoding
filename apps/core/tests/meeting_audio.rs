@@ -1,8 +1,8 @@
+use maitake_sync::{Semaphore, WaitQueue};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::meeting::audio::{
     Accepted, AudioError, AudioInput, AudioProcessor, Gap, Options, reconcile_overlap,
 };
@@ -11,7 +11,7 @@ use ycoding_core::meeting::pcm::{AudioChunk, AudioSource};
 type Chunks = Arc<Mutex<Vec<AudioChunk>>>;
 type Gaps = Arc<Mutex<Vec<Gap>>>;
 
-#[tokio::test]
+#[compio::test]
 async fn one_hour_of_packets_stays_bounded_and_preserves_the_terminal_timestamp() {
     bounded(async {
         let windows = Arc::new(Mutex::new(Vec::new()));
@@ -58,7 +58,7 @@ async fn one_hour_of_packets_stays_bounded_and_preserves_the_terminal_timestamp(
 }
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), work)
+    ycoding_core::exec::timeout(Duration::from_secs(20), work)
         .await
         .expect("audio test exceeded 20 seconds")
 }
@@ -117,7 +117,7 @@ fn failing(attempts: &Arc<AtomicUsize>, fail: &Arc<AtomicBool>, message: &'stati
     }
 }
 
-fn gated(chunks: &Chunks, entered: &Arc<Notify>, gate: &Arc<Semaphore>) -> Options {
+fn gated(chunks: &Chunks, entered: &Arc<WaitQueue>, gate: &Arc<Semaphore>) -> Options {
     let recorded = chunks.clone();
     let entered = entered.clone();
     let gate = gate.clone();
@@ -127,8 +127,8 @@ fn gated(chunks: &Chunks, entered: &Arc<Notify>, gate: &Arc<Semaphore>) -> Optio
             let entered = entered.clone();
             let gate = gate.clone();
             Box::pin(async move {
-                entered.notify_one();
-                gate.acquire().await.unwrap().forget();
+                entered.wake();
+                gate.acquire(1).await.unwrap().forget();
                 recorded.lock().unwrap().push(chunk);
                 Ok(())
             })
@@ -155,7 +155,7 @@ fn sine(rate: u32, frequency: f64, count: usize) -> Vec<f32> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resampled_samples_stay_normalized_within_the_worker_input_contract() {
     bounded(async {
         let chunks = Chunks::default();
@@ -188,7 +188,7 @@ async fn resampled_samples_stay_normalized_within_the_worker_input_contract() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_failed_audio_does_not_infer_again_and_retains_it_for_explicit_drain() {
     bounded(async {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -211,7 +211,7 @@ async fn closing_failed_audio_does_not_infer_again_and_retains_it_for_explicit_d
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn emits_stable_overlapping_windows_and_flushes_only_new_tail_audio() {
     bounded(async {
         let chunks = Chunks::default();
@@ -249,7 +249,7 @@ async fn emits_stable_overlapping_windows_and_flushes_only_new_tail_audio() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replays_idempotently_and_rejects_changed_duplicates_and_regressing_clocks() {
     bounded(async {
         let chunks = Chunks::default();
@@ -282,7 +282,7 @@ async fn replays_idempotently_and_rejects_changed_duplicates_and_regressing_cloc
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn energy_vad_suppresses_silence_and_never_infers_on_silent_flush() {
     bounded(async {
         let chunks = Chunks::default();
@@ -313,7 +313,7 @@ async fn energy_vad_suppresses_silence_and_never_infers_on_silent_flush() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bounds_replay_history_per_source_and_rejects_expired_sequences() {
     bounded(async {
         let chunks = Chunks::default();
@@ -352,11 +352,11 @@ async fn bounds_replay_history_per_source_and_rejects_expired_sequences() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn admits_volatile_input_during_blocked_inference_and_rejects_pressure_before_admission() {
     bounded(async {
         let chunks = Chunks::default();
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let gate = Arc::new(Semaphore::new(0));
         let audio = AudioProcessor::new(gated(&chunks, &entered, &gate)).unwrap();
         assert_eq!(
@@ -364,11 +364,11 @@ async fn admits_volatile_input_during_blocked_inference_and_rejects_pressure_bef
             Accepted { duplicate: false }
         );
         assert!(chunks.lock().unwrap().is_empty());
-        let draining = tokio::spawn({
+        let draining = ycoding_core::exec::spawn({
             let audio = audio.clone();
             async move { audio.drain(true).await }
         });
-        entered.notified().await;
+        let _ = entered.wait().await;
         assert_eq!(audio.accept(first()).unwrap(), Accepted { duplicate: true });
         let error = audio
             .accept(packet(1, 2000.0, 8000, vec![0.2; 8000]))
@@ -388,7 +388,7 @@ async fn admits_volatile_input_during_blocked_inference_and_rejects_pressure_bef
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_drain_keeps_backlog_admits_duplicates_and_retries_the_same_chunk() {
     bounded(async {
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -428,18 +428,18 @@ async fn failed_drain_keeps_backlog_admits_duplicates_and_retries_the_same_chunk
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn push_rejects_pressure_with_a_typed_error_and_recovers_after_inference_completes() {
     bounded(async {
         let chunks = Chunks::default();
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let gate = Arc::new(Semaphore::new(0));
         let audio = AudioProcessor::new(gated(&chunks, &entered, &gate)).unwrap();
-        let blocked = tokio::spawn({
+        let blocked = ycoding_core::exec::spawn({
             let audio = audio.clone();
             async move { audio.push(first()).await }
         });
-        entered.notified().await;
+        let _ = entered.wait().await;
         let error = audio
             .push(packet(1, 2000.0, 8000, vec![0.2; 8000]))
             .await
@@ -460,11 +460,11 @@ async fn push_rejects_pressure_with_a_typed_error_and_recovers_after_inference_c
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_drains_join_one_inference_and_share_its_failure() {
     bounded(async {
         let attempts = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let gate = Arc::new(Semaphore::new(0));
         let audio = AudioProcessor::new(Options {
             on_chunk: {
@@ -477,8 +477,8 @@ async fn concurrent_drains_join_one_inference_and_share_its_failure() {
                     let gate = gate.clone();
                     Box::pin(async move {
                         attempts.fetch_add(1, Ordering::SeqCst);
-                        entered.notify_one();
-                        gate.acquire().await.unwrap().forget();
+                        entered.wake();
+                        gate.acquire(1).await.unwrap().forget();
                         Err("Controlled inference failure".into())
                     })
                 })
@@ -487,16 +487,16 @@ async fn concurrent_drains_join_one_inference_and_share_its_failure() {
         })
         .unwrap();
         audio.accept(first()).unwrap();
-        let leader = tokio::spawn({
+        let leader = ycoding_core::exec::spawn({
             let audio = audio.clone();
             async move { audio.drain(true).await }
         });
-        entered.notified().await;
-        let follower = tokio::spawn({
+        let _ = entered.wait().await;
+        let follower = ycoding_core::exec::spawn({
             let audio = audio.clone();
             async move { audio.drain(true).await }
         });
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
         gate.add_permits(1);
         let leader = leader.await.unwrap().unwrap_err();
         let follower = follower.await.unwrap().unwrap_err();
@@ -507,7 +507,7 @@ async fn concurrent_drains_join_one_inference_and_share_its_failure() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reports_gaps_without_blending_disconnected_source_clocks() {
     bounded(async {
         let chunks = Chunks::default();
@@ -540,7 +540,7 @@ async fn reports_gaps_without_blending_disconnected_source_clocks() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resamples_dc_with_correct_duration_and_filters_above_nyquist_energy() {
     bounded(async {
         let chunks = Chunks::default();
@@ -598,7 +598,7 @@ async fn resamples_dc_with_correct_duration_and_filters_above_nyquist_energy() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resampling_is_independent_of_packet_fragmentation_and_invalid_input_is_not_admitted() {
     bounded(async {
         let whole = Chunks::default();
@@ -645,7 +645,7 @@ async fn resampling_is_independent_of_packet_fragmentation_and_invalid_input_is_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn continues_a_resampled_source_after_flush_without_missing_history_or_duplicating_time() {
     bounded(async {
         let chunks = Chunks::default();
@@ -677,7 +677,7 @@ async fn continues_a_resampled_source_after_flush_without_missing_history_or_dup
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reserves_bounded_inference_capacity_for_delayed_resampler_tails() {
     bounded(async {
         let chunks = Chunks::default();
@@ -705,7 +705,7 @@ async fn reserves_bounded_inference_capacity_for_delayed_resampler_tails() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_invalid_configuration_and_input_before_admission() {
     let chunks = Chunks::default();
     for broken in [

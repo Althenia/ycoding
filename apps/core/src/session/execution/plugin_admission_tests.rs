@@ -152,7 +152,7 @@ fn request(message: &str, text: &str) -> Request {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn same_location_setup_dollar_prompt_uses_completed_private_runner_and_keeps_durable_admission()
  {
     let (_store, execution, published, location) = fixture(false).await;
@@ -208,7 +208,7 @@ async fn same_location_setup_dollar_prompt_uses_completed_private_runner_and_kee
     execution.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_workspace_setup_dollar_prompt_keeps_normal_location_acquisition() {
     let (_store, execution, published, location) = fixture(true).await;
     let scoped = Prepared {
@@ -255,7 +255,7 @@ async fn foreign_workspace_setup_dollar_prompt_keeps_normal_location_acquisition
     execution.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reused_message_id_does_not_replace_the_admitted_path_cue() {
     let (_store, execution, _, _) = fixture(true).await;
     let root = std::env::temp_dir().join(format!(

@@ -67,7 +67,7 @@ async fn entries(client: &mut Client, session: &str) -> Vec<v5::InstructionEntry
     .items
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn instruction_entries_preserve_json_sort_keys_isolate_sessions_and_restore_removed_values() {
     let id = "ses_local_entries";
     insert_session(id, "/project", None).await;
@@ -172,7 +172,7 @@ async fn instruction_entries_preserve_json_sort_keys_isolate_sessions_and_restor
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn instruction_key_and_json_validation_rejects_without_mutating_entries() {
     let id = "ses_local_invalid_entries";
     insert_session(id, "/project", None).await;
@@ -223,7 +223,7 @@ async fn instruction_key_and_json_validation_rejects_without_mutating_entries() 
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn instruction_size_limit_counts_serialized_utf8_and_preserves_prior_value_on_failure() {
     let id = "ses_local_entry_limit";
     insert_session(id, "/project", None).await;
@@ -262,7 +262,7 @@ async fn instruction_size_limit_counts_serialized_utf8_and_preserves_prior_value
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn all_six_operations_report_unknown_sessions_with_the_ts_error_shape() {
     let id = "ses_local_missing";
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -331,7 +331,7 @@ fn captured_page_wire_contract_rejects_invalid_limits_and_unsafe_cursors() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn captured_inputs_empty_and_decode_failures_preserve_ts_settlement_without_private_payloads()
 {
     let id = "ses_local_capture_errors";
@@ -389,7 +389,7 @@ async fn captured_inputs_empty_and_decode_failures_preserve_ts_settlement_withou
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn file_changes_accumulate_latest_patch_and_include_only_completed_direct_children_in_path_order()
  {
     let id = "ses_local_file_root";

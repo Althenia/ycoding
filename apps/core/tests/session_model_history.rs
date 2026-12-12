@@ -205,7 +205,7 @@ fn crate_hash(value: &JsonValue) -> JsonValue {
 #[path = "session_support/checkpoint.rs"]
 mod checkpoint;
 
-#[tokio::test]
+#[compio::test]
 async fn checkpoint_and_copied_checkpoint_disable_sole_user_shortcut() {
     let store = support::store();
     let client = store.client();

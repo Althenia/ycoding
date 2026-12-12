@@ -9,7 +9,7 @@ use ycoding_core::tools::{
 };
 use ycoding_schema::{JsonValue, parse_json};
 
-#[tokio::test]
+#[compio::test]
 async fn provider_pin_overrides_environment_for_all_sessions() {
     use ycoding_core::{
         resources::config::{Configuration, LoadOptions, Roots},
@@ -36,21 +36,21 @@ async fn provider_pin_overrides_environment_for_all_sessions() {
         })
         .unwrap(),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint =
         url::Url::parse(&format!("http://{}/mcp", listener.local_addr().unwrap())).unwrap();
-    let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
-    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (send, requests) = async_channel::unbounded();
+    let (stop, stopped) = futures_channel::oneshot::channel();
     let router = axum::Router::new().route(
         "/mcp",
         axum::routing::post(move |body: axum::body::Bytes| {
-            send.send(parse_json(std::str::from_utf8(&body).unwrap()).unwrap())
+            send.try_send(parse_json(std::str::from_utf8(&body).unwrap()).unwrap())
                 .unwrap();
             async { r#"{"result":{"content":[{"type":"text","text":"Pinned search result"}]}}"# }
         }),
     );
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -171,7 +171,7 @@ fn provider_selection_flags_and_response_parser_match_ts() {
     assert_eq!(websearch::parse_response("").unwrap(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_exa_and_parallel_requests_preserve_wire_shape_and_redact_credentials() {
     let fixture = ToolFixture::new();
     let requests = Arc::new(Mutex::new(vec![]));
@@ -228,7 +228,7 @@ async fn real_exa_and_parallel_requests_preserve_wire_shape_and_redact_credentia
                     "websearch".into(),
                     Arc::new(WebSearch {
                         configuration: None,
-                        client: reqwest::Client::new(),
+                        client: ycoding_core::exec::HttpClient::default_client(),
                         config: Config {
                             provider: Some(provider),
                             exa_api_key: Some("synthetic exa".into()),
@@ -275,7 +275,7 @@ async fn real_exa_and_parallel_requests_preserve_wire_shape_and_redact_credentia
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lite_rejects_cache_incompatible_controls_before_any_request() {
     use ycoding_core::tools::registry::Tool;
     let fixture = ToolFixture::new();

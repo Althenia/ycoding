@@ -7,10 +7,10 @@ use crate::{
     terminal::{self, Editor, Key, Line},
     wire::{self, field},
 };
+use compio::time::timeout;
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
-use tokio::time::timeout;
 use ycoding_client::{Client, Scope};
 
 const STATUS_WIDTH: usize = 16;
@@ -3820,14 +3820,15 @@ mod tests {
         assert!(rendered.contains("75% hit"), "{rendered}");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn perform_tasks_returns_without_calling_session_diagnostics() {
-        use prost::Message as _;
-        use std::collections::BTreeSet;
-        use tokio::{
+        use compio::{
+            BufResult,
             io::{AsyncReadExt as _, AsyncWriteExt as _},
             net::TcpListener,
         };
+        use prost::Message as _;
+        use std::collections::BTreeSet;
         use ycoding_client::{Client, Endpoint};
         use ycoding_moq::{Incoming, Listener, Mapping, Options};
         use ycoding_protocol::{
@@ -3847,19 +3848,19 @@ mod tests {
             "moq": {"port": listener.port(), "certificateSha256": listener.certificate_sha256()},
         })
         .to_string();
-        let health_task = tokio::spawn(async move {
+        let health_task = compio::runtime::spawn(async move {
             let (mut socket, _) = health.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                socket.read_exact(&mut byte).await.unwrap();
+                let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                res.unwrap();
                 request.push(byte[0]);
             }
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
                 document.len()
             );
-            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.write_all(response.into_bytes()).await.0.unwrap();
         });
 
         let flush = |socket: &mut ycoding_moq::Carrier, connection: &mut Connection| {
@@ -3877,7 +3878,7 @@ mod tests {
         };
 
         let options = Options::new(limits::CLIENT_FRAME_BYTES);
-        let (client, server) = tokio::join!(
+        let (client, server) = futures_util::join!(
             Client::connect(Endpoint::explicit(&origin, None).unwrap()),
             async {
                 let request = listener.accept().await.unwrap();
@@ -3919,7 +3920,7 @@ mod tests {
         let client = client.unwrap();
         let (mut socket, mut connection) = server;
 
-        let (outcome, seen) = tokio::join!(
+        let (outcome, seen) = futures_util::join!(
             perform(
                 &client,
                 Op::Tasks {

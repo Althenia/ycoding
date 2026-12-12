@@ -5,14 +5,13 @@ use super::{
     follow_state::{self as saved, LEDGER, State, Store},
     native, text,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt as _, future::LocalBoxFuture, select, select_biased};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::time::{Instant, MissedTickBehavior};
 use ycoding_client::{Client, Error, Location};
 
 const TASKS: &[&str] = &[
@@ -99,13 +98,12 @@ pub(super) async fn run(
         interruption: None,
         settling: BTreeSet::new(),
     };
-    tokio::select! {
-        biased;
-        _=stop => {
+    select_biased! {
+        _=stop.fuse() => {
             if observer.ready { observer.emit(observer.status("closed"))?; }
             Ok(0)
         }
-        result=observer.run(target,client,options.timeout) => result.map(|()|0).map_err(saved::safe_error),
+        result=observer.run(target,client,options.timeout).fuse() => result.map(|()|0).map_err(saved::safe_error),
     }
 }
 
@@ -195,7 +193,7 @@ impl Observer {
         let mut resume_dot = true;
         let mut due = Instant::now();
         let mut sends = VecDeque::new();
-        let mut sending: Option<BoxFuture<'static, Result<delivery::Sent>>> = None;
+        let mut sending: Option<LocalBoxFuture<'static, Result<delivery::Sent>>> = None;
         loop {
             self.check_epoch(client)?;
             let result: Result<()> = async {
@@ -204,20 +202,20 @@ impl Observer {
                 self.ready=true;
                 self.emit(self.status("ready"))?;
                 self.summarize(client).await?;
-                let mut tick=tokio::time::interval_at(Instant::now()+heartbeat,heartbeat);
-                tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+                let mut next_heartbeat=Instant::now()+heartbeat;
                 loop {
                     let available=self.state.delivery.as_ref().is_some_and(delivery::has_work);
                     if sending.is_none() && let Some(work)=sends.pop_front() {
                         sending=Some(Box::pin(delivery::send(client.clone(),self.location.clone(),self.state.root.clone(),work,resume_dot)));
                     }
                     enum Wake { Global(Result<Option<Value>>), Log(native::Read), Heartbeat, Deliver, Sent(Result<delivery::Sent>) }
-                    let wake=tokio::select! {
-                        event=native::next(&mut events)=>Wake::Global(event),
-                        event=self.readers.next()=>Wake::Log(event),
-                        _=tick.tick()=>Wake::Heartbeat,
-                        _=tokio::time::sleep_until(due), if available && sending.is_none()=>Wake::Deliver,
-                        sent=async { match &mut sending { Some(sending)=>sending.await, None=>std::future::pending().await } }=>Wake::Sent(sent),
+                    let can_deliver=available && sending.is_none();
+                    let wake=select! {
+                        event=native::next(&mut events).fuse()=>Wake::Global(event),
+                        event=self.readers.next().fuse()=>Wake::Log(event),
+                        _=compio::time::sleep_until(next_heartbeat).fuse()=>Wake::Heartbeat,
+                        _=async { if can_deliver { compio::time::sleep_until(due).await } else { std::future::pending().await } }.fuse()=>Wake::Deliver,
+                        sent=async { match &mut sending { Some(sending)=>sending.await, None=>std::future::pending().await } }.fuse()=>Wake::Sent(sent),
                     };
                     let before=self.status("activity");
                     let changed=match wake {
@@ -235,7 +233,7 @@ impl Observer {
                                     let failures=self.failures.entry(id.clone()).or_default();
                                     *failures+=1;
                                     if *failures>=10 { return Err(saved::failure("budget-exhausted")); }
-                                    tokio::time::sleep(delivery::backoff(*failures-1)).await;
+                                    compio::time::sleep(delivery::backoff(*failures-1)).await;
                                     self.entries.remove(&id);
                                     self.sync_logs(client).await?;
                                     true
@@ -243,6 +241,7 @@ impl Observer {
                             }
                         }
                         Wake::Heartbeat => {
+                            next_heartbeat=Instant::now()+heartbeat;
                             self.emit(self.status("heartbeat"))?;
                             self.refresh(client).await?;
                             self.sync_logs(client).await?;
@@ -295,7 +294,7 @@ impl Observer {
             if global_failures >= 10 {
                 return Err(saved::failure("budget-exhausted"));
             }
-            tokio::time::sleep(delivery::backoff(global_backoff.min(4))).await;
+            compio::time::sleep(delivery::backoff(global_backoff.min(4))).await;
             global_backoff += 1;
             self.readers = native::Readers::default();
             self.entries.clear();

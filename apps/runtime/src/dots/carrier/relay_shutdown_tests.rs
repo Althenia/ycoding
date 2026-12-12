@@ -1,7 +1,7 @@
 use super::*;
 use crate::dots::carrier::test_support;
+use futures_channel::oneshot;
 use std::task::{Context, Waker};
-use tokio::sync::{mpsc, oneshot};
 
 struct Reject;
 
@@ -31,7 +31,7 @@ fn pending(future: Pin<&mut impl Future>) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_success_is_repeatable_and_retires_admission() {
     let carrier = carrier();
     assert_eq!(carrier.close().await, Ok(()));
@@ -44,7 +44,7 @@ async fn close_success_is_repeatable_and_retires_admission() {
     assert!(locked(&carrier.inner.queues).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_close_keeps_all_tasks_and_prior_errors_for_concurrent_callers() {
     let carrier = carrier();
     let (release, wait) = oneshot::channel();
@@ -66,7 +66,7 @@ async fn cancelled_close_keeps_all_tasks_and_prior_errors_for_concurrent_callers
     .await;
     drop(close);
     release.send(()).unwrap();
-    let (first, second) = tokio::join!(carrier.close(), carrier.close());
+    let (first, second) = futures_util::join!(carrier.close(), carrier.close());
     completed.await.unwrap();
     assert_eq!(first, second);
     let error = first.unwrap_err();
@@ -82,7 +82,7 @@ async fn cancelled_close_keeps_all_tasks_and_prior_errors_for_concurrent_callers
     assert_eq!(carrier.close().await, Err(error));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_preserves_every_join_failure_in_admission_order() {
     let carrier = carrier();
     let (release, wait) = oneshot::channel();
@@ -110,11 +110,13 @@ async fn close_preserves_every_join_failure_in_admission_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unexpected_worker_cancellation_is_an_attributed_failure() {
     let carrier = carrier();
     locked(&carrier.inner.tasks).spawn(Worker::Channel, std::future::pending());
-    locked(&carrier.inner.tasks).tasks.abort_all();
+    for task in locked(&carrier.inner.tasks).tasks.iter_mut() {
+        task.handle.abort();
+    }
     let error = carrier.close().await.unwrap_err();
     assert_eq!(
         error.failures(),
@@ -137,7 +139,7 @@ impl Cipher for Identity {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
     let carrier = carrier();
     let (closed, _) = watch::channel(false);
@@ -150,8 +152,8 @@ async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
             messages: VecDeque::from([vec![1]]),
             bytes: 1,
         }),
-        ready: Notify::new(),
-        outbound_seq: tokio::sync::Mutex::new(0),
+        ready: WaitQueue::new(),
+        outbound_seq: maitake_sync::Mutex::new(0),
     });
     carrier
         .inner
@@ -183,21 +185,21 @@ async fn close_clears_queues_and_signals_streams_before_waiting_for_workers() {
     assert_eq!(close.await, Ok(()));
 }
 
-struct Panicking(mpsc::UnboundedSender<()>);
+struct Panicking(async_channel::Sender<()>);
 
 impl Acceptor for Panicking {
     fn accept(&self, _: &str, _: Vec<u8>, _: Authorize) -> Boxed<Result<Accepted, ()>> {
         let entered = self.0.clone();
         Box::pin(async move {
-            entered.send(()).unwrap();
+            entered.try_send(()).unwrap();
             panic!("synthetic handshake panic")
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_real_handshake_worker_panic_reaches_close() {
-    let (entered, mut observed) = mpsc::unbounded_channel();
+    let (entered, observed) = async_channel::unbounded();
     let mut carrier = carrier();
     Arc::get_mut(&mut carrier.inner).unwrap().settings.acceptor = Arc::new(Panicking(entered));
     carrier.handle(&wire::encode(&Frame::new(
@@ -211,8 +213,8 @@ async fn a_real_handshake_worker_panic_reaches_close() {
 }
 
 struct Accept {
-    entered: mpsc::UnboundedSender<()>,
-    release: Arc<tokio::sync::Semaphore>,
+    entered: async_channel::Sender<()>,
+    release: Arc<maitake_sync::Semaphore>,
 }
 
 impl Acceptor for Accept {
@@ -220,8 +222,8 @@ impl Acceptor for Accept {
         let entered = self.entered.clone();
         let release = self.release.clone();
         Box::pin(async move {
-            entered.send(()).unwrap();
-            release.acquire().await.unwrap().forget();
+            entered.try_send(()).unwrap();
+            release.acquire(1).await.unwrap().forget();
             authorize(
                 noise::PublicKey {
                     suite: "synthetic-suite".into(),
@@ -239,12 +241,12 @@ impl Acceptor for Accept {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_close_retains_a_handshake_and_does_not_admit_its_late_channel() {
     let mut carrier = carrier();
-    let (entered, mut observed) = mpsc::unbounded_channel();
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
-    let (channels, mut received) = mpsc::unbounded_channel();
+    let (entered, observed) = async_channel::unbounded();
+    let release = Arc::new(maitake_sync::Semaphore::new(0));
+    let (channels, received) = async_channel::unbounded();
     let settings = &mut Arc::get_mut(&mut carrier.inner).unwrap().settings;
     settings.acceptor = Arc::new(Accept {
         entered,
@@ -252,7 +254,7 @@ async fn cancelled_close_retains_a_handshake_and_does_not_admit_its_late_channel
     });
     settings.on_channel = Arc::new(move |channel| {
         channels
-            .send(channel)
+            .try_send(channel)
             .unwrap_or_else(|_| panic!("missing receiver"));
         Box::pin(async {})
     });
@@ -270,20 +272,20 @@ async fn cancelled_close_retains_a_handshake_and_does_not_admit_its_late_channel
     assert!(carrier.inner.state().streams.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_real_channel_worker_panic_reaches_close() {
     let mut carrier = carrier();
-    let (entered, mut observed) = mpsc::unbounded_channel();
-    let (channels, mut received) = mpsc::unbounded_channel();
+    let (entered, observed) = async_channel::unbounded();
+    let (channels, received) = async_channel::unbounded();
     let settings = &mut Arc::get_mut(&mut carrier.inner).unwrap().settings;
     settings.acceptor = Arc::new(Accept {
         entered,
-        release: Arc::new(tokio::sync::Semaphore::new(1)),
+        release: Arc::new(maitake_sync::Semaphore::new(1)),
     });
     settings.on_channel = Arc::new(move |_| {
         let channels = channels.clone();
         Box::pin(async move {
-            channels.send(()).unwrap();
+            channels.try_send(()).unwrap();
             panic!("synthetic channel panic")
         })
     });

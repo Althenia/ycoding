@@ -125,7 +125,7 @@ impl AuthorityProof for StoreProof {
         let context = self.0.clone();
         let session = session.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || context.authority_digest(&session))
+            ycoding_core::exec::spawn_blocking(move || context.authority_digest(&session))
                 .await
                 .map_err(|_| {
                     decision_context::Error::Store(ycoding_core::ycoding_store::Error::Rejected(

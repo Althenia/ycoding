@@ -147,7 +147,7 @@ impl Preparation {
 
 const OPENAI_CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
-async fn join_finished(tasks: Vec<tokio::task::JoinHandle<()>>) -> Result<(), Error> {
+async fn join_finished(tasks: Vec<crate::exec::TaskHandle<()>>) -> Result<(), Error> {
     for task in tasks {
         task.await.map_err(|_| Error::UnknownOutcome)?;
     }
@@ -190,7 +190,7 @@ impl fmt::Debug for DeviceFlow {
 
 #[derive(Clone)]
 pub struct Client {
-    http: reqwest::Client,
+    http: crate::exec::HttpClient,
     endpoint: String,
     user_agent: String,
 }
@@ -211,13 +211,7 @@ impl Client {
         url.set_query(None);
         url.set_fragment(None);
         Ok(Self {
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|_| Error::Rejected)?,
+            http: crate::exec::HttpClient::no_redirect(),
             endpoint: url.as_str().trim_end_matches('/').into(),
             user_agent: format!("ycoding/{version}"),
         })
@@ -266,17 +260,17 @@ impl Client {
         let attempt = self.start_device(flow, now()?).await?;
         let url = attempt.url.clone();
         let instructions = attempt.instructions.clone();
-        let (sender, receiver) = tokio::sync::watch::channel(EnrollmentState {
+        let (sender, receiver) = see::sync::channel(EnrollmentState {
             status: Status::Pending,
             persisting: false,
             result: None,
         });
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             let mut attempt = attempt;
             let result = drive_device(&mut attempt).await;
             let result = match result {
                 Ok(secret) => {
-                    sender.send_replace(EnrollmentState {
+                    let _ = sender.send_replace(EnrollmentState {
                         status: Status::Pending,
                         persisting: true,
                         result: None,
@@ -296,7 +290,7 @@ impl Client {
                 Err(_) if attempt.status != Status::Complete => attempt.status,
                 Err(_) => Status::Failed,
             };
-            sender.send_replace(EnrollmentState {
+            let _ = sender.send_replace(EnrollmentState {
                 status,
                 persisting: false,
                 result: Some(result),
@@ -322,9 +316,13 @@ impl Client {
             ("openai", "chatgpt-browser") => ("localhost", 1455, "/auth/callback"),
             _ => return Err(Error::Rejected),
         };
-        let listener = tokio::net::TcpListener::bind((host, port.unwrap_or(default_port)))
-            .await
-            .map_err(|_| Error::Rejected)?;
+        let bind_port = port.unwrap_or(default_port);
+        let listener = crate::exec::spawn_local(async move {
+            compio::net::TcpListener::bind((host, bind_port)).await
+        })
+        .await
+        .map_err(|_| Error::Rejected)?
+        .map_err(|_| Error::Rejected)?;
         let redirect = format!(
             "http://{host}:{}{path}",
             listener.local_addr().map_err(|_| Error::Rejected)?.port()
@@ -340,7 +338,7 @@ impl Client {
         let request = self.json(
             "/api/accounts/deviceauth/usercode",
             json!({"client_id":OPENAI_CLIENT}),
-        );
+        )?;
         let (status, value) = self.send(request).await?;
         if !status.is_success() {
             return Err(classify_token_error(status, Some(&value)));
@@ -535,7 +533,7 @@ impl Client {
                     ("refresh_token", refresh),
                     ("client_id", OPENAI_CLIENT),
                 ],
-            ))
+            )?)
             .await?;
         if !status.is_success() {
             return Err(classify_token_error(status, Some(&tokens)));
@@ -552,33 +550,43 @@ impl Client {
         )
     }
 
-    fn json(&self, path: &str, value: Value) -> reqwest::RequestBuilder {
+    fn json(&self, path: &str, value: Value) -> Result<cyper::RequestBuilder, Error> {
         self.http
             .post(format!("{}{path}", self.endpoint))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("User-Agent", &self.user_agent)
-            .body(value.to_string())
+            .and_then(|request| request.header("Content-Type", "application/json"))
+            .and_then(|request| request.header("Accept", "application/json"))
+            .and_then(|request| request.header("User-Agent", &self.user_agent))
+            .map(|request| request.body(value.to_string()))
+            .map_err(|_| Error::UnknownOutcome)
     }
-    fn form(&self, path: &str, pairs: &[(&str, &str)]) -> reqwest::RequestBuilder {
+    fn form(&self, path: &str, pairs: &[(&str, &str)]) -> Result<cyper::RequestBuilder, Error> {
         self.http
             .post(format!("{}{path}", self.endpoint))
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Accept", "application/json")
-            .header("User-Agent", &self.user_agent)
-            .body(
-                url::form_urlencoded::Serializer::new(String::new())
-                    .extend_pairs(pairs.iter().copied())
-                    .finish(),
-            )
+            .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
+            .and_then(|request| request.header("Accept", "application/json"))
+            .and_then(|request| request.header("User-Agent", &self.user_agent))
+            .map(|request| {
+                request.body(
+                    url::form_urlencoded::Serializer::new(String::new())
+                        .extend_pairs(pairs.iter().copied())
+                        .finish(),
+                )
+            })
+            .map_err(|_| Error::UnknownOutcome)
     }
     async fn send(
         &self,
-        request: reqwest::RequestBuilder,
-    ) -> Result<(reqwest::StatusCode, Value), Error> {
-        let response = request.send().await.map_err(|_| Error::UnknownOutcome)?;
+        request: cyper::RequestBuilder,
+    ) -> Result<(http::StatusCode, Value), Error> {
+        let response = crate::exec::timeout(Duration::from_secs(30), Box::pin(request.send()))
+            .await
+            .map_err(|_| Error::UnknownOutcome)?
+            .map_err(|_| Error::UnknownOutcome)?;
         let status = response.status();
-        let bytes = response.bytes().await.map_err(|_| Error::UnknownOutcome)?;
+        let bytes = crate::exec::timeout(Duration::from_secs(30), response.bytes())
+            .await
+            .map_err(|_| Error::UnknownOutcome)?
+            .map_err(|_| Error::UnknownOutcome)?;
         let value = serde_json::from_slice(&bytes).map_err(|_| {
             if status.is_success() {
                 Error::UnknownOutcome
@@ -596,7 +604,7 @@ impl Error {
     }
 }
 
-pub(crate) fn classify_token_error(status: reqwest::StatusCode, body: Option<&Value>) -> Error {
+pub(crate) fn classify_token_error(status: http::StatusCode, body: Option<&Value>) -> Error {
     if let Some(code) = body
         .and_then(|value| value.get("error"))
         .and_then(Value::as_str)
@@ -614,7 +622,7 @@ pub(crate) fn classify_token_error(status: reqwest::StatusCode, body: Option<&Va
             _ => {}
         }
     }
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+    if status == http::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
         Error::UnknownOutcome
     } else {
         Error::Rejected
@@ -629,8 +637,8 @@ struct EnrollmentState {
 pub struct Enrollment {
     url: String,
     instructions: String,
-    receiver: tokio::sync::watch::Receiver<EnrollmentState>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    receiver: see::sync::Receiver<EnrollmentState>,
+    task: Option<crate::exec::TaskHandle<()>>,
     cancelled: bool,
 }
 impl fmt::Debug for Enrollment {
@@ -664,17 +672,22 @@ impl Enrollment {
                 }
                 return result;
             }
-            self.receiver
-                .changed()
-                .await
-                .map_err(|_| Error::UnknownOutcome)?;
+            if self.receiver.changed().await.is_err() {
+                if let Some(result) = self.receiver.borrow_and_update().result.clone() {
+                    if let Some(task) = self.task.take() {
+                        task.await.map_err(|_| Error::UnknownOutcome)?;
+                    }
+                    return result;
+                }
+                return Err(Error::UnknownOutcome);
+            }
         }
     }
     pub async fn cancel(&mut self) -> Result<(), Error> {
         if self.receiver.borrow().persisting || self.status() != Status::Pending {
             return Ok(());
         }
-        if let Some(task) = self.task.take() {
+        if let Some(mut task) = self.task.take() {
             task.abort();
             if let Err(error) = task.await
                 && !error.is_cancelled()
@@ -688,7 +701,7 @@ impl Enrollment {
 }
 impl Drop for Enrollment {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Some(task) = &mut self.task {
             task.abort();
         }
     }
@@ -697,11 +710,11 @@ async fn drive_device(attempt: &mut DeviceAttempt) -> Result<Secret, Error> {
     loop {
         let time = now()?;
         let remaining = attempt.expires.saturating_sub(time).max(0) as u64;
-        let poll = tokio::time::timeout(Duration::from_millis(remaining), attempt.poll(time)).await;
+        let poll = crate::exec::timeout(Duration::from_millis(remaining), attempt.poll(time)).await;
         match poll {
             Ok(Ok(Poll::Complete(secret))) => return Ok(secret),
             Ok(Ok(Poll::WaitUntil(next))) => {
-                tokio::time::sleep(Duration::from_millis(
+                crate::exec::sleep(Duration::from_millis(
                     next.min(attempt.expires).saturating_sub(now()?).max(0) as u64,
                 ))
                 .await
@@ -720,7 +733,7 @@ async fn drive_device(attempt: &mut DeviceAttempt) -> Result<Secret, Error> {
 
 pub struct BrowserAttempt {
     code: CodeAttempt,
-    listener: Option<tokio::net::TcpListener>,
+    listener: Option<compio::net::TcpListener>,
 }
 impl fmt::Debug for BrowserAttempt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -743,7 +756,7 @@ impl BrowserAttempt {
             return Err(Error::Rejected);
         };
         let result =
-            tokio::time::timeout(Duration::from_secs(600), self.accept_callback(listener)).await;
+            crate::exec::timeout(Duration::from_secs(600), self.accept_callback(listener)).await;
         match result {
             Ok(result) => result,
             Err(_) if self.code.status == Status::UnknownOutcome => Err(Error::UnknownOutcome),
@@ -755,64 +768,86 @@ impl BrowserAttempt {
     }
     async fn accept_callback(
         &mut self,
-        listener: tokio::net::TcpListener,
+        listener: compio::net::TcpListener,
     ) -> Result<Secret, Error> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        loop {
-            let (mut stream, _) = listener.accept().await.map_err(|_| Error::Rejected)?;
-            let mut request = Vec::new();
+        let redirect = self.code.redirect.clone();
+        let state = self.code.state.clone();
+        let callback = crate::exec::spawn_local(async move {
+            use compio::{
+                BufResult,
+                io::{AsyncRead, AsyncWriteExt},
+            };
             loop {
-                let mut bytes = [0; 1024];
-                let count = stream.read(&mut bytes).await.map_err(|_| Error::Rejected)?;
-                request.extend_from_slice(&bytes[..count]);
-                if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                    break;
+                let (mut stream, _) = listener.accept().await.map_err(|_| Error::Rejected)?;
+                let mut request = Vec::new();
+                loop {
+                    let BufResult(res, bytes) = stream.read(Vec::with_capacity(1024)).await;
+                    let count = res.map_err(|_| Error::Rejected)?;
+                    request.extend_from_slice(&bytes[..count]);
+                    if request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                        break;
+                    }
+                    if count == 0 || request.len() > 16_384 {
+                        return Err(Error::Rejected);
+                    }
                 }
-                if count == 0 || request.len() > 16_384 {
-                    return Err(Error::Rejected);
+                let request = std::str::from_utf8(&request).map_err(|_| Error::Rejected)?;
+                let mut line = request
+                    .lines()
+                    .next()
+                    .ok_or(Error::Rejected)?
+                    .split_whitespace();
+                line.next().ok_or(Error::Rejected)?;
+                let path = line.next().ok_or(Error::Rejected)?;
+                let redirect_url = Url::parse(&redirect).map_err(|_| Error::Rejected)?;
+                let callback = redirect_url.join(path).map_err(|_| Error::Rejected)?;
+                if callback.path() != redirect_url.path() {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .as_slice(),
+                        )
+                        .await
+                        .0
+                        .map_err(|_| Error::Rejected)?;
+                    continue;
                 }
-            }
-            let request = std::str::from_utf8(&request).map_err(|_| Error::Rejected)?;
-            let mut line = request
-                .lines()
-                .next()
-                .ok_or(Error::Rejected)?
-                .split_whitespace();
-            line.next().ok_or(Error::Rejected)?;
-            let path = line.next().ok_or(Error::Rejected)?;
-            let redirect = Url::parse(&self.code.redirect).map_err(|_| Error::Rejected)?;
-            let callback = redirect.join(path).map_err(|_| Error::Rejected)?;
-            if callback.path() != redirect.path() {
+                let valid = callback.origin() == redirect_url.origin()
+                    && callback
+                        .query_pairs()
+                        .any(|(name, value)| name == "state" && value == state)
+                    && callback
+                        .query_pairs()
+                        .any(|(name, value)| name == "code" && !value.is_empty())
+                    && !callback
+                        .query_pairs()
+                        .any(|(name, _)| matches!(name.as_ref(), "error" | "error_description"));
+                let response = if valid { "200 OK" } else { "400 Bad Request" };
+                let html = if valid {
+                    page::success(Some("ChatGPT"), true)
+                } else {
+                    page::error(
+                        "Authorization failed. Check the authorization code and state.",
+                        Some("ChatGPT"),
+                    )
+                };
                 stream
                     .write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        format!(
+                            "HTTP/1.1 {response}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        )
+                        .into_bytes(),
                     )
                     .await
+                    .0
                     .map_err(|_| Error::Rejected)?;
-                continue;
+                return Ok(callback);
             }
-            let valid = callback.origin() == redirect.origin()
-                && callback
-                    .query_pairs()
-                    .any(|(name, value)| name == "state" && value == self.code.state)
-                && callback
-                    .query_pairs()
-                    .any(|(name, value)| name == "code" && !value.is_empty())
-                && !callback
-                    .query_pairs()
-                    .any(|(name, _)| matches!(name.as_ref(), "error" | "error_description"));
-            let response = if valid { "200 OK" } else { "400 Bad Request" };
-            let html = if valid {
-                page::success(Some("ChatGPT"), true)
-            } else {
-                page::error(
-                    "Authorization failed. Check the authorization code and state.",
-                    Some("ChatGPT"),
-                )
-            };
-            stream.write_all(format!("HTTP/1.1 {response}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await.map_err(|_| Error::Rejected)?;
-            return self.code.complete(callback.as_str(), now()?).await;
-        }
+        })
+        .await
+        .map_err(|_| Error::Rejected)??;
+        self.code.complete(callback.as_str(), now()?).await
     }
 }
 
@@ -879,7 +914,7 @@ impl DeviceAttempt {
         let request = self.client.json(
             "/api/accounts/deviceauth/token",
             json!({"device_auth_id":self.code,"user_code":self.user_code}),
-        );
+        )?;
         let (status, tokens) = self.client.send(request).await?;
         if status.is_success() {
             let (status, tokens) = self
@@ -896,7 +931,7 @@ impl DeviceAttempt {
                         ),
                         ("client_id", OPENAI_CLIENT),
                     ],
-                ))
+                )?)
                 .await?;
             if !status.is_success() {
                 return Err(classify_token_error(status, Some(&tokens)));
@@ -1115,7 +1150,7 @@ impl CodeAttempt {
                     ("client_id", OPENAI_CLIENT),
                     ("code_verifier", &self.verifier),
                 ],
-            ))
+            )?)
             .await?;
         if !status.is_success() {
             return Err(classify_token_error(status, Some(&tokens)));
@@ -1324,7 +1359,7 @@ fn credential_id() -> Result<LosslessString, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::StatusCode;
+    use http::StatusCode;
 
     #[test]
     fn token_error_classification_separates_permanent_revocation_from_transient_outages() {

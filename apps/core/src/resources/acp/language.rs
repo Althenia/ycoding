@@ -4,13 +4,14 @@ use super::{Connected, Error, Host, Selection};
 #[cfg(unix)]
 use agent_client_protocol::JsonRpcMessage;
 use agent_client_protocol::v1::schema;
+use maitake_sync::Mutex;
 use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
-use tokio::sync::{Mutex, mpsc};
 use ycoding_ai::{
     llm,
     route::{
-        LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
+        LanguageAttempt, LanguageFuture, LanguageParts, ProcessInput, Protocol, Route,
+        StreamParser, Transport,
     },
 };
 use ycoding_schema::{JsonObject, JsonValue, LosslessString};
@@ -368,14 +369,14 @@ impl Host {
 impl LanguageAttempt for Attempt {
     fn attempt(&self, input: ProcessInput) -> LanguageFuture<'_> {
         Box::pin(async move {
-            let (sender, receiver) = mpsc::channel(32);
+            let (sender, receiver) = async_channel::bounded(32);
             let host = self.host.clone();
             let selection = self.selection.clone();
             let context = self.context.clone();
             let conversation = self.conversation.clone();
             let prepared = self.prepared.clone();
-            tokio::spawn(async move {
-                let result = run(
+            crate::exec::spawn(async move {
+                let result = Box::pin(run(
                     host,
                     selection,
                     context,
@@ -383,13 +384,14 @@ impl LanguageAttempt for Attempt {
                     prepared,
                     input,
                     &sender,
-                )
+                ))
                 .await;
                 if let Err(error) = result {
                     let _ = sender.send(Err(error)).await;
                 }
-            });
-            Ok(receiver)
+            })
+            .detach();
+            Ok(LanguageParts::from(receiver))
         })
     }
 }
@@ -402,7 +404,7 @@ async fn run(
     _: Conversation,
     _: Arc<Mutex<Option<Prepared>>>,
     _: ProcessInput,
-    _: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    _: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     Err(ycoding_ai::Error::invalid(
         "ACP tool bridge requires a Unix runtime",
@@ -417,7 +419,7 @@ async fn run(
     conversation: Conversation,
     prepared: Arc<Mutex<Option<Prepared>>>,
     input: ProcessInput,
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     let failed = |phase: &'static str| {
         ycoding_ai::Error::output(format!("ACP provider session failed: {phase}"))
@@ -465,18 +467,18 @@ async fn run(
         .into_iter()
         .filter(|message| message["role"] != "system")
         .collect::<Vec<_>>();
+    use futures_util::FutureExt;
     let cancelled = async {
-        tokio::select! {
-            _ = context.cancellation.cancelled() => {},
-            _ = conversation.stopped.cancelled() => {},
-            _ = sender.closed() => {},
+        futures_util::select! {
+            _ = context.cancellation.cancelled().fuse() => {},
+            _ = conversation.stopped.cancelled().fuse() => {},
+            _ = sender.closed().fuse() => {},
         }
     };
-    tokio::pin!(cancelled);
-    let mut slot = tokio::select! {
-        biased;
-        _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
-        slot = conversation.live.lock() => slot,
+    let mut cancelled = std::pin::pin!(cancelled.fuse());
+    let mut slot = futures_util::select_biased! {
+        _ = cancelled.as_mut() => return Err(ycoding_ai::Error::interrupted()),
+        slot = conversation.live.lock().fuse() => slot,
     };
     let text_only = tools.is_empty();
     let effective_host = if text_only {
@@ -688,10 +690,9 @@ async fn run(
         let mut provider = match prepared_connection {
             Some(prepared) => prepared,
             None => {
-                let (connection, capacity, initialized) = tokio::select! {
-                    biased;
-                    _ = &mut cancelled => return Err(ycoding_ai::Error::interrupted()),
-                    result = effective_host.prepare(selection.clone(), &context) => {
+                let (connection, capacity, initialized) = futures_util::select_biased! {
+                    _ = cancelled.as_mut() => return Err(ycoding_ai::Error::interrupted()),
+                    result = effective_host.prepare(selection.clone(), &context).fuse() => {
                         result.map_err(|cause| match cause {
                             Error::AuthenticationRequired => ycoding_ai::Error::new(
                                 ycoding_ai::provider_error::Reason::Authentication,
@@ -761,10 +762,9 @@ async fn run(
                 .map_err(|_| failed("provider did not confirm the selected model options"))?;
             Ok::<_, ycoding_ai::Error>(opened.session_id)
         };
-        let session = match tokio::select! {
-            biased;
-            _ = &mut cancelled => Err(ycoding_ai::Error::interrupted()),
-            session = session => session,
+        let session = match futures_util::select_biased! {
+            _ = cancelled.as_mut() => Err(ycoding_ai::Error::interrupted()),
+            session = session.fuse() => session,
         } {
             Ok(session) => session,
             Err(error) => {
@@ -809,16 +809,18 @@ async fn run(
             context: None,
         }
     };
-    let outcome = tokio::select! {
-        biased;
-        _ = &mut cancelled => {
-            live.cancel().await;
-            return Err(ycoding_ai::Error::interrupted());
+    let outcome = {
+        enum RunOutcome<T> {
+            Cancelled,
+            Done(T),
         }
-        result = async {
+        let pump_future = async {
             emit(sender, json!({"type":"stream-start","warnings":[]})).await?;
-            let prompt = live.prompt.as_mut().ok_or_else(|| failed("no prompt is outstanding"))?;
-            pump(
+            let prompt = live
+                .prompt
+                .as_mut()
+                .ok_or_else(|| failed("no prompt is outstanding"))?;
+            Box::pin(pump(
                 &mut live.provider.connection.client,
                 &mut live.bridge,
                 prompt,
@@ -827,9 +829,19 @@ async fn run(
                 &live.name_map,
                 &mut live.permissions,
                 sender,
-            )
+            ))
             .await
-        } => result,
+        };
+        match futures_util::select_biased! {
+            _ = cancelled.as_mut() => RunOutcome::Cancelled,
+            result = pump_future.fuse() => RunOutcome::Done(result),
+        } {
+            RunOutcome::Cancelled => {
+                live.cancel().await;
+                return Err(ycoding_ai::Error::interrupted());
+            }
+            RunOutcome::Done(result) => result,
+        }
     };
     match outcome {
         Ok(PromptOutcome::Tools {
@@ -1487,7 +1499,7 @@ pub(crate) fn current_user_prompt(
 
 #[cfg(unix)]
 async fn emit(
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
     part: Value,
 ) -> Result<(), ycoding_ai::Error> {
     let value = ycoding_schema::parse_json(&part.to_string())
@@ -1500,7 +1512,7 @@ async fn emit(
 
 #[cfg(unix)]
 async fn close_blocks(
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
     text: bool,
     reasoning: bool,
 ) -> Result<(), ycoding_ai::Error> {
@@ -1515,7 +1527,7 @@ async fn close_blocks(
 
 #[cfg(unix)]
 async fn finish(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     reason: &str,
     usage: Option<Value>,
     context: Option<(u64, u64)>,
@@ -1529,7 +1541,7 @@ async fn finish(
 
 #[cfg(unix)]
 async fn finish_prompt(
-    sender: &mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     text: bool,
     reasoning: bool,
     response: PromptResponse,
@@ -1713,7 +1725,7 @@ async fn handle_session_update(
     message: agent_client_protocol::UntypedMessage,
     session: &schema::SessionId,
     state: &mut PumpState,
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<(), ycoding_ai::Error> {
     if message.method != "session/update"
         || message.params["sessionId"].as_str() != Some(session.0.as_ref())
@@ -1824,7 +1836,7 @@ async fn handle_incoming(
     name_map: &downstream::NameMap,
     permissions: &mut Permissions,
     state: &mut PumpState,
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<bool, ycoding_ai::Error> {
     let failed =
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
@@ -1932,7 +1944,7 @@ async fn finish_pump_response(
     session: &schema::SessionId,
     permissions: &Permissions,
     mut state: PumpState,
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<PromptOutcome, ycoding_ai::Error> {
     let failed =
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
@@ -2061,7 +2073,7 @@ async fn pump(
     tools: &[Value],
     name_map: &downstream::NameMap,
     permissions: &mut Permissions,
-    sender: &mpsc::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
+    sender: &async_channel::Sender<Result<ycoding_schema::JsonValue, ycoding_ai::Error>>,
 ) -> Result<PromptOutcome, ycoding_ai::Error> {
     let failed =
         |phase| ycoding_ai::Error::output(format!("ACP provider protocol failed: {phase}"));
@@ -2071,13 +2083,23 @@ async fn pump(
         answered: false,
         context: None,
     };
+    use futures_util::FutureExt;
     let mut batch: Vec<(String, Proposal)> = Vec::new();
-    let mut settle_deadline: Option<tokio::time::Instant> = None;
+    let mut settle_deadline: Option<std::time::Instant> = None;
     loop {
         if batch.is_empty() {
-            tokio::select! {
-                biased;
-                event = client.incoming.recv() => {
+            enum FirstEvent<E, P, R> {
+                Incoming(E),
+                Proposal(P),
+                Response(R),
+            }
+            let event = futures_util::select_biased! {
+                event = client.incoming.recv().fuse() => FirstEvent::Incoming(event),
+                proposal = bridge.next().fuse() => FirstEvent::Proposal(proposal),
+                response = (&mut *prompt).fuse() => FirstEvent::Response(response),
+            };
+            match event {
+                FirstEvent::Incoming(event) => {
                     handle_incoming(
                         event.ok_or_else(|| failed("provider disconnected"))?,
                         session,
@@ -2089,12 +2111,12 @@ async fn pump(
                     )
                     .await?;
                 }
-                proposal = bridge.next() => {
+                FirstEvent::Proposal(proposal) => {
                     let proposal = proposal.ok_or_else(|| failed("tool bridge disconnected"))?;
                     let matched = match_proposal(proposal, tools, name_map, permissions)?;
                     batch.push(matched);
                     settle_deadline = Some(
-                        tokio::time::Instant::now()
+                        std::time::Instant::now()
                             + if permissions.has_pending() {
                                 PARALLEL_PENDING_TIMEOUT
                             } else {
@@ -2102,8 +2124,16 @@ async fn pump(
                             },
                     );
                 }
-                response = &mut *prompt => {
-                    return finish_pump_response(client, response, session, permissions, state, sender).await;
+                FirstEvent::Response(response) => {
+                    return finish_pump_response(
+                        client,
+                        response,
+                        session,
+                        permissions,
+                        state,
+                        sender,
+                    )
+                    .await;
                 }
             }
             continue;
@@ -2121,7 +2151,7 @@ async fn pump(
             .await
             {
                 Ok(true) => {
-                    settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
+                    settle_deadline = Some(std::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -2139,16 +2169,27 @@ async fn pump(
             });
         }
         let deadline = settle_deadline.unwrap_or_else(|| {
-            tokio::time::Instant::now()
+            std::time::Instant::now()
                 + if permissions.has_pending() {
                     PARALLEL_PENDING_TIMEOUT
                 } else {
                     PARALLEL_SETTLE_WINDOW
                 }
         });
-        tokio::select! {
-            biased;
-            event = client.incoming.recv() => {
+        enum BatchEvent<E, P, R> {
+            Incoming(E),
+            Proposal(P),
+            Response(R),
+            Timeout,
+        }
+        let event = futures_util::select_biased! {
+            event = client.incoming.recv().fuse() => BatchEvent::Incoming(event),
+            proposal = bridge.next().fuse() => BatchEvent::Proposal(proposal),
+            response = (&mut *prompt).fuse() => BatchEvent::Response(response),
+            _ = crate::exec::sleep_until(deadline).fuse() => BatchEvent::Timeout,
+        };
+        match event {
+            BatchEvent::Incoming(event) => {
                 let Some(event) = event else {
                     cancel_batch(&mut batch, "ACP provider disconnected");
                     return Err(failed("provider disconnected"));
@@ -2165,7 +2206,8 @@ async fn pump(
                 .await
                 {
                     Ok(true) => {
-                        settle_deadline = Some(tokio::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
+                        settle_deadline =
+                            Some(std::time::Instant::now() + PARALLEL_PENDING_TIMEOUT);
                     }
                     Ok(false) => {}
                     Err(error) => {
@@ -2174,7 +2216,7 @@ async fn pump(
                     }
                 }
             }
-            proposal = bridge.next() => {
+            BatchEvent::Proposal(proposal) => {
                 let Some(proposal) = proposal else {
                     cancel_batch(&mut batch, "ACP tool bridge disconnected");
                     return Err(failed("tool bridge disconnected"));
@@ -2183,7 +2225,7 @@ async fn pump(
                     Ok(matched) => {
                         batch.push(matched);
                         settle_deadline = Some(
-                            tokio::time::Instant::now()
+                            std::time::Instant::now()
                                 + if permissions.has_pending() {
                                     PARALLEL_PENDING_TIMEOUT
                                 } else {
@@ -2197,11 +2239,12 @@ async fn pump(
                     }
                 }
             }
-            response = &mut *prompt => {
+            BatchEvent::Response(response) => {
                 cancel_batch(&mut batch, "ACP prompt ended before tool execution");
-                return finish_pump_response(client, response, session, permissions, state, sender).await;
+                return finish_pump_response(client, response, session, permissions, state, sender)
+                    .await;
             }
-            _ = tokio::time::sleep_until(deadline) => {
+            BatchEvent::Timeout => {
                 return Ok(PromptOutcome::Tools {
                     text: state.text,
                     reasoning: state.reasoning,

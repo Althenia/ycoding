@@ -1,10 +1,8 @@
-use futures_util::{SinkExt, StreamExt};
+use compio_ws::tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig};
+use futures_util::{FutureExt, pin_mut, select, select_biased};
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{future::Future, io::Read, path::Path, time::Duration};
-use tokio::sync::{mpsc, watch};
-use tokio_tungstenite::tungstenite::{
-    Message, client::IntoClientRequest, protocol::WebSocketConfig,
-};
 
 const MAX_MESSAGE: usize = 2 * 1024 * 1024;
 
@@ -89,33 +87,45 @@ fn discover(root: &Path, directory: &str) -> Option<(String, Option<String>)> {
     Some((format!("ws://127.0.0.1:{port}"), token))
 }
 
-pub async fn run(mut directory: watch::Receiver<String>, sender: mpsc::Sender<Value>) {
+pub async fn run(mut directory: see::sync::Receiver<String>, sender: async_channel::Sender<Value>) {
     drive(&mut directory, sender, Duration::from_secs(1), connect).await;
 }
 
 async fn drive<F, Fut>(
     directory: &mut watch::Receiver<String>,
-    sender: mpsc::Sender<Value>,
+    sender: async_channel::Sender<Value>,
     retry: Duration,
     mut connect: F,
 ) where
-    F: FnMut(String, mpsc::Sender<Value>) -> Fut,
+    F: FnMut(String, async_channel::Sender<Value>) -> Fut,
     Fut: Future<Output = bool>,
 {
     let mut delay = 1u64;
     loop {
         let current = directory.borrow_and_update().clone();
-        let attempt = connect(current.clone(), sender.clone());
-        let connected = tokio::select! {
-            biased;
-            _ = sender.closed() => return,
-            changed = directory.changed() => {
-                if changed.is_err() { return; }
-                if sender.send(json!({"method":"editor.disconnected","directory":current})).await.is_err() { return; }
-                delay = 1;
-                continue;
+        let connected = {
+            let closed = sender.closed().fuse();
+            let changed = directory.changed().fuse();
+            let attempt = connect(current.clone(), sender.clone()).fuse();
+            pin_mut!(closed, changed, attempt);
+            select_biased! {
+                _ = closed => return,
+                changed = changed => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    if sender
+                        .send(json!({"method":"editor.disconnected","directory":current}))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    delay = 1;
+                    continue;
+                }
+                connected = attempt => connected,
             }
-            connected = attempt => connected,
         };
         if sender.is_closed() {
             return;
@@ -123,22 +133,30 @@ async fn drive<F, Fut>(
         if connected {
             delay = 1;
         }
-        tokio::select! {
-            _ = sender.closed() => return,
-            changed = directory.changed() => {
-                if changed.is_err() { return; }
-                delay = 1;
-            }
-            _ = tokio::time::sleep(retry * delay as u32) => {
-                delay = (delay * 2).min(10);
+        {
+            let closed = sender.closed().fuse();
+            let changed = directory.changed().fuse();
+            let wait = compio::time::sleep(retry * delay as u32).fuse();
+            pin_mut!(closed, changed, wait);
+            select! {
+                _ = closed => return,
+                changed = changed => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    delay = 1;
+                }
+                _ = wait => {
+                    delay = (delay * 2).min(10);
+                }
             }
         }
     }
 }
 
-async fn connect(directory: String, sender: mpsc::Sender<Value>) -> bool {
+async fn connect(directory: String, sender: async_channel::Sender<Value>) -> bool {
     let folder = directory.clone();
-    let selected = tokio::task::spawn_blocking(move || connection(&folder))
+    let selected = compio::runtime::spawn_blocking(move || connection(&folder))
         .await
         .ok()
         .flatten();
@@ -157,7 +175,7 @@ async fn connect(directory: String, sender: mpsc::Sender<Value>) -> bool {
 
 async fn connect_to(
     directory: &str,
-    sender: &mpsc::Sender<Value>,
+    sender: &async_channel::Sender<Value>,
     url: String,
     token: Option<String>,
 ) -> bool {
@@ -170,12 +188,13 @@ async fn connect_to(
                 .headers_mut()
                 .insert("x-claude-code-ide-authorization", header);
         }
+        let _ = compio::rustls::crypto::ring::default_provider().install_default();
         let limits = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE))
             .max_frame_size(Some(MAX_MESSAGE));
-        let connected = tokio::time::timeout(
+        let connected = compio::time::timeout(
             crate::terminal::TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(request, Some(limits), false),
+            Box::pin(compio_ws::connect_async_with_config(request, limits)),
         )
         .await;
         if let Ok(Ok((mut socket, _))) = connected {
@@ -188,8 +207,7 @@ async fn connect_to(
             }
             if socket.send(Message::Text(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ycoding","version":"0.0.0"}}}).to_string().into())).await.is_ok() {
                     loop {
-                        let message = socket.next().await;
-                        let Some(Ok(message)) = message else { break; };
+                        let Ok(message) = socket.read().await else { break; };
                         let text = match message {
                             Message::Text(text) => text,
                             Message::Ping(_) => { if socket.flush().await.is_err() { break; } continue; }
@@ -248,13 +266,13 @@ pub fn selection(params: &Value) -> Option<Value> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[compio::test]
     async fn loopback_ide_initializes_and_reports_scoped_selection() {
         use crate::tests::InspectHandshake;
-        use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        use compio_ws::{accept_hdr_async, tungstenite::handshake::server::Request};
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        let (events, mut received) = mpsc::channel(8);
+        let (events, received) = async_channel::bounded(8);
         let server = async {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut socket = accept_hdr_async(
@@ -268,17 +286,9 @@ mod tests {
             )
             .await
             .unwrap();
-            let initial: Value = serde_json::from_str(
-                socket
-                    .next()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .into_text()
-                    .unwrap()
-                    .as_str(),
-            )
-            .unwrap();
+            let initial: Value =
+                serde_json::from_str(socket.read().await.unwrap().into_text().unwrap().as_str())
+                    .unwrap();
             assert_eq!(initial["method"], "initialize");
             assert_eq!(initial["params"]["protocolVersion"], "2025-11-25");
             socket
@@ -289,17 +299,9 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            let ack: Value = serde_json::from_str(
-                socket
-                    .next()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .into_text()
-                    .unwrap()
-                    .as_str(),
-            )
-            .unwrap();
+            let ack: Value =
+                serde_json::from_str(socket.read().await.unwrap().into_text().unwrap().as_str())
+                    .unwrap();
             assert_eq!(ack["method"], "notifications/initialized");
             socket.send(Message::Text(json!({"jsonrpc":"2.0","method":"selection_changed","directory":"/not-authoritative","params":{"filePath":"/synthetic/project/a.rs","text":"selected","selection":{"start":{"line":1,"character":0},"end":{"line":1,"character":8}}}}).to_string().into())).await.unwrap();
             socket.close(None).await.unwrap();
@@ -312,24 +314,24 @@ mod tests {
             let value = selection(&event["params"]).unwrap();
             assert_eq!(value["ranges"][0]["text"], "selected");
         };
-        tokio::time::timeout(crate::terminal::TIMEOUT, async {
-            tokio::join!(server, client);
+        compio::time::timeout(crate::terminal::TIMEOUT, async {
+            futures_util::join!(server, client);
         })
         .await
         .unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn editor_socket_reconnects_and_follows_location() {
         let (locations, mut directory) = watch::channel("/first".to_owned());
-        let (events, _received) = mpsc::channel(8);
-        let (attempts, mut observed) = mpsc::unbounded_channel();
-        let worker = tokio::spawn(async move {
+        let (events, _received) = async_channel::bounded(8);
+        let (attempts, observed) = async_channel::unbounded();
+        let worker = compio::runtime::spawn(async move {
             drive(&mut directory, events, Duration::ZERO, move |path, _| {
                 let attempts = attempts.clone();
                 async move {
-                    let (close, closed) = tokio::sync::oneshot::channel();
-                    attempts.send((path, close)).unwrap();
+                    let (close, closed) = futures_channel::oneshot::channel();
+                    attempts.try_send((path, close)).unwrap();
                     let _ = closed.await;
                     true
                 }
@@ -344,7 +346,7 @@ mod tests {
         locations.send("/second".to_owned()).unwrap();
         let (third, _close) = observed.recv().await.unwrap();
         assert_eq!(third, "/second");
-        worker.abort();
+        drop(worker);
     }
 
     #[test]

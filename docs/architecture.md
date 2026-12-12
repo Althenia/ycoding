@@ -34,7 +34,7 @@ flowchart LR
         Web["Web: SolidJS, Vite"]
     end
     Relay["Relay Worker: forwards frames"]
-    subgraph Runtime["ycoding-runtime: Rust on Tokio"]
+    subgraph Runtime["ycoding-runtime: Rust on compio"]
         Dispatch["v5 dispatcher and handlers"]
         Admit["Prompt admission"]
         Runner["Session runner"]
@@ -82,6 +82,7 @@ Each row has one source anchor. Open it first when you change that component.
 | Protocol | v5 messages, the operation catalog with per-operation roles and scope, framing limits, the connection state machine | `protocol/ycoding/v5/foundation.proto` |
 | Store | The redb engine, tables, key encoding, upgrades | `apps/store/src/engine.rs` |
 | AI | Provider request lowering, response normalization, cache controls, usage | `apps/ai/src/route.rs` |
+| Core: executor | Thread-per-core `CorePool` (`compio::runtime::Runtime` per core), FNV-1a Session-ID core pinning, `spawn_blocking`, per-core `cyper` `HttpClient` | `apps/core/src/exec.rs` |
 | Core: admission | The durable admission record and receipt, and the promotion transaction | `apps/core/src/session/pending.rs` |
 | Core: execution | The prompt entry point, the wake, one drain per Session, Goal continuation after a drain | `apps/core/src/session/execution.rs` |
 | Core: runner | Choosing which pending inputs to promote, Steps, request assembly, the provider stream, tool calls, settlement | `apps/core/src/session/runner/mod.rs` |
@@ -98,6 +99,7 @@ Each row has one source anchor. Open it first when you change that component.
 | Core: Harness² | Guidance revisions, probes, authorization, experiences | `apps/core/src/harness/engine.rs` |
 | Core: model routes | Choosing the provider route for a selection | `apps/core/src/resources/model/route.rs` |
 | Core: ACP providers | The `agy` and `claude-agent-acp` hosts and the private MCP bridge | `apps/core/src/resources/acp/language.rs` |
+| Core: MCP client | In-repo MCP JSON-RPC protocol, session, Streamable HTTP/SSE, stdio and OAuth (`protocol.rs`, `session.rs`, `http.rs`, `stdio.rs`, `transport.rs`, `oauth.rs`) | `apps/core/src/resources/mcp/client.rs` |
 | Core: extensions | Built-in plugin selection, process extensions and their capability grants | `apps/core/src/extension/supervisor.rs` |
 | Core: native Dots | The Dots Host, access preference, typed decisions | `apps/core/src/dots/native.rs` |
 | Core: CCA executor | Process and filesystem execution policy for the Dots executor | `apps/core/src/cca/executor.rs` |
@@ -107,11 +109,12 @@ Each row has one source anchor. Open it first when you change that component.
 | Runtime: event streams | `event.subscribe`, `index.subscribe`, per-concern MoQ tracks (`tracks.rs`), and the follow feed; `session.log` paging is in `connection.rs` | `apps/runtime/src/connection/event_streams.rs` |
 | Runtime: connector | The outbound relay connection; request authorization and the `remote.*` handlers are in `operations.rs` beside it | `apps/runtime/src/connector/transport.rs` |
 | Runtime: Locations | Per-Location services and the standalone runner | `apps/runtime/src/locations.rs` |
-| MoQ | The MoQ draft-16 carrier over WebTransport and QMux WebSocket | `apps/moq/src/session.rs` |
+| Runtime: view consumers | Background CQRS consumers (`workspace_view`, `usage_cells`) and `usage_fact` retirement | `apps/runtime/src/production/view_consumers.rs` |
+| MoQ | The MoQ draft-16 carrier over in-repo WebTransport (`compio_webtransport.rs`) and QMux WebSocket (`compio_qmux.rs`) | `apps/moq/src/session.rs` |
 | Client: endpoint | Runtime discovery, the health check and certificate pinning | `apps/client/src/endpoint.rs` |
 | Client: driver | Requests, results, dynamic MoQ tracks (`index`, `session/<id>/live`), per-track event budgets and resynchronization signals; live delta overlay is in `live_deltas.rs` and the recall fold is in `recall.rs` | `apps/client/src/driver.rs` |
 | TUI | The `ycoding` executable, terminal rendering, commands | `apps/tui/src/main.rs` |
-| Desktop | The macOS application | `apps/desktop/src/main.rs` |
+| Desktop | The macOS application (`CompioHandle` in `apps/desktop/src/runtime.rs` bridges `compio` to GPUI) | `apps/desktop/src/main.rs` |
 | Native executor | The local app-server for thread-and-turn clients | `apps/native-executor/src/main.rs` |
 | Shared TypeScript | The browser v5 client, the sans-IO MoQ carrier, generated bindings | `apps/shared/src/protocol/v5/moq.ts` |
 | Web | The browser workspace and the public site | `apps/web/src/remote/store.ts` |
@@ -133,7 +136,7 @@ jsonc, protocol, schema ← tui, desktop
 - `ycoding-core` depends on `ycoding-ai`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-schema` and `ycoding-store`.
 - `ycoding-runtime` depends on `ycoding-core`, `ycoding-moq` and `ycoding-protocol`. It uses `ycoding-client` only in tests.
 - `ycoding-client` depends on `ycoding-moq`, `ycoding-protocol` and `ycoding-schema`. `ycoding-tui` and `ycoding-desktop` depend on `ycoding-client`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. `native-executor` depends on `ycoding-client`, `ycoding-crash` and `ycoding-schema`. None of them depends on Core or Runtime in a normal build; `native-executor` uses `ycoding-core` and `ycoding-runtime` only in tests. They meet the runtime only through the v5 protocol.
-- `script/rust-workspace-check.py` fails when `ycoding-schema`, `ycoding-protocol`, `ycoding-crash`, `ycoding-store`, `ycoding-ai`, `ycoding-core` or `ycoding-runtime` gains or loses a workspace dependency.
+- `script/rust-workspace-check.py` fails when `ycoding-schema`, `ycoding-protocol`, `ycoding-crash`, `ycoding-store`, `ycoding-ai`, `ycoding-core` or `ycoding-runtime` gains or loses a workspace dependency, or when any workspace crate under `apps/` declares a direct (normal, dev, or build) dependency on `tokio`, `tokio-util`, `tokio-rustls`, `tokio-openssl`, `tokio-tungstenite`, `reqwest`, `rmcp`, `qmux`, `web-transport-moq`, `web-transport-trait` or `moq-noq` (`tokio` is permitted only as a transitive dependency in `Cargo.lock` for `hyper`, `h2` and `axum` I/O traits).
 - Browser code under `apps/web` and `apps/shared` imports no Rust crate. It uses bindings generated from the same `protocol/ycoding/v5` files.
 
 ## Executables
@@ -141,7 +144,7 @@ jsonc, protocol, schema ← tui, desktop
 | Executable | Built from | Role |
 | --- | --- | --- |
 | `ycoding` | `apps/tui` (`ycoding-tui`, Ratatui on Crossterm), packaged as `ycoding-native` in the release archive and installed as `ycoding` | The terminal client and the CLI. The interface and the `api`, `decision` and `mcp` subcommands build on Unix only. It connects to the managed service, or starts the `ycoding-runtime` file beside itself as a managed service or, with `--standalone`, as a private child. |
-| `ycoding-runtime` | `apps/runtime/src/bin/ycoding-runtime.rs` | The runtime. It builds a multi-threaded Tokio runtime and serves until stopped. |
+| `ycoding-runtime` | `apps/runtime/src/bin/ycoding-runtime.rs` | The runtime. It runs on `compio`, installs a thread-per-core `CorePool` (`apps/core/src/exec.rs`), and serves until stopped. |
 | `ycoding-desktop` | `apps/desktop` (GPUI, macOS only) | The macOS application. It runs inside its application bundle and connects to a runtime or starts its bundled private backend. |
 | `native-executor` | `apps/native-executor` | A local app-server that speaks newline-delimited JSON-RPC over stdio or a private Unix socket and reaches a runtime through `ycoding-client`. The release archives do not contain it. |
 
@@ -176,6 +179,13 @@ Some Rust integration tests spawn Bun as a fixture runner, for example the MCP s
 
 `apps/store/src/bun_import.rs` can copy a Bun-edition SQLite database into an empty native store. The runtime's launch path does not call it: an existing native store is upgraded and a missing one is created empty (`apps/runtime/src/launch.rs`).
 
+## Runtime execution model
+
+Every Rust crate in the workspace runs on `compio` with zero direct `tokio` runtime usage:
+
+- **Thread-per-core `CorePool`**: `apps/core/src/exec.rs` creates one `compio::runtime::Runtime` per core (`ycoding-core-<n>`). `CorePool::core_for_session` hashes each Session ID with FNV-1a (`session_core_index`) and `spawn_pinned` routes that Session's drain onto its assigned core, preserving one drain per Session while running different Sessions concurrently across cores. Blocking SQLite, Tantivy, ONNX and synchronous store calls run on `compio::runtime::spawn_blocking`. Cross-core task dispatch and coordination use runtime-neutral sync primitives (`async-channel`, `futures-channel`, `see::sync`, `maitake-sync`, `async-broadcast`, `async-lock`). On macOS Desktop, `CompioHandle` (`apps/desktop/src/runtime.rs`) bridges the `compio` controller runtime to GPUI.
+- **HTTP, TLS and in-repo transports**: outbound HTTP uses thread-local per-core `cyper::Client` instances (`HttpClient` in `apps/core/src/exec.rs`, `Executor::default_http()` in `apps/ai/src/route.rs`); inbound HTTP and WebSocket routes serve `axum` routers over `cyper-axum`; TLS uses `compio-tls`. WebTransport (`apps/moq/src/compio_webtransport.rs`) builds on `compio-quic` (`feature = "sync"`) and `web-transport-proto` synchronous HTTP/3 codecs with `c <-> c + 64` close-code mapping. QMux over WebSocket (`apps/moq/src/compio_qmux.rs`) builds on `compio-ws` and `cyper-axum`, matching `apps/shared/src/protocol/v5/moq.ts`. MCP (`apps/core/src/resources/mcp/{protocol.rs, session.rs, http.rs, stdio.rs, transport.rs, client.rs, oauth.rs}`) implements JSON-RPC, sessions, Streamable HTTP/SSE, stdio and OAuth directly in-repo.
+
 ## Transport
 
 Three layers are stacked, and each has one job.
@@ -184,7 +194,7 @@ Three layers are stacked, and each has one job.
 | --- | --- | --- |
 | v5 | The YCoding application protocol: protobuf Frames, `WireLimit.REVISION = 5`, operations with roles, scope, mutation and settlement metadata, and the `Connection` state machine with Hello and Ready, per-track credits (`Credit.track_id`) and priority+round-robin scheduling, flow control and close semantics | `protocol/ycoding/v5`, `apps/protocol/src/connection` |
 | MoQ Transport draft-16 | The carrier (ALPN `moqt-16`). Peers negotiate `ycoding/v5/tracks` via `SUBSCRIBE_NAMESPACE` (one bidirectional `control` track at priority `0` plus dynamic tracks per concern: `index`, `session/<id>/live` with reliable subgroup `0` for durable events and droppable delta subgroups `>= 1`, `session/<id>/log/<subID>`, and `bulk/<transferID>`) or fall back to the legacy `ycoding/v5` single-subgroup mapping (`initiator` and `responder`). Each object holds one complete v5 Frame, and a v5 close code `c` travels as application code `c + 64`. | `apps/moq`, `apps/shared/src/protocol/v5/moq.ts` |
-| WebTransport or QMux | The byte transport under MoQ: WebTransport over QUIC (one QUIC unidirectional stream per subgroup), or QMux over one WebSocket with subprotocol `qmux-01.moqt-16` (one QMux unidirectional stream per subgroup) | `apps/moq/src/webtransport.rs`, `apps/moq/src/websocket.rs` |
+| WebTransport or QMux | The byte transport under MoQ: WebTransport over QUIC via `compio-quic` (`feature = "sync"`) and `web-transport-proto` (one QUIC unidirectional stream per subgroup), or QMux over one WebSocket via `compio-ws` / `cyper-axum` with subprotocol `qmux-01.moqt-16` (one QMux unidirectional stream per subgroup) | `apps/moq/src/compio_webtransport.rs`, `apps/moq/src/compio_qmux.rs`, `apps/moq/src/webtransport.rs`, `apps/moq/src/websocket.rs` |
 
 "v5" is the YCoding protocol revision (`WireLimit.REVISION = 5`); "draft-16" is the MoQ Transport draft. The carrier knows nothing about operations. [`specs/moq-transport.md`](../specs/moq-transport.md) specifies the carrier contract, namespace negotiation, priorities, `PUBLISH_DONE` fault scoping, and sliding `MAX_REQUEST_ID` windows.
 
@@ -269,7 +279,12 @@ The durable record of an approval is therefore the tool's outcome, plus `session
 
 ## Events
 
-`apps/core/src/event_feed.rs` is the single feed. It registers one observer on the store (`Client::observe_events`), which the store calls after each write transaction commits, so a durable item reaches subscribers only once it is stored. The feed also accepts live-only items from the runtime (`Feed::emit` and `Feed::publish`). Every item gets the next process-local position, and the feed keeps the last 4,096 items in a ring. After a durable `session.step.ended`, a `session.step.failed` that carries cost and tokens, or a `session.usage.recorded`, the feed also emits a live usage update for the Session. Positions are process-local; clients order durable events by the per-Session sequence.
+YCoding separates writes, live fan-out, durable downstream projection and prepared reads:
+
+- **Write path**: each mutation commits durable events and write-model rows in one `Durability::Immediate` redb transaction (`apps/store/src/engine.rs`), and appends source mutations for derived views to the monotonic `usage_fact` journal (`apps/store/src/analytics/facts.rs`) in the same transaction.
+- **Fan-out**: `apps/core/src/event_feed.rs` is the single live feed. It registers one observer on the store (`Client::observe_events`), which the store calls after each write transaction commits, so a durable item reaches subscribers only once it is stored. The feed also accepts live-only items from the runtime (`Feed::emit` and `Feed::publish`) and delivers to per-subscriber bounded queues (`SUBSCRIBER_CAPACITY = 4_096`) without blocking publishers. Every item gets the next process-local position, and the feed keeps the last 4,096 items in a ring. After a durable `session.step.ended`, a `session.step.failed` that carries cost and tokens, or a `session.usage.recorded`, the feed also emits a live usage update for the Session. Positions are process-local; clients order durable events by the per-Session sequence.
+- **Durable downstream consumers**: background consumers track durable positions so crashes lose no facts. `ViewConsumers` (`apps/runtime/src/production/view_consumers.rs`) subscribes to `Client::observe_commits` for `usage_fact` and `usage_fact_backfill` commits and drives `usage_cells` (`apps/store/src/usage_cells.rs`) and `workspace_view` (`apps/store/src/workspace_view/`), advancing their cursors in `consumer_cursor` (`apps/store/src/analytics/facts.rs`). `mcp_events` (`apps/core/src/mcp_events/`), `GoalDecisions` (`apps/core/src/session/goal_decisions.rs`), `coordination` (`apps/core/src/coordination/runtime.rs`), subagent `notifier` (`apps/core/src/session/orchestration/notifier.rs`) and the DuckDB analytics mirror (`apps/store/src/analytics/worker.rs`) each persist their own durable outbox, receipt or copy cursor and wake from the feed or store commits. Fact retirement (`facts::retire_batch`) advances `usage_fact.retired` only up to the minimum cursor across all registered consumers (`usage_cells` and `workspace_view`).
+- **Read path**: edge read endpoints (`apps/core/src/usage_dashboard.rs`, `apps/core/src/usage_view.rs`, `apps/core/src/session/workspace_view.rs`) serve prepared staged rows from consistent snapshots without read-time aggregation or write-on-read side effects.
 
 | Kind | Examples | Stored |
 | --- | --- | --- |
@@ -320,6 +335,7 @@ Inside the core store (`apps/store/src/session/tables.rs`):
 - `session_message` holds projected messages, the record a transcript read returns.
 - `session_pending` and `session_admission_receipt` hold admitted, unconsumed inputs and their receipts.
 - `session_task`, `session_todo`, `instruction_state` and `instruction_blob` hold subagent tasks, todos and instruction state.
+- `usage_fact`, `usage_fact_backfill`, `consumer_cursor`, `usage_cell` (`apps/store/src/usage_cells.rs`) and `workspace_view` (`apps/store/src/workspace_view/`) hold the monotonic change journal, per-consumer durable cursors and prepared read-model projections maintained by `ViewConsumers`.
 - Recall selections are private key-value rows keyed `session-recall:<session>:<prompt>`.
 
 History pruning deletes message rows and message-only events below a valid compaction checkpoint and message-only events of settled executions, after a one-time backup (`apps/core/src/session/history_pruning.rs`). [Runtime](./runtime.md#automatic-session-retention) specifies the rules.

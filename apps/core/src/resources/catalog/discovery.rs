@@ -153,15 +153,16 @@ impl Catalog {
                 }
             }
         }
-        let managed = reqwest::Client::builder()
+        let _ = compio::rustls::crypto::ring::default_provider().install_default();
+        let managed = crate::exec::http_client_builder()
+            .use_rustls_default()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
+            .redirect(cyper::redirect::Policy::none())
             .build()
             .map_err(|_| models_dev::Error::Request)?;
-        let unmanaged = reqwest::Client::builder()
+        let unmanaged = crate::exec::http_client_builder()
+            .use_rustls_default()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| models_dev::Error::Request)?;
         let mut degraded = Vec::new();
@@ -315,7 +316,7 @@ impl Catalog {
     }
 }
 async fn discover(
-    client: &reqwest::Client,
+    client: &cyper::Client,
     configuration: &JsonValue,
     credential: Option<&ycoding_schema::credential::Value>,
 ) -> Result<Vec<JsonValue>, models_dev::Error> {
@@ -336,18 +337,20 @@ async fn discover(
             return Err(models_dev::Error::InvalidSource);
         }
     }
-    let mut request = client.get(endpoint);
-    let mut headers = reqwest::header::HeaderMap::new();
+    let mut request = client
+        .get(endpoint)
+        .map_err(|_| models_dev::Error::Request)?;
+    let mut headers = http::HeaderMap::new();
     if let Some(JsonValue::Object(input)) = field(configuration, "headers") {
         for (name, value) in input.iter() {
             headers.insert(
-                reqwest::header::HeaderName::from_bytes(
+                http::header::HeaderName::from_bytes(
                     name.to_utf8()
                         .map_err(|_| models_dev::Error::InvalidSource)?
                         .as_bytes(),
                 )
                 .map_err(|_| models_dev::Error::InvalidSource)?,
-                reqwest::header::HeaderValue::from_str(
+                http::header::HeaderValue::from_str(
                     models_dev::text(value).ok_or(models_dev::Error::InvalidSource)?,
                 )
                 .map_err(|_| models_dev::Error::InvalidSource)?,
@@ -361,7 +364,7 @@ async fn discover(
         };
         headers.insert(
             "authorization",
-            reqwest::header::HeaderValue::from_str(&format!(
+            http::header::HeaderValue::from_str(&format!(
                 "Bearer {}",
                 token
                     .to_utf8()
@@ -374,23 +377,28 @@ async fn discover(
             .and_then(models_dev::text)
             .filter(|s| !s.is_empty())
     {
-        request = request.bearer_auth(key);
+        request = request
+            .bearer_auth(key)
+            .map_err(|_| models_dev::Error::InvalidSource)?;
     }
-    let response = request
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|_| models_dev::Error::Request)?;
-    if !response.status().is_success() {
-        return Err(models_dev::Error::Request);
-    }
-    let response = ycoding_schema::parse_json(
-        &response
+    let body = crate::exec::timeout(Duration::from_secs(5), async {
+        let response = request
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|_| models_dev::Error::Request)?;
+        if !response.status().is_success() {
+            return Err(models_dev::Error::Request);
+        }
+        response
             .text()
             .await
-            .map_err(|_| models_dev::Error::InvalidSource)?,
-    )
-    .map_err(|_| models_dev::Error::InvalidSource)?;
+            .map_err(|_| models_dev::Error::InvalidSource)
+    })
+    .await
+    .map_err(|_| models_dev::Error::Request)??;
+    let response =
+        ycoding_schema::parse_json(&body).map_err(|_| models_dev::Error::InvalidSource)?;
     if field(&response, "object").and_then(models_dev::text) != Some("list") {
         return Err(models_dev::Error::InvalidSource);
     }

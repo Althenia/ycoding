@@ -117,7 +117,7 @@ fn trusted_event_and_command_cues_match_exact_boundaries() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_discards_superseded_metadata_when_embedded_source_wins() {
     use std::fs;
     use ycoding_schema::{

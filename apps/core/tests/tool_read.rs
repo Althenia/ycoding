@@ -26,7 +26,7 @@ impl ReadInstructions for Instructions {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_read_pages_and_lists_and_hands_nested_instructions_to_the_session_boundary() {
     let fixture = ToolFixture::new();
     fs::create_dir_all(fixture.root.join("src")).unwrap();
@@ -99,7 +99,7 @@ async fn real_read_pages_and_lists_and_hands_nested_instructions_to_the_session_
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_reads_require_external_authority_and_never_load_local_instructions() {
     let fixture = ToolFixture::new();
     let outside = fixture
@@ -165,7 +165,7 @@ async fn external_reads_require_external_authority_and_never_load_local_instruct
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_read_tool_injects_only_nested_agents_as_durable_synthetic_history() {
     let fixture = ToolFixture::new();
     fs::create_dir_all(fixture.root.join("src")).unwrap();
@@ -317,7 +317,7 @@ async fn real_read_tool_injects_only_nested_agents_as_durable_synthetic_history(
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn real_read_tool_resolves_symlinked_agents_candidates_before_injection() {
     use std::os::unix::fs::symlink;
 

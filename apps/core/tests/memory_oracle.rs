@@ -122,7 +122,7 @@ fn offline_graph_html_matches_original_ts_bytes() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snippets_preserve_ts_utf16_slice_boundaries() {
     use ycoding_core::resources::memory::{Limits, Options, Scope, Search, Service};
     let path = std::env::temp_dir().join(format!("ycoding-memory-snippet-{}", std::process::id()));

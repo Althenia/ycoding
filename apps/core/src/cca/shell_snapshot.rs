@@ -7,6 +7,9 @@ use super::{
     shell_snapshot_scripts as scripts,
     value::{JsonObject, LosslessString, Value, concat, os_text, stringify_json, utf8_len},
 };
+use async_lock::OnceCell;
+#[cfg(unix)]
+use compio::io::AsyncRead;
 use std::{
     collections::BTreeMap,
     io,
@@ -17,7 +20,6 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{io::AsyncReadExt, sync::OnceCell};
 
 pub const SNAPSHOT_FD: i32 = 10;
 const MAX_CACHED_SNAPSHOTS: usize = 16;
@@ -604,7 +606,7 @@ impl ShellSnapshotCache {
             if self.closed.load(Ordering::Acquire) {
                 return Err(capture_error("closed", "shell snapshot cache closed"));
             }
-            let mut command = tokio::process::Command::new(&argv[0]);
+            let mut command = compio::process::Command::new(&argv[0]);
             command
                 .args(&argv[1..])
                 .current_dir(os_text(&input.cwd))
@@ -616,11 +618,14 @@ impl ShellSnapshotCache {
             if let Some(arg0) = &input.arg0 {
                 command.arg0(os_text(arg0));
             }
-            command
-                .process_group(0)
+            command.process_group(0);
+            let _ = command
                 .stdin(std::process::Stdio::null())
+                .unwrap()
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
+                .unwrap()
+                .stderr(std::process::Stdio::null())
+                .unwrap();
             if let Some(probe) = &probe {
                 let raw = probe.as_raw_fd();
                 unsafe {
@@ -643,7 +648,7 @@ impl ShellSnapshotCache {
                 .spawn()
                 .map_err(|_| capture_error("spawn_failed", "cannot capture shell snapshot"))?;
             drop(probe);
-            let pid = child.id().unwrap_or(0);
+            let pid = child.id();
             self.running
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -652,11 +657,14 @@ impl ShellSnapshotCache {
                 .stdout
                 .take()
                 .ok_or_else(|| capture_error("spawn_failed", "cannot capture shell snapshot"))?;
-            let read = async {
+            let read = crate::exec::spawn_local(async move {
                 let mut output = vec![];
-                let mut chunk = vec![0u8; 64 * 1024];
+                let mut chunk = Vec::with_capacity(64 * 1024);
                 loop {
-                    let count = stdout.read(&mut chunk).await.map_err(|_| {
+                    chunk.clear();
+                    let compio::BufResult(res, returned) = stdout.read(chunk).await;
+                    chunk = returned;
+                    let count = res.map_err(|_| {
                         capture_error("spawn_failed", "cannot capture shell snapshot")
                     })?;
                     if count == 0 {
@@ -686,12 +694,19 @@ impl ShellSnapshotCache {
                     ));
                 }
                 Ok(output)
-            };
-            let output = match tokio::time::timeout(SNAPSHOT_TIMEOUT, read).await {
-                Ok(Ok(output)) => Ok(output),
-                Ok(Err(error)) => {
+            });
+            let output = match crate::exec::timeout(SNAPSHOT_TIMEOUT, read).await {
+                Ok(Ok(Ok(output))) => Ok(output),
+                Ok(Ok(Err(error))) => {
                     kill_group(pid);
                     Err(error)
+                }
+                Ok(Err(_)) => {
+                    kill_group(pid);
+                    Err(capture_error(
+                        "spawn_failed",
+                        "cannot capture shell snapshot",
+                    ))
                 }
                 Err(_) => {
                     kill_group(pid);
@@ -1162,7 +1177,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn ordinary_cache_reuses_but_protected_denials_capture_fresh() {
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
@@ -1170,14 +1185,14 @@ mod tests {
             Arc::new(move |_| {
                 seen.fetch_add(1, Ordering::SeqCst);
                 Box::pin(async {
-                    tokio::task::yield_now().await;
+                    crate::exec::yield_now().await;
                     Err(AuthorizationDenied::default())
                 })
             }),
             Platform::Linux,
             None,
         );
-        let (first, second) = tokio::join!(cache.prepare(input()), cache.prepare(input()));
+        let (first, second) = futures_util::join!(cache.prepare(input()), cache.prepare(input()));
         assert!(first.unwrap().is_none());
         assert!(second.unwrap().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1214,7 +1229,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn successful_ordinary_capture_is_cached_but_protected_capture_uses_current_environment()
     {
         let cache = cache(std::env::temp_dir());
@@ -1273,13 +1288,13 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
+    #[compio::test]
     async fn readonly_profile_exports_allow_ordinary_capture_but_force_protected_warning_fallback()
     {
         let root =
             std::env::temp_dir().join(format!("synthetic-readonly-snapshot-{}", random_hex(8)));
-        tokio::fs::create_dir(&root).await.unwrap();
-        tokio::fs::write(
+        crate::exec::fs::create_dir(&root).await.unwrap();
+        crate::exec::fs::write(
             root.join(".zshrc"),
             "typeset -rx SNAPSHOT_READONLY=synthetic\n",
         )
@@ -1309,7 +1324,7 @@ mod tests {
             ])
         );
         cache.close().await;
-        tokio::fs::remove_dir_all(root).await.unwrap();
+        crate::exec::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[test]
@@ -1536,7 +1551,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
+    #[compio::test]
     async fn failed_protected_state_prevents_the_command_while_ordinary_replay_continues() {
         let cache = cache(std::env::temp_dir());
         let mut input = input();
@@ -1553,7 +1568,7 @@ mod tests {
             (protected, false, b"".as_slice()),
             (ordinary, true, b"synthetic-command-ran".as_slice()),
         ] {
-            let output = tokio::process::Command::new(os_text(&launch.argv[0]))
+            let output = compio::process::Command::new(os_text(&launch.argv[0]))
                 .args(launch.argv.iter().skip(1).map(os_text))
                 .env_clear()
                 .envs(

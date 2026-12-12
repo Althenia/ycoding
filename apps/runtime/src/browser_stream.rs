@@ -1,14 +1,13 @@
 use crate::server::Shared;
 use axum::{
-    extract::{
-        State, WebSocketUpgrade,
-        ws::{CloseFrame, Message, WebSocket},
-    },
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use cyper_axum::ws::{CloseCode, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use futures_util::FutureExt as _;
+use see::sync as watch;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{mpsc, watch};
 use ycoding_core::{
     platform::browser::{bridge::Transport, protocol, service},
     ycoding_schema::{JsonPath, JsonValue, LosslessString, ObjectDecoder},
@@ -24,7 +23,7 @@ enum Outbound {
 }
 
 struct Extension {
-    outbound: mpsc::Sender<Outbound>,
+    outbound: async_channel::Sender<Outbound>,
     overflow: watch::Sender<bool>,
 }
 
@@ -36,7 +35,7 @@ impl Transport for Extension {
         {
             return true;
         }
-        self.overflow.send_replace(true);
+        let _ = self.overflow.send_replace(true);
         false
     }
 
@@ -46,7 +45,7 @@ impl Transport for Extension {
             .try_send(Outbound::Close(code, reason.into()))
             .is_err()
         {
-            self.overflow.send_replace(true);
+            let _ = self.overflow.send_replace(true);
         }
     }
 }
@@ -88,12 +87,30 @@ async fn run(
     origin: String,
 ) {
     let mut stopped = shared.shutdown.subscribe();
-    let first = tokio::select! {
-        _ = async { let _ = stopped.wait_for(|stopped| *stopped).await; } => {
+    enum First {
+        Shutdown,
+        Message(Option<Message>),
+    }
+    let first = {
+        let mut stop = std::pin::pin!(
+            async {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            }
+            .fuse()
+        );
+        let mut recv =
+            std::pin::pin!(ycoding_core::exec::timeout(HANDSHAKE_TIMEOUT, socket.recv()).fuse());
+        futures_util::select! {
+            _ = stop => First::Shutdown,
+            message = recv => First::Message(message.ok().flatten().and_then(Result::ok)),
+        }
+    };
+    let first = match first {
+        First::Shutdown => {
             close(&mut socket, 1012, "service shutdown").await;
             return;
         }
-        message = tokio::time::timeout(HANDSHAKE_TIMEOUT, socket.recv()) => message.ok().flatten().and_then(Result::ok),
+        First::Message(message) => message,
     };
     let Some(handshake) = first.as_ref().and_then(decode).filter(|message| {
         matches!(
@@ -108,7 +125,7 @@ async fn run(
         close(&mut socket, 4400, "authentication required").await;
         return;
     };
-    let (outbound, mut incoming) = mpsc::channel(QUEUE);
+    let (outbound, incoming) = async_channel::bounded(QUEUE);
     let (overflow, mut overflowed) = watch::channel(false);
     let transport = Arc::new(Extension { outbound, overflow });
     let attachment = match browser.attach(&origin, handshake, transport.clone()).await {
@@ -127,45 +144,79 @@ async fn run(
         }
     };
     loop {
-        tokio::select! {
-            _ = async { let _ = stopped.wait_for(|stopped| *stopped).await; } => {
+        enum Event {
+            Stop,
+            Overflow,
+            Outgoing(Result<Outbound, async_channel::RecvError>),
+            Inbound(Option<Result<Message, axum::Error>>),
+        }
+        let event = {
+            let mut stop = std::pin::pin!(
+                async {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                }
+                .fuse()
+            );
+            let mut overflow = std::pin::pin!(
+                async {
+                    let _ = overflowed.wait_for(|overflow| *overflow).await;
+                }
+                .fuse()
+            );
+            let mut outgoing = std::pin::pin!(incoming.recv().fuse());
+            let mut inbound = std::pin::pin!(socket.recv().fuse());
+            futures_util::select! {
+                _ = stop => Event::Stop,
+                _ = overflow => Event::Overflow,
+                outgoing = outgoing => Event::Outgoing(outgoing),
+                message = inbound => Event::Inbound(message),
+            }
+        };
+        match event {
+            Event::Stop => {
                 close(&mut socket, 1012, "service shutdown").await;
                 break;
             }
-            _ = async { let _ = overflowed.wait_for(|overflow| *overflow).await; } => {
+            Event::Overflow => {
                 close(&mut socket, 4408, "output overflow").await;
                 break;
             }
-            outgoing = incoming.recv() => {
-                match outgoing {
-                    Some(Outbound::Data(message)) => {
-                        if !write(&mut socket, Message::Text(message.into())).await { break; }
-                    }
-                    Some(Outbound::Close(code, reason)) => {
-                        close(&mut socket, code, &reason).await;
+            Event::Outgoing(outgoing) => match outgoing {
+                Ok(Outbound::Data(message)) => {
+                    if !write(&mut socket, Message::Text(message.into())).await {
                         break;
                     }
-                    None => break,
                 }
-            }
-            message = socket.recv() => {
-                match message {
-                    Some(Ok(Message::Ping(bytes))) => {
-                        if !write(&mut socket, Message::Pong(bytes)).await { break; }
-                    }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
-                        let valid = decode(&message).filter(|message| !matches!(message.kind, protocol::Kind::Pair | protocol::Kind::Authenticate));
-                        if let Some(message) = valid
-                            && attachment.receive(message).await.is_ok() {
-                            continue;
-                        }
-                        close(&mut socket, 4400, "invalid frame").await;
+                Ok(Outbound::Close(code, reason)) => {
+                    close(&mut socket, code, &reason).await;
+                    break;
+                }
+                Err(_) => break,
+            },
+            Event::Inbound(message) => match message {
+                Some(Ok(Message::Ping(bytes))) => {
+                    if !write(&mut socket, Message::Pong(bytes)).await {
                         break;
                     }
-                    _ => break,
                 }
-            }
+                Some(Ok(Message::Pong(_))) => {}
+                Some(Ok(message @ (Message::Text(_) | Message::Binary(_)))) => {
+                    let valid = decode(&message).filter(|message| {
+                        !matches!(
+                            message.kind,
+                            protocol::Kind::Pair | protocol::Kind::Authenticate
+                        )
+                    });
+                    if let Some(message) = valid
+                        && attachment.receive(message).await.is_ok()
+                    {
+                        continue;
+                    }
+                    close(&mut socket, 4400, "invalid frame").await;
+                    break;
+                }
+                _ => break,
+            },
         }
     }
     attachment.detach();
@@ -180,7 +231,7 @@ fn decode(message: &Message) -> Option<protocol::ClientMessage> {
 }
 
 async fn write(socket: &mut WebSocket, message: Message) -> bool {
-    tokio::time::timeout(WRITE_TIMEOUT, socket.send(message))
+    ycoding_core::exec::timeout(WRITE_TIMEOUT, socket.send(message))
         .await
         .is_ok_and(|result| result.is_ok())
 }
@@ -189,7 +240,7 @@ async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
     write(
         socket,
         Message::Close(Some(CloseFrame {
-            code,
+            code: CloseCode::from(code),
             reason: reason.to_owned().into(),
         })),
     )

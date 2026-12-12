@@ -40,7 +40,7 @@ fn input(profile: Option<&str>, variant: Option<&str>) -> generate::Input {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_and_missing_models_report_selection_errors_without_provider_traffic() {
     let (_store, service) = service(Catalog::default());
     assert_eq!(
@@ -62,7 +62,7 @@ async fn empty_and_missing_models_report_selection_errors_without_provider_traff
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_profiles_and_variants_never_fall_back() {
     let (_store, service) = service(catalog());
     assert_eq!(
@@ -79,7 +79,7 @@ async fn explicit_profiles_and_variants_never_fall_back() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_loading_uses_explicit_vs_implicit_error_contract() {
     let mut catalog = catalog();
     catalog.providers[0].provider.package = "unsupported-package".into();
@@ -105,7 +105,7 @@ async fn unsupported_loading_uses_explicit_vs_implicit_error_contract() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn duplicate_profile_labels_are_rejected_before_snapshot_or_execution() {
     let (store, service) = service(catalog());
     let secret = resources::Secret::new(

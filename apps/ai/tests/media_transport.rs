@@ -1,7 +1,8 @@
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    task::JoinHandle,
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    runtime::JoinHandle,
 };
 use ycoding_ai::{
     auth::{Auth, Credential},
@@ -11,11 +12,11 @@ use ycoding_ai::{
 };
 use ycoding_schema::{JsonObject, JsonValue, parse_json};
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
+async fn read_request(socket: &mut TcpStream) -> Vec<u8> {
     let mut bytes = Vec::new();
-    let mut chunk = [0; 2048];
     loop {
-        let count = socket.read(&mut chunk).await.unwrap();
+        let BufResult(res, chunk) = socket.read(Vec::with_capacity(2048)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&chunk[..count]);
         if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -37,14 +38,18 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Vec<u8> {
 async fn server(responses: Vec<(u16, String)>) -> (String, JoinHandle<Vec<Vec<u8>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = compio::runtime::spawn(async move {
         let mut requests = Vec::new();
         for (status, body) in responses {
             let (mut socket, _) = listener.accept().await.unwrap();
             requests.push(read_request(&mut socket).await);
-            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 2\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nRetry-After: 2\r\n\r\n", body.len()))
+                .await
+                .0
+                .unwrap();
             for chunk in body.as_bytes().chunks(4093) {
-                socket.write_all(chunk).await.unwrap();
+                socket.write_all(chunk.to_vec()).await.0.unwrap();
             }
         }
         requests
@@ -98,7 +103,7 @@ fn options(value: &JsonValue, excluded: &[&str]) -> JsonValue {
     JsonValue::Object(object)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_images_round_trip_through_actual_http() {
     let fixtures = [
         (
@@ -168,7 +173,7 @@ async fn recorded_images_round_trip_through_actual_http() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_openai_multipart_has_matching_fields_and_lossless_upload() {
     let fixture: serde_json::Value = serde_json::from_str(include_str!(
         "fixtures/recordings/openai-images/edits-an-image.json"
@@ -231,7 +236,7 @@ fn sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_image_response_json_is_invalid_output() {
     let (url, task) = server(vec![(200, "not JSON".into())]).await;
     let error = executor()
@@ -243,7 +248,7 @@ async fn malformed_image_response_json_is_invalid_output() {
     task.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn image_http_errors_use_shared_classification_and_redact_credentials() {
     for (status, reason) in [
         (401, Reason::Authentication),

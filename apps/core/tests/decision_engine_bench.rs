@@ -1,15 +1,17 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::{JoinHandle, JoinSet},
-};
 use ycoding_ai::route::Executor;
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::{
     resources::{
         agent,
@@ -81,9 +83,9 @@ fn frames(text: &str, input_tokens: u64, output_tokens: u64) -> String {
 
 async fn read_request(socket: &mut TcpStream) -> Value {
     let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
     let boundary = loop {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(boundary) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -100,7 +102,8 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         })
         .unwrap();
     while bytes.len() < boundary + length {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -120,10 +123,9 @@ struct BenchProvider {
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<BenchProvider>, shutdown: Cancellation) {
-    let _body = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        body = read_request(&mut socket) => body,
+    let _body = futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => return,
+        body = read_request(&mut socket).fuse() => body,
     };
     *provider.calls.lock().unwrap() += 1;
     let reply = provider
@@ -133,14 +135,14 @@ async fn serve(mut socket: TcpStream, provider: Arc<BenchProvider>, shutdown: Ca
         .pop_front()
         .expect("bench reply queued");
     if !reply.delay.is_zero() {
-        tokio::time::sleep(reply.delay).await;
+        ycoding_core::exec::sleep(reply.delay).await;
     }
     let body = frames(&reply.text, reply.input_tokens, reply.output_tokens);
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.write_all(response).await;
 }
 
 struct BenchWorld {
@@ -149,13 +151,13 @@ struct BenchWorld {
     engine: DecisionEngine,
     session: SessionId,
     shutdown: Cancellation,
-    server: Option<JoinHandle<()>>,
+    server: Option<TaskHandle<()>>,
 }
 
 impl Drop for BenchWorld {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(server) = self.server.take() {
+        if let Some(mut server) = self.server.take() {
             server.abort();
         }
     }
@@ -173,20 +175,30 @@ impl BenchWorld {
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        result = peers.join_next(), if !peers.is_empty() => {
-                            let _ = result;
+                    let accepted = if peers.is_empty() {
+                        futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            accepted = listener.accept().fuse() => accepted,
                         }
-                        accepted = listener.accept() => {
-                            let (socket, _) = accepted.unwrap();
-                            peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
-                        }
-                    }
+                    } else {
+                        let next = futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            result = peers.join_next().fuse() => {
+                                let _ = result;
+                                None
+                            }
+                            accepted = listener.accept().fuse() => Some(accepted),
+                        };
+                        let Some(accepted) = next else {
+                            continue;
+                        };
+                        accepted
+                    };
+                    let (socket, _) = accepted.unwrap();
+                    peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
         };
@@ -379,7 +391,7 @@ fn total_tokens(usage: Option<&JsonValue>) -> u64 {
     get("input") + get("output")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn benchmark_native_decision_engine_paths() {
     let n = 8usize;
     let mut replies = Vec::new();

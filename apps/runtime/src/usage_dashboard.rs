@@ -29,7 +29,7 @@ pub async fn read(
     let input = usage_dashboard::Input::decode(&json(input)?)
         .map_err(|_| Failure::Invalid("Invalid Usage dashboard input".into()))?;
     let refresh = input.refresh.unwrap_or(false);
-    let mut data = tokio::task::spawn_blocking(move || {
+    let mut data = ycoding_core::exec::spawn_blocking(move || {
         service.read(usage_dashboard::Quota::Preparing, &input)
     })
     .await

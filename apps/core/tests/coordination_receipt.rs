@@ -5,7 +5,7 @@ use ycoding_store::{KeyPart, tuple_key};
 mod support;
 use support::{fixture, id, quiesce, send, send_to, trace};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pruned_project_input_preserves_retry_identity_without_retaining_its_payload() {
     let fixture = fixture(["ses_alpha", "ses_beta"]).await;
     fixture.coordination.activate(&fixture.group.id).unwrap();

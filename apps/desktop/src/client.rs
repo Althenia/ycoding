@@ -8,9 +8,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
+use maitake_sync::Mutex;
+use see::sync as watch;
 use serde::Deserialize;
-use tokio::io::AsyncReadExt;
-use tokio::sync::{Mutex, watch};
 use url::{Host, Url};
 use ycoding_client::{
     Client as SharedClient, Endpoint as SharedEndpoint, Error as SharedError, Location, Scope,
@@ -46,7 +47,7 @@ impl Default for Cancellation {
 
 impl Cancellation {
     pub fn cancel(&self) {
-        self.0.send_replace(true);
+        let _ = self.0.send_replace(true);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -221,7 +222,7 @@ impl ClientFactory for NativeClientFactory {
                 } => {
                     let registration = registration.clone();
                     let version = version.clone();
-                    tokio::task::spawn_blocking(move || {
+                    crate::runtime::spawn_blocking(move || {
                         SharedEndpoint::managed(&registration, &version)
                     })
                     .await
@@ -233,10 +234,19 @@ impl ClientFactory for NativeClientFactory {
                 if cancellation.is_cancelled() {
                     return Err(ClientError::Cancelled);
                 }
-                let result = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-                    result = SharedClient::connect(target.clone()) => result,
+                let result = {
+                    let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                    let connect_target = target.clone();
+                    let mut connect = std::pin::pin!(
+                        compio::runtime::spawn(SharedClient::connect(connect_target)).fuse()
+                    );
+                    futures_util::select_biased! {
+                        _ = cancelled => return Err(ClientError::Cancelled),
+                        result = connect => match result {
+                            Ok(result) => result,
+                            Err(_) => return Err(ClientError::Unavailable),
+                        },
+                    }
                 };
                 match result {
                     Ok(client) => break client,
@@ -275,24 +285,29 @@ impl ClientFactory for NativeClientFactory {
                 return Err(ClientError::Cancelled);
             }
             let mut probe = runtime.command();
-            let mut child = probe
-                .arg("--paths")
-                .stdout(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| ClientError::Unavailable)?;
-            let stdout = child.stdout.take().ok_or(ClientError::Unavailable)?;
-            let mut bytes = Vec::new();
-            stdout
-                .take(PATHS_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|_| ClientError::Unavailable)?;
-            if bytes.len() as u64 > PATHS_BYTES
-                || !child.wait().await.is_ok_and(|status| status.success())
-            {
-                return Err(ClientError::Unavailable);
-            }
+            let bytes = compio::runtime::spawn(async move {
+                use compio::{buf::BufResult, io::AsyncReadExt as _};
+                let mut child = probe
+                    .arg("--paths")
+                    .stdout(Stdio::piped())
+                    .unwrap()
+                    .spawn()
+                    .map_err(|_| ClientError::Unavailable)?;
+                let mut guard = crate::runtime::KillOnDrop::new(child.id());
+                let stdout = child.stdout.take().ok_or(ClientError::Unavailable)?;
+                let BufResult(res, bytes) =
+                    stdout.take(PATHS_BYTES + 1).read_to_end(Vec::new()).await;
+                res.map_err(|_| ClientError::Unavailable)?;
+                let status = child.wait().await;
+                guard.disarm();
+                if bytes.len() as u64 > PATHS_BYTES || !status.is_ok_and(|status| status.success())
+                {
+                    return Err(ClientError::Unavailable);
+                }
+                Ok(bytes)
+            })
+            .await
+            .map_err(|_| ClientError::Unavailable)??;
             let path = registration_path(&bytes)?;
             let present = registration_present(&path).await?;
             Ok(ManagedRegistration { path, present })
@@ -312,21 +327,27 @@ impl ClientFactory for NativeClientFactory {
             let stale = registration_snapshot(registration).await?;
             if let Some(bytes) = &stale {
                 let path = registration.to_owned();
-                tokio::task::spawn_blocking(move || SharedEndpoint::registered(&path))
+                crate::runtime::spawn_blocking(move || SharedEndpoint::registered(&path))
                     .await
                     .map_err(|_| ClientError::Unavailable)?
                     .map_err(managed_registration_error)?;
-                let probe = tokio::time::timeout(
-                    MANAGED_PROBE_TIMEOUT,
-                    tokio::net::TcpStream::connect(registration_address(bytes)?),
+                let address = registration_address(bytes)?;
+                let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                let mut probe = std::pin::pin!(
+                    crate::runtime::timeout(
+                        MANAGED_PROBE_TIMEOUT,
+                        compio::runtime::spawn(async move {
+                            compio::net::TcpStream::connect(address).await
+                        }),
+                    )
+                    .fuse()
                 );
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
+                futures_util::select_biased! {
+                    _ = cancelled => return Err(ClientError::Cancelled),
                     result = probe => match result {
-                        Ok(Ok(_)) => return Ok(()),
-                        Ok(Err(error)) if error.kind() == ErrorKind::ConnectionRefused => {}
-                        Ok(Err(_)) | Err(_) => return Err(ClientError::Unavailable),
+                        Ok(Ok(Ok(_))) => return Ok(()),
+                        Ok(Ok(Err(error))) if error.kind() == ErrorKind::ConnectionRefused => {}
+                        Ok(Ok(Err(_))) | Ok(Err(_)) | Err(_) => return Err(ClientError::Unavailable),
                     }
                 }
             }
@@ -340,11 +361,10 @@ impl ClientFactory for NativeClientFactory {
             if cancellation.is_cancelled() {
                 return Err(ClientError::Cancelled);
             }
-            let mut command = runtime.command();
+            let mut command = runtime.std_command();
             let mut child = command
                 .args(["serve", "--service"])
                 .stdout(Stdio::null())
-                .kill_on_drop(false)
                 .spawn()
                 .map_err(|_| ClientError::Unavailable)?;
             loop {
@@ -404,31 +424,37 @@ async fn registration_snapshot(path: &Path) -> Result<Option<Vec<u8>>, ClientErr
     if !registration_present(path).await? {
         return Ok(None);
     }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    let file = match options.open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(ClientError::Incompatible),
-    };
-    if !file
-        .metadata()
-        .await
-        .is_ok_and(|metadata| metadata.is_file())
-    {
-        return Err(ClientError::Incompatible);
-    }
-    let mut bytes = Vec::new();
-    file.take(PATHS_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| ClientError::Incompatible)?;
-    if bytes.len() as u64 > PATHS_BYTES {
-        return Err(ClientError::Incompatible);
-    }
-    Ok(Some(bytes))
+    let path = path.to_path_buf();
+    compio::runtime::spawn(async move {
+        use compio::{buf::BufResult, io::AsyncReadExt as _};
+        let mut options = compio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        let file = match options.open(&path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(ClientError::Incompatible),
+        };
+        if !file
+            .metadata()
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return Err(ClientError::Incompatible);
+        }
+        let BufResult(res, bytes) = std::io::Cursor::new(file)
+            .take(PATHS_BYTES + 1)
+            .read_to_end(Vec::new())
+            .await;
+        res.map_err(|_| ClientError::Incompatible)?;
+        if bytes.len() as u64 > PATHS_BYTES {
+            return Err(ClientError::Incompatible);
+        }
+        Ok(Some(bytes))
+    })
+    .await
+    .map_err(|_| ClientError::Incompatible)?
 }
 
 #[derive(Deserialize)]
@@ -454,18 +480,24 @@ fn registration_path(bytes: &[u8]) -> Result<PathBuf, ClientError> {
 }
 
 async fn registration_present(path: &Path) -> Result<bool, ClientError> {
-    match tokio::fs::symlink_metadata(path).await {
-        Ok(metadata) if metadata.is_file() => Ok(true),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        _ => Err(ClientError::Incompatible),
-    }
+    let path = path.to_path_buf();
+    compio::runtime::spawn(async move {
+        match compio::fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            _ => Err(ClientError::Incompatible),
+        }
+    })
+    .await
+    .map_err(|_| ClientError::Incompatible)?
 }
 
 async fn wait_for_managed_start(cancellation: &Cancellation) -> Result<(), ClientError> {
-    tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => Err(ClientError::Cancelled),
-        _ = tokio::time::sleep(MANAGED_POLL) => Ok(()),
+    let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+    let mut delay = std::pin::pin!(crate::runtime::sleep(MANAGED_POLL).fuse());
+    futures_util::select_biased! {
+        _ = cancelled => Err(ClientError::Cancelled),
+        _ = delay => Ok(()),
     }
 }
 
@@ -593,24 +625,32 @@ impl NativeClient {
                         }
                     }
                     enum Ready {
-                        Desired(Result<(), watch::error::RecvError>),
+                        Desired(Result<(), see::error::RecvError>),
                         Index(Result<Option<Domain>, SharedError>),
                         Session(String, Result<Option<Domain>, SharedError>),
                     }
                     let start = *poll_cursor;
-                    let next = tokio::select! {
-                        biased;
-                        changed = async {
-                            if tracks {
-                                desired.changed().await
-                            } else {
-                                std::future::pending().await
+                    let next = {
+                        let mut desired_fut = std::pin::pin!(
+                            async {
+                                if tracks {
+                                    desired.changed().await
+                                } else {
+                                    std::future::pending().await
+                                }
                             }
-                        } => Ready::Desired(changed),
-                        item = index.next() => Ready::Index(item),
-                        (session_id, item) = next_session_event(sessions, start) => {
-                            *poll_cursor = poll_cursor.wrapping_add(1);
-                            Ready::Session(session_id, item)
+                            .fuse()
+                        );
+                        let mut index_fut = std::pin::pin!(index.next().fuse());
+                        let mut session_fut =
+                            std::pin::pin!(next_session_event(sessions, start).fuse());
+                        futures_util::select_biased! {
+                            changed = desired_fut => Ready::Desired(changed),
+                            item = index_fut => Ready::Index(item),
+                            (session_id, item) = session_fut => {
+                                *poll_cursor = poll_cursor.wrapping_add(1);
+                                Ready::Session(session_id, item)
+                            }
                         }
                     };
                     match next {
@@ -842,23 +882,42 @@ impl Client for NativeClient {
                 )
                 .map_err(|_| ClientError::Protocol)?,
             );
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Err(ClientError::Cancelled),
-                _ = self.lifetime.cancelled() => Err(ClientError::Cancelled),
-                output = async {
-                    let mut stream = self.client.subscribe("session.log",Scope::Session(session.into()),payload).await.map_err(|_| ClientError::Protocol)?;
+            let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+            let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+            let mut output = std::pin::pin!(
+                async {
+                    let mut stream = self
+                        .client
+                        .subscribe("session.log", Scope::Session(session.into()), payload)
+                        .await
+                        .map_err(|_| ClientError::Protocol)?;
                     let mut records = Vec::new();
-                    while let Some(event) = stream.next().await.map_err(|_| ClientError::Protocol)? {
-                        let event = ycoding_client::to_json(event).map_err(|_|ClientError::Protocol)?;
-                        let event = serde_json::from_str::<serde_json::Value>(&ycoding_schema::stringify_json(&event)).map_err(|_|ClientError::Protocol)?;
+                    while let Some(event) =
+                        stream.next().await.map_err(|_| ClientError::Protocol)?
+                    {
+                        let event =
+                            ycoding_client::to_json(event).map_err(|_| ClientError::Protocol)?;
+                        let event = serde_json::from_str::<serde_json::Value>(
+                            &ycoding_schema::stringify_json(&event),
+                        )
+                        .map_err(|_| ClientError::Protocol)?;
                         let kind = event["type"].as_str().ok_or(ClientError::Protocol)?;
-                        if !transcript_event_kind(kind) { continue; }
-                        if records.len() == 20_000 { return Err(ClientError::Protocol); }
+                        if !transcript_event_kind(kind) {
+                            continue;
+                        }
+                        if records.len() == 20_000 {
+                            return Err(ClientError::Protocol);
+                        }
                         records.push(event);
                     }
                     Ok(records)
-                } => output,
+                }
+                .fuse()
+            );
+            futures_util::select_biased! {
+                _ = cancelled => Err(ClientError::Cancelled),
+                _ = lifetime => Err(ClientError::Cancelled),
+                output = output => output,
             }
         })
     }
@@ -883,11 +942,23 @@ impl Client for NativeClient {
                     ),
                 ]),
             )]);
-            let output = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-                _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
-                output = self.client.call("session.attachment.read", Scope::Session(session.into()), payload) => output.map_err(|_| ClientError::Protocol)?,
+            let output = {
+                let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+                let mut call = std::pin::pin!(
+                    self.client
+                        .call(
+                            "session.attachment.read",
+                            Scope::Session(session.into()),
+                            payload
+                        )
+                        .fuse()
+                );
+                futures_util::select_biased! {
+                    _ = cancelled => return Err(ClientError::Cancelled),
+                    _ = lifetime => return Err(ClientError::Cancelled),
+                    output = call => output.map_err(|_| ClientError::Protocol)?,
+                }
             };
             attachment_response(output, digest)
         })
@@ -906,11 +977,19 @@ impl Client for NativeClient {
             let body = domain_json::decode(&operation.request_type, &request.payload)
                 .map_err(|_| ClientError::Protocol)?;
             let scope = request_scope(request.scope.target.ok_or(ClientError::Protocol)?, &body)?;
-            let output = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(ClientError::Cancelled),
-                _ = self.lifetime.cancelled() => return Err(ClientError::Cancelled),
-                output = self.client.call(&operation.diagnostic_name, scope, body) => output,
+            let output = {
+                let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+                let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+                let mut call = std::pin::pin!(
+                    self.client
+                        .call(&operation.diagnostic_name, scope, body)
+                        .fuse()
+                );
+                futures_util::select_biased! {
+                    _ = cancelled => return Err(ClientError::Cancelled),
+                    _ = lifetime => return Err(ClientError::Cancelled),
+                    output = call => output,
+                }
             };
             let outcome = workspace_outcome(operation, output)?;
             Ok(v5::Result {
@@ -927,18 +1006,20 @@ impl Client for NativeClient {
         cancellation: Cancellation,
     ) -> ClientFuture<'_, Result<Option<ClientEvent>, ClientError>> {
         Box::pin(async move {
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => Err(ClientError::Cancelled),
-                _ = self.lifetime.cancelled() => Err(ClientError::Cancelled),
-                event = self.read_event() => event,
+            let mut cancelled = std::pin::pin!(cancellation.cancelled().fuse());
+            let mut lifetime = std::pin::pin!(self.lifetime.cancelled().fuse());
+            let mut event = std::pin::pin!(self.read_event().fuse());
+            futures_util::select_biased! {
+                _ = cancelled => Err(ClientError::Cancelled),
+                _ = lifetime => Err(ClientError::Cancelled),
+                event = event => event,
             }
         })
     }
 
     fn set_live_sessions(&self, sessions: Vec<String>) {
         let desired: BTreeSet<String> = sessions.into_iter().filter(|id| !id.is_empty()).collect();
-        self.desired_sessions.send_if_modified(|current| {
+        let _ = self.desired_sessions.send_if_modified(|current| {
             if *current == desired {
                 false
             } else {
@@ -1198,7 +1279,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn managed_launcher_starts_on_cold_absence_and_stale_refusal_only() {
         use ring::rand::{SecureRandom, SystemRandom};
         use std::{
@@ -1269,16 +1350,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&registration).unwrap(), live);
         assert!(!marker.exists());
 
-        use tokio::io::AsyncWriteExt;
-        let failed = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        use compio::{
+            buf::BufResult,
+            io::{AsyncRead as _, AsyncWriteExt as _},
+        };
+        let failed = compio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = failed.local_addr().unwrap();
-        let reply = tokio::spawn(async move {
+        let reply = compio::runtime::spawn(async move {
             let (mut stream, _) = failed.accept().await.unwrap();
-            let mut request = [0; 1024];
-            assert!(stream.read(&mut request).await.unwrap() > 0);
-            stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+            let BufResult(res, _) = stream.read(Vec::with_capacity(1024)).await;
+            assert!(res.unwrap() > 0);
+            let BufResult(res, _) = stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            res.unwrap();
         });
         fs::write(&registration, serde_json::json!({"id":"failed-fixture", "version":"1.0.0", "pid":101, "url":format!("http://{address}"), "password":"synthetic"}).to_string()).unwrap();
         let result = factory.acquire(&endpoint, Cancellation::default()).await;
@@ -1394,7 +1481,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn ensure_managed_accepts_zero_exit_when_live_registration_exists() {
         use ring::rand::{SecureRandom, SystemRandom};
         use std::{
@@ -1472,19 +1559,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn acquire_cancels_promptly_while_peer_stalls() {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        use compio::{buf::BufResult, io::AsyncRead as _};
+        let listener = compio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
+        let (accepted_tx, accepted_rx) = futures_channel::oneshot::channel();
+        let (release_tx, release_rx) = futures_channel::oneshot::channel::<()>();
+        let server = compio::runtime::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let _ = accepted_tx.send(());
-            let mut buf = [0u8; 256];
-            let _ = stream.read(&mut buf).await;
+            let BufResult(_, _) = stream.read(Vec::with_capacity(256)).await;
             let _ = release_rx.await;
         });
         let factory = NativeClientFactory::new();
@@ -1494,11 +1581,11 @@ mod tests {
             password: None,
         };
         let cancel_trigger = cancellation.clone();
-        let trigger = tokio::spawn(async move {
+        let trigger = compio::runtime::spawn(async move {
             accepted_rx.await.unwrap();
             cancel_trigger.cancel();
         });
-        let result = tokio::time::timeout(
+        let result = crate::runtime::timeout(
             Duration::from_secs(1),
             factory.acquire(&endpoint, cancellation),
         )
@@ -1509,28 +1596,28 @@ mod tests {
         assert!(matches!(result, Ok(Err(ClientError::Cancelled))));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn lifecycle_client_cancellation_wakes_current_subscribers_and_is_sticky() {
         let original = Cancellation::default();
         let other_observer = original.clone();
-        let current = original.cancelled();
-        tokio::pin!(current);
-        tokio::select! {
-            biased;
-            _ = &mut current => panic!("cancelled before cancellation was issued"),
-            _ = std::future::ready(()) => {},
+        let mut current = std::pin::pin!(original.cancelled().fuse());
+        let mut ready = std::pin::pin!(std::future::ready(()).fuse());
+        futures_util::select_biased! {
+            _ = current => panic!("cancelled before cancellation was issued"),
+            _ = ready => {},
         }
         other_observer.cancel();
-        tokio::select! {
-            biased;
-            _ = &mut current => {},
-            _ = std::future::ready(()) => panic!("existing waiter missed cancellation"),
+        let mut ready = std::pin::pin!(std::future::ready(()).fuse());
+        futures_util::select_biased! {
+            _ = current => {},
+            _ = ready => panic!("existing waiter missed cancellation"),
         }
         assert!(original.is_cancelled());
-        tokio::select! {
-            biased;
-            _ = original.cancelled() => {},
-            _ = std::future::ready(()) => panic!("later waiter missed cancellation"),
+        let mut later = std::pin::pin!(original.cancelled().fuse());
+        let mut ready = std::pin::pin!(std::future::ready(()).fuse());
+        futures_util::select_biased! {
+            _ = later => {},
+            _ = ready => panic!("later waiter missed cancellation"),
         }
     }
 }

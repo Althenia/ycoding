@@ -18,7 +18,7 @@ use ycoding_schema::{DomainDecode, DomainEncode, JsonValue, credential, model};
 pub struct ProviderContext {
     pub environment: BTreeMap<String, String>,
     pub version: String,
-    pub http: reqwest::Client,
+    pub http: crate::exec::HttpClient,
     pub endpoints: BTreeMap<String, String>,
     workspace: Option<PathBuf>,
     pub(super) plugins: Arc<std::sync::OnceLock<std::sync::Weak<crate::extension::Activation>>>,
@@ -28,12 +28,13 @@ impl ProviderContext {
         Ok(Self {
             environment,
             version: version.into(),
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|_| Error::InvalidSettings)?,
+            http: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
             endpoints: BTreeMap::new(),
             workspace: None,
             plugins: Default::default(),
@@ -283,7 +284,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&first.plugins, &restarted.plugins));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_google_interactions_forwards_variant_thinking_level() {
         use ycoding_ai::llm;
         use ycoding_schema::{

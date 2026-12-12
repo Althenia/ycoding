@@ -259,7 +259,7 @@ async fn open(fixture: &Fixture) -> (ycoding_runtime::Server, Client) {
     (server, client)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable_profiles() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let credentials = &world().core.credentials;
@@ -487,7 +487,7 @@ async fn session_create_binds_profiles_inherits_accounts_and_rejects_unavailable
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn command_shell_skills_conflict_and_agent_switch_are_typed_and_durable_over_socket() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let (server, mut client) = open(&fixture).await;
@@ -679,7 +679,7 @@ async fn command_shell_skills_conflict_and_agent_switch_are_typed_and_durable_ov
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn command_admits_on_prior_model_when_switch_is_blocked_without_a_notice() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -788,7 +788,7 @@ async fn command_admits_on_prior_model_when_switch_is_blocked_without_a_notice()
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -856,7 +856,7 @@ async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
             },
         )
         .await;
-        tokio::time::timeout(support::WAIT, async {
+        ycoding_core::exec::timeout(support::WAIT, async {
             loop {
                 let observed = |kind: &str| {
                     client
@@ -913,7 +913,7 @@ async fn switching_models_keeps_live_subscriptions_and_the_local_connection() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn switch_and_command_failures_preserve_categories_messages_and_prior_selection() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -1043,7 +1043,7 @@ async fn switch_and_command_failures_preserve_categories_messages_and_prior_sele
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let (server, mut client) = open(&fixture).await;
@@ -1234,20 +1234,24 @@ async fn compact_switch_move_and_subagent_launch_use_backend_owners_over_socket(
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn generate_returns_typed_text_without_admitting_or_mutating_transcript() {
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
         net::TcpListener,
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let provider = tokio::spawn(async move {
+    let provider = ycoding_core::exec::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
-        let mut buffer = [0; 4096];
+        let mut buffer = Vec::with_capacity(4096);
         loop {
-            let count = stream.read(&mut buffer).await.unwrap();
+            buffer.clear();
+            let BufResult(count, next) = stream.read(buffer).await;
+            buffer = next;
+            let count = count.unwrap();
             assert!(count > 0);
             bytes.extend_from_slice(&buffer[..count]);
             if let Some(start) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -1266,7 +1270,7 @@ async fn generate_returns_typed_text_without_admitting_or_mutating_transcript() 
             }
         }
         let response = "data: {\"id\":\"generated\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Generated text\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"generated\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
-        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())).await.0.unwrap();
         String::from_utf8_lossy(&bytes).into_owned()
     });
     let fixture = fixture(&endpoint).await;
@@ -1305,7 +1309,7 @@ async fn generate_returns_typed_text_without_admitting_or_mutating_transcript() 
 }
 
 #[cfg(target_os = "macos")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_shell_follows_family_execution_mode_and_switches_via_autonomy_set() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -1429,7 +1433,7 @@ async fn session_shell_follows_family_execution_mode_and_switches_via_autonomy_s
     let _ = std::fs::remove_dir_all(&outside);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn command_attachments_materialize_once_into_managed_files() {
     let fixture = fixture("http://127.0.0.1:1").await;
     std::fs::write(
@@ -1559,7 +1563,7 @@ async fn command_attachments_materialize_once_into_managed_files() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subagent_switch_model_commits_at_the_boundary_and_maps_every_failure() {
     let fixture = fixture("http://127.0.0.1:1").await;
     let id = fixture.root.clone();
@@ -1729,26 +1733,24 @@ async fn subagent_switch_model_commits_at_the_boundary_and_maps_every_failure() 
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
+    use compio::net::TcpListener;
+    use futures_channel::oneshot;
     use std::{sync::Mutex, time::Duration};
-    use tokio::{
-        net::TcpListener,
-        sync::{mpsc, oneshot},
-        time::timeout,
-    };
+    use ycoding_core::exec::timeout;
     use ycoding_core::session::run_coordinator::Coordinator;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let fixture = fixture(&format!("http://{}", listener.local_addr().unwrap())).await;
-    let (requests, mut received) = mpsc::unbounded_channel();
+    let (requests, received) = async_channel::unbounded();
     let router = axum::Router::new().route(
         "/chat/completions",
         axum::routing::post(move |body: axum::body::Bytes| {
             let requests = requests.clone();
             async move {
                 let (release, held) = oneshot::channel();
-                requests.send((body, release)).unwrap();
+                requests.try_send((body, release)).unwrap();
                 held.await.unwrap();
                 (
                     [("content-type", "text/event-stream")],
@@ -1758,8 +1760,8 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
         }),
     );
     let (stop_provider, stopped) = oneshot::channel();
-    let provider = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let provider = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async { stopped.await.unwrap() })
             .await
             .unwrap();
@@ -1819,7 +1821,7 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
         let child_id = sid(&child);
         world().core.execution.interrupt(&child_id).await.unwrap();
         let runs = coordinator.clone();
-        let run = tokio::spawn(async move { runs.run(&child_id).await });
+        let run = ycoding_core::exec::spawn(async move { runs.run(&child_id).await });
         let (body, release) = timeout(support::WAIT, received.recv())
             .await
             .unwrap()
@@ -1900,7 +1902,7 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
         after.iter().find(|task| units(&task.session_id) == other),
         before.iter().find(|task| units(&task.session_id) == other)
     );
-    assert!(!release_other.is_closed());
+    assert!(!release_other.is_canceled());
     assert!(!run_other.is_finished());
     release_other.send(()).unwrap();
     for run in [run_child, run_other] {
@@ -1914,7 +1916,7 @@ async fn subagent_switch_model_waits_for_its_active_step_before_replying() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_move_refuses_standalone_sessions_and_destinations_in_the_standalone_root() {
     use ycoding_core::ycoding_store::{KeyPart, session::SessionTable, tuple_key};
     let fixture = fixture("http://127.0.0.1:1").await;

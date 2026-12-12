@@ -1339,7 +1339,7 @@ fn provider_recovery_sdk_uses_explicit_error_codes_in_named_envelopes() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_recovery_sdk_language_channel_close_does_not_finish_the_step() {
     let (send, _, request) = language_fixture();
     let mut stream = Executor::new(Executor::http_client().unwrap())
@@ -1758,14 +1758,14 @@ impl LanguageAttempt for Language {
 }
 
 fn language_fixture() -> (
-    tokio::sync::mpsc::Sender<Result<JsonValue, ycoding_ai::Error>>,
+    async_channel::Sender<Result<JsonValue, ycoding_ai::Error>>,
     Arc<Language>,
     Request,
 ) {
-    let (send, parts) = tokio::sync::mpsc::channel(4);
+    let (send, parts) = async_channel::bounded(4);
     let language = Arc::new(Language {
         input: Mutex::new(None),
-        parts: Mutex::new(Some(parts)),
+        parts: Mutex::new(Some(LanguageParts::from(parts))),
     });
     let mut route = route(OPENROUTER);
     route.transport = Transport::Language(language.clone());
@@ -1774,7 +1774,7 @@ fn language_fixture() -> (
     (send, language, request)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_transport_receives_v3_options_and_delivers_incremental_parts() {
     let (send, language, request) = language_fixture();
     let mut stream = Executor::new(Executor::http_client().unwrap())
@@ -1795,7 +1795,7 @@ async fn language_transport_receives_v3_options_and_delivers_incremental_parts()
     )))
     .await
     .unwrap();
-    let events = tokio::time::timeout(Duration::from_secs(5), async {
+    let events = compio::time::timeout(Duration::from_secs(5), async {
         vec![
             stream.next().await.unwrap().unwrap(),
             stream.next().await.unwrap().unwrap(),
@@ -1825,7 +1825,7 @@ async fn language_transport_receives_v3_options_and_delivers_incremental_parts()
     assert_eq!(stream.next().await.unwrap(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn language_failure_after_output_remains_failed_and_drop_cancels_receiver() {
     let (send, _, request) = language_fixture();
     let mut stream = Executor::new(Executor::http_client().unwrap())

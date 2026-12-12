@@ -29,7 +29,7 @@ The protocol behavior, including what is rejected, is specified in [Local app-se
 
 ## Rules
 
-- Normal dependencies are `ycoding-client` and `ycoding-schema`. The runtime, core, moq and protocol crates appear only as dev-dependencies for integration tests. Do not move them into `[dependencies]`.
+- Normal dependencies are `ycoding-client`, `ycoding-crash` and `ycoding-schema`. The runtime, core, moq and protocol crates appear only as dev-dependencies for integration tests. Do not move them into `[dependencies]`. Async execution runs on `compio` (`#[compio::main]`) with runtime-neutral sync primitives and no direct `tokio` dependency.
 - All runtime access goes through the `Runtime` trait so tests can substitute it. Never add a second path to storage or to a provider.
 - Reject unsupported operations and settings with `Fault::unsupported` instead of ignoring them. Never synthesize Codex thread or turn identity the runtime did not record.
 - A turn can be steered or interrupted only with its exact current turn ID. Resuming a thread never changes its model.

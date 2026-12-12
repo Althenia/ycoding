@@ -30,9 +30,9 @@ const BOUND: Duration = Duration::from_secs(10);
 const COMMAND: &str = "TOKEN=synthetic-secret touch /outside/private-target";
 
 async fn until(condition: impl Fn() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -226,23 +226,26 @@ fn ordinary(modes: [&str; 3], before: impl FnOnce(&Fixture)) -> Ordinary {
 }
 
 impl Ordinary {
-    fn assert(&self, explicit: bool) -> tokio::task::JoinHandle<Result<(), PermissionError>> {
+    fn assert(
+        &self,
+        explicit: bool,
+    ) -> ycoding_core::exec::TaskHandle<Result<(), PermissionError>> {
         let permissions = self.permissions.clone();
         let request = request(&self.session, "per_member", explicit);
-        tokio::spawn(async move { permissions.assert(request, None).await })
+        ycoding_core::exec::spawn(async move { permissions.assert(request, None).await })
     }
 
-    async fn held(&self, waiting: &tokio::task::JoinHandle<Result<(), PermissionError>>) {
+    async fn held(&self, waiting: &ycoding_core::exec::TaskHandle<Result<(), PermissionError>>) {
         until(|| !self.permissions.list().is_empty()).await;
         assert!(!waiting.is_finished(), "no grant was issued");
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn auto_settles_ask_requests_once_without_a_pending_request() {
     let case = ordinary(["auto", "manual", "manual"], |_| {});
     for explicit in [false, true] {
-        tokio::time::timeout(BOUND, case.assert(explicit))
+        ycoding_core::exec::timeout(BOUND, case.assert(explicit))
             .await
             .unwrap()
             .unwrap()
@@ -251,7 +254,7 @@ async fn auto_settles_ask_requests_once_without_a_pending_request() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn configured_denies_and_permission_ceilings_block_requests_in_every_mode() {
     for mode in ["manual", "auto"] {
         for ceiling in [false, true] {
@@ -273,7 +276,7 @@ async fn configured_denies_and_permission_ceilings_block_requests_in_every_mode(
                     Some(vec![rule("edit", "*", "deny")]),
                 );
             }
-            let result = tokio::time::timeout(BOUND, case.assert(true))
+            let result = ycoding_core::exec::timeout(BOUND, case.assert(true))
                 .await
                 .unwrap()
                 .unwrap();
@@ -283,7 +286,7 @@ async fn configured_denies_and_permission_ceilings_block_requests_in_every_mode(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn switching_to_auto_rechecks_the_ceiling_before_settling_a_pending_request() {
     let case = ordinary(["manual", "manual", "manual"], |_| {});
     let waiting = case.assert(true);
@@ -297,7 +300,7 @@ async fn switching_to_auto_rechecks_the_ceiling_before_settling_a_pending_reques
     );
     case.permissions.reconcile_autonomy(&case.session).unwrap();
     assert!(
-        tokio::time::timeout(BOUND, waiting)
+        ycoding_core::exec::timeout(BOUND, waiting)
             .await
             .unwrap()
             .unwrap()
@@ -306,7 +309,7 @@ async fn switching_to_auto_rechecks_the_ceiling_before_settling_a_pending_reques
     assert!(case.permissions.list().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn ordinary_auto_ignores_a_durable_rejection_and_settles_once() {
     let harness = Harness::new();
     let fixture = &harness.fixture;
@@ -315,7 +318,7 @@ async fn ordinary_auto_ignores_a_durable_rejection_and_settles_once() {
     review_event(fixture, "ses_member", "rvw_one", 10, "reject");
 
     let restarted = fixture.permissions();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         BOUND,
         restarted.assert(request(&session, "per_member", false), None),
     )
@@ -326,7 +329,7 @@ async fn ordinary_auto_ignores_a_durable_rejection_and_settles_once() {
 
     review_event(fixture, "ses_member", "rvw_two", 20, "once");
     let reopened = fixture.permissions();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         BOUND,
         reopened.assert(request(&session, "per_reopened", false), None),
     )
@@ -335,7 +338,7 @@ async fn ordinary_auto_ignores_a_durable_rejection_and_settles_once() {
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_managed_ancestor_change_moves_the_child_authority_digest() {
     let fixture = Fixture::default();
     fixture.session_with(
@@ -369,7 +372,7 @@ async fn a_managed_ancestor_change_moves_the_child_authority_digest() {
     assert_ne!(context.authority_digest(&child).unwrap(), digest);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordinator_permission_decline_delivers_project_coordination_feedback() {
     let case = ordinary(["manual", "manual", "manual"], |_| {});
     let waiting = case.assert(false);
@@ -382,7 +385,10 @@ async fn coordinator_permission_decline_delivers_project_coordination_feedback()
         .await
         .unwrap();
     assert!(result.settled);
-    let outcome = tokio::time::timeout(BOUND, waiting).await.unwrap().unwrap();
+    let outcome = ycoding_core::exec::timeout(BOUND, waiting)
+        .await
+        .unwrap()
+        .unwrap();
     let Err(PermissionError::Corrected(feedback)) = outcome else {
         panic!("a coordinator decline is delivered as corrective feedback: {outcome:?}")
     };
@@ -477,7 +483,7 @@ async fn settled(
         Result<ycoding_core::process::guardrails::Reservation, GuardrailError>,
     >,
 ) -> Result<ycoding_core::process::guardrails::Reservation, GuardrailError> {
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .expect("guardrail settlement timed out")
         .expect("guardrail sender dropped")
@@ -505,7 +511,7 @@ fn only_corrective_errors_carry_a_review_message() {
     assert_eq!(GuardrailError::NotFound.review_message(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_approves_ask_reviews_even_after_a_prior_rejection() {
     let harness = Harness::new();
     let root = root_session(&harness, "manual");
@@ -528,7 +534,7 @@ async fn auto_approves_ask_reviews_even_after_a_prior_rejection() {
     reissued.reservation.unwrap().release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordinator_decline_delivers_project_coordination_feedback() {
     let harness = Harness::new();
     let root = root_session(&harness, "manual");
@@ -554,7 +560,7 @@ async fn coordinator_decline_delivers_project_coordination_feedback() {
     assert!(text.contains("Synthetic coordinator reason"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_human_rejection_stays_a_plain_decline() {
     let harness = Harness::new();
     let root = root_session(&harness, "manual");

@@ -1,6 +1,6 @@
 mod prompt_support;
 
-#[tokio::test]
+#[compio::test]
 async fn standalone_session_effective_prompt_uses_native_delegation_by_default() {
     let world = prompt_support::world().await;
     let text = prompt_support::effective_prompt(&world, "ses_other", "god").await;

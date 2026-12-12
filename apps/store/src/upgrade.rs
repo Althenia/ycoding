@@ -626,6 +626,8 @@ fn legacy_analytics_tables() -> &'static [TableDeclaration] {
                     crate::workspace_view::ViewTable::NAME,
                     crate::workspace_view::SourceTable::NAME,
                     "external_invocation",
+                    crate::session::AdmissionReceiptTable::NAME,
+                    crate::session::AttachmentRetirementTable::NAME,
                 ]
                 .contains(&table.name)
             })
@@ -1201,8 +1203,12 @@ mod mcp_events_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use ycoding_schema::LosslessString;
 
-    const ADDED: [&str; 10] = [
+    const ADDED: [&str; 14] = [
         "external_invocation",
+        "session_admission_receipt",
+        "session_admission_receipt_session_idx",
+        "session_admission_receipt_notice_idx",
+        "session_attachment_retirement",
         "mcp_event_subscription",
         "mcp_event_subscription_identity_idx",
         "mcp_event_subscription_session_idx",

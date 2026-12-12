@@ -1,12 +1,13 @@
+use maitake_sync::{OwnedMutexGuard, blocking::DefaultMutex};
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
-use tokio::sync::{OwnedMutexGuard, watch};
 use ycoding_schema::{LosslessString, session};
 
 struct Entry {
-    lock: Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<maitake_sync::Mutex<()>>,
     selections: watch::Sender<usize>,
 }
 
@@ -35,14 +36,14 @@ impl Boundary {
             .entry(id.as_lossless().clone())
             .or_insert_with(|| {
                 Arc::new(Entry {
-                    lock: Arc::new(tokio::sync::Mutex::new(())),
+                    lock: Arc::new(maitake_sync::Mutex::new(())),
                     selections: watch::channel(0).0,
                 })
             })
             .clone()
     }
 
-    pub async fn step_guard(&self, id: &session::Id) -> OwnedMutexGuard<()> {
+    pub async fn step_guard(&self, id: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
         let entry = self.entry(id);
         let mut selections = entry.selections.subscribe();
         loop {
@@ -65,7 +66,7 @@ impl Boundary {
         Selection { entry }
     }
 
-    pub async fn boundary_guard(&self, id: &session::Id) -> OwnedMutexGuard<()> {
+    pub async fn boundary_guard(&self, id: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
         self.entry(id).lock.clone().lock_owned().await
     }
 }

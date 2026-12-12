@@ -1,3 +1,8 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -6,10 +11,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_ai::{
     auth::Secret,
@@ -91,7 +92,7 @@ async fn selected(service: &credential::Service, source: &str, label: &str) -> c
         .unwrap()
 }
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cli_preflight_checks_only_the_directory_from_the_stored_credential() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -144,7 +145,7 @@ esac
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cli_preflight_accepts_normalized_spelling_only_for_the_same_directory() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -189,7 +190,7 @@ esac
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cli_enrollment_opens_the_same_named_subscription_as_preflight() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -248,7 +249,7 @@ esac
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cli_inventory_stays_with_the_selected_subscription_profile() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::auth::integration::Registry;
@@ -483,7 +484,7 @@ fn host(
 struct Fixture {
     endpoint: String,
     requests: Arc<Mutex<Vec<String>>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<ycoding_core::exec::TaskHandle<()>>,
 }
 impl Fixture {
     async fn new(responses: Vec<(u16, &'static str, &'static str)>) -> Self {
@@ -506,17 +507,17 @@ impl Fixture {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             for (index, (status, headers, body)) in responses.into_iter().enumerate() {
                 let (mut socket, _) =
-                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                    ycoding_core::exec::timeout(Duration::from_secs(10), listener.accept())
                         .await
                         .unwrap()
                         .unwrap();
                 let request = read_request(&mut socket).await;
                 validate(index, &request);
                 captured.lock().unwrap().push(request);
-                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await.0.unwrap();
             }
         });
         Self {
@@ -531,18 +532,18 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
+        if let Some(task) = &mut self.task {
             task.abort();
         }
     }
 }
 
-async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async {
+async fn read_request(socket: &mut TcpStream) -> String {
+    ycoding_core::exec::timeout(Duration::from_secs(10), async {
         let mut bytes = Vec::new();
         loop {
-            let mut chunk = [0; 4096];
-            let count = socket.read(&mut chunk).await.unwrap();
+            let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+            let count = res.unwrap();
             assert!(count > 0);
             bytes.extend_from_slice(&chunk[..count]);
             if let Some(end) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
@@ -564,7 +565,7 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_quota_uses_selected_claude_source_preserves_zero_and_omits_absent_private_values() {
     let profiles = Profiles::new();
     profiles.write(A, "private-selected", FRESH);
@@ -627,7 +628,7 @@ async fn cold_quota_uses_selected_claude_source_preserves_zero_and_omits_absent_
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_quota_resets_reuse_cached_oauth_for_get_list_and_prepared_forecast() {
     const NOW: i64 = 1_800_000_000_000;
     const OAUTH: &str = r#"{"five_hour":{"utilization":5,"resets_at":1800003600000},"seven_day":{"utilization":5,"resets_at":1800003600000}}"#;
@@ -660,22 +661,22 @@ async fn rejected_quota_resets_reuse_cached_oauth_for_get_list_and_prepared_fore
                 assert_eq!(cached.windows[0].used, Some(5.0));
                 assert_eq!(cached.profile, Some("Limited".into()));
             }
-            let mut headers = reqwest::header::HeaderMap::new();
+            let mut headers = http::header::HeaderMap::new();
             headers.insert(
                 "anthropic-ratelimit-unified-7d-status",
-                reqwest::header::HeaderValue::from_static("rejected"),
+                http::header::HeaderValue::from_static("rejected"),
             );
             headers.insert(
                 "anthropic-ratelimit-unified-7d-reset",
-                reqwest::header::HeaderValue::from_static("1800000003"),
+                http::header::HeaderValue::from_static("1800000003"),
             );
             headers.insert(
                 "anthropic-ratelimit-unified-5h-utilization",
-                reqwest::header::HeaderValue::from_static("0.1"),
+                http::header::HeaderValue::from_static("0.1"),
             );
             headers.insert(
                 "anthropic-ratelimit-unified-5h-reset",
-                reqwest::header::HeaderValue::from_static("1800000003"),
+                http::header::HeaderValue::from_static("1800000003"),
             );
             usage
                 .observe(
@@ -811,7 +812,7 @@ async fn rejected_quota_resets_reuse_cached_oauth_for_get_list_and_prepared_fore
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn quota_warnings_follow_the_bound_profile_and_only_expired_response_windows_disappear() {
     use ycoding_core::event_feed::{Data, Feed, Payload, Scope};
 
@@ -829,9 +830,9 @@ async fn quota_warnings_follow_the_bound_profile_and_only_expired_response_windo
         .with_events(feed);
     let provider = provider::Id("anthropic".into());
     let observe = |at, entries: &[(&'static str, &'static str)], status| {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = http::header::HeaderMap::new();
         for (name, value) in entries {
-            headers.insert(*name, reqwest::header::HeaderValue::from_static(value));
+            headers.insert(*name, http::header::HeaderValue::from_static(value));
         }
         claude_code::normalize_headers(&headers, None, at, status).unwrap()
     };
@@ -1090,7 +1091,7 @@ async fn quota_warnings_follow_the_bound_profile_and_only_expired_response_windo
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_claude_quota_retries_401_once_after_selected_source_refresh() {
     let profiles = Profiles::new();
     profiles.write(A, "expired-selected", FRESH);
@@ -1140,7 +1141,7 @@ async fn cold_claude_quota_retries_401_once_after_selected_source_refresh() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_quota_retry_after_preserves_stale_zero_and_blocks_forced_refresh_until_expiry() {
     let profiles = Profiles::new();
     profiles.write(A, "private-selected", FRESH);
@@ -1201,7 +1202,7 @@ async fn claude_quota_retry_after_preserves_stale_zero_and_blocks_forced_refresh
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cold_claude_quota_retry_headers_distinguish_fractional_zero_invalid_and_absent_delay() {
     for (header, holds) in [
         ("Retry-After: 1.5\r\n", true),
@@ -1541,7 +1542,7 @@ async fn admit_prompt(store: &ycoding_store::Store, message_id: &str, event_id: 
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_prepares_expired_openai_oauth_before_native_request_construction() {
     const RESPONSES: &str = "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
     let integration = "openai";
@@ -1632,7 +1633,7 @@ async fn runner_prepares_expired_openai_oauth_before_native_request_construction
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_configured_catalog_and_api_key_failures_still_block_publication() {
     use ycoding_core::resources::{
         catalog::{AccountCatalog, Catalog},
@@ -1724,7 +1725,7 @@ async fn anthropic_configured_catalog_and_api_key_failures_still_block_publicati
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn account_catalog_keeps_managed_claude_and_api_key_models() {
     use ycoding_core::resources::auth::integration::Registry;
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
@@ -1827,7 +1828,7 @@ async fn account_catalog_keeps_managed_claude_and_api_key_models() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_routes_managed_claude_directly_without_cli() {
     let profiles = Profiles::new();
     profiles.write(A, "fixture-claude-token", FRESH);
@@ -2008,7 +2009,7 @@ async fn replay_after_top_level_system_and_tools_change(
     (requests, outcome.is_ok(), format!("{outcome:?}"))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_recovers_direct_route_binding_error_after_top_level_system_and_tools_change() {
     let appended_line = "Make no mistakes. :)";
     let changed_system = format!("original system\n{appended_line}");
@@ -2037,7 +2038,7 @@ async fn runner_recovers_direct_route_binding_error_after_top_level_system_and_t
     assert_eq!(request_body(&requests[3])["thinking"]["type"], "adaptive");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_surfaces_direct_route_signature_error_when_binding_recovery_is_exhausted() {
     let (requests, succeeded, outcome) = replay_after_top_level_system_and_tools_change(
         "changed system",
@@ -2098,9 +2099,9 @@ fn claude_code_2_1_335_identity_betas_and_billing_fingerprint() {
         p1_settings().user_agent,
         "claude-cli/2.1.335 (external, sdk-cli)"
     );
-    let incoming = reqwest::header::HeaderMap::from_iter([(
-        reqwest::header::HeaderName::from_static("anthropic-beta"),
-        reqwest::header::HeaderValue::from_static(
+    let incoming = http::header::HeaderMap::from_iter([(
+        http::header::HeaderName::from_static("anthropic-beta"),
+        http::header::HeaderValue::from_static(
             "advisor-tool-2026-03-01,extended-cache-ttl-2025-04-11,custom-feature",
         ),
     )]);
@@ -2170,7 +2171,7 @@ fn claude_code_profile_identity_is_stable_per_profile_source() {
     assert_ne!(identity("profile-b-u2")["device_id"], first["device_id"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_code_betas_latch_per_profile_session_and_model() {
     let mut fixture = Fixture::new(vec![
         (
@@ -2241,7 +2242,7 @@ async fn claude_code_betas_latch_per_profile_session_and_model() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn custom_anthropic_provider_config_does_not_corrupt_claude_acp_account_models() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
@@ -2393,7 +2394,7 @@ done
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runner_returns_clean_error_when_active_profile_is_unavailable_without_explicit_profile() {
     use ycoding_core::resources::catalog::Catalog;
 
@@ -2461,7 +2462,7 @@ async fn runner_returns_clean_error_when_active_profile_is_unavailable_without_e
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn empty_claude_agent_acp_env_falls_back_to_path_and_reprobes_lazily() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::auth::integration::Registry;
@@ -2622,7 +2623,7 @@ done
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn cli_alias_inventory_discovers_per_model_efforts_and_confirms_selection() {
     use std::os::unix::fs::PermissionsExt;
     use ycoding_core::resources::catalog::{AccountCatalog, Catalog};
@@ -2812,7 +2813,7 @@ done
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn anthropic_route_switches_between_oauth_and_acp_with_location_isolation_and_direct_api_key()
 {
     use std::os::unix::fs::PermissionsExt;

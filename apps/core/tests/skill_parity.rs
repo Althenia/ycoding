@@ -24,7 +24,7 @@ const BUNDLED_IDS: [&str; 5] = [
 ];
 const SNAPSHOT: &str = "\n\n## Runtime Diagnostics Snapshot\n\nThese values were captured when the built-in report skill was registered. Verify them before publishing.\n\n";
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_refreshes_activation_metadata_and_removes_deleted_sources() {
     let root = std::env::temp_dir().join(format!(
         "ycoding-skill-refresh-{}-{}",
@@ -192,7 +192,7 @@ fn skill_decoded_frontmatter_rejects_specification_violations_and_malformed_exte
     assert_eq!(service.revision(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     let interaction = [
         (
@@ -337,7 +337,7 @@ async fn bundled_skills_lead_the_catalog_with_reference_metadata_and_content() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_skills_replace_bundled_skills_in_their_catalog_position() {
     let root = std::env::temp_dir().join(format!("ycoding-bundled-skills-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -377,7 +377,7 @@ async fn configured_skills_replace_bundled_skills_in_their_catalog_position() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_capability_selection_filters_bundled_skills() {
     for (capabilities, expected) in [
         (

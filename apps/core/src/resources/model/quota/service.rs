@@ -35,7 +35,7 @@ impl Endpoints {
 pub struct Service {
     credentials: crate::resources::credential::Service,
     cache: Cache,
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
     endpoints: Endpoints,
     observations: Arc<Mutex<Observations>>,
     accepted: Arc<Mutex<AcceptedSnapshots>>,
@@ -160,12 +160,13 @@ impl Service {
         Ok(Self {
             credentials,
             cache: Cache::new(),
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|_| Error::Request(None))?,
+            client: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
             endpoints,
             observations: Arc::new(Mutex::new(BTreeMap::new())),
             accepted: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1264,7 +1265,7 @@ impl Service {
         }
         let mut snapshots = Vec::new();
         for chunk in targets.chunks(4) {
-            let mut workers = tokio::task::JoinSet::new();
+            let mut workers = crate::exec::JoinSet::new();
             for (index, (provider, credential)) in chunk.iter().enumerate() {
                 let service = self.clone();
                 let provider = provider.clone();
@@ -1364,7 +1365,7 @@ impl Service {
         if let Some(store) = &self.store {
             let store = store.clone();
             let local =
-                tokio::task::spawn_blocking(move || super::local_spend_from_store(&store, now))
+                crate::exec::spawn_blocking(move || super::local_spend_from_store(&store, now))
                     .await
                     .unwrap_or(Err(Error::Worker));
             match local {
@@ -1565,7 +1566,7 @@ impl Service {
     }
     pub async fn flush_alerts(&self) {
         let alerts = self.alerts.clone();
-        let _ = tokio::task::spawn_blocking(move || alerts.flush()).await;
+        let _ = crate::exec::spawn_blocking(move || alerts.flush()).await;
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.retire_publications();
@@ -1628,8 +1629,8 @@ impl Service {
                     .ok_or(Error::Request(Some(401)))?;
                 let request = |access: &str| {
                     self.client
-                        .get(format!("{base}/api/oauth/usage"))
-                        .bearer_auth(access)
+                        .get(format!("{base}/api/oauth/usage"))?
+                        .bearer_auth(access)?
                         .header("anthropic-beta", "oauth-2025-04-20")
                 };
                 let first = self.response(request(&current.access_token)).await;
@@ -1699,14 +1700,15 @@ impl Service {
                         let mut request = self
                             .client
                             .get(format!("{base}/wham/usage"))
-                            .bearer_auth(&key);
+                            .and_then(|req| req.bearer_auth(&key));
                         if let Some(account) = oauth
                             .metadata
                             .as_ref()
                             .and_then(|m| m.get(&"accountID".into()))
                             .and_then(text)
                         {
-                            request = request.header("ChatGPT-Account-ID", account);
+                            request =
+                                request.and_then(|req| req.header("ChatGPT-Account-ID", account));
                         }
                         return normalize_codex(
                             provider,
@@ -1866,9 +1868,9 @@ impl Service {
                     .get(format!(
                         "{base}/api/oauth/organizations/{organization}/prepaid/credits"
                     ))
-                    .bearer_auth(access)
-                    .header("x-organization-uuid", organization)
-                    .header("anthropic-version", "2023-06-01"),
+                    .and_then(|req| req.bearer_auth(access))
+                    .and_then(|req| req.header("x-organization-uuid", organization))
+                    .and_then(|req| req.header("anthropic-version", "2023-06-01")),
             )
             .await
             .ok()?;
@@ -1893,37 +1895,44 @@ impl Service {
         Some(window)
     }
     async fn request(&self, url: String, key: &str) -> Result<JsonValue, Error> {
-        self.response(self.client.get(url).bearer_auth(key)).await
-    }
-    async fn response(&self, request: reqwest::RequestBuilder) -> Result<JsonValue, Error> {
-        let response = request
-            .header("Accept", "application/json")
-            .header("User-Agent", &self.user_agent)
-            .send()
+        self.response(self.client.get(url).and_then(|req| req.bearer_auth(key)))
             .await
+    }
+    async fn response(
+        &self,
+        request: cyper::Result<cyper::RequestBuilder>,
+    ) -> Result<JsonValue, Error> {
+        let request = request
+            .and_then(|req| req.header("Accept", "application/json"))
+            .and_then(|req| req.header("User-Agent", &self.user_agent))
             .map_err(|_| Error::Request(None))?;
-        if !response.status().is_success() {
-            if let Some(retry) = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| {
-                    value
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|value| value.is_finite() && *value >= 0.0)
-                        .map(|value| (value * 1000.0) as u64)
-                })
-            {
-                return Err(Error::RequestWithRetry {
-                    status: response.status().as_u16(),
-                    retry_after_ms: retry,
-                });
+        let body = crate::exec::timeout(Duration::from_secs(10), async {
+            let response = request.send().await.map_err(|_| Error::Request(None))?;
+            if !response.status().is_success() {
+                if let Some(retry) = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| {
+                        value
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|value| value.is_finite() && *value >= 0.0)
+                            .map(|value| (value * 1000.0) as u64)
+                    })
+                {
+                    return Err(Error::RequestWithRetry {
+                        status: response.status().as_u16(),
+                        retry_after_ms: retry,
+                    });
+                }
+                return Err(Error::Request(Some(response.status().as_u16())));
             }
-            return Err(Error::Request(Some(response.status().as_u16())));
-        }
-        ycoding_schema::parse_json(&response.text().await.map_err(|_| Error::InvalidResponse)?)
-            .map_err(|_| Error::InvalidResponse)
+            response.text().await.map_err(|_| Error::InvalidResponse)
+        })
+        .await
+        .map_err(|_| Error::Request(None))??;
+        ycoding_schema::parse_json(&body).map_err(|_| Error::InvalidResponse)
     }
     async fn pages(&self, url: String, key: &str) -> Result<Vec<JsonValue>, Error> {
         let mut values = Vec::new();

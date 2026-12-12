@@ -167,7 +167,7 @@ fn markdown_agents_and_commands_obey_recursive_precedence_strict_fields_and_dire
     assert!(diagnostics.iter().any(|d| d.path.ends_with("bad.md")));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_listing_rereads_files_with_ecosystem_ancestor_order_then_ycoding_and_configured_sources()
  {
     let f = Fixture::new();
@@ -230,7 +230,7 @@ fn review(skills: Vec<ycoding_schema::skill::Info>) -> ycoding_schema::LosslessS
     skills.into_iter().nth(5).unwrap().description.unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skill_listing_derives_path_ids_retains_body_validates_metadata_and_follows_symlinks() {
     let f = Fixture::new();
     let root = f.0.join("skills");

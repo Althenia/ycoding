@@ -10,7 +10,7 @@ use ycoding_core::{
 };
 use ycoding_store::mcp_events::OutboxTable;
 
-#[tokio::test]
+#[compio::test]
 async fn worker_prunes_settled_history_after_retention_without_new_events() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
@@ -41,12 +41,12 @@ async fn worker_prunes_settled_history_after_retention_without_new_events() {
     service
         .start(Feed::attach(&fixture.store.client()))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             if fixture.outbox().is_empty() {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await

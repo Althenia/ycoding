@@ -1,5 +1,7 @@
 use crate::{Boxed, Core, Failure, Production};
+use compio::runtime::Runtime;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use maitake_sync::WaitQueue;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -11,7 +13,6 @@ use std::{
     },
     task::{Context as PollContext, Poll, Waker},
 };
-use tokio::{runtime::Runtime, sync::Notify, task::JoinHandle};
 use ycoding_core::{cca::error::ExecutorError, ycoding_store::Client};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +74,7 @@ pub struct Joined<T> {
 
 pub struct ProductionOwner {
     shared: Arc<Shared>,
-    driver: JoinHandle<()>,
+    driver: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ProductionOwner {
@@ -96,22 +97,45 @@ impl ProductionOwner {
                 queued: Vec::new(),
                 failures: Vec::new(),
             }),
-            wake: Notify::new(),
+            wake: WaitQueue::new(),
         });
-        let driver = runtime.spawn(drive(shared.clone()));
-        let owner = Self { shared, driver };
+        let driver_shared = shared.clone();
+        let (finished_tx, finished_rx) = futures_channel::oneshot::channel::<()>();
+        let driver = std::thread::Builder::new()
+            .name("ycoding-production-owner".into())
+            .spawn(move || {
+                let runtime = Runtime::new().expect("production owner compio runtime");
+                runtime.block_on(drive(driver_shared));
+                let _ = finished_tx.send(());
+            })
+            .ok();
+        let mut owner = Self { shared, driver };
         let handle = Handle {
             shared: Arc::downgrade(&owner.shared),
             group: None,
         };
         let body = catch_unwind(AssertUnwindSafe(|| body(handle)));
         owner.shared.close();
-        if runtime.block_on(owner.driver).is_err() {
-            owner.shared.record(
-                None,
-                Class::Production,
-                Report::join("production owner driver join failed"),
-            );
+        match owner.driver.take() {
+            Some(driver) => {
+                runtime.block_on(async {
+                    let _ = finished_rx.await;
+                });
+                if driver.join().is_err() {
+                    owner.shared.record(
+                        None,
+                        Class::Production,
+                        Report::join("production owner driver join failed"),
+                    );
+                }
+            }
+            None => {
+                owner.shared.record(
+                    None,
+                    Class::Production,
+                    Report::join("production owner driver join failed"),
+                );
+            }
         }
         let failures = owner
             .shared
@@ -142,7 +166,7 @@ enum Class {
 struct Shared {
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
     state: Mutex<State>,
-    wake: Notify,
+    wake: WaitQueue,
 }
 
 struct State {
@@ -163,7 +187,7 @@ struct Group {
     resources: AtomicUsize,
     records: Mutex<BTreeMap<u64, Weak<Record>>>,
     failures: Mutex<Vec<OwnerFailure>>,
-    changed: Notify,
+    changed: WaitQueue,
 }
 
 impl Group {
@@ -197,18 +221,17 @@ impl Group {
                 record.signal();
             }
         }
-        self.changed.notify_waiters();
+        self.changed.wake_all();
         if let Some(shared) = shared {
-            shared.wake.notify_one();
+            shared.wake.wake();
         }
     }
 
     async fn drain(&self) -> Report {
         self.stop(false);
         loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
+            let mut changed = std::pin::pin!(self.changed.wait());
+            let _ = changed.as_mut().subscribe();
             if self.jobs.load(Ordering::Acquire) == 0 && self.resources.load(Ordering::Acquire) == 0
             {
                 return Report {
@@ -219,7 +242,7 @@ impl Group {
                         .clone(),
                 };
             }
-            changed.await;
+            let _ = changed.await;
         }
     }
 
@@ -267,7 +290,7 @@ impl Shared {
         for record in records {
             record.signal();
         }
-        self.wake.notify_one();
+        self.wake.wake();
     }
 }
 
@@ -290,7 +313,7 @@ impl Handle {
             resources: AtomicUsize::new(0),
             records: Mutex::new(BTreeMap::new()),
             failures: Mutex::new(Vec::new()),
-            changed: Notify::new(),
+            changed: WaitQueue::new(),
         });
         state.groups.push(group.clone());
         Ok(Self {
@@ -381,7 +404,7 @@ impl Handle {
                 observed: false,
                 waker: None,
             }),
-            changed: Notify::new(),
+            changed: WaitQueue::new(),
         });
         let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !state.admitting || !group.admitting.load(Ordering::Acquire) {
@@ -406,7 +429,7 @@ impl Handle {
             run_job(retained, group, class, reply, context, start, abandoned).await;
         }));
         drop(state);
-        shared.wake.notify_one();
+        shared.wake.wake();
         Ok(request)
     }
 }
@@ -467,7 +490,7 @@ impl Context {
             retire: Mutex::new(Some(retire)),
             failures: Mutex::new(Report::default()),
             completion: Mutex::new(None),
-            changed: Notify::new(),
+            changed: WaitQueue::new(),
         });
         if self.class == Class::Library {
             self.group.resources.fetch_add(1, Ordering::AcqRel);
@@ -487,14 +510,14 @@ impl Context {
         if closing {
             record.signal();
         }
-        shared.wake.notify_one();
+        shared.wake.wake();
         Resource(Arc::new(Token(record)))
     }
 }
 
 struct Reply<T> {
     state: Mutex<Response<T>>,
-    changed: Notify,
+    changed: WaitQueue,
 }
 
 struct Response<T> {
@@ -516,7 +539,7 @@ impl<T> Reply<T> {
         if let Some(waker) = waker {
             waker.wake();
         }
-        self.changed.notify_waiters();
+        self.changed.wake_all();
     }
 
     fn fail(&self) {
@@ -559,7 +582,7 @@ impl<T> Future for Request<T> {
         match output {
             Some(output) => {
                 request.done = true;
-                request.reply.changed.notify_waiters();
+                request.reply.changed.wake_all();
                 Poll::Ready(output)
             }
             None => Poll::Pending,
@@ -580,7 +603,7 @@ impl<T> Drop for Request<T> {
         if self.class == Class::Production {
             self.group.close();
         }
-        self.reply.changed.notify_waiters();
+        self.reply.changed.wake_all();
     }
 }
 
@@ -614,11 +637,10 @@ async fn run_job<T: Send + 'static>(
                     .value = Some(value);
                 reply.wake();
                 let orphan = loop {
-                    let changed = reply.changed.notified();
-                    let stopped = group.changed.notified();
-                    tokio::pin!(changed, stopped);
-                    changed.as_mut().enable();
-                    stopped.as_mut().enable();
+                    let mut changed = std::pin::pin!(reply.changed.wait());
+                    let mut stopped = std::pin::pin!(group.changed.wait());
+                    let _ = changed.as_mut().subscribe();
+                    let _ = stopped.as_mut().subscribe();
                     {
                         let mut state = reply.state.lock().unwrap_or_else(PoisonError::into_inner);
                         if state.observed {
@@ -628,7 +650,7 @@ async fn run_job<T: Send + 'static>(
                             break state.value.take();
                         }
                     }
-                    tokio::select! { _ = changed => {}, _ = stopped => {} }
+                    let _ = futures_util::future::select(changed, stopped).await;
                 };
                 if let Some(value) = orphan {
                     let result = AssertUnwindSafe(async move { abandoned(value).await })
@@ -657,7 +679,7 @@ async fn run_job<T: Send + 'static>(
     if class == Class::Library {
         group.jobs.fetch_sub(1, Ordering::AcqRel);
     }
-    group.changed.notify_waiters();
+    group.changed.wake_all();
 }
 
 #[derive(Clone)]
@@ -685,9 +707,8 @@ impl Resource {
         let record = self.0.0.clone();
         Box::pin(async move {
             loop {
-                let changed = record.changed.notified();
-                tokio::pin!(changed);
-                changed.as_mut().enable();
+                let mut changed = std::pin::pin!(record.changed.wait());
+                let _ = changed.as_mut().subscribe();
                 if let Some(report) = record
                     .completion
                     .lock()
@@ -696,7 +717,7 @@ impl Resource {
                 {
                     return report;
                 }
-                changed.await;
+                let _ = changed.await;
             }
         })
     }
@@ -712,7 +733,7 @@ struct Record {
     retire: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     failures: Mutex<Report>,
     completion: Mutex<Option<Report>>,
-    changed: Notify,
+    changed: WaitQueue,
 }
 
 impl Record {
@@ -739,18 +760,17 @@ impl Record {
             }
         }
         self.retired.store(true, Ordering::Release);
-        self.changed.notify_waiters();
+        self.changed.wake_all();
     }
 
     async fn run(self: Arc<Self>, cleanup: Boxed<Report>) {
         loop {
-            let changed = self.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
+            let mut changed = std::pin::pin!(self.changed.wait());
+            let _ = changed.as_mut().subscribe();
             if self.retired.load(Ordering::Acquire) {
                 break;
             }
-            changed.await;
+            let _ = changed.await;
         }
         let mut report = if self.class == Class::Production {
             self.group.drain().await
@@ -790,8 +810,8 @@ impl Record {
         if self.class == Class::Library {
             self.group.resources.fetch_sub(1, Ordering::AcqRel);
         }
-        self.changed.notify_waiters();
-        self.group.changed.notify_waiters();
+        self.changed.wake_all();
+        self.group.changed.wake_all();
     }
 }
 
@@ -809,12 +829,10 @@ async fn drive(shared: Arc<Shared>) {
             if !admitting {
                 return;
             }
-            shared.wake.notified().await;
+            let _ = shared.wake.wait().await;
         } else {
-            tokio::select! {
-                _ = shared.wake.notified() => {},
-                _ = tasks.next() => {},
-            }
+            let mut wake = std::pin::pin!(shared.wake.wait());
+            let _ = futures_util::future::select(wake.as_mut(), tasks.next()).await;
         }
     }
 }

@@ -449,7 +449,7 @@ async fn held(harness: &Harness, call: &str) -> (session::Id, Item) {
     (child, open.remove(0))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupted_child_without_uncertain_tools_resumes_once_from_projected_history() {
     let harness = harness();
     let child = running(&harness, "call_resume").await;
@@ -508,7 +508,7 @@ async fn an_interrupted_child_without_uncertain_tools_resumes_once_from_projecte
     assert!(items(&harness, &child).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_second_restart_before_the_recovered_step_completes_loses_the_child_without_resuming() {
     let harness = harness();
     let child = running(&harness, "call_again").await;
@@ -542,7 +542,7 @@ async fn a_second_restart_before_the_recovered_step_completes_loses_the_child_wi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completed_recovery_step_allows_a_later_restart_to_resume_again() {
     let harness = harness();
     let child = running(&harness, "call_progress").await;
@@ -585,7 +585,7 @@ async fn a_completed_recovery_step_allows_a_later_restart_to_resume_again() {
     assert_eq!(harness.recorder.resumed().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streaming_tool_inputs_fail_unexecuted_before_the_child_resumes() {
     let harness = harness();
     let child = running(&harness, "call_streaming").await;
@@ -610,7 +610,7 @@ async fn streaming_tool_inputs_fail_unexecuted_before_the_child_resumes() {
     assert!(items(&harness, &child).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_decision() {
     let harness = harness();
     let child = running(&harness, "call_uncertain").await;
@@ -719,7 +719,7 @@ async fn uncertain_dispatched_tools_hold_the_child_for_a_review_box_recovery_dec
     assert_eq!(items(&harness, &child).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn continue_on_the_open_hold_answers_once_with_a_provenance_input_and_no_tool_replay() {
     let harness = harness();
     let (child, item) = held(&harness, "call_continue").await;
@@ -811,7 +811,7 @@ async fn continue_on_the_open_hold_answers_once_with_a_provenance_input_and_no_t
     assert_eq!(state(&harness, &child), State::Running);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
     let harness = harness();
     let (child, item) = held(&harness, "call_stop").await;
@@ -895,7 +895,7 @@ async fn stop_loses_the_child_and_only_one_later_human_continue_restarts_it() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_continued_hold_is_not_reopened_by_a_later_restart() {
     let harness = harness();
     let (child, item) = held(&harness, "call_continued").await;
@@ -921,7 +921,7 @@ async fn a_continued_hold_is_not_reopened_by_a_later_restart() {
     assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_decisions_reject_mismatched_or_settled_tasks() {
     let harness = harness();
     let (child, item) = held(&harness, "call_cancelled").await;
@@ -939,7 +939,7 @@ async fn recovery_decisions_reject_mismatched_or_settled_tasks() {
     assert_eq!(state(&harness, &child), State::Cancelled);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_owners_root_sessions_and_unrelated_children_are_never_recovered() {
     let harness = harness();
     let live = running(&harness, "call_live").await;
@@ -1008,7 +1008,7 @@ async fn live_owners_root_sessions_and_unrelated_children_are_never_recovered() 
     assert!(!harness.recorder.resumed().contains(&"ses_one".to_owned()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resumption_preserves_the_child_permission_ceiling_and_parent_ownership() {
     let harness = harness();
     let child = running(&harness, "call_ceiling").await;
@@ -1038,7 +1038,7 @@ async fn resumption_preserves_the_child_permission_ceiling_and_parent_ownership(
     assert_eq!(harness.recorder.resumed(), [text(child.as_lossless())]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn waiting_questions_restore_unchanged_while_other_active_states_settle_without_replay() {
     let harness = harness();
     let waiting = running(&harness, "call_waiting").await;
@@ -1139,7 +1139,7 @@ async fn waiting_questions_restore_unchanged_while_other_active_states_settle_wi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupted_child_with_a_final_answer_and_no_pending_work_completes_without_a_step() {
     let harness = harness();
     let child = running(&harness, "call_final").await;
@@ -1190,7 +1190,7 @@ async fn an_interrupted_child_with_a_final_answer_and_no_pending_work_completes_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_graceful_shutdown_counts_as_interrupted_only_for_suspended_sessions() {
     let harness = harness();
     let suspended = running(&harness, "call_suspended").await;
@@ -1230,7 +1230,7 @@ async fn a_graceful_shutdown_counts_as_interrupted_only_for_suspended_sessions()
     assert_eq!(state(&harness, &unsuspended), State::Lost);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_closed_executor_leaves_the_durable_resumption_for_the_next_restart_to_settle() {
     let harness = harness();
     *harness.recorder.closed.lock().unwrap() = true;
@@ -1248,7 +1248,7 @@ async fn a_closed_executor_leaves_the_durable_resumption_for_the_next_restart_to
     assert_eq!(harness.recorder.resumed().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_process_listing_failure_defers_recovery_without_changes() {
     let harness = harness();
     let child = running(&harness, "call_unlisted").await;
@@ -1269,7 +1269,7 @@ async fn a_process_listing_failure_defers_recovery_without_changes() {
     assert!(harness.recorder.resumed().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_work_recovery_never_restarts_a_user_stopped_child() {
     let harness = harness();
     let (child, item) = held(&harness, "call_stopped_pending").await;
@@ -1299,7 +1299,7 @@ async fn pending_work_recovery_never_restarts_a_user_stopped_child() {
     assert!(harness.recorder.resumed().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_holds_are_recorded_even_when_the_family_review_box_is_full() {
     let harness = harness();
     let request = review::OpenInput {
@@ -1335,12 +1335,12 @@ async fn recovery_holds_are_recorded_even_when_the_family_review_box_is_full() {
     assert!(harness.recorder.woken().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_continue_decisions_admit_and_settle_exactly_once() {
     let harness = harness();
     let (child, item) = held(&harness, "call_race").await;
 
-    let (left, right) = tokio::join!(
+    let (left, right) = futures_util::join!(
         decide(&harness, &child, &item, RecoveryChoice::Continue),
         decide(&harness, &child, &item, RecoveryChoice::Continue),
     );
@@ -1362,7 +1362,7 @@ async fn concurrent_continue_decisions_admit_and_settle_exactly_once() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_input_identity_conflict_rolls_back_the_recovery_decision_and_task_transition() {
     let harness = harness();
     let (child, item) = held(&harness, "call_atomic").await;
@@ -1396,7 +1396,7 @@ async fn an_input_identity_conflict_rolls_back_the_recovery_decision_and_task_tr
     assert!(harness.recorder.woken().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_already_aborted_dispatched_tool_still_requires_human_recovery() {
     let harness = harness();
     let child = running(&harness, "call_aborted").await;
@@ -1426,7 +1426,7 @@ async fn an_already_aborted_dispatched_tool_still_requires_human_recovery() {
     assert!(harness.recorder.resumed().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_task_that_changes_during_process_discovery_is_not_recovered() {
     let harness = harness();
     let child = running(&harness, "call_fence").await;
@@ -1461,7 +1461,7 @@ async fn a_task_that_changes_during_process_discovery_is_not_recovered() {
     assert!(harness.recorder.woken().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unidentifiable_step_is_isolated_without_replaying_the_child() {
     let harness = harness();
     let child = running(&harness, "call_damaged").await;

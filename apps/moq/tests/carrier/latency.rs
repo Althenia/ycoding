@@ -121,21 +121,21 @@ async fn measure(tx: Carrier, mut rx: Carrier) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 #[ignore = "loopback carrier latency measurement"]
 async fn qmux_mixed_bursts() {
     let (initiator, responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;
     measure(initiator, responder).await;
 }
 
-#[tokio::test]
+#[compio::test]
 #[ignore = "loopback carrier latency measurement"]
 async fn webtransport_mixed_bursts() {
     let (initiator, responder) = webtransport_pair(limits::CLIENT_FRAME_BYTES).await;
     measure(initiator, responder).await;
 }
 
-#[tokio::test]
+#[compio::test]
 #[ignore = "loopback carrier latency measurement"]
 async fn qmux_responder_mixed_bursts() {
     let (initiator, responder) = websocket_pair(limits::CLIENT_FRAME_BYTES).await;

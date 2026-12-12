@@ -57,7 +57,7 @@ impl Protocol for AnthropicMessages {
         &'a self,
         executor: &'a Executor,
         prepared: &'a mut Prepared,
-    ) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<cyper::Response, Error>> + Send + 'a>> {
         Box::pin(async move {
             let result = executor.execute(prepared).await;
             match &result {
@@ -75,8 +75,8 @@ impl Protocol for AnthropicMessages {
     fn request_headers(
         &self,
         request: &Request,
-        mut headers: reqwest::header::HeaderMap,
-    ) -> Result<reqwest::header::HeaderMap, Error> {
+        mut headers: http::HeaderMap,
+    ) -> Result<http::HeaderMap, Error> {
         if crate::effort::mechanism(request) == Some(crate::effort::Provider::Anthropic)
             && !crate::effort::openrouter_endpoint(&request.model.route.endpoint.base_url)
         {
@@ -91,7 +91,7 @@ impl Protocol for AnthropicMessages {
             if !values.contains(&crate::effort::ANTHROPIC_BETA) {
                 values.push(crate::effort::ANTHROPIC_BETA);
             }
-            let value = reqwest::header::HeaderValue::from_str(&values.join(","))
+            let value = http::HeaderValue::from_str(&values.join(","))
                 .map_err(|_| Error::invalid("Invalid Anthropic beta header"))?;
             headers.insert("anthropic-beta", value);
         }
@@ -169,7 +169,7 @@ fn append_user(
 // assistant turn moves after that input so it keeps system authority; an
 // update that cannot follow a user turn stays in place for wrapping, which
 // keeps already-sent wrapped history byte-identical.
-pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)> {
+pub(crate) fn place_system_update_indices(messages: &[Message]) -> Vec<(usize, bool)> {
     let directive = |message: &&Message| message.role == Role::System && message.content.is_empty();
     let mut placed = Vec::with_capacity(messages.len());
     let mut held = Vec::new();
@@ -178,7 +178,7 @@ pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)
             if message.role == Role::Assistant {
                 placed.append(&mut held);
             }
-            placed.push((message, false));
+            placed.push((index, false));
             continue;
         }
         let follows = messages[..index]
@@ -191,16 +191,22 @@ pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)
             .find(|message| message.role != Role::System)
             .is_none_or(|message| message.role == Role::Assistant);
         if follows && !precedes {
-            held.push((message, true));
+            held.push((index, true));
             continue;
         }
         if follows {
             placed.append(&mut held);
         }
-        placed.push((message, follows));
+        placed.push((index, follows));
     }
     placed.append(&mut held);
     placed
+}
+pub(crate) fn place_system_updates(messages: &[Message]) -> Vec<(&Message, bool)> {
+    place_system_update_indices(messages)
+        .into_iter()
+        .map(|(index, native)| (&messages[index], native))
+        .collect()
 }
 pub(crate) fn wrap_system<'a>(texts: impl Iterator<Item = &'a LosslessString>) -> LosslessString {
     let mut units = Vec::new();

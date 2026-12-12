@@ -1,0 +1,16 @@
+name: "sccache statistics"
+description: "Append sccache hit rate, compile counts, errors and cache location to the job summary when sccache is active"
+runs:
+  using: "composite"
+  steps:
+    - name: Report sccache statistics
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        if [ "${RUSTC_WRAPPER:-}" != sccache ] || ! command -v sccache >/dev/null 2>&1; then exit 0; fi
+        {
+          echo "### sccache (${RUNNER_OS}-${RUNNER_ARCH})"
+          echo '```'
+          sccache --show-stats 2>&1 || true
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"

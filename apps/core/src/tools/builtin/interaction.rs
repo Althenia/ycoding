@@ -9,6 +9,7 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::JsonValue;
@@ -41,7 +42,7 @@ impl Tool for Interaction {
                 .invocation_id()
                 .to_utf8()
                 .map_err(|_| Failure::message("Invalid tool call identity"))?;
-            let result = tokio::select! {result=boundary::execute(&self.authority,&policy,&call,input)=>result.map_err(Failure::message)?,()=context.cancellation.cancelled()=>return Err(Failure::Cancelled)};
+            let result = futures_util::select! { result = boundary::execute(&self.authority, &policy, &call, input).fuse() => result.map_err(Failure::message)?, () = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled), };
             Ok(output(
                 to_json(&result)?,
                 vec![serde_json::json!({"type":"text","text":result.to_string()})],

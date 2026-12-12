@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 use support::*;
-use tokio::time::timeout;
 use ycoding_core::event_feed::Scope;
+use ycoding_core::exec::timeout;
 use ycoding_core::session::run_coordinator::InterruptReason;
 use ycoding_core::ycoding_schema::{parse_json, session, session_message};
 use ycoding_core::ycoding_store::{
@@ -18,7 +18,7 @@ use ycoding_core::ycoding_store::{
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
-static EXECUTION_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static EXECUTION_TEST: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
     timeout(Duration::from_secs(60), future)
@@ -65,7 +65,7 @@ async fn list(client: &mut Client, query: v5::SessionsQuery) -> v5::SessionListR
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn lifecycle_archiving_a_running_session_preserves_its_current_drain() {
     bounded(async {
         let _execution = EXECUTION_TEST.lock().await;
@@ -116,7 +116,7 @@ async fn lifecycle_archiving_a_running_session_preserves_its_current_drain() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_deletions() {
     bounded(async {
         let _execution = EXECUTION_TEST.lock().await;
@@ -221,7 +221,7 @@ async fn lifecycle_removing_a_subtree_joins_every_descendant_before_publishing_d
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_list_orders_filters_and_pages_with_opaque_cursors() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -330,7 +330,7 @@ async fn session_list_orders_filters_and_pages_with_opaque_cursors() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn archive_pin_and_rename_change_the_session_and_report_unknown_ones() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -445,7 +445,7 @@ fn units_of(value: &ycoding_core::ycoding_schema::LosslessString) -> String {
     String::from_utf16_lossy(&value.code_units().collect::<Vec<_>>())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn active_lists_nothing_while_no_session_runs() {
     bounded(async {
         let _execution = EXECUTION_TEST.lock().await;
@@ -468,7 +468,7 @@ async fn active_lists_nothing_while_no_session_runs() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn todo_list_returns_the_stored_todos_in_position_order() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -552,7 +552,7 @@ async fn todo_list_returns_the_stored_todos_in_position_order() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn diagnostics_report_the_latest_measured_assistant_step() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -662,7 +662,7 @@ async fn diagnostics_report_the_latest_measured_assistant_step() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn revert_commit_drops_the_reverted_history_and_clears_the_stage() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

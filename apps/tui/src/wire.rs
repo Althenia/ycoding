@@ -64,10 +64,11 @@ pub(crate) async fn read(
     scope: Scope,
     request: Value,
 ) -> io::Result<Value> {
-    let result = tokio::time::timeout(READ_TIMEOUT, client.call(operation, scope, encode(request)))
-        .await
-        .map_err(|_| io::Error::other(format!("{operation} timed out")))?
-        .map_err(|error| io::Error::other(format!("{operation} failed: {error}")))?;
+    let result =
+        compio::time::timeout(READ_TIMEOUT, client.call(operation, scope, encode(request)))
+            .await
+            .map_err(|_| io::Error::other(format!("{operation} timed out")))?
+            .map_err(|error| io::Error::other(format!("{operation} failed: {error}")))?;
     decode(result)
 }
 

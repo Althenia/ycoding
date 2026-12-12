@@ -161,7 +161,7 @@ async fn project_tool(
     call: &str,
 ) -> ycoding_core::tools::materialization::Settlement {
     let context = Context::new(session, "god", "msg_project_tool", call).unwrap();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         Duration::from_secs(5),
         tools.materialize(&[]).invoke(
             "project",
@@ -188,7 +188,7 @@ fn default_policy() -> c::Settings {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn fixture_core_binds_a_runtime_with_the_canonical_default_policy() {
     let runtime = support::world()
         .core
@@ -339,7 +339,7 @@ fn production_worker_turns_member_events_into_master_notices_and_stops_with_the_
                 .await
                 .unwrap();
             let subscribers = fixture.core.events.subscribers();
-            let admitted = Arc::new(tokio::sync::Notify::new());
+            let admitted = Arc::new(maitake_sync::WaitQueue::new());
             let wake = admitted.clone();
             let watch = fixture
                 .core
@@ -347,7 +347,7 @@ fn production_worker_turns_member_events_into_master_notices_and_stops_with_the_
                 .subscribe_types(
                     Scope::Session(master.clone()),
                     &["session.input.admitted.1"],
-                    move || wake.notify_one(),
+                    move || wake.wake(),
                 )
                 .unwrap();
             fixture
@@ -369,7 +369,7 @@ fn production_worker_turns_member_events_into_master_notices_and_stops_with_the_
                 .unwrap()
                 .await
                 .unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let notified = |sessions: &ycoding_core::session::store::Service| {
                 sessions
                     .pending_list(&master)
@@ -383,9 +383,10 @@ fn production_worker_turns_member_events_into_master_notices_and_stops_with_the_
                     })
             };
             while !notified(&fixture.core.sessions) {
-                tokio::time::timeout_at(deadline, admitted.notified())
+                ycoding_core::exec::timeout_at(deadline, admitted.wait())
                     .await
-                    .expect("the live worker must deliver the member notice to Main within 5s");
+                    .expect("the live worker must deliver the member notice to Main within 5s")
+                    .unwrap();
             }
             drop(watch);
             assert!(fixture.core.coordination.get(&id).is_ok());
@@ -461,6 +462,160 @@ fn production_reload_binds_the_same_project_runtime_into_the_new_registry() {
                 project_tool(after, "ses_bind_other", "call_project_reload_refused").await;
             assert!(refused.error.is_some());
             fixture.finish().await;
+        })
+    });
+}
+
+#[test]
+fn production_worker_catches_up_durable_events_committed_while_stopped_from_cursor() {
+    if isolated("production_worker_catches_up_durable_events_committed_while_stopped_from_cursor") {
+        return;
+    }
+    production_owner::run(|host| {
+        Box::pin(async move {
+            use ycoding_core::ycoding_store::analytics::facts;
+
+            let root = std::env::temp_dir().join(format!(
+                "coordination-binding-crash-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let roots = config::Roots::development(&root).unwrap();
+            roots.initialize().unwrap();
+            let directory = root.join("project");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(roots.config.join("ycoding.json"), "{}").unwrap();
+            let catalog = roots.cache.join("models.json");
+            std::fs::write(&catalog, "{}").unwrap();
+            let store = host.retain(
+                Store::initialize(
+                    root.join("store.redb"),
+                    Options::core(),
+                    ycoding_core::ycoding_store::native::catalog(
+                        ycoding_core::ycoding_store::native::DatabaseKind::Core,
+                    ),
+                    Metadata::new([5; 16], 1),
+                )
+                .unwrap(),
+                Some(&root),
+            );
+            let path = directory.to_str().unwrap().to_owned();
+            store
+                .submit(move |tx| {
+                    ProjectTable::insert(
+                        tx,
+                        &Project {
+                            id: "prj_one".into(),
+                            worktree: path.clone().into(),
+                            vcs: None,
+                            name: None,
+                            icon_url: None,
+                            icon_url_override: None,
+                            icon_color: None,
+                            time_created: 1,
+                            time_updated: 1,
+                            time_initialized: None,
+                            sandboxes: vec![],
+                            commands: None,
+                        },
+                    )?;
+                    for id in ["ses_bind_master", "ses_bind_member"] {
+                        let mut row = support::record(id);
+                        row.directory = path.clone().into();
+                        SessionTable::insert(tx, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+
+            let offline = ycoding_core::coordination::Service::new(
+                store.clone(),
+                ycoding_core::event_feed::Feed::attach(&store),
+            );
+            let group = offline
+                .create(c::CreateInput {
+                    name: "CrashRecovery".into(),
+                    master_session_id: session::Id::new("ses_bind_master").unwrap(),
+                    member_session_ids: vec![session::Id::new("ses_bind_member").unwrap()],
+                })
+                .await
+                .unwrap();
+            offline.activate(&group.id).unwrap();
+            assert!(offline.get(&group.id).unwrap().active);
+
+            let initial = facts::ensure_consumer(&store, "coordination").unwrap();
+            facts::advance_consumer(&store, "coordination", initial.high_water).unwrap();
+            let before = facts::position(&store.snapshot().unwrap(), "coordination").unwrap();
+            assert_eq!(before.cursor, before.high_water);
+
+            store
+                .submit(|tx| {
+                    append(
+                        tx,
+                        &NewEvent {
+                            id: "evt_binding_master_interrupted".into(),
+                            aggregate_id: "ses_bind_master".into(),
+                            created: 2,
+                            type_: "session.execution.interrupted.1".into(),
+                            data: parse_json(r#"{"sessionID":"ses_bind_master","reason":"user"}"#)
+                                .unwrap(),
+                        },
+                        None,
+                    )?;
+                    Ok(())
+                })
+                .unwrap()
+                .await
+                .unwrap();
+
+            let during = facts::position(&store.snapshot().unwrap(), "coordination").unwrap();
+            assert_eq!(during.cursor, before.cursor);
+            assert!(during.high_water > during.cursor);
+            assert!(offline.get(&group.id).unwrap().active);
+            drop(offline);
+
+            let core = Core::production(
+                &host.owner,
+                store.clone(),
+                Production {
+                    analytics: roots.data.join("analytics"),
+                    configuration: config::LoadOptions {
+                        directory,
+                        roots: roots.clone(),
+                        project: true,
+                        file: None,
+                        content: None,
+                        env: BTreeMap::new(),
+                    },
+                    catalog: models_dev::Options {
+                        source: "https://models.dev/api.json".into(),
+                        cache: roots.cache.join("catalog.json"),
+                        file: Some(catalog),
+                        bundled: None,
+                        fetch: false,
+                        user_agent: "ycoding/test".into(),
+                    },
+                    steer: None,
+                    ripgrep: "rg".into(),
+                    meeting: false,
+                },
+            )
+            .await
+            .unwrap();
+
+            let updated = core.coordination.get(&group.id).unwrap();
+            assert!(!updated.active);
+            assert_eq!(updated.paused_reason, Some(c::PausedReason::Interrupted));
+            let after = facts::position(&store.snapshot().unwrap(), "coordination").unwrap();
+            assert_eq!(after.cursor, after.high_water);
+            assert!(after.cursor >= during.high_water);
+
+            core.shutdown().await.unwrap();
         })
     });
 }

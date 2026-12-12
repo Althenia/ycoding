@@ -2,14 +2,14 @@ mod support;
 
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
 use ycoding_client::{Client, Endpoint, Error, Scope, from_json};
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::parse_json;
 use ycoding_runtime::{LocalAuth, standard};
 
 const CALLS: usize = 100;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shared_subscription_disconnect_and_reconnect_leave_server_healthy() {
     timeout(Duration::from_secs(30), async {
         let server = start(
@@ -56,7 +56,7 @@ async fn shared_subscription_disconnect_and_reconnect_leave_server_healthy() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn connection_ends_record_the_closing_side_and_reason() {
     let log = runtime_log();
     timeout(Duration::from_secs(30), async {
@@ -100,7 +100,7 @@ async fn connection_ends_record_the_closing_side_and_reason() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_client_connects_over_webtransport_with_pinned_certificate_and_setup_token() {
     timeout(Duration::from_secs(120), async {
         let server = start(
@@ -132,7 +132,7 @@ async fn native_client_connects_over_webtransport_with_pinned_certificate_and_se
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_client_burst_exceeding_pending_requests_queues_and_completes() {
     timeout(Duration::from_secs(60), async {
         let server = start(

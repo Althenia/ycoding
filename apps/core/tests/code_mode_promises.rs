@@ -1,5 +1,5 @@
+use maitake_sync::WaitQueue;
 use std::sync::{Arc, Mutex};
-use tokio::sync::Notify;
 use ycoding_core::tools::code_mode::{
     Cancellation, DiagnosticKind, ExecutionLimits, Runtime, ToolDescription, ToolFailure,
     ToolFuture, ToolHost,
@@ -11,7 +11,7 @@ mod regexp_fixture;
 #[derive(Default)]
 struct Host {
     trace: Mutex<Vec<String>>,
-    gate: Notify,
+    gate: WaitQueue,
 }
 
 impl ToolHost for Host {
@@ -43,17 +43,25 @@ impl ToolHost for Host {
             let path = path.to_utf8().unwrap();
             self.trace.lock().unwrap().push(format!("start:{path}"));
             if path == "host.open" {
-                self.gate.notify_waiters();
+                self.gate.wake_all();
                 return Ok(Some(JsonValue::Bool(true)));
             }
             if path == "host.fail" {
                 return Err(ToolFailure::Safe("Lookup refused".into()));
             }
             if path == "host.gated" || path == "host.pending" {
-                let gate = self.gate.notified();
-                tokio::select! {
-                    _=cancel.cancelled()=>{self.trace.lock().unwrap().push(format!("cancel:{path}"));return Err(ToolFailure::Cancelled);},
-                    _=gate,if path=="host.gated"=>{},
+                if path == "host.gated" {
+                    futures_util::select! {
+                        _ = futures_util::FutureExt::fuse(cancel.cancelled()) => {
+                            self.trace.lock().unwrap().push(format!("cancel:{path}"));
+                            return Err(ToolFailure::Cancelled);
+                        }
+                        _ = futures_util::FutureExt::fuse(self.gate.wait()) => {}
+                    }
+                } else {
+                    cancel.cancelled().await;
+                    self.trace.lock().unwrap().push(format!("cancel:{path}"));
+                    return Err(ToolFailure::Cancelled);
                 }
             }
             self.trace.lock().unwrap().push(format!("end:{path}"));
@@ -69,7 +77,7 @@ impl ToolHost for Host {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deferred_reactions_and_plain_await_interleave_in_attach_order() {
     let host = Arc::new(Host::default());
     let runtime = Runtime::new(
@@ -126,7 +134,7 @@ async fn deferred_reactions_and_plain_await_interleave_in_attach_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tools_are_eager_run_once_and_parallel_with_ordered_results() {
     let host = Arc::new(Host::default());
     let runtime = Runtime::new(
@@ -148,7 +156,7 @@ async fn tools_are_eager_run_once_and_parallel_with_ordered_results() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interpolated_test262_statics_return_a_rejected_promise_for_invalid_input() {
     let runtime = Runtime::new(
         Arc::new(Host::default()),
@@ -172,7 +180,7 @@ async fn interpolated_test262_statics_return_a_rejected_promise_for_invalid_inpu
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn completion_cancels_pending_work_and_preserves_unobserved_failure_warnings() {
     let host = Arc::new(Host::default());
     let runtime = Runtime::new(
@@ -200,7 +208,7 @@ async fn completion_cancels_pending_work_and_preserves_unobserved_failure_warnin
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn optional_limits_are_enforced_and_absent_limits_are_unlimited() {
     let host = Arc::new(Host::default());
     let runtime = Runtime::new(

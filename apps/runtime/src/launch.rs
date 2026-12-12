@@ -1,15 +1,17 @@
 use crate::LocalAuth;
 use crate::server;
 use crate::services::{Identity, Services};
+use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::net::{TcpListener, TcpStream};
+use futures_util::FutureExt as _;
+use maitake_sync::WaitQueue;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use ycoding_core::exec::{CorePool, TaskHandle};
 use ycoding_core::resources::{catalog::models_dev, config};
 use ycoding_core::ycoding_schema::{
     JsonObject, JsonValue, LosslessString, parse_json, stringify_json,
@@ -580,7 +582,7 @@ async fn build_services(
     config: &LaunchConfig,
     client: ycoding_core::ycoding_store::Client,
     identity: Identity,
-    ready: Option<tokio::sync::watch::Receiver<bool>>,
+    ready: Option<see::sync::Receiver<bool>>,
 ) -> Result<Services, LaunchError> {
     let core = crate::Core::production_with_recovery(
         owner,
@@ -738,16 +740,28 @@ pub fn record_startup_error(config: &LaunchConfig, error: &LaunchError) {
     }
 }
 
-pub fn run(config: LaunchConfig, runtime: &tokio::runtime::Runtime) -> Result<(), LaunchError> {
+pub fn run(config: LaunchConfig, runtime: &compio::runtime::Runtime) -> Result<(), LaunchError> {
     run_inherited(config, runtime, None, None)
 }
 
 pub fn run_inherited(
     config: LaunchConfig,
-    runtime: &tokio::runtime::Runtime,
+    runtime: &compio::runtime::Runtime,
     data: Option<u32>,
     cleanup: Option<u32>,
 ) -> Result<(), LaunchError> {
+    let pool = CorePool::new(CorePool::default_cores())?;
+    CorePool::install_global(pool.clone());
+    struct PoolGuard(Option<Arc<CorePool>>);
+    impl Drop for PoolGuard {
+        fn drop(&mut self) {
+            if let Some(pool) = self.0.take() {
+                CorePool::clear_global();
+                pool.shutdown();
+            }
+        }
+    }
+    let mut pool_guard = PoolGuard(Some(pool));
     let parent = ycoding_core::extension::ParentOwner::inherit(data, cleanup)
         .map_err(|error| LaunchError::Message(format!("parent plugin descriptors: {error}")))?
         .map(Arc::new);
@@ -761,15 +775,35 @@ pub fn run_inherited(
     let cleanup = runtime
         .block_on(crate::production::close_parent(parent.as_deref()))
         .map_err(LaunchError::CoreShutdown);
+    if let Some(pool) = pool_guard.0.take() {
+        CorePool::clear_global();
+        pool.shutdown();
+    }
     launch_results([body, cleanup])
+}
+
+fn storage_lease_held(config: &LaunchConfig) -> bool {
+    let Storage::File(storage) = &config.storage else {
+        return false;
+    };
+    if !std::fs::symlink_metadata(&storage.lease).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&storage.lease)
+        .is_ok_and(|lease| matches!(lease.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
 }
 
 fn run_started(
     config: LaunchConfig,
-    runtime: &tokio::runtime::Runtime,
+    runtime: &compio::runtime::Runtime,
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
 ) -> Result<(), LaunchError> {
     let started = Instant::now();
+    if config.mode == Mode::Service && storage_lease_held(&config) {
+        return Ok(());
+    }
     let mut managed = if config.mode == Mode::Service {
         match runtime.block_on(ManagedLaunch::admit(&config))? {
             Some(managed) => Some(managed),
@@ -788,7 +822,7 @@ fn run_started(
 
 fn run_bootstrap(
     config: &LaunchConfig,
-    runtime: &tokio::runtime::Runtime,
+    runtime: &compio::runtime::Runtime,
     managed: &mut Option<ManagedLaunch>,
     parent: Option<Arc<ycoding_core::extension::ParentOwner>>,
     started: Instant,
@@ -840,6 +874,12 @@ fn run_bootstrap(
     if let Some(lease) = &lease {
         match lease.try_lock() {
             Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) if managed.is_some() => {
+                return match managed.as_mut() {
+                    Some(managed) => runtime.block_on(managed.close_http()),
+                    None => Ok(()),
+                };
+            }
             Err(error) => {
                 let error = match error {
                     std::fs::TryLockError::WouldBlock => message(
@@ -988,7 +1028,7 @@ async fn run_hosted(
         Some(managed) => managed.identity.clone(),
         None => process_identity(config)?,
     };
-    let (announce, ready) = tokio::sync::watch::channel(false);
+    let (announce, ready) = see::sync::channel(false);
     let built = build_services(owner, config, store.client(), identity, Some(ready)).await;
     startup_stage("service_composition", composition_started);
     let services = match built {
@@ -1059,10 +1099,10 @@ struct ManagedLaunch {
     server: Option<server::Server>,
     registration: Registration,
     control: Option<Arc<crate::health::Control>>,
-    stop: Arc<Notify>,
-    stopped: tokio::sync::watch::Receiver<bool>,
-    signals: Option<tokio::task::JoinHandle<io::Result<()>>>,
-    watcher: Option<tokio::task::JoinHandle<()>>,
+    stop: Arc<WaitQueue>,
+    stopped: see::sync::Receiver<bool>,
+    signals: Option<TaskHandle<io::Result<()>>>,
+    watcher: Option<TaskHandle<()>>,
     _election: std::fs::File,
 }
 
@@ -1083,7 +1123,7 @@ impl ManagedLaunch {
             options.mode(0o600);
         }
         let election = options.open(service_lease_path(config))?;
-        let elected = tokio::time::timeout(Duration::from_secs(15), async {
+        let elected = ycoding_core::exec::timeout(Duration::from_secs(15), async {
             loop {
                 match election.try_lock() {
                     Ok(()) => return Ok(true),
@@ -1096,7 +1136,7 @@ impl ManagedLaunch {
                         }
                         Incumbent::Changed => continue,
                         Incumbent::Unclaimed => {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            ycoding_core::exec::sleep(Duration::from_millis(50)).await;
                         }
                     },
                     Err(error) => return Err(message(error)),
@@ -1140,7 +1180,7 @@ impl ManagedLaunch {
         };
         let identity = process_identity(config)?;
         let signals = shutdown_signals()?;
-        let stop = Arc::new(Notify::new());
+        let stop = Arc::new(WaitQueue::new());
         let control = crate::health::Control::install(true, &identity, stop.clone())?;
         let (server, state) = server::serve_managed(
             listener,
@@ -1164,13 +1204,13 @@ impl ManagedLaunch {
             }
         };
         let watcher = spawn_registration_watch(registration.clone(), stop.clone());
-        let (halted, stopped) = tokio::sync::watch::channel(false);
+        let (halted, stopped) = see::sync::channel(false);
         let signal_state = state.clone();
         let signal_stop = stop.clone();
-        let signals = tokio::spawn(async move {
+        let signals = ycoding_core::exec::spawn(async move {
             wait_for_shutdown(Mode::Service, signal_stop, signals).await;
             let result = signal_state.stopping();
-            let _ = halted.send(true);
+            let _ = halted.send_replace(true);
             result
         });
         Ok(Some(Self {
@@ -1202,11 +1242,14 @@ impl ManagedLaunch {
 
     async fn wait(&self) -> Result<(), LaunchError> {
         let mut stopped = self.stopped.clone();
-        stopped
-            .wait_for(|stopped| *stopped)
-            .await
-            .map(|_| ())
-            .map_err(|_| LaunchError::Message("managed shutdown listener closed".into()))
+        let ok = stopped.wait_for(|stopped| *stopped).await.is_ok();
+        if ok || *stopped.borrow_and_update() {
+            Ok(())
+        } else {
+            Err(LaunchError::Message(
+                "managed shutdown listener closed".into(),
+            ))
+        }
     }
 
     async fn failure(
@@ -1230,7 +1273,7 @@ impl ManagedLaunch {
         config: &LaunchConfig,
         services: Services,
         started: Instant,
-        announce: tokio::sync::watch::Sender<bool>,
+        announce: see::sync::Sender<bool>,
     ) -> Result<(), LaunchError> {
         if *self.stopped.borrow() {
             return self.close_http().await;
@@ -1260,7 +1303,7 @@ impl ManagedLaunch {
         if installed {
             startup_stage("listener_publication", publication_started);
             startup_stage("ready", started);
-            announce.send_replace(true);
+            let _ = announce.send_replace(true);
         }
         if !installed || *self.stopped.borrow() {
             return self.close_http().await;
@@ -1285,7 +1328,7 @@ impl ManagedLaunch {
     }
 
     async fn finish(&mut self) -> Result<(), LaunchError> {
-        self.stop.notify_one();
+        self.stop.wake();
         let signals = match self.signals.take() {
             Some(signals) => match signals.await {
                 Ok(result) => result.map_err(LaunchError::from),
@@ -1294,7 +1337,7 @@ impl ManagedLaunch {
             None => Ok(()),
         };
         let watcher = match self.watcher.take() {
-            Some(watcher) => {
+            Some(mut watcher) => {
                 watcher.abort();
                 match watcher.await {
                     Ok(()) => Ok(()),
@@ -1342,13 +1385,13 @@ async fn serve_until_stopped(
     config: &LaunchConfig,
     services: Services,
     started: Instant,
-    announce: tokio::sync::watch::Sender<bool>,
+    announce: see::sync::Sender<bool>,
 ) -> Result<(), LaunchError> {
     let publication_started = Instant::now();
     let identity = services.identity.clone();
     let listener = bind(config).await?;
     let signals = shutdown_signals()?;
-    let stop = Arc::new(Notify::new());
+    let stop = Arc::new(WaitQueue::new());
     let control = crate::health::Control::install(false, &identity, stop.clone())?;
     let url = format!("http://{}", listener.local_addr()?);
     let server = server::serve(listener, services.clone()).await?;
@@ -1370,16 +1413,16 @@ async fn serve_until_stopped(
 
     startup_stage("listener_publication", publication_started);
     startup_stage("ready", started);
-    announce.send_replace(true);
-    let shutdown = wait_for_shutdown(config.mode, stop, signals);
-    tokio::pin!(shutdown);
-    let started = tokio::select! {
-        biased;
-        _ = &mut shutdown => {
+    let _ = announce.send_replace(true);
+    let mut shutdown = std::pin::pin!(wait_for_shutdown(config.mode, stop, signals).fuse());
+    let mut start =
+        std::pin::pin!(async { start_connector(&services, &url, &config.roots.data) }.fuse());
+    let started = futures_util::select_biased! {
+        _ = shutdown => {
             drop(control);
             return server.shutdown().await.map_err(LaunchError::from);
         }
-        result = async { start_connector(&services, &url, &config.roots.data) } => result,
+        result = start => result,
     };
     let connector = match started {
         Ok(connector) => connector,
@@ -1453,32 +1496,42 @@ async fn bind(config: &LaunchConfig) -> io::Result<TcpListener> {
     }
 }
 
-#[cfg(unix)]
-type Signals = (tokio::signal::unix::Signal, tokio::signal::unix::Signal);
-#[cfg(not(unix))]
-type Signals = tokio::signal::windows::CtrlC;
-
-#[cfg(unix)]
-fn shutdown_signals() -> io::Result<Signals> {
-    use tokio::signal::unix::{SignalKind, signal};
-    Ok((
-        signal(SignalKind::terminate())?,
-        signal(SignalKind::interrupt())?,
-    ))
+struct Signals {
+    triggered: futures_channel::oneshot::Receiver<()>,
+    _task: TaskHandle<()>,
 }
 
-#[cfg(not(unix))]
 fn shutdown_signals() -> io::Result<Signals> {
-    tokio::signal::windows::ctrl_c()
+    let (tx, rx) = futures_channel::oneshot::channel();
+    let task = ycoding_core::exec::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut interrupt = std::pin::pin!(compio::signal::ctrl_c().fuse());
+            let mut terminate = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM).fuse());
+            futures_util::select! {
+                _ = interrupt => {}
+                _ = terminate => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = compio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(());
+    });
+    Ok(Signals {
+        triggered: rx,
+        _task: task,
+    })
 }
 
-async fn wait_for_shutdown(mode: Mode, stop: Arc<Notify>, signals: Signals) {
+async fn wait_for_shutdown(mode: Mode, stop: Arc<WaitQueue>, signals: Signals) {
     let stdin_closed = async {
         if mode != Mode::Stdio {
             std::future::pending::<()>().await;
             return;
         }
-        let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+        let (sender, receiver) = futures_channel::oneshot::channel::<()>();
         std::thread::spawn(move || {
             use std::io::Read as _;
             let mut stdin = std::io::stdin().lock();
@@ -1493,24 +1546,13 @@ async fn wait_for_shutdown(mode: Mode, stop: Arc<Notify>, signals: Signals) {
         });
         let _ = receiver.await;
     };
-    #[cfg(unix)]
-    {
-        let (mut terminate, mut interrupt) = signals;
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
-            _ = stop.notified() => {}
-            _ = stdin_closed => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let mut interrupt = signals;
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = stop.notified() => {}
-            _ = stdin_closed => {}
-        }
+    let mut signal = std::pin::pin!(signals.triggered.fuse());
+    let mut stop_wait = std::pin::pin!(stop.wait().fuse());
+    let mut stdin_wait = std::pin::pin!(stdin_closed.fuse());
+    futures_util::select! {
+        _ = signal => {}
+        _ = stop_wait => {}
+        _ = stdin_wait => {}
     }
 }
 
@@ -1612,15 +1654,12 @@ impl Registration {
     }
 }
 
-fn spawn_registration_watch(
-    registration: Registration,
-    stop: Arc<Notify>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn spawn_registration_watch(registration: Registration, stop: Arc<WaitQueue>) -> TaskHandle<()> {
+    ycoding_core::exec::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            ycoding_core::exec::sleep(Duration::from_secs(5)).await;
             if !registration.owns() {
-                stop.notify_one();
+                stop.wake();
                 return;
             }
         }
@@ -1708,13 +1747,17 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
         return Incumbent::Foreign;
     };
     let address = std::net::SocketAddr::new(ip, port);
-    let expected = tokio::time::timeout(
+    let hostname = config.hostname.clone();
+    let expected = ycoding_core::exec::timeout(
         Duration::from_secs(2),
-        tokio::net::lookup_host((config.hostname.as_str(), port)),
+        ycoding_core::exec::spawn_blocking(move || {
+            std::net::ToSocketAddrs::to_socket_addrs(&(hostname.as_str(), port))
+                .map(|addresses| addresses.collect::<Vec<_>>())
+        }),
     )
     .await;
     let matches_host = match expected {
-        Ok(Ok(mut addresses)) => addresses.any(|candidate| candidate == address),
+        Ok(Ok(Ok(addresses))) => addresses.into_iter().any(|candidate| candidate == address),
         _ => false,
     };
     if !matches_host {
@@ -1753,7 +1796,7 @@ async fn incumbent(config: &LaunchConfig) -> Incumbent {
 }
 
 async fn probe_health(address: std::net::SocketAddr, password: &str) -> HealthProbe {
-    tokio::time::timeout(Duration::from_secs(2), async {
+    ycoding_core::exec::timeout(Duration::from_secs(2), async {
         let stream = match TcpStream::connect(address).await {
             Ok(stream) => stream,
             Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
@@ -1779,9 +1822,18 @@ async fn read_health(
         "GET /api/health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Basic {}\r\nConnection: close\r\n\r\n",
         encode_base64(format!("ycoding:{password}").as_bytes())
     );
-    stream.write_all(request.as_bytes()).await.ok()?;
+    stream.write_all(request.into_bytes()).await.0.ok()?;
     let mut response = Vec::new();
-    stream.take(65_537).read_to_end(&mut response).await.ok()?;
+    let mut buf = vec![0u8; 4096];
+    while response.len() <= 65_536 {
+        let compio::BufResult(result, returned) = stream.read(buf).await;
+        buf = returned;
+        let read = result.ok()?;
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&buf[..read]);
+    }
     if response.len() > 65_536 {
         return None;
     }

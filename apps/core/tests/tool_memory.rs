@@ -67,7 +67,7 @@ fn register_memory_with(
     (registry, registration)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_and_vacuum_preview_are_read_only() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_memory(&fixture);
@@ -124,7 +124,7 @@ async fn memory_call(
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trash_and_restore_tools_recover_a_released_bun_receipt_after_the_first_use_cutover() {
     const TRASH_ID: &str = "trash_d715be44151b8b9b3f3f4860f3cc95b0ab74bd460c869b3429456fa27b608575";
     const DIGEST: &str = "9b62ec419f8dfc0815be456d0c3c081ff63242687a2f706968162b4bdc280a9f";
@@ -197,7 +197,7 @@ async fn trash_and_restore_tools_recover_a_released_bun_receipt_after_the_first_
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn write_read_delete_trash_restore_and_purge_use_digest_fences() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_memory(&fixture);
@@ -405,7 +405,7 @@ async fn write_read_delete_trash_restore_and_purge_use_digest_fences() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn memory_write_permission_denial_preserves_storage() {
     let fixture = ToolFixture::new();
     fixture.deny("memory_write", "*");
@@ -490,7 +490,7 @@ fn model_semantic(fixture: &ToolFixture, base: String) -> Arc<Semantic> {
     Semantic::new(config)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_install_downloads_the_pinned_revision_once_through_the_tool() {
     let fixture = ToolFixture::new();
     let (base, requests) = model_server();
@@ -538,7 +538,7 @@ async fn model_install_downloads_the_pinned_revision_once_through_the_tool() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_install_without_authorization_or_permission_never_connects() {
     let fixture = ToolFixture::new();
     let (base, requests) = model_server();
@@ -582,7 +582,7 @@ async fn model_install_without_authorization_or_permission_never_connects() {
     denied.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_install_reports_missing_semantic_recall() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_memory(&fixture);
@@ -601,7 +601,7 @@ async fn model_install_reports_missing_semantic_recall() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn committed_memory_changes_mark_one_cue_for_the_calling_session_only() {
     let fixture = ToolFixture::new();
     let store = ycoding_store::Store::disposable(
@@ -749,7 +749,7 @@ async fn invoke(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_memory_tool_migrates_an_existing_store_on_first_use_and_verifies_it_on_reopen() {
     let fixture = ToolFixture::new();
     seed_legacy_store(&fixture).await;
@@ -785,7 +785,7 @@ async fn the_memory_tool_migrates_an_existing_store_on_first_use_and_verifies_it
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_memory_tool_names_the_root_and_reason_when_first_use_is_refused_and_keeps_reads_working()
  {
     let fixture = ToolFixture::new();

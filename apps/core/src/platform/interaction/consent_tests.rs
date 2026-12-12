@@ -11,7 +11,7 @@ struct Fixture {
     key: &'static str,
     empty: usize,
     attempts: AtomicUsize,
-    inventory: tokio::sync::Notify,
+    inventory: maitake_sync::WaitQueue,
     empty_confirm: bool,
 }
 impl Driver for Fixture {
@@ -32,7 +32,7 @@ impl Driver for Fixture {
             Ok(match operation {
                 Operation::Inventory => {
                     let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                    self.inventory.notify_one();
+                    self.inventory.wake();
                     if attempt <= self.empty
                         || (self.empty_confirm && input["purpose"] == "confirm")
                     {
@@ -67,7 +67,7 @@ fn fixture(
         key,
         empty,
         attempts: AtomicUsize::new(0),
-        inventory: tokio::sync::Notify::new(),
+        inventory: maitake_sync::WaitQueue::new(),
         empty_confirm,
     });
     let native = authority.register(key, driver.clone()).unwrap();
@@ -130,7 +130,7 @@ impl Output {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_inventory_retries_four_times_and_rejects_once() {
     for key in ["macos", "chrome-isolated"] {
         let (output, subscriber) = warnings();
@@ -151,7 +151,7 @@ async fn empty_inventory_retries_four_times_and_rejects_once() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inventory_that_becomes_ready_is_offered_once() {
     for key in ["macos", "chrome-isolated"] {
         let (output, subscriber) = warnings();
@@ -172,7 +172,7 @@ async fn inventory_that_becomes_ready_is_offered_once() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn consent_reasons_are_preserved_and_logged_once() {
     for (key, reason) in [
         ("macos", "not_chosen"),
@@ -196,7 +196,7 @@ async fn consent_reasons_are_preserved_and_logged_once() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_confirmation_is_withdrawn_and_a_new_offer_is_allowed() {
     let (output, subscriber) = warnings();
     let _subscriber = tracing::subscriber::set_default(subscriber);
@@ -246,7 +246,7 @@ async fn empty_confirmation_is_withdrawn_and_a_new_offer_is_allowed() {
     authority.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stopping_an_empty_inventory_cancels_retry_without_a_warning() {
     let (output, subscriber) = warnings();
     let _subscriber = tracing::subscriber::set_default(subscriber);
@@ -256,21 +256,22 @@ async fn stopping_an_empty_inventory_cancels_retry_without_a_warning() {
         .unwrap()
         .to_owned();
     let cancel = native.cancellation(text(&request, "candidateID")).unwrap();
-    tokio::join!(
+    futures_util::future::join(
         native.consent(&request, cancel, |_, _| async {
             panic!("stopped offer cannot request consent")
         }),
         async {
-            driver.inventory.notified().await;
+            let _ = driver.inventory.wait().await;
             assert!(authority.stop("ses_consent", &generation));
-        }
-    );
+        },
+    )
+    .await;
     assert_eq!(driver.attempts.load(Ordering::SeqCst), 1);
     assert!(output.text().is_empty());
     authority.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stopping_a_consent_prompt_rejects_its_late_approval_without_stopping_the_replacement() {
     for key in ["macos", "chrome-isolated"] {
         let (authority, native, _, request) = fixture(key, 0, false);
@@ -287,7 +288,7 @@ async fn stopping_a_consent_prompt_rejects_its_late_approval_without_stopping_th
                     assert!(!authority.stop("ses_consent", TARGET));
                     assert!(!*signal.borrow());
                     assert!(authority.stop("ses_consent", generation));
-                    tokio::time::timeout(Duration::from_secs(2), signal.wait_for(|cancel| *cancel))
+                    crate::exec::timeout(Duration::from_secs(2), signal.wait_for(|cancel| *cancel))
                         .await
                         .unwrap()
                         .unwrap();

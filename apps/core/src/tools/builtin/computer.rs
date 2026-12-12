@@ -9,6 +9,7 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
 use std::sync::Arc;
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::JsonValue;
@@ -40,9 +41,9 @@ impl Tool for Computer {
                 context: context.clone(),
             };
             let call = policy.call()?;
-            let result = tokio::select! {
-                result = boundary::execute(&self.service, &policy, &call, input) => result.map_err(Failure::message)?,
-                () = context.cancellation.cancelled() => return Err(Failure::Cancelled),
+            let result = futures_util::select! {
+                result = boundary::execute(&self.service, &policy, &call, input).fuse() => result.map_err(Failure::message)?,
+                () = context.cancellation.cancelled().fuse() => return Err(Failure::Cancelled),
             };
             Ok(output(to_json(&result)?, boundary::model_output(&result)))
         })

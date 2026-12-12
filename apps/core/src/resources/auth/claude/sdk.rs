@@ -3,6 +3,7 @@ use super::{
     adapter::{Adapter, Binding, PREFIX, Session as AcpSession},
     stream::{Stream, invalid},
 };
+use crate::exec::TaskHandle;
 use crate::resources::catalog::object;
 use crate::resources::{
     credential,
@@ -11,21 +12,21 @@ use crate::resources::{
 };
 use crate::tools::context::{Context, policy::LeafPolicy};
 use agent_client_protocol::v1::schema;
+use futures_util::FutureExt;
+use maitake_sync::Mutex;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{Mutex, mpsc, watch},
-    task::JoinHandle,
-};
 use ycoding_ai::{
     Error as AiError,
     llm::{self, Event, Finish, FinishReason, Request, Usage},
     route::{
-        LanguageAttempt, LanguageFuture, ProcessInput, Protocol, Route, StreamParser, Transport,
+        LanguageAttempt, LanguageFuture, LanguageParts, ProcessInput, Protocol, Route,
+        StreamParser, Transport,
     },
 };
 use ycoding_schema::{DomainEncode, JsonValue, model};
@@ -55,7 +56,14 @@ impl Default for Slot {
 }
 
 async fn wait_cancelled(receiver: &mut watch::Receiver<bool>) {
-    let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    loop {
+        if *receiver.borrow_and_update() {
+            return;
+        }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 struct Session {
@@ -78,7 +86,7 @@ struct Native {
 }
 
 struct Turn {
-    request: JoinHandle<agent_client_protocol::Result<schema::PromptResponse>>,
+    request: TaskHandle<agent_client_protocol::Result<schema::PromptResponse>>,
     stream: Stream,
     proposals: VecDeque<provider_mcp::Proposal>,
     awaiting: PendingBatch,
@@ -102,7 +110,7 @@ impl Sdk {
                     if Arc::strong_count(slot) > 1 {
                         return None;
                     }
-                    let keep = slot.state.try_lock().is_ok_and(|session| {
+                    let keep = slot.state.try_lock().is_some_and(|session| {
                         session.as_ref().is_some_and(|session| {
                             session.last_used.elapsed() < Duration::from_secs(1800)
                         })
@@ -123,7 +131,7 @@ impl Sdk {
                         .iter()
                         .filter(|(_, slot)| Arc::strong_count(slot) == 1)
                         .filter_map(|(id, slot)| {
-                            let guard = slot.state.try_lock().ok()?;
+                            let guard = slot.state.try_lock()?;
                             let timestamp = guard.as_ref().map(|session| session.last_used);
                             Some((id.clone(), timestamp))
                         })
@@ -144,11 +152,12 @@ impl Sdk {
             }
         };
         for slot in evicted {
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 if let Some(session) = slot.state.lock().await.take() {
                     session.native.close(false).await;
                 }
-            });
+            })
+            .detach();
         }
         slot
     }
@@ -156,7 +165,7 @@ impl Sdk {
     pub(crate) async fn cancel(&self, id: &ycoding_schema::LosslessString) {
         let slot = self.sessions.lock().await.remove(id);
         if let Some(slot) = slot {
-            slot.cancelled.send_replace(true);
+            let _ = slot.cancelled.send_replace(true);
             if let Some(session) = slot.state.lock().await.take() {
                 session.native.close(true).await;
             }
@@ -166,7 +175,7 @@ impl Sdk {
     pub(super) async fn close(&self) {
         let slots = std::mem::take(&mut *self.sessions.lock().await);
         for slot in slots.values() {
-            slot.cancelled.send_replace(true);
+            let _ = slot.cancelled.send_replace(true);
         }
         for slot in slots.values() {
             if let Some(session) = slot.state.lock().await.take() {
@@ -237,7 +246,7 @@ impl Sdk {
         baseline: &[model::Info],
     ) -> Result<Vec<model::Info>, Error> {
         let binding = self.adapter.bind(source, selected).await?;
-        tokio::time::timeout(Duration::from_secs(30), async {
+        crate::exec::timeout(Duration::from_secs(30), async {
             let discovery = self
                 .adapter
                 .discover_with_efforts(&binding, |options| {
@@ -514,17 +523,18 @@ impl LanguageAttempt for AgentAttempt {
                 ));
             }
             let actor = self.clone();
-            let (parts, stream) = mpsc::channel(16);
+            let (parts, stream) = async_channel::bounded(16);
             let slot = match &input.caller {
                 Some(caller) => self.sdk.session(&caller.session_id).await?,
                 None => SessionSlot::default(),
             };
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 if let Err(error) = actor.run(input, &parts, slot).await {
                     let _ = parts.send(Err(error)).await;
                 }
-            });
-            Ok(stream)
+            })
+            .detach();
+            Ok(LanguageParts::from(stream))
         })
     }
 }
@@ -533,7 +543,7 @@ impl AgentAttempt {
     async fn run(
         &self,
         input: ProcessInput,
-        parts: &mpsc::Sender<Result<JsonValue, AiError>>,
+        parts: &async_channel::Sender<Result<JsonValue, AiError>>,
         slot: SessionSlot,
     ) -> Result<(), AiError> {
         let mut cancelled = slot.cancelled.subscribe();
@@ -558,18 +568,28 @@ impl AgentAttempt {
             .and_then(|body| body.remove("history"))
             .and_then(|history| history.as_array().cloned())
             .ok_or_else(incompatible)?;
-        let binding = tokio::select! {
-            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
-            _ = parts.closed() => return Err(interrupted()),
-            result = self.sdk.adapter.bind(&self.source, &selected) => result.map_err(cli_error)?,
+        let binding = {
+            let mut cancel = std::pin::pin!(wait_cancelled(&mut cancelled).fuse());
+            let mut closed = std::pin::pin!(parts.closed().fuse());
+            let mut bind = std::pin::pin!(self.sdk.adapter.bind(&self.source, &selected).fuse());
+            futures_util::select! {
+                _ = cancel => return Err(interrupted()),
+                _ = closed => return Err(interrupted()),
+                result = bind => result.map_err(cli_error)?,
+            }
         };
         let fingerprint = json!({"request":envelope,"model":self.resolved,"modelOption":self.model_option,"effort":self.effort,
             "agent":context.agent.as_str(),"directory":binding.directory,"version":binding.version,"credential":selected.id().as_str(),
             "generation":selected.account_generation()});
-        let mut state = tokio::select! {
-            _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
-            _ = parts.closed() => return Err(interrupted()),
-            state = slot.state.lock() => state,
+        let mut state = {
+            let mut cancel = std::pin::pin!(wait_cancelled(&mut cancelled).fuse());
+            let mut closed = std::pin::pin!(parts.closed().fuse());
+            let mut lock = std::pin::pin!(slot.state.lock().fuse());
+            futures_util::select! {
+                _ = cancel => return Err(interrupted()),
+                _ = closed => return Err(interrupted()),
+                state = lock => state,
+            }
         };
         let current = if let Some(previous) = state.take() {
             let auth_matches = previous.fingerprint["credential"] == fingerprint["credential"]
@@ -721,10 +741,15 @@ impl AgentAttempt {
                 |message| message["text"].as_str().map(str::to_owned),
             )
             .ok_or_else(incompatible)?;
-            let mut native = tokio::select! {
-                _ = wait_cancelled(&mut cancelled) => return Err(interrupted()),
-                _ = parts.closed() => return Err(interrupted()),
-                result = self.open(&binding, &envelope) => result?,
+            let mut native = {
+                let mut cancel = std::pin::pin!(wait_cancelled(&mut cancelled).fuse());
+                let mut closed = std::pin::pin!(parts.closed().fuse());
+                let mut opening = std::pin::pin!(self.open(&binding, &envelope).fuse());
+                futures_util::select! {
+                    _ = cancel => return Err(interrupted()),
+                    _ = closed => return Err(interrupted()),
+                    result = opening => result?,
+                }
             };
             self.credentials
                 .current_account(&selected)
@@ -738,7 +763,7 @@ impl AgentAttempt {
                     .current_account(&selected)
                     .map_err(|_| credential_error())?;
                 let frames =
-                    tokio::time::timeout(Duration::from_secs(180), native.advance(&self.resolved))
+                    crate::exec::timeout(Duration::from_secs(180), native.advance(&self.resolved))
                         .await
                         .map_err(|_| AiError::output("Claude Code turn timed out"))??;
                 self.credentials
@@ -755,10 +780,15 @@ impl AgentAttempt {
                 }
             }
         };
-        let finished = tokio::select! {
-            _ = wait_cancelled(&mut cancelled) => Err(interrupted()),
-            _ = parts.closed() => Err(interrupted()),
-            result = operation => result,
+        let finished = {
+            let mut cancel = std::pin::pin!(wait_cancelled(&mut cancelled).fuse());
+            let mut closed = std::pin::pin!(parts.closed().fuse());
+            let mut op = std::pin::pin!(operation.fuse());
+            futures_util::select! {
+                _ = cancel => Err(interrupted()),
+                _ = closed => Err(interrupted()),
+                result = op => result,
+            }
         };
         match finished {
             Ok((frame, assistant, pending))
@@ -1008,7 +1038,7 @@ impl Native {
             prompt
         };
         self.turn = Some(Turn {
-            request: tokio::spawn(self.session.prompt(prompt)),
+            request: crate::exec::spawn(self.session.prompt(prompt)),
             stream: Stream::new(self.initialized),
             proposals: VecDeque::new(),
             awaiting: PendingBatch::default(),
@@ -1023,7 +1053,7 @@ impl Native {
         if !turn.awaiting.is_empty() {
             return Err(invalid());
         }
-        let mut batch_deadline: Option<tokio::time::Instant> = None;
+        let mut batch_deadline: Option<std::time::Instant> = None;
         loop {
             let mut retained = VecDeque::with_capacity(turn.proposals.len());
             for call in turn.proposals.drain(..) {
@@ -1068,8 +1098,7 @@ impl Native {
                     .count();
                 let ready_full = matched_count == pending_ids.len();
                 let ready_partial_timeout = matched_count > 0
-                    && batch_deadline
-                        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline);
+                    && batch_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline);
                 if ready_full || ready_partial_timeout {
                     let mut batch = Vec::with_capacity(matched_count);
                     for id in &pending_ids {
@@ -1107,58 +1136,103 @@ impl Native {
                     }
                 }
                 if matched_count > 0 && batch_deadline.is_none() {
-                    batch_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                    batch_deadline = Some(std::time::Instant::now() + Duration::from_millis(250));
                 } else if matched_count == 0 {
                     batch_deadline = None;
                 }
             } else {
                 batch_deadline = None;
             }
-            tokio::select! {
-                biased;
-                next = self.session.next() => {
+            enum AdvanceEvent {
+                Frame(Result<Option<Value>, Error>),
+                Response(
+                    Result<
+                        agent_client_protocol::Result<schema::PromptResponse>,
+                        crate::exec::TaskError,
+                    >,
+                ),
+                Proposal(Option<provider_mcp::Proposal>),
+                Deadline,
+            }
+            let event = {
+                let mut next_fut = std::pin::pin!(self.session.next().fuse());
+                let mut req_fut = std::pin::pin!((&mut turn.request).fuse());
+                let mut prop_fut = std::pin::pin!(
+                    async {
+                        if let Some(bridge) = &mut self.bridge {
+                            bridge.next().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut deadline_fut = std::pin::pin!(
+                    async {
+                        match batch_deadline {
+                            Some(deadline) => crate::exec::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                futures_util::select_biased! {
+                    next = next_fut => AdvanceEvent::Frame(next),
+                    response = req_fut => AdvanceEvent::Response(response),
+                    proposal = prop_fut => AdvanceEvent::Proposal(proposal),
+                    _ = deadline_fut => AdvanceEvent::Deadline,
+                }
+            };
+            match event {
+                AdvanceEvent::Frame(next) => {
                     if let Some(frame) = next.map_err(cli_error)? {
                         let frames = turn.stream.raw(&frame, model, &self.version, &self.tools)?;
-                        if !frames.is_empty() { return Ok(frames); }
+                        if !frames.is_empty() {
+                            return Ok(frames);
+                        }
                     }
                 }
-                response = &mut turn.request => {
+                AdvanceEvent::Response(response) => {
                     let response = response.map_err(|_| invalid())?.map_err(|error| {
                         super::adapter::authentication_required(&error).map_or_else(
-                            || AiError::output("Claude Agent ACP did not settle the submitted prompt"), cli_error,
+                            || {
+                                AiError::output(
+                                    "Claude Agent ACP did not settle the submitted prompt",
+                                )
+                            },
+                            cli_error,
                         )
                     })?;
                     let response = serde_json::to_value(response).map_err(|_| invalid())?;
                     let reason = response["stopReason"].as_str().ok_or_else(invalid)?;
-                    let Some(mut turn) = self.turn.take() else { return Err(invalid()); };
+                    let Some(mut turn) = self.turn.take() else {
+                        return Err(invalid());
+                    };
                     for proposal in turn.proposals.drain(..) {
-                        let _ = proposal.reply.send(ToolResultPayload::error(
-                            "Unbound Claude Code tool call",
-                        ));
+                        let _ = proposal
+                            .reply
+                            .send(ToolResultPayload::error("Unbound Claude Code tool call"));
                     }
                     let finished = turn.stream.finish(reason)?;
                     self.initialized = true;
                     return Ok(vec![finished]);
                 }
-                proposal = async {
-                    if let Some(bridge) = &mut self.bridge { bridge.next().await } else { std::future::pending().await }
-                } => {
+                AdvanceEvent::Proposal(proposal) => {
                     let call = proposal.ok_or_else(invalid)?;
-                    if call.native_tool_use_id.is_none() || !self.tools.contains_key(&format!("{PREFIX}{}", call.name)) {
-                        let _ = call.reply.send(ToolResultPayload::error(
-                            "Unbound Claude Code tool call",
-                        ));
+                    if call.native_tool_use_id.is_none()
+                        || !self.tools.contains_key(&format!("{PREFIX}{}", call.name))
+                    {
+                        let _ = call
+                            .reply
+                            .send(ToolResultPayload::error("Unbound Claude Code tool call"));
                     } else if !call.cancelled.is_cancelled() {
-                        if turn.proposals.len() >= 32 { return Err(invalid()); }
+                        if turn.proposals.len() >= 32 {
+                            return Err(invalid());
+                        }
                         turn.proposals.push_back(call);
                     }
                 }
-                _ = async {
-                    match batch_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
+                AdvanceEvent::Deadline => {}
             }
         }
     }
@@ -1267,7 +1341,7 @@ fn tool_continuation(tail: &[Value], has_steer: bool) -> Result<ToolContinuation
 }
 
 async fn publish(
-    parts: &mpsc::Sender<Result<JsonValue, AiError>>,
+    parts: &async_channel::Sender<Result<JsonValue, AiError>>,
     frame: &Value,
 ) -> Result<(), AiError> {
     let value = ycoding_schema::parse_json(&frame.to_string()).map_err(|_| invalid())?;

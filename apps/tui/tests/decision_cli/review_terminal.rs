@@ -1,5 +1,6 @@
 // Exercise the installed-style binary through a PTY with only the runtime peer replaced.
 use super::*;
+use compio::runtime::fd::PollFd;
 use std::{
     fs::File,
     io::{Read, Write},
@@ -7,11 +8,20 @@ use std::{
     os::fd::{AsRawFd, FromRawFd},
     ptr,
 };
-use tokio::io::unix::AsyncFd;
 
 struct Pty {
-    master: AsyncFd<File>,
+    master: PollFd<File>,
     screen: vt100::Parser,
+}
+
+struct SpawnedChild(Option<compio::process::Child>);
+
+impl Drop for SpawnedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+        }
+    }
 }
 
 impl Pty {
@@ -48,7 +58,7 @@ impl Pty {
         );
         (
             Self {
-                master: AsyncFd::new(master).unwrap(),
+                master: PollFd::new(master).unwrap(),
                 screen: vt100::Parser::new(24, 80, 0),
             },
             slave,
@@ -62,12 +72,16 @@ impl Pty {
     ) {
         let result = timeout(Duration::from_secs(4), async {
             while !predicate(self.screen.screen()) {
-                let mut ready = self.master.readable().await.unwrap();
                 let mut bytes = [0; 8192];
-                if let Ok(read) = ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
-                    let count = read.unwrap();
-                    assert!(count > 0);
-                    self.screen.process(&bytes[..count]);
+                match (&*self.master).read(&mut bytes) {
+                    Ok(count) => {
+                        assert!(count > 0);
+                        self.screen.process(&bytes[..count]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        self.master.read_ready().await.unwrap();
+                    }
+                    Err(error) => panic!("could not read terminal: {error}"),
                 }
             }
         })
@@ -95,7 +109,7 @@ impl Pty {
     }
 
     fn key(&mut self, bytes: &[u8]) {
-        self.master.get_ref().write_all(bytes).unwrap();
+        (&*self.master).write_all(bytes).unwrap();
     }
 
     fn resize(&mut self, cols: u16, rows: u16) {
@@ -106,21 +120,23 @@ impl Pty {
             ws_ypixel: 0,
         };
         assert_eq!(
-            unsafe { libc::ioctl(self.master.get_ref().as_raw_fd(), libc::TIOCSWINSZ, &size) },
+            unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCSWINSZ, &size) },
             0
         );
         self.screen.screen_mut().set_size(rows, cols);
     }
-    fn spawn(&self, slave: File, args: &[String]) -> tokio::process::Child {
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
+    fn spawn(&self, slave: File, args: &[String]) -> SpawnedChild {
+        let mut command = compio::process::Command::new(env!("CARGO_BIN_EXE_ycoding-tui"));
         command
             .args(args)
             .env_remove("YCODING_PASSWORD")
             .env("TERM", "xterm-256color")
             .stdin(slave.try_clone().unwrap())
+            .unwrap()
             .stdout(slave.try_clone().unwrap())
+            .unwrap()
             .stderr(slave)
-            .kill_on_drop(true);
+            .unwrap();
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -132,31 +148,34 @@ impl Pty {
                 Ok(())
             });
         }
-        command.spawn().unwrap()
+        SpawnedChild(Some(command.spawn().unwrap()))
     }
 
-    async fn shutdown(self, child: tokio::process::Child) -> std::process::Output {
+    async fn shutdown(self, mut child: SpawnedChild) -> std::process::Output {
+        let child = child.0.take().unwrap();
         assert_eq!(
-            unsafe { libc::kill(child.id().unwrap().try_into().unwrap(), libc::SIGTERM) },
+            unsafe { libc::kill(child.id().try_into().unwrap(), libc::SIGTERM) },
             0
         );
         let drain = async {
             let mut bytes = [0; 8192];
             loop {
-                let mut ready = self.master.readable().await.unwrap();
-                match ready.try_io(|fd| fd.get_ref().read(&mut bytes)) {
-                    Ok(Ok(0)) => break,
-                    Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break,
-                    Ok(Err(error)) => panic!("could not drain terminal: {error}"),
-                    Ok(Ok(_)) | Err(_) => {}
+                match (&*self.master).read(&mut bytes) {
+                    Ok(0) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        self.master.read_ready().await.unwrap();
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => panic!("could not drain terminal: {error}"),
+                    Ok(_) => {}
                 }
             }
         };
-        let output = child.wait_with_output();
-        tokio::pin!(output);
-        tokio::select! {
-            result = &mut output => result.unwrap(),
-            () = drain => output.await.unwrap(),
+        let output = child.wait_with_output().fuse();
+        let mut output = std::pin::pin!(output);
+        select! {
+            result = output.as_mut() => result.unwrap(),
+            () = drain.fuse() => output.await.unwrap(),
         }
     }
 }
@@ -205,7 +224,7 @@ fn action_selected(screen: &vt100::Screen, selected: &str, unselected: &str) -> 
 
 pub(super) async fn interact(
     address: SocketAddr,
-    pending_seen: &tokio::sync::Notify,
+    pending_seen: &maitake_sync::WaitQueue,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
     let child = pty.spawn(slave, &[format!("--server=http://{address}")]);
@@ -226,7 +245,7 @@ pub(super) async fn interact(
     pty.until_action_selected("Reply", "Cancel request").await;
     pty.key(b"\r\x1b[13;1:2u");
     pty.until("Submitting decision").await;
-    pending_seen.notify_one();
+    pending_seen.wake();
     pty.until("What should we build?").await;
     assert!(!pty.screen.screen().contents().contains("Choose a label"));
     pty.shutdown(child).await
@@ -234,8 +253,8 @@ pub(super) async fn interact(
 
 pub(super) async fn saved_session(
     address: SocketAddr,
-    snapshot_ready: &tokio::sync::Notify,
-    disconnect: &tokio::sync::Notify,
+    snapshot_ready: &maitake_sync::WaitQueue,
+    disconnect: &maitake_sync::WaitQueue,
     fail: bool,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
@@ -256,7 +275,7 @@ pub(super) async fn saved_session(
         pty.key(b"\x12");
     } else {
         pty.until("Loading session…").await;
-        snapshot_ready.notify_one();
+        snapshot_ready.wake();
     }
     pty.until("Recover this saved transcript").await;
     pty.until("Approval: Auto").await;
@@ -285,7 +304,7 @@ pub(super) async fn saved_session(
         assert!(!pty.screen.screen().contents().contains("Ctrl+R"));
         assert!(!pty.screen.screen().contents().contains("send error"));
     } else {
-        disconnect.notify_one();
+        disconnect.wake();
         pty.until("Reconnecting…").await;
     }
     let screen = pty.screen.screen().contents();
@@ -303,8 +322,8 @@ pub(super) async fn saved_session(
 
 pub(super) async fn live_session_form(
     address: SocketAddr,
-    snapshot_ready: &tokio::sync::Notify,
-    transition: &tokio::sync::Notify,
+    snapshot_ready: &maitake_sync::WaitQueue,
+    transition: &maitake_sync::WaitQueue,
 ) -> std::process::Output {
     let (mut pty, slave) = Pty::open();
     let child = pty.spawn(
@@ -315,15 +334,15 @@ pub(super) async fn live_session_form(
         ],
     );
     pty.until("Loading session…").await;
-    snapshot_ready.notify_one();
+    snapshot_ready.wake();
     pty.until("Recover this saved transcript").await;
     pty.key(b"keep this draft\x1b[D");
     pty.until("keep this draft").await;
-    transition.notify_one();
+    transition.wake();
     pty.until("Input arrived while editing").await;
     pty.key(b"\r\x7f\t\r");
     pty.until("Live label is required").await;
-    transition.notify_one();
+    transition.wake();
     pty.until("keep this draft").await;
     assert!(
         !pty.screen
@@ -336,7 +355,7 @@ pub(super) async fn live_session_form(
     pty.shutdown(child).await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_form_docks_on_its_event_while_activity_is_unavailable() {
     let (result, requests) = run(
         &[],
@@ -361,7 +380,7 @@ async fn session_form_docks_on_its_event_while_activity_is_unavailable() {
     )));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_session_reports_read_failures_and_recovers_without_resending() {
     let (result, requests) = run(
         &[],
@@ -402,7 +421,7 @@ async fn saved_session_reports_read_failures_and_recovers_without_resending() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_session_renders_with_catalog_and_execution_activity_unavailable() {
     let (result, requests) = run(
         &[],
@@ -428,7 +447,7 @@ async fn saved_session_renders_with_catalog_and_execution_activity_unavailable()
     assert!(!requests.iter().any(|(name, _)| name == "session.prompt"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_antigravity_session_opens_in_its_recorded_directory() {
     let directory = "/synthetic/neon";
     let (result, requests) = run(
@@ -488,7 +507,7 @@ pub(super) async fn in_place_switch(address: SocketAddr) -> std::process::Output
     pty.shutdown(child).await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn in_place_session_switch_reuses_live_connection_and_skips_same_location_reloads() {
     let (result, requests) = run(
         &[],
@@ -530,7 +549,7 @@ async fn in_place_session_switch_reuses_live_connection_and_skips_same_location_
     assert!(count("session.snapshot") >= 3, "{requests:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn form_review_in_the_terminal_validates_resizes_and_sends_one_typed_reply() {
     let fixture = Fixture {
         review_form: true,

@@ -6,11 +6,11 @@ use crate::resources::mcp::client::Content;
 use crate::session::analysis::Generator;
 use icu_normalizer::ComposingNormalizerBorrowed;
 use ring::digest::{Context, SHA256};
+use see::sync as watch;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
 use ycoding_schema::mcp::Status;
 use ycoding_store::meeting as records;
 
@@ -533,12 +533,15 @@ pub struct Analysis(watch::Receiver<Completion>);
 
 impl Analysis {
     pub async fn wait(mut self) -> Result<(), String> {
-        let outcome = self
+        let waited = self
             .0
             .wait_for(Option::is_some)
             .await
-            .ok()
-            .and_then(|completion| completion.clone());
+            .map(|completion| completion.clone());
+        let outcome = match waited {
+            Ok(completion) => completion,
+            Err(_) => self.0.borrow_and_update().clone(),
+        };
         outcome.unwrap_or_else(|| Err("Analysis task stopped".into()))
     }
 }
@@ -552,7 +555,7 @@ pub struct Intelligence {
     states: Mutex<HashMap<String, Value>>,
     writing: Mutex<HashSet<String>>,
     requests: Mutex<Requests>,
-    commit: tokio::sync::Mutex<()>,
+    commit: maitake_sync::Mutex<()>,
 }
 
 impl Intelligence {
@@ -578,7 +581,7 @@ impl Intelligence {
             states: Mutex::new(HashMap::new()),
             writing: Mutex::new(HashSet::new()),
             requests: Mutex::new(Requests::default()),
-            commit: tokio::sync::Mutex::new(()),
+            commit: maitake_sync::Mutex::new(()),
         })
     }
 
@@ -633,7 +636,7 @@ impl Intelligence {
         !lock(&self.writing).is_empty()
     }
 
-    pub async fn commit(&self) -> tokio::sync::MutexGuard<'_, ()> {
+    pub async fn commit(&self) -> maitake_sync::MutexGuard<'_, ()> {
         self.commit.lock().await
     }
 
@@ -664,8 +667,8 @@ impl Intelligence {
         requests.running.insert(meeting_id.into(), receiver.clone());
         drop(requests);
         let (this, id) = (self.clone(), meeting_id.to_owned());
-        tokio::spawn(async move {
-            let result = match tokio::spawn(this.clone().serve(id.clone())).await {
+        crate::exec::spawn(async move {
+            let result = match crate::exec::spawn(this.clone().serve(id.clone())).await {
                 Ok(result) => result,
                 Err(_) => Err("Analysis task failed".into()),
             };
@@ -674,7 +677,8 @@ impl Intelligence {
             requests.running.remove(&id);
             drop(requests);
             let _ = sender.send(Some(result));
-        });
+        })
+        .detach();
         Analysis(receiver)
     }
 

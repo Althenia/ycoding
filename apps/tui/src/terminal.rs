@@ -1058,9 +1058,9 @@ pub(crate) struct Event {
 }
 
 #[cfg(unix)]
-async fn wait_until(deadline: Option<tokio::time::Instant>) {
+async fn wait_until(deadline: Option<std::time::Instant>) {
     match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        Some(deadline) => compio::time::sleep_until(deadline).await,
         None => std::future::pending().await,
     }
 }
@@ -1068,15 +1068,15 @@ async fn wait_until(deadline: Option<tokio::time::Instant>) {
 #[cfg(unix)]
 #[derive(Default)]
 struct PaintClock {
-    last: Option<tokio::time::Instant>,
-    requested: Option<tokio::time::Instant>,
+    last: Option<std::time::Instant>,
+    requested: Option<std::time::Instant>,
     pending: bool,
     interactive: bool,
 }
 
 #[cfg(unix)]
 impl PaintClock {
-    fn request(&mut self, now: tokio::time::Instant) -> bool {
+    fn request(&mut self, now: std::time::Instant) -> bool {
         self.pending = self.next().is_some_and(|next| now < next);
         if self.pending {
             return false;
@@ -1100,7 +1100,7 @@ impl PaintClock {
             .any(|key| !matches!(key, Key::Wheel { .. } | Key::Focus(_) | Key::ThemeMode(_)));
     }
 
-    fn next(&self) -> Option<tokio::time::Instant> {
+    fn next(&self) -> Option<std::time::Instant> {
         self.last.map(|last| {
             last + if self.interactive {
                 INPUT_FRAME_INTERVAL
@@ -1110,16 +1110,16 @@ impl PaintClock {
         })
     }
 
-    fn deadline(&self) -> Option<tokio::time::Instant> {
+    fn deadline(&self) -> Option<std::time::Instant> {
         self.next().filter(|_| self.pending)
     }
 }
 
 #[cfg(unix)]
 struct Input {
-    tty: tokio::io::unix::AsyncFd<std::fs::File>,
+    tty: compio::runtime::fd::PollFd<std::fs::File>,
     decoder: Decoder,
-    last_byte: tokio::time::Instant,
+    last_byte: std::time::Instant,
 }
 
 #[cfg(unix)]
@@ -1153,25 +1153,25 @@ impl Input {
             ));
         }
         Ok(Self {
-            tty: tokio::io::unix::AsyncFd::with_interest(tty, tokio::io::Interest::READABLE)?,
+            tty: compio::runtime::fd::PollFd::new(tty)?,
             decoder: Decoder::default(),
-            last_byte: tokio::time::Instant::now(),
+            last_byte: std::time::Instant::now(),
         })
     }
 
     async fn next(&mut self) -> io::Result<Vec<Key>> {
+        use futures_util::{FutureExt as _, select_biased};
         let mut bytes = [0; 8192];
         loop {
             let deadline = (self.decoder.paste.is_none()
                 && self.decoder.raw.first() == Some(&0x1b))
             .then(|| self.last_byte + std::time::Duration::from_millis(55));
-            let keys = tokio::select! {
-                biased;
-                length = self.read(&mut bytes) => {
-                    self.last_byte = tokio::time::Instant::now();
+            let keys = select_biased! {
+                length = self.read(&mut bytes).fuse() => {
+                    self.last_byte = std::time::Instant::now();
                     self.decoder.feed(&bytes[..length?], false)
                 }
-                _ = wait_until(deadline) => self.decoder.feed(&[], true),
+                _ = wait_until(deadline).fuse() => self.decoder.feed(&[], true),
             };
             if !keys.is_empty() {
                 return Ok(keys);
@@ -1182,16 +1182,15 @@ impl Input {
     async fn read(&self, bytes: &mut [u8]) -> io::Result<usize> {
         use std::io::Read as _;
         loop {
-            let mut ready = self.tty.readable().await?;
-            let closed = ready.ready().is_read_closed();
-            match ready.try_io(|tty| tty.get_ref().read(bytes)) {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => return Ok(n),
-                Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => break,
-                Ok(Err(error)) => return Err(error),
-                Err(_) if closed => break,
-                Err(_) => continue,
+            match (&*self.tty).read(bytes) {
+                Ok(0) => break,
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.tty.read_ready().await?;
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                Err(error) => return Err(error),
             }
         }
         Err(io::Error::new(
@@ -1502,11 +1501,11 @@ impl Terminal {
         crossterm::terminal::size().map(|(cols, rows)| (usize::from(cols), usize::from(rows)))
     }
 
-    pub async fn event(&mut self, ticks: &mut tokio::time::Interval) -> io::Result<Event> {
-        use futures_util::FutureExt as _;
-        tokio::select! {
-            biased;
-            keys = self.input.next() => {
+    pub async fn event(&mut self, ticks: &mut compio::time::Interval) -> io::Result<Event> {
+        use futures_util::{FutureExt as _, select_biased};
+        let paint_deadline = self.paint_clock.deadline();
+        select_biased! {
+            keys = self.input.next().fuse() => {
                 let mut keys = keys?;
                 for _ in 0..32 {
                     let Some(next) = self.input.next().now_or_never() else { break };
@@ -1515,8 +1514,8 @@ impl Terminal {
                 self.paint_clock.input(&keys);
                 Ok(Event { keys, tick: ticks.tick().now_or_never().is_some() })
             },
-            _ = ticks.tick() => Ok(Event { tick: true, keys: Vec::new() }),
-            _ = wait_until(self.paint_clock.deadline()) => {
+            _ = ticks.tick().fuse() => Ok(Event { tick: true, keys: Vec::new() }),
+            _ = wait_until(paint_deadline).fuse() => {
                 self.paint_clock.pending = false;
                 Ok(Event { tick: false, keys: Vec::new() })
             }
@@ -1524,7 +1523,7 @@ impl Terminal {
     }
 
     pub fn paint_due(&mut self) -> bool {
-        self.paint_clock.request(tokio::time::Instant::now())
+        self.paint_clock.request(std::time::Instant::now())
     }
 
     pub fn draw(&mut self, frame: Frame) -> io::Result<()> {
@@ -1901,7 +1900,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn terminal_input_wakes_without_a_frame_tick_and_keeps_packet_order() -> io::Result<()> {
         use std::{
             io::Write as _,
@@ -1936,8 +1935,11 @@ mod tests {
         let flags = unsafe { libc::fcntl(slave.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0 && flags & libc::O_NONBLOCK == 0);
 
+        let timed_out = |_| io::Error::from(io::ErrorKind::TimedOut);
         master.write_all(b"a\x1b[<64;4;8M\x1b[20")?;
-        let keys = tokio::time::timeout(bound, input.next()).await??;
+        let keys = compio::time::timeout(bound, input.next())
+            .await
+            .map_err(timed_out)??;
         assert!(matches!(
             keys.as_slice(),
             [
@@ -1950,43 +1952,57 @@ mod tests {
             ]
         ));
         master.write_all(b"0~\x03paste\x1b[201~b\x1b")?;
-        let keys = tokio::time::timeout(bound, input.next()).await??;
+        let keys = compio::time::timeout(bound, input.next())
+            .await
+            .map_err(timed_out)??;
         assert!(
             matches!(keys.as_slice(), [Key::Paste(text), Key::Char('b')] if text == "\x03paste")
         );
         assert!(matches!(
-            tokio::time::timeout(bound, input.next()).await??.as_slice(),
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??
+                .as_slice(),
             [Key::Escape]
         ));
 
         // Real raw PTY packets keep legacy ETX and XTerm streams unverified.
         master.write_all(b"\x03\x03\x1b[27;5;99~")?;
         assert_eq!(
-            tokio::time::timeout(bound, input.next()).await??,
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
             [Key::Ctrl('c'), Key::Ctrl('c'), Key::Ctrl('c')]
         );
         // A Kitty query reply establishes that omitted event types mean Press.
         master.write_all(b"\x1b[?7u\x1b[99;5u\x1b[99;5:2u\x1b[99;5:2u")?;
         assert_eq!(
-            tokio::time::timeout(bound, input.next()).await??,
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
             [Key::CtrlCPress]
         );
         master.write_all(b"\x1b[99;5:3u\x1b[99;5u")?;
         assert_eq!(
-            tokio::time::timeout(bound, input.next()).await??,
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
             [Key::CtrlCPress]
         );
 
         master.write_all(b"\x1b[O\x1b[I")?;
         assert_eq!(
-            tokio::time::timeout(bound, input.next()).await??,
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)??,
             [Key::Focus(false), Key::Focus(true)]
         );
 
         drop(master);
         assert_eq!(
-            tokio::time::timeout(bound, input.next())
-                .await?
+            compio::time::timeout(bound, input.next())
+                .await
+                .map_err(timed_out)?
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::UnexpectedEof
@@ -2008,7 +2024,7 @@ mod tests {
             lines: vec![Line::new("first", Ink::Normal)],
             cursor: None,
         };
-        let start = tokio::time::Instant::now();
+        let start = std::time::Instant::now();
         assert!(clock.request(start));
         let changed = screen.draw(frame.clone()).unwrap();
         assert!(changed);
@@ -2041,7 +2057,7 @@ mod tests {
     #[test]
     fn paint_clock_coalesces_input_without_delaying_the_first_frame() {
         let mut clock = PaintClock::default();
-        let start = tokio::time::Instant::now();
+        let start = std::time::Instant::now();
         assert!(clock.request(start));
         clock.presented(true);
         assert!(clock.deadline().is_none());

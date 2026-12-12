@@ -236,7 +236,7 @@ fn launch_change(store: &Store, child: &session::Id) -> JsonValue {
     field(&data, "change").unwrap().clone()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_parent_tool_dispatch_preserves_explicit_and_unset_attribution() {
     for attribution in [
         Attribution::Anchored(
@@ -324,7 +324,7 @@ async fn w40_parent_tool_dispatch_preserves_explicit_and_unset_attribution() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_automatic_tool_answer_preserves_explicit_and_child_current_attribution() {
     for attribution in [
         Attribution::Anchored(
@@ -375,7 +375,7 @@ async fn w40_automatic_tool_answer_preserves_explicit_and_child_current_attribut
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launch_captures_the_parents_current_prompt_on_the_task_the_launch_fact_and_the_child_input()
  {
     let harness = harness();
@@ -402,7 +402,7 @@ async fn a_launch_captures_the_parents_current_prompt_on_the_task_the_launch_fac
     assert_eq!(field(&child_input, "causedBy"), Some(&expected));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launch_without_a_parent_prompt_has_no_anchor_anywhere() {
     let harness = harness();
     let child = launched(&harness, "call_none", "Look around").await;
@@ -420,7 +420,7 @@ async fn a_launch_without_a_parent_prompt_has_no_anchor_anywhere() {
     assert_eq!(field(&child_input, "causedBy"), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_retried_launch_keeps_its_original_anchor_and_a_later_launch_takes_the_new_prompt() {
     let harness = harness();
     prompt(&harness, "ses_one", "msg_user_one", 10).await;
@@ -454,7 +454,7 @@ async fn a_retried_launch_keeps_its_original_anchor_and_a_later_launch_takes_the
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parent_send_and_answer_capture_the_prompt_current_when_they_are_sent() {
     let harness = harness();
     prompt(&harness, "ses_one", "msg_user_one", 10).await;
@@ -509,7 +509,7 @@ async fn parent_send_and_answer_capture_the_prompt_current_when_they_are_sent() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_anchor_never_changes_the_prompt_digest_or_the_child_input() {
     let anchored = harness();
     prompt(&anchored, "ses_one", "msg_user_one", 10).await;
@@ -561,7 +561,7 @@ async fn the_anchor_never_changes_the_prompt_digest_or_the_child_input() {
     assert_eq!(projected(&anchored), projected(&plain));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_prompt_body_can_never_supply_its_own_anchor() {
     let harness = harness();
     let forged = parse_json(&format!(
@@ -625,7 +625,7 @@ fn fact_anchor(store: &Store, request: &str) -> Option<Option<JsonValue>> {
         .map(|row| row.usage_anchor.map(|anchor| anchor.value().clone()))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_recorded_request_stores_its_anchor_on_the_ledger_row_and_the_retained_fact_first_id_wins()
  {
     let harness = harness();
@@ -667,7 +667,7 @@ async fn a_recorded_request_stores_its_anchor_on_the_ledger_row_and_the_retained
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_old_recorded_payload_without_an_anchor_stays_unanchored() {
     let harness = harness();
     harness
@@ -679,7 +679,7 @@ async fn an_old_recorded_payload_without_an_anchor_stays_unanchored() {
     assert_eq!(fact_anchor(&harness.store, "prq_old"), Some(None));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_invalid_recorded_anchor_is_rejected_without_any_partial_write() {
     let harness = harness();
     let before = events(
@@ -802,7 +802,7 @@ fn without(fields: &JsonValue, keys: &[&str]) -> Vec<(String, JsonValue)> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_started_request_keeps_the_anchor_it_started_under_and_cache_identity_is_unchanged() {
     let harness = harness();
     let begin = begin("ses_one");
@@ -864,7 +864,7 @@ async fn a_started_request_keeps_the_anchor_it_started_under_and_cache_identity_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_session_without_a_prompt_records_requests_without_an_anchor() {
     let harness = harness();
     prompt(&harness, "ses_one", "msg_user_one", 10).await;
@@ -945,7 +945,7 @@ fn admission(message: &session_message::Id, seq: i64) -> AdmitInput {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_compaction_admission_captures_the_current_prompt_on_the_job_and_its_event() {
     let (harness, message, seq) = prepared_compaction().await;
     let job = harness
@@ -1003,7 +1003,7 @@ async fn launch_event(
     (harness, result)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_launch_fact_stores_its_anchor_on_the_task_and_an_old_one_stores_none() {
     let (harness, result) =
         launch_event(Some(r#"{"sessionID":"ses_one","inputID":"msg_user_one"}"#)).await;
@@ -1019,7 +1019,7 @@ async fn a_launch_fact_stores_its_anchor_on_the_task_and_an_old_one_stores_none(
     assert!(task(&harness.store, &id("ses_two")).usage_anchor.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_invalid_launch_anchor_is_rejected_and_creates_no_task() {
     for invalid in [
         "null",
@@ -1129,7 +1129,7 @@ async fn commit_revert(harness: &Harness, session: &str, to: &str, created: i64)
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_committed_revert_hides_the_prompts_it_removed_from_attribution() {
     let harness = harness();
     prompt(&harness, "ses_one", "msg_user_one", 10).await;
@@ -1145,7 +1145,7 @@ async fn a_committed_revert_hides_the_prompts_it_removed_from_attribution() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reverting_every_prompt_leaves_no_anchor_until_a_new_prompt_is_promoted() {
     let harness = harness();
     prompt(&harness, "ses_one", "msg_user_one", 10).await;
@@ -1158,7 +1158,7 @@ async fn reverting_every_prompt_leaves_no_anchor_until_a_new_prompt_is_promoted(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_prompt_caused_by_another_sessions_prompt_attributes_to_that_prompt() {
     let harness = harness();
     admit_raw(&harness, "ses_two", "msg_origin", None, false, 5);
@@ -1177,7 +1177,7 @@ async fn a_prompt_caused_by_another_sessions_prompt_attributes_to_that_prompt() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn causal_cycles_and_dangling_references_resolve_to_nothing_and_fall_back_to_older_prompts() {
     for cycle in ["self", "pair", "dangling"] {
         for older in [false, true] {
@@ -1212,7 +1212,7 @@ async fn causal_cycles_and_dangling_references_resolve_to_nothing_and_fall_back_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_task_stored_without_an_anchor_resolves_to_the_parent_prompt_before_its_assistant_message()
  {
     let harness = harness();
@@ -1261,7 +1261,7 @@ async fn a_task_stored_without_an_anchor_resolves_to_the_parent_prompt_before_it
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_autonomous_child_answer_takes_the_childs_own_resolved_anchor_not_the_parents_latest_prompt()
  {
     let harness = harness();
@@ -1313,7 +1313,7 @@ async fn an_autonomous_child_answer_takes_the_childs_own_resolved_anchor_not_the
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_compaction_admission_dispatches_the_ambient_attribution_before_the_current_prompt() {
     let origin =
         ycoding_schema::usage_anchor::Ref::decode(&anchor("ses_two", "msg_origin")).unwrap();

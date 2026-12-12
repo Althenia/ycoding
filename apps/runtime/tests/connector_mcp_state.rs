@@ -41,7 +41,7 @@ impl Drop for Scratch {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn historical_relay_mcp_state_stays_untouched_across_remote_start_and_stop() {
     for (name, setup) in [
         (
@@ -147,7 +147,7 @@ async fn historical_relay_mcp_state_stays_untouched_across_remote_start_and_stop
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_absent_relay_mcp_state_file_is_never_created() {
     let scratch = Scratch::new();
     let control = Control::open(&scratch.0).await.unwrap();

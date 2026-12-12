@@ -25,7 +25,7 @@ fn definition() -> ToolDefinition {
         native: None,
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn dispatch_success_failure_defect_and_absent_handler() {
     let missing = tool::dispatch(&BTreeMap::new(), &call()).await.unwrap();
     assert!(matches!(
@@ -77,7 +77,7 @@ async fn dispatch_success_failure_defect_and_absent_handler() {
         Err(DispatchError::Defect(_))
     ));
 }
-#[tokio::test]
+#[compio::test]
 async fn decoder_and_success_encoder_failure_are_nonexecutable() {
     for input_failure in [true, false] {
         let mut item = Tool::dynamic(definition())

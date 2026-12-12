@@ -9,7 +9,7 @@ use ycoding_core::resources::{
 use ycoding_schema::{DomainDecode, location, parse_json, schema::NonNegativeInt};
 use ycoding_store::{Metadata, Options, Store, native};
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_refresh_requests_coalesce_until_publication() {
     let store = Store::disposable(
         Options::core(),
@@ -52,7 +52,7 @@ async fn repeated_refresh_requests_coalesce_until_publication() {
     service.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_refresh_requests_one_preparation_wake() {
     let store = Store::disposable(
         Options::core(),

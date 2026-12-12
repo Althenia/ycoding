@@ -1,6 +1,6 @@
 use super::{key, store::Service};
+use maitake_sync::WaitQueue;
 use std::sync::Weak;
-use tokio::sync::Notify;
 use ycoding_schema::LosslessString;
 use ycoding_store::{
     Error, TableSpec,
@@ -58,7 +58,10 @@ impl Service {
             && usage_cells::ready(&snapshot)?)
     }
 
-    pub fn wake_on_view_progress(&self, wake: Weak<Notify>) -> usage_cells::ValidationSubscription {
+    pub fn wake_on_view_progress(
+        &self,
+        wake: Weak<WaitQueue>,
+    ) -> usage_cells::ValidationSubscription {
         let validation_wake = wake.clone();
         self.client.observe_commits(move |tables| {
             let Some(wake) = wake.upgrade() else {
@@ -69,13 +72,13 @@ impl Service {
                 || tables.contains(&usage_cells::BackfillTable::NAME)
                 || tables.contains(&ycoding_store::resources::SequenceTable::NAME)
             {
-                wake.notify_one();
+                wake.wake();
             }
             true
         });
         usage_cells::on_validated(&self.client, move || {
             if let Some(wake) = validation_wake.upgrade() {
-                wake.notify_one();
+                wake.wake();
             }
         })
     }

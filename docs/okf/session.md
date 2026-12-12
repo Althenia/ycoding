@@ -33,7 +33,7 @@ YCoding admits a prompt in one store transaction that appends the durable event 
 
 ## Execution Ownership
 
-`Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
+`Execution::wake` hands a YCoding Session to the run coordinator, which keeps one drain entry per Session ID and pins that Session deterministically onto one `compio` core in `CorePool` by FNV-1a Session-ID hash (`apps/core/src/exec.rs`), so that a second wake for a running Session sets a pending-wake flag while different Sessions drain concurrently across cores.[^arch-doc] YCoding Session execution ownership is process-local, and every runtime that opens a store file takes its lock file so a second runtime cannot open the same store.[^arch-doc]
 
 ## Prompt Delivery and Promotion
 

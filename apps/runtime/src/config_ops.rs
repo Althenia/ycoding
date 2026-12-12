@@ -164,10 +164,11 @@ async fn configure_provider(
     }
     let configuration = platform.config.clone();
     let id = input.provider_id.clone();
-    let written = tokio::task::spawn_blocking(move || configuration.write_provider(scope, &input))
-        .await
-        .map_err(|_| Failure::Unavailable("Configuration writer failed".into()))?
-        .map_err(Failure::ConfigurationWrite)?;
+    let written =
+        ycoding_core::exec::spawn_blocking(move || configuration.write_provider(scope, &input))
+            .await
+            .map_err(|_| Failure::Unavailable("Configuration writer failed".into()))?
+            .map_err(Failure::ConfigurationWrite)?;
     if (before.refresh)().await.is_err() {
         return Err(Failure::ConfigurationPartial {
             target: written,
@@ -224,11 +225,12 @@ pub(crate) async fn configure_mcp(
     let name = convert::domain(&request.payload.name)?;
     let owned_name = name.clone();
     let configuration = platform.config.clone();
-    let written =
-        tokio::task::spawn_blocking(move || configuration.write_mcp(scope, &owned_name, &input))
-            .await
-            .map_err(|_| Failure::Unavailable("Configuration writer failed".into()))?
-            .map_err(Failure::ConfigurationWrite)?;
+    let written = ycoding_core::exec::spawn_blocking(move || {
+        configuration.write_mcp(scope, &owned_name, &input)
+    })
+    .await
+    .map_err(|_| Failure::Unavailable("Configuration writer failed".into()))?
+    .map_err(Failure::ConfigurationWrite)?;
     if (before.refresh)().await.is_err() {
         return Err(Failure::ConfigurationPartial {
             target: written,

@@ -5,12 +5,12 @@ use super::{
     service::Invoke,
     types::*,
 };
+use see::sync as watch;
 use serde_json::Value;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
 
 pub struct Client {
     pub native: Arc<NativeClient>,
@@ -108,7 +108,7 @@ impl Client {
                 {
                     return Ok(launched);
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                crate::exec::sleep(Duration::from_millis(50)).await;
             }
             return Err(NativeError::new(
                 Code::UnknownOutcome,

@@ -20,6 +20,7 @@ mod title;
 pub mod unfinished_ending;
 
 use crate::resources::recall::candidate::{Method as RecallMethod, Reason as RecallReason};
+use futures_util::FutureExt;
 pub use ingress::{CommandInput, IngressError, ShellInput};
 pub use notifier::mcp_notifier;
 pub use ycoding_ai::route::Executor;
@@ -73,7 +74,7 @@ impl Clock for WallClock {
         chrono::Utc::now().timestamp_millis()
     }
     fn sleep(&self, milliseconds: u64) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(tokio::time::sleep(std::time::Duration::from_millis(
+        Box::pin(crate::exec::sleep(std::time::Duration::from_millis(
             milliseconds,
         )))
     }
@@ -109,7 +110,7 @@ pub struct Services {
 struct Work {
     attribution: Attribution,
     assistant: session_message::Id,
-    tasks: tokio::sync::Mutex<tokio::task::JoinSet<Outcome>>,
+    tasks: maitake_sync::Mutex<crate::exec::JoinSet<Outcome>>,
     cancellation: code_mode::Cancellation,
     progress_error: Mutex<Option<Error>>,
     usage: Mutex<Option<JsonValue>>,
@@ -145,7 +146,7 @@ impl Work {
         Self {
             attribution,
             assistant,
-            tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
+            tasks: maitake_sync::Mutex::new(crate::exec::JoinSet::new()),
             cancellation: code_mode::Cancellation::default(),
             progress_error: Mutex::new(None),
             usage: Mutex::new(None),
@@ -261,10 +262,10 @@ struct Inner {
     advisory: Option<Arc<crate::tools::builtin::conversation_compact::Advisor>>,
     active: Mutex<BTreeMap<session::Id, Arc<Work>>>,
     active_acp: Mutex<BTreeMap<session::Id, AcpSlot>>,
-    ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<tokio::sync::Mutex<()>>>>,
+    ingress: Mutex<BTreeMap<ycoding_schema::LosslessString, Arc<maitake_sync::Mutex<()>>>>,
 }
-type ActiveHarnessRun = Arc<tokio::sync::Mutex<HarnessRun>>;
-type ActiveAcpRun = Arc<tokio::sync::Mutex<antigravity::Run>>;
+type ActiveHarnessRun = Arc<maitake_sync::Mutex<HarnessRun>>;
+type ActiveAcpRun = Arc<maitake_sync::Mutex<antigravity::Run>>;
 
 /// A Session's ACP connection, kept between drains so follow-up turns reuse the live agent
 /// session instead of relaunching it. `idle_since` is set while no drain owns the run.
@@ -300,8 +301,8 @@ pub(crate) fn command_cues() -> &'static CommandCues {
 }
 struct TitleTask {
     cancellation: code_mode::Cancellation,
-    done: tokio::sync::watch::Receiver<bool>,
-    task: tokio::task::JoinHandle<Result<(), String>>,
+    done: see::sync::Receiver<bool>,
+    task: crate::exec::TaskHandle<Result<(), String>>,
 }
 #[derive(Clone)]
 pub struct Local(Arc<Inner>);
@@ -1407,11 +1408,11 @@ impl Local {
 
     async fn run(&self, request: DrainRequest) -> Outcome {
         let Some(hooks) = self.0.harness.get().cloned() else {
-            return self.run_steps(request, &mut None).await;
+            return Box::pin(self.run_steps(request, &mut None)).await;
         };
         let id = request.session_id.clone();
         let Some(session) = self.0.services.store.get(&id)? else {
-            return self.run_steps(request, &mut None).await;
+            return Box::pin(self.run_steps(request, &mut None)).await;
         };
         let lifecycle = self.start_harness_run(&id)?;
         let before = {
@@ -1441,7 +1442,7 @@ impl Local {
             failed: run.is_none(),
         };
         let after = self.last_message(&id);
-        let outcome = self.run_steps(request, &mut run).await;
+        let outcome = Box::pin(self.run_steps(request, &mut run)).await;
         if let Some(run) = run {
             let evidence = self.evidence(&task.session, after);
             let ran = outcome
@@ -1476,7 +1477,7 @@ impl Local {
             None,
         )?;
         Ok(entry
-            .insert(Arc::new(tokio::sync::Mutex::new(HarnessRun {
+            .insert(Arc::new(maitake_sync::Mutex::new(HarnessRun {
                 id,
                 phase: HarnessRunPhase::Before(receipt),
             })))
@@ -1669,8 +1670,7 @@ impl Local {
             .map_err(|_| error("instructions", "Instruction source keys are duplicated"))?;
             let ceiling = local.tool_ceiling(&session)?;
             let sources = match &local.0.instructions {
-                Some(context) => context
-                    .sources(sources, agent, &ceiling)
+                Some(context) => Box::pin(context.sources(sources, agent, &ceiling))
                     .await
                     .map_err(|_| {
                         error(
@@ -1889,24 +1889,22 @@ impl Local {
             };
             let resolution = if let Some(context) = &provider_context {
                 let mut cancellation = request.cancellation.clone();
-                tokio::select! {
-                    biased;
-                    reason = cancellation.cancelled() => {
+                futures_util::select_biased! {
+                    reason = cancellation.cancelled().fuse() => {
                         context.cancellation.cancel();
                         return Err(Error::Interrupted(reason));
                     }
-                    resolved = local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context), antigravity_run) => resolved,
+                    resolved = Box::pin(local.resolve_attempt(&selection, &saved, saved_binding.as_ref(), Some(context), antigravity_run)).fuse() => resolved,
                 }
             } else {
-                local
-                    .resolve_attempt(
-                        &selection,
-                        &saved,
-                        saved_binding.as_ref(),
-                        None,
-                        antigravity_run,
-                    )
-                    .await
+                Box::pin(local.resolve_attempt(
+                    &selection,
+                    &saved,
+                    saved_binding.as_ref(),
+                    None,
+                    antigravity_run,
+                ))
+                .await
             };
             drop(bound_acp);
             let (resolution, unavailable) = match resolution {
@@ -1930,16 +1928,15 @@ impl Local {
                     let lifecycle =
                         skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
                     let mut trace = super::activation::Trace::new();
-                    let prepared = local
-                        .resolve_requested_skills(
-                            &session,
-                            agent,
-                            &ceiling,
-                            std::slice::from_ref(&input),
-                            &lifecycle,
-                            &mut trace,
-                        )
-                        .await?;
+                    let prepared = Box::pin(local.resolve_requested_skills(
+                        &session,
+                        agent,
+                        &ceiling,
+                        std::slice::from_ref(&input),
+                        &lifecycle,
+                        &mut trace,
+                    ))
+                    .await?;
                     match services
                         .store
                         .promote_input_with_cues(
@@ -2076,16 +2073,15 @@ impl Local {
                         skill::lifecycle_cues(&services.store.client.snapshot()?, &session.id)?;
                     if !lifecycle.is_empty() {
                         let mut trace = super::activation::Trace::new();
-                        let prepared = local
-                            .resolve_requested_skills(
-                                &session,
-                                agent,
-                                &ceiling,
-                                &[],
-                                &lifecycle,
-                                &mut trace,
-                            )
-                            .await?;
+                        let prepared = Box::pin(local.resolve_requested_skills(
+                            &session,
+                            agent,
+                            &ceiling,
+                            &[],
+                            &lifecycle,
+                            &mut trace,
+                        ))
+                        .await?;
                         local
                             .activate_skills(&session, &assembly, prepared, Some(&mut trace))
                             .await?;
@@ -2598,16 +2594,15 @@ impl Local {
                 } else if let Some(analyzer) = &services.image_analyzer {
                     let mut image_session = session.clone();
                     image_session.model = Some(selection.clone());
-                    analyzer
-                        .descriptions_for_history(
-                            &loaded,
-                            &services.attachments,
-                            &image_session,
-                            Some(&resolved.info.capabilities),
-                            &code_mode::Cancellation::default(),
-                        )
-                        .await
-                        .map_err(|_| error("image.analysis", "Image analysis cancelled"))?
+                    Box::pin(analyzer.descriptions_for_history(
+                        &loaded,
+                        &services.attachments,
+                        &image_session,
+                        Some(&resolved.info.capabilities),
+                        &code_mode::Cancellation::default(),
+                    ))
+                    .await
+                    .map_err(|_| error("image.analysis", "Image analysis cancelled"))?
                 } else {
                     let collected = super::image_analyzer::collect(&loaded, &services.attachments);
                     let reason = if services
@@ -3045,19 +3040,18 @@ impl Local {
                     context_safety_margin_tokens: services.compaction.context_safety_margin_tokens,
                 });
             {
-                let gate = local
-                    .ensure_within_limit(compaction::GateInput {
-                        agent: &agent.id,
-                        session: &session,
-                        selection: &selection,
-                        context_window,
-                        request: &prepared,
-                        history: &loaded,
-                        output_limit: resolved.info.limit.output.get(),
-                        force: overflow == Some(Overflow::Pending),
-                        fallback: route.current.is_some(),
-                    })
-                    .await?;
+                let gate = Box::pin(local.ensure_within_limit(compaction::GateInput {
+                    agent: &agent.id,
+                    session: &session,
+                    selection: &selection,
+                    context_window,
+                    request: &prepared,
+                    history: &loaded,
+                    output_limit: resolved.info.limit.output.get(),
+                    force: overflow == Some(Overflow::Pending),
+                    fallback: route.current.is_some(),
+                }))
+                .await?;
                 match gate {
                     compaction::Gate::Proceed => (),
                     compaction::Gate::Restart => {
@@ -3508,16 +3502,15 @@ impl Local {
                 work.queue.clone(),
             );
             publisher.reject_local_tools = recovery;
-            let result = local
-                .attempt(
-                    &prepared,
-                    &mut publisher,
-                    &inputs,
-                    materialized,
-                    &agent.id,
-                    &work,
-                )
-                .await;
+            let result = Box::pin(local.attempt(
+                &prepared,
+                &mut publisher,
+                &inputs,
+                materialized,
+                &agent.id,
+                &work,
+            ))
+            .await;
             let tools = local.join_tools(&work).await;
             let result = result.and_then(|end| tools.map(|()| end));
             let result = result.and_then(|end| {
@@ -3920,16 +3913,15 @@ impl Local {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .ended = None;
-            match self
-                .physical(
-                    &current,
-                    publisher,
-                    tools.clone(),
-                    agent,
-                    work,
-                    &mut consumption,
-                )
-                .await
+            match Box::pin(self.physical(
+                &current,
+                publisher,
+                tools.clone(),
+                agent,
+                work,
+                &mut consumption,
+            ))
+            .await
             {
                 Ok(()) => return Ok(AttemptEnd::Finished),
                 Err(AttemptError::Local(error)) => return Err(error),
@@ -4215,9 +4207,7 @@ impl Local {
             outcome: super::generation_meter::Outcome::Cancelled,
         };
         let result = async {
-            let opening = services
-                .executor
-                .stream(request);
+            let opening = Box::pin(services.executor.stream(request));
             let provider_stalled = async || {
                 let stall = stall.as_ref().expect("goal stall enabled");
                 stall.record("provider.stalled", &model_unit).await?;
@@ -4327,7 +4317,7 @@ impl Local {
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 let settled = matches!(event, llm::Event::StepFinish { .. });
-                let call = publisher.push(event, services.clock.now()).await?;
+                let call = Box::pin(publisher.push(event, services.clock.now())).await?;
                 if settled {
                     self.publish_diagnostics(request, publisher, work)?;
                 }
@@ -4438,9 +4428,9 @@ impl Local {
                         let result = match &stall {
                             Some(stall) => {
                                 let wake = waits.as_ref().map(|waits| waits.lock().unwrap_or_else(|error| error.into_inner()).wake.clone());
-                                let result = tokio::select! {
-                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || match &waits { Some(waits) => waits.lock().unwrap_or_else(|error| error.into_inner()).waiting(), None => Ok(false) }, wake.as_deref()) => result?,
-                                    () = cancellation.cancelled() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)),
+                                let result = futures_util::select! {
+                                    result = activity.watch(invocation, stall.seconds.saturating_mul(1000), || match &waits { Some(waits) => waits.lock().unwrap_or_else(|error| error.into_inner()).waiting(), None => Ok(false) }, wake.as_deref()).fuse() => result?,
+                                    () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)),
                                 };
                                 match result {
                                     Some(result) => result,
@@ -4452,7 +4442,7 @@ impl Local {
                                     }
                                 }
                             }
-                            None => tokio::select! { result = invocation => result, () = cancellation.cancelled() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)) },
+                            None => futures_util::select! { result = invocation.fuse() => result, () = cancellation.cancelled().fuse() => return Err(Error::Interrupted(super::run_coordinator::InterruptReason::User)), },
                         };
                         match result {
                             Ok(settlement) => {
@@ -5228,7 +5218,7 @@ impl Local {
                 }
                 Ok(())
             };
-            let (cleanup, (), ()) = tokio::join!(cleanup, cancel_acp, cancel_claude);
+            let (cleanup, (), ()) = futures_util::join!(cleanup, cancel_acp, cancel_claude);
             let title = local.settle_title(&id, failed).await;
             let cleaned = cleanup.and(title);
             let recorded = match lifecycle {
@@ -5254,7 +5244,7 @@ impl Local {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let run = slots.entry(id.clone()).or_insert_with(|| AcpSlot {
-            run: Arc::new(tokio::sync::Mutex::new(antigravity::Run::default())),
+            run: Arc::new(maitake_sync::Mutex::new(antigravity::Run::default())),
             idle_since: None,
         });
         run.idle_since = None;
@@ -5273,11 +5263,12 @@ impl Local {
             .collect::<Vec<_>>();
         drop(slots);
         if !evicted.is_empty() {
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 for slot in evicted {
                     slot.run.lock().await.cancel().await;
                 }
-            });
+            })
+            .detach();
         }
         run
     }
@@ -5367,7 +5358,7 @@ impl Local {
                     let _ = receipt.await;
                 }
             };
-        tokio::join!(cancel_acp, cancel_claude, remove_kv);
+        futures_util::join!(cancel_acp, cancel_claude, remove_kv);
     }
 }
 

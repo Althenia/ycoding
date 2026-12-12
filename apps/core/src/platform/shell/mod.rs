@@ -9,25 +9,23 @@ use super::{
     sandbox,
 };
 use crate::{
+    exec::TaskHandle,
     resources::config::{Configuration, Roots},
     session::autonomy::{self, ExecutionMode},
 };
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
     io,
     path::PathBuf,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    io::AsyncWriteExt,
-    sync::{broadcast, watch},
-    task::JoinHandle,
 };
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue,
@@ -71,7 +69,7 @@ struct Active {
     control: OnceLock<Control>,
     done: Mutex<watch::Sender<Option<Settlement>>>,
     removing: AtomicBool,
-    task: tokio::sync::Mutex<Option<JoinHandle<io::Result<()>>>>,
+    task: maitake_sync::Mutex<Option<TaskHandle<io::Result<()>>>>,
     lifetime: Mutex<Option<Box<dyn Send>>>,
 }
 impl Active {
@@ -83,7 +81,7 @@ impl Active {
             control: OnceLock::new(),
             done: Mutex::new(watch::channel(None).0),
             removing: AtomicBool::new(false),
-            task: tokio::sync::Mutex::new(None),
+            task: maitake_sync::Mutex::new(None),
             lifetime: Mutex::new(None),
         })
     }
@@ -114,7 +112,7 @@ impl Active {
     }
     fn fail(&self, error: &io::Error) {
         let mut done = self.done();
-        done.send_replace(Some(Err((error.kind(), error.to_string()))));
+        let _ = done.send_replace(Some(Err((error.kind(), error.to_string()))));
         *done = watch::channel(None).0;
     }
 }
@@ -133,7 +131,8 @@ pub struct Shell {
     output_directory: PathBuf,
     owner: Arc<()>,
     state: Arc<Mutex<State>>,
-    events: broadcast::Sender<Event>,
+    events: async_broadcast::Sender<Event>,
+    _events_inactive: async_broadcast::InactiveReceiver<Event>,
     ledger: ledger::Ledger,
     ledger_owner: Option<ledger::Process>,
     autonomy: autonomy::Service,
@@ -161,7 +160,10 @@ impl Shell {
             ));
         }
         let output_directory = roots.data.join("shell").join(project);
-        tokio::fs::create_dir_all(&output_directory).await?;
+        crate::exec::fs::create_dir_all(&output_directory).await?;
+        let (mut events, events_rx) = async_broadcast::broadcast(128);
+        events.set_overflow(true);
+        let _events_inactive = events_rx.deactivate();
         Ok(Self {
             event_source: Default::default(),
             directory,
@@ -171,7 +173,8 @@ impl Shell {
                 sessions: HashMap::new(),
                 exited: VecDeque::new(),
             })),
-            events: broadcast::channel(128).0,
+            events,
+            _events_inactive,
             ledger: ledger::Ledger::new(store.clone()),
             ledger_owner: ledger::identify(std::process::id()).await,
             autonomy: autonomy::Service::new(store),
@@ -188,8 +191,8 @@ impl Shell {
         self.system = system;
         self
     }
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
-        self.events.subscribe()
+    pub fn subscribe(&self) -> async_broadcast::Receiver<Event> {
+        self.events.new_receiver()
     }
     pub fn with_shell_options(mut self, selection: select::Options) -> Self {
         self.selection = selection;
@@ -335,11 +338,17 @@ impl Shell {
         let id =
             Id::decode(&JsonValue::String(id_text.clone().into())).map_err(io::Error::other)?;
         let file = self.output_directory.join(format!("{id_text}.out"));
-        let stream = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)
-            .await?;
+        let stream = crate::exec::spawn_blocking({
+            let path = file.clone();
+            move || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
         let cwd = state
             .process
             .cwd
@@ -349,7 +358,7 @@ impl Shell {
             Ok(process) => process,
             Err(error) => {
                 drop(stream);
-                tokio::fs::remove_file(&file).await?;
+                crate::exec::fs::remove_file(&file).await?;
                 return Err(error);
             }
         };
@@ -366,7 +375,7 @@ impl Shell {
             process.terminate(Termination::Killed).await?;
             process.wait().await?;
             drop(stream);
-            tokio::fs::remove_file(&file).await?;
+            crate::exec::fs::remove_file(&file).await?;
             return Err(io::Error::other(error));
         }
         let metadata = state.input.metadata.unwrap_or_default();
@@ -399,7 +408,7 @@ impl Shell {
         parts.created(&created)?;
         let memory = state.memory_limit_mb;
         let session = active.clone();
-        *active.task.lock().await = Some(tokio::spawn(async move {
+        *active.task.lock().await = Some(crate::exec::spawn_local(async move {
             settle_session(&parts, &session, &mut process, stream, output, memory).await
         }));
         Ok(info)
@@ -499,13 +508,13 @@ impl Shell {
             state.exited.retain(|exited| exited != id);
         }
         self.ledger.release(id).await.map_err(io::Error::other)?;
-        tokio::fs::remove_file(&session.file).await?;
+        crate::exec::fs::remove_file(&session.file).await?;
         self.event_source
             .emit(crate::event_feed::Data::ShellDeleted(Box::new(
                 ycoding_schema::shell::DeletedData { id: id.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Deleted(id.clone()));
+        let _ = self.events.try_broadcast(Event::Deleted(id.clone()));
         Ok(())
     }
     pub async fn shutdown(&self) -> io::Result<()> {
@@ -590,10 +599,15 @@ impl Drop for Shell {
 async fn wait(session: &Active) -> io::Result<Info> {
     let mut done = session.done().subscribe();
     loop {
-        if let Some(result) = done.borrow().clone() {
+        if let Some(result) = done.borrow_and_update().clone() {
             return result.map_err(|(kind, message)| io::Error::new(kind, message));
         }
-        done.changed().await.map_err(io::Error::other)?;
+        if let Err(error) = done.changed().await {
+            if let Some(result) = done.borrow_and_update().clone() {
+                return result.map_err(|(kind, message)| io::Error::new(kind, message));
+            }
+            return Err(io::Error::other(error));
+        }
     }
 }
 async fn join(session: &Active) -> io::Result<()> {
@@ -605,24 +619,40 @@ async fn join(session: &Active) -> io::Result<()> {
 async fn drive(
     session: &Active,
     process: &mut process::Process,
-    mut file: tokio::fs::File,
-    mut output: tokio::sync::mpsc::Receiver<process::Chunk>,
+    stream: std::fs::File,
+    output: process::OutputReceiver,
     memory: Option<u64>,
     probe: &Arc<dyn MemoryProbe>,
 ) -> io::Result<Option<Info>> {
+    let mut file = Some(stream);
     let control = process.control();
     let capture = async {
         let mut failure = None;
-        while let Some(chunk) = output.recv().await {
+        while let Ok(chunk) = output.recv().await {
             if failure.is_some() {
                 continue;
             }
-            match file.write_all(&chunk.bytes).await {
-                Ok(()) => {
-                    session.size.fetch_add(chunk.bytes.len(), Ordering::Release);
+            let len = chunk.bytes.len();
+            let bytes = chunk.bytes;
+            let mut owned = file.take().expect("shell capture file present");
+            let write_result = crate::exec::spawn_blocking(move || {
+                use std::io::Write;
+                let res = owned.write_all(&bytes);
+                (res, owned)
+            })
+            .await;
+            match write_result {
+                Ok((Ok(()), returned)) => {
+                    file = Some(returned);
+                    session.size.fetch_add(len, Ordering::Release);
+                }
+                Ok((Err(error), returned)) => {
+                    file = Some(returned);
+                    failure = Some(error);
+                    let _ = control.terminate(Termination::Killed).await;
                 }
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Some(io::Error::other(error));
                     let _ = control.terminate(Termination::Killed).await;
                 }
             }
@@ -630,7 +660,7 @@ async fn drive(
         if let Some(error) = failure {
             return Err(error);
         }
-        file.flush().await
+        Ok(())
     };
     let monitor = async {
         if memory.is_none() {
@@ -644,7 +674,7 @@ async fn drive(
         };
         let interval = Duration::from_millis(250);
         loop {
-            tokio::time::sleep(interval).await;
+            crate::exec::sleep(interval).await;
             match probe.sample(control.pid()).await {
                 Ok(Some((current, resident))) if current == initial.0 => {
                     if memory.is_some_and(|limit| resident > limit * 1024) {
@@ -670,31 +700,65 @@ async fn drive(
         }
     };
     let settle = async {
-        tokio::pin!(monitor);
-        tokio::select! {
-            exit = process.wait() => exit,
-            monitored = &mut monitor => {
-                if let Err(error) = monitored { process.wait().await?; return Err(error); }
+        enum SettleEvent {
+            Exit(io::Result<process::Exit>),
+            Monitored(io::Result<()>),
+        }
+        let event = {
+            let mut monitor = pin!(monitor.fuse());
+            let mut wait = pin!(process.wait().fuse());
+            futures_util::select! {
+                exit = wait => SettleEvent::Exit(exit),
+                monitored = monitor => SettleEvent::Monitored(monitored),
+            }
+        };
+        match event {
+            SettleEvent::Exit(exit) => exit,
+            SettleEvent::Monitored(monitored) => {
+                if let Err(error) = monitored {
+                    process.wait().await?;
+                    return Err(error);
+                }
                 process.wait().await
             }
         }
     };
     let mut failures = control.teardown();
-    let joined = async { tokio::join!(settle, capture) };
-    tokio::pin!(joined);
+    let mut joined = pin!(futures_util::future::join(settle, capture).fuse());
     let mut watching = true;
     let (exit, capture) = loop {
-        tokio::select! {
-            done = &mut joined => break done,
-            changed = failures.changed(), if watching => match changed {
-                Ok(()) => {
-                    let failure = failures.borrow_and_update().failure.clone();
-                    if let Some((kind, message)) = failure {
-                        session.fail(&io::Error::new(kind, message));
-                    }
+        if !watching {
+            break joined.await;
+        }
+        enum WatchEvent<T> {
+            Done(T),
+            Changed(Result<(), see::error::RecvError>),
+        }
+        let event = {
+            let mut changed = pin!(failures.changed().fuse());
+            futures_util::select! {
+                done = joined => WatchEvent::Done(done),
+                changed = changed => WatchEvent::Changed(changed),
+            }
+        };
+        match event {
+            WatchEvent::Done(done) => break done,
+            WatchEvent::Changed(Ok(())) => {
+                let failure = failures.borrow_and_update().failure.clone();
+                if let Some((kind, message)) = failure {
+                    session.fail(&io::Error::new(kind, message));
                 }
-                Err(_) => watching = false,
-            },
+            }
+            WatchEvent::Changed(Err(_)) => {
+                let guard = failures.borrow_and_update();
+                if guard.has_changed()
+                    && let Some((kind, message)) = guard.failure.clone()
+                {
+                    drop(guard);
+                    session.fail(&io::Error::new(kind, message));
+                }
+                watching = false;
+            }
         }
     };
     let exit = exit?;
@@ -724,7 +788,7 @@ fn poison<T>(_: std::sync::PoisonError<T>) -> io::Error {
 #[derive(Clone)]
 struct Parts {
     state: std::sync::Weak<Mutex<State>>,
-    events: broadcast::Sender<Event>,
+    events: async_broadcast::Sender<Event>,
     event_source: crate::event_feed::EventSource,
     ledger: ledger::Ledger,
     probe: Arc<dyn MemoryProbe>,
@@ -736,7 +800,9 @@ impl Parts {
                 ycoding_schema::shell::CreatedData { info: info.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Created(Box::new(info.clone())));
+        let _ = self
+            .events
+            .try_broadcast(Event::Created(Box::new(info.clone())));
         Ok(())
     }
     fn deleted(&self, id: &Id) -> io::Result<()> {
@@ -745,7 +811,7 @@ impl Parts {
                 ycoding_schema::shell::DeletedData { id: id.clone() },
             )))
             .map_err(io::Error::other)?;
-        let _ = self.events.send(Event::Deleted(id.clone()));
+        let _ = self.events.try_broadcast(Event::Deleted(id.clone()));
         Ok(())
     }
 }
@@ -753,8 +819,8 @@ async fn settle_session(
     parts: &Parts,
     session: &Arc<Active>,
     process: &mut process::Process,
-    stream: tokio::fs::File,
-    output: tokio::sync::mpsc::Receiver<process::Chunk>,
+    stream: std::fs::File,
+    output: process::OutputReceiver,
     memory: Option<u64>,
 ) -> io::Result<()> {
     let result = drive(session, process, stream, output, memory, &parts.probe).await;
@@ -775,7 +841,7 @@ async fn settle_session(
                     exited.clone(),
                 )))
                 .map_err(io::Error::other)?;
-            let _ = parts.events.send(Event::Exited(exited));
+            let _ = parts.events.try_broadcast(Event::Exited(exited));
             let evicted = if let Some(state) = parts.state.upgrade() {
                 let mut state = state.lock().map_err(poison)?;
                 state.exited.push_back(info.id);
@@ -791,7 +857,7 @@ async fn settle_session(
             if let Some(evicted) = evicted {
                 let id = evicted.info.lock().map_err(poison)?.id.clone();
                 parts.ledger.release(&id).await.map_err(io::Error::other)?;
-                tokio::fs::remove_file(&evicted.file).await?;
+                crate::exec::fs::remove_file(&evicted.file).await?;
                 parts.deleted(&id)?;
             }
             Ok(())

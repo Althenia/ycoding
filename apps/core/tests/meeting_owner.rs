@@ -1,10 +1,10 @@
+use maitake_sync::WaitQueue;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::config::{AnalysisModel, MeetingConfig, TranscriptionConfig};
 use ycoding_core::meeting::discovery::Control;
@@ -20,7 +20,7 @@ use ycoding_core::meeting::transcription::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("owner settings test exceeded 25 seconds")
 }
@@ -173,9 +173,9 @@ struct Fixture {
     service: Option<MeetingService>,
     registry: Arc<Registry>,
     created: Created,
-    hold: Arc<Notify>,
-    held: Arc<Notify>,
-    http: reqwest::Client,
+    hold: Arc<WaitQueue>,
+    held: Arc<WaitQueue>,
+    http: cyper::Client,
 }
 
 impl Fixture {
@@ -193,9 +193,12 @@ impl Fixture {
                 calls: Mutex::new(Vec::new()),
             }),
             created: Created::default(),
-            hold: Arc::new(Notify::new()),
-            held: Arc::new(Notify::new()),
-            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            hold: Arc::new(WaitQueue::new()),
+            held: Arc::new(WaitQueue::new()),
+            http: ycoding_core::exec::http_client_builder()
+                .no_proxy()
+                .build()
+                .unwrap(),
         };
         fixture.service = Some(fixture.launch(config).await);
         let database = fixture.service().runtime().database().clone();
@@ -238,8 +241,8 @@ impl Fixture {
             let (hold, held) = (hold.clone(), held.clone());
             Box::pin(async move {
                 if prompt.contains("\"question\":\"hold\"") {
-                    held.notify_one();
-                    hold.notified().await;
+                    held.wake();
+                    let _ = hold.wait().await;
                 }
                 Ok(if prompt.contains("\"question\":") {
                     "Advisory answer [segment-1]".to_owned()
@@ -307,13 +310,17 @@ impl Fixture {
             Some(body) => self
                 .http
                 .post(url)
+                .unwrap()
                 .header("content-type", "application/json")
+                .unwrap()
                 .body(body.to_string()),
-            None => self.http.get(url),
+            None => self.http.get(url).unwrap(),
         };
         let response = request
             .header("origin", self.url())
+            .unwrap()
             .header("authorization", format!("Bearer {token}"))
+            .unwrap()
             .send()
             .await
             .unwrap();
@@ -411,7 +418,7 @@ fn quiet() -> Value {
     json!({ "analysis": { "incremental": false } })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_read_returns_live_catalog_and_registry_inventory_without_calling_tools() {
     bounded(async {
         let f = Fixture::start(quiet(), inventory()).await;
@@ -451,7 +458,7 @@ async fn owner_read_returns_live_catalog_and_registry_inventory_without_calling_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_read_reports_profiles_only_when_the_catalog_does_and_fails_explicitly_on_catalog_errors()
  {
     bounded(async {
@@ -483,7 +490,7 @@ async fn owner_read_reports_profiles_only_when_the_catalog_does_and_fails_explic
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_update_rejects_selections_absent_from_live_inventory_and_persists_nothing() {
     bounded(async {
         let mut profiled = inventory();
@@ -534,7 +541,7 @@ async fn owner_update_rejects_selections_absent_from_live_inventory_and_persists
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_update_persists_through_settings_and_applies_active_bindings_to_new_retrieval() {
     bounded(async {
         let f = Fixture::start(quiet(), inventory()).await;
@@ -609,7 +616,7 @@ async fn owner_update_persists_through_settings_and_applies_active_bindings_to_n
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabling_a_connector_or_turning_connectors_off_needs_no_live_tools_but_enabling_does() {
     bounded(async {
         let f = Fixture::start(quiet(), inventory()).await;
@@ -655,7 +662,7 @@ async fn disabling_a_connector_or_turning_connectors_off_needs_no_live_tools_but
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_ask_model_selects_future_question_sessions_only_and_never_rebinds_analysis() {
     bounded(async {
         let f = Fixture::start(quiet(), inventory()).await;
@@ -700,7 +707,7 @@ async fn saved_ask_model_selects_future_question_sessions_only_and_never_rebinds
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inherited_ask_model_captures_the_explicit_analysis_selection_with_its_profile() {
     bounded(async {
         let analysis =
@@ -754,7 +761,7 @@ async fn inherited_ask_model_captures_the_explicit_analysis_selection_with_its_p
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_new_one() {
     bounded(async {
         let f = Arc::new(Fixture::start(quiet(), inventory()).await);
@@ -768,12 +775,12 @@ async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_
             .0,
             200
         );
-        let held = f.held.notified();
+        let held = f.held.wait();
         let pending = {
             let (f, key) = (f.clone(), key.clone());
-            tokio::spawn(async move { f.ask(&key, "hold").await })
+            ycoding_core::exec::spawn(async move { f.ask(&key, "hold").await })
         };
-        held.await;
+        let _ = held.await;
         assert_eq!(f.last_created(), (None, explicit("m1", Some("fast"), None)));
         let (status, settings) = f
             .save(
@@ -785,7 +792,7 @@ async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_
         assert_eq!(settings["askModel"]["variant"], "deep");
         let (_, state) = f.request("/view/state", &key, None).await;
         assert_eq!(state["ask"]["busy"], true);
-        f.hold.notify_one();
+        f.hold.wake();
         assert_eq!(pending.await.unwrap()["status"], "answered");
         assert_eq!(f.created.lock().unwrap().len(), 1);
         f.ask(&key, "After the change?").await;
@@ -795,7 +802,7 @@ async fn an_in_flight_question_keeps_its_admitted_model_while_the_owner_saves_a_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn knowledge_only_saves_preserve_a_saved_variant_the_catalog_no_longer_reports() {
     bounded(async {
         let f = Fixture::start(quiet(), inventory()).await;
@@ -825,7 +832,7 @@ async fn knowledge_only_saves_preserve_a_saved_variant_the_catalog_no_longer_rep
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_read_keeps_every_inventory_entry_and_fails_instead_of_truncating_beyond_the_bound() {
     bounded(async {
         let mut large = inventory();
@@ -892,7 +899,7 @@ async fn owner_read_keeps_every_inventory_entry_and_fails_instead_of_truncating_
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn saved_owner_settings_survive_restart_while_each_bridge_issues_a_fresh_owner_key() {
     bounded(async {
         let mut f = Fixture::start(quiet(), inventory()).await;
@@ -919,7 +926,7 @@ async fn saved_owner_settings_survive_restart_while_each_bridge_issues_a_fresh_o
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn a_failed_settings_write_keeps_the_previous_configuration_live() {
     use std::os::unix::fs::PermissionsExt;
     bounded(async {

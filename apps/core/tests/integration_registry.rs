@@ -44,7 +44,7 @@ fn oauth() -> resources::Secret {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn draft_reference_order_and_equal_name_ties_preserve_ts_map_insertion_order() {
     let store = store();
     let registry = Registry::new(Service::new(store.client()), BTreeMap::new());
@@ -75,7 +75,7 @@ async fn draft_reference_order_and_equal_name_ties_preserve_ts_map_insertion_ord
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn scoped_transforms_restore_previous_registration_and_deduplicate_method_identity() {
     let store = store();
     let registry = Registry::new(Service::new(store.client()), BTreeMap::new());
@@ -139,7 +139,7 @@ async fn scoped_transforms_restore_previous_registration_and_deduplicate_method_
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stored_active_then_newest_profiles_precede_environment_method_order() {
     let store = store();
     let service = Service::new(store.client());
@@ -210,7 +210,7 @@ async fn stored_active_then_newest_profiles_precede_environment_method_order() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connection_events_are_ordered_after_successful_storage_and_exclude_secrets() {
     let store = store();
     let service = Service::new(store.client());
@@ -239,7 +239,7 @@ async fn connection_events_are_ordered_after_successful_storage_and_exclude_secr
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry() {
     let store = store();
     let service = Service::new(store.client());
@@ -349,7 +349,7 @@ async fn manual_attempt_ownership_code_requirement_terminal_retention_and_expiry
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn command_attempt_is_not_visible_through_oauth_lookup() {
     let store = store();
     let service = Service::new(store.client());
@@ -406,13 +406,13 @@ async fn command_attempt_is_not_visible_through_oauth_lookup() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn automatic_attempt_cancel_drops_owned_exchange_and_cannot_store_or_publish_connection() {
     let store = store();
     let service = Service::new(store.client());
     let registry = Registry::new(service.clone(), BTreeMap::new());
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+    let (started, ready) = futures_channel::oneshot::channel();
+    let (release, blocked) = futures_channel::oneshot::channel::<()>();
     let input = Arc::new(Mutex::new(Some((started, blocked))));
     let registration = registry
         .transform(move |draft| {

@@ -147,7 +147,7 @@ impl Driver {
         let wake = self.wake.clone();
         let Ok((subscriber, _)) = core
             .events
-            .subscribe_with_watermark(target, None, move || wake.notify_one())
+            .subscribe_with_watermark(target, None, move || wake.wake())
         else {
             return;
         };
@@ -188,7 +188,7 @@ impl Driver {
         let Ok(subscriber) = core.events.subscribe_types(
             ycoding_core::event_feed::Scope::Global,
             crate::tracks::INDEX_EVENT_TYPES,
-            move || wake.notify_one(),
+            move || wake.wake(),
         ) else {
             return;
         };
@@ -502,7 +502,7 @@ impl Driver {
         self.follow = core
             .events
             .subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                wake.notify_one()
+                wake.wake()
             })
             .ok();
         self.follow.is_some()

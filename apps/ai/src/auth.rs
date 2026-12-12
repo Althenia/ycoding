@@ -1,5 +1,5 @@
 use crate::{Error, provider_error::Reason};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 use ycoding_schema::credential;
 

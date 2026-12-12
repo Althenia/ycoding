@@ -1,4 +1,6 @@
 use super::{Future, history, macos::NativeClient, types::*};
+use futures_channel::oneshot;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -8,7 +10,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::watch;
 
 pub trait Invoke: Send + Sync {
     fn invoke<'a>(
@@ -84,9 +85,9 @@ pub struct Coordinator {
     invoke: Arc<dyn Invoke>,
     platform: String,
     state: Mutex<State>,
-    desktop: tokio::sync::Mutex<()>,
+    desktop: maitake_sync::Mutex<()>,
     sequence: AtomicU64,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<Vec<crate::exec::TaskHandle<()>>>,
     history_directory: Mutex<Option<PathBuf>>,
     recorder: Mutex<Option<Arc<history::Recorder>>>,
 }
@@ -102,7 +103,7 @@ impl Coordinator {
             invoke,
             platform: platform.into(),
             state: Mutex::new(State::default()),
-            desktop: tokio::sync::Mutex::new(()),
+            desktop: maitake_sync::Mutex::new(()),
             sequence: AtomicU64::new(1),
             tasks: Mutex::new(Vec::new()),
             history_directory: Mutex::new(None),
@@ -260,7 +261,7 @@ struct Cancellation {
 impl Drop for Cancellation {
     fn drop(&mut self) {
         if !self.settled {
-            self.sender.send_replace(true);
+            let _ = self.sender.send_replace(true);
         }
     }
 }
@@ -294,7 +295,7 @@ impl Drop for CallGuard {
         }
         if !self.settled {
             state.claims.remove(&self.active.target);
-            self.active.cancellation.send_replace(true);
+            let _ = self.active.cancellation.send_replace(true);
         }
     }
 }
@@ -359,9 +360,9 @@ impl Service {
             sender: cancellation.clone(),
             settled: false,
         };
-        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let (sender, receiver) = oneshot::channel();
         let service = self.clone();
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             let result = service.run(request, cancellation).await;
             let _ = sender.send(result);
         });
@@ -529,7 +530,7 @@ impl Service {
         else {
             return false;
         };
-        active.cancellation.send_replace(true);
+        let _ = active.cancellation.send_replace(true);
         state.claims.remove(&active.target);
         true
     }
@@ -798,7 +799,7 @@ impl Service {
                 active.location == self.location
                     && session.is_none_or(|session| active.session == session)
             }) {
-                active.cancellation.send_replace(true);
+                let _ = active.cancellation.send_replace(true);
             }
             state
                 .staged

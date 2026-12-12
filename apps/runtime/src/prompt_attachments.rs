@@ -68,7 +68,7 @@ pub async fn materialize(
     let limits = image::Limits::from_configuration(&platform.config);
     let sessions = core.sessions.clone();
     let root = std::path::PathBuf::from(convert::readable(info.location.directory.as_lossless()));
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         let admission_lease = attachments
             .admission_lease()
             .map_err(|error| MaterializeError::Attachment(error.to_string()))?;

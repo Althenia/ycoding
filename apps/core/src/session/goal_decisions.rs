@@ -11,6 +11,7 @@ mod trigger;
 #[path = "goal_decisions_shutdown_tests.rs"]
 mod shutdown_tests;
 
+use crate::exec::{TaskError, TaskHandle};
 use crate::{
     coordination::decisions::{Clock, Current, Settings},
     event_feed::{Feed, Payload, ResumeError, Scope},
@@ -18,18 +19,20 @@ use crate::{
     session::{autonomy, orchestration, store},
     tools::policy::{forms::Forms, permissions::Permissions, questions::Questions},
 };
+use futures_util::{FutureExt, Stream, stream::FuturesUnordered};
+use maitake_sync::{OwnedMutexGuard, WaitQueue, blocking::DefaultMutex};
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
+    ops::Bound,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
-use tokio::{
-    sync::{Notify, OwnedMutexGuard, watch},
-    task::{Id, JoinError, JoinHandle, JoinSet},
-};
 use ycoding_schema::{LosslessString, session};
-use ycoding_store::Client;
+use ycoding_store::{Client, analytics::facts, session::SessionTable};
+
+pub const CONSUMER: &str = "goal_decisions";
 
 pub const HANDLED_EVENTS: &[&str] = &[
     "permission.asked",
@@ -193,7 +196,7 @@ struct Inner {
     proof: Arc<dyn AuthorityProof>,
     synthesize: Arc<dyn Synthesize>,
     now: Option<Clock>,
-    locks: Mutex<BTreeMap<session::Id, Weak<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<BTreeMap<session::Id, Weak<maitake_sync::Mutex<()>>>>,
     queued: Mutex<BTreeMap<session::Id, watch::Receiver<bool>>>,
     attempts: Mutex<BTreeMap<session::Id, BTreeMap<String, BTreeSet<String>>>>,
 }
@@ -204,7 +207,7 @@ pub struct GoalDecisions(Arc<Inner>);
 pub struct Started {
     stop: watch::Sender<bool>,
     work: [Arc<Mutex<Work>>; 2],
-    drain: tokio::sync::Mutex<Shutdown>,
+    drain: maitake_sync::Mutex<Shutdown>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,7 +223,7 @@ pub enum JoinFailure {
 }
 
 impl JoinFailure {
-    fn from_join(error: &JoinError) -> Self {
+    fn from_join(error: &TaskError) -> Self {
         if error.is_cancelled() {
             Self::Cancelled
         } else {
@@ -259,12 +262,75 @@ impl std::fmt::Display for ShutdownFailed {
 
 impl std::error::Error for ShutdownFailed {}
 
+struct TrackedTask {
+    id: u64,
+    handle: TaskHandle<()>,
+}
+
+impl Future for TrackedTask {
+    type Output = (u64, Result<(), TaskError>);
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        Pin::new(&mut self.handle)
+            .poll(cx)
+            .map(|result| (self.id, result))
+    }
+}
+
+#[derive(Default)]
+struct TaskSet {
+    tasks: FuturesUnordered<TrackedTask>,
+}
+
+impl TaskSet {
+    fn spawn(&mut self, id: u64, future: impl Future<Output = ()> + Send + 'static) {
+        self.tasks.push(TrackedTask {
+            id,
+            handle: crate::exec::spawn(future),
+        });
+    }
+
+    fn poll_join_next_with_id(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<(u64, Result<(), TaskError>)>> {
+        Pin::new(&mut self.tasks).poll_next(cx)
+    }
+
+    fn try_join_next_with_id(&mut self) -> Option<(u64, Result<(), TaskError>)> {
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        match self.poll_join_next_with_id(&mut cx) {
+            std::task::Poll::Ready(item) => item,
+            std::task::Poll::Pending => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn poll_join_next(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<(), TaskError>>> {
+        self.poll_join_next_with_id(cx)
+            .map(|item| item.map(|(_, result)| result))
+    }
+
+    fn abort_all(&mut self) {
+        for task in self.tasks.iter_mut() {
+            task.handle.abort();
+        }
+    }
+}
+
 #[derive(Default)]
 struct Work {
     stopped: bool,
-    tasks: JoinSet<()>,
+    tasks: TaskSet,
     next: u64,
-    admitted: BTreeMap<Id, u64>,
+    admitted: BTreeMap<u64, u64>,
     failures: BTreeMap<u64, JoinFailure>,
 }
 
@@ -277,21 +343,22 @@ impl Work {
         if self.stopped {
             return false;
         }
-        let task = self.tasks.spawn(future);
-        self.admitted.insert(task.id(), self.next);
+        let id = self.next;
+        self.tasks.spawn(id, future);
+        self.admitted.insert(id, id);
         self.next += 1;
         true
     }
 
-    fn record(&mut self, result: Result<(Id, ()), JoinError>) {
+    fn record(&mut self, result: (u64, Result<(), TaskError>)) {
         match result {
-            Ok((id, ())) => {
+            (id, Ok(())) => {
                 self.admitted.remove(&id);
             }
-            Err(error) => {
+            (id, Err(error)) => {
                 let task = self
                     .admitted
-                    .remove(&error.id())
+                    .remove(&id)
                     .expect("Goal decision task is owned");
                 self.failures.insert(task, JoinFailure::from_join(&error));
             }
@@ -306,7 +373,7 @@ impl Work {
 }
 
 struct Shutdown {
-    tasks: VecDeque<(Worker, JoinHandle<()>)>,
+    tasks: VecDeque<(Worker, TaskHandle<()>)>,
     failures: Vec<ShutdownFailure>,
     result: Option<Result<(), ShutdownFailed>>,
 }
@@ -315,12 +382,12 @@ impl Started {
     fn new(
         stop: watch::Sender<bool>,
         work: [Arc<Mutex<Work>>; 2],
-        tasks: Vec<(Worker, JoinHandle<()>)>,
+        tasks: Vec<(Worker, TaskHandle<()>)>,
     ) -> Self {
         Self {
             stop,
             work,
-            drain: tokio::sync::Mutex::new(Shutdown {
+            drain: maitake_sync::Mutex::new(Shutdown {
                 tasks: tasks.into(),
                 failures: Vec::new(),
                 result: None,
@@ -332,7 +399,7 @@ impl Started {
         for work in &self.work {
             locked_work(work).stopped = true;
         }
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         let mut drain = self.drain.lock().await;
         if let Some(result) = &drain.result {
             return result.clone();
@@ -383,13 +450,13 @@ impl Started {
 
 impl Drop for Started {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         for work in &self.work {
             let mut work = locked_work(work);
             work.stopped = true;
             work.tasks.abort_all();
         }
-        for (_, task) in &self.drain.get_mut().tasks {
+        for (_, task) in &mut self.drain.get_mut().tasks {
             task.abort();
         }
     }
@@ -439,12 +506,11 @@ impl GoalDecisions {
     }
 
     pub fn start(&self, feed: &Feed, autonomy: autonomy::Service) -> Result<Started, ResumeError> {
-        let notify = Arc::new(Notify::new());
+        let notify = Arc::new(WaitQueue::new());
         let wake = notify.clone();
-        let subscriber =
-            feed.subscribe_types_unbounded(Scope::Global, HANDLED_EVENTS, move || {
-                wake.notify_one()
-            })?;
+        let mut subscriber =
+            feed.subscribe_types(Scope::Global, HANDLED_EVENTS, move || wake.wake())?;
+        let feed = feed.clone();
         let mut changes = autonomy.changes();
         let work: [Arc<Mutex<Work>>; 2] =
             std::array::from_fn(|_| Arc::new(Mutex::new(Work::default())));
@@ -453,29 +519,58 @@ impl GoalDecisions {
             let this = self.clone();
             let work = work[0].clone();
             let mut stopped = stopped.clone();
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
+                let durable = this.ensure_durable_consumer().await;
+                if durable {
+                    this.drain_durable_facts(&stopped).await;
+                }
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = stopped.wait_for(|stopped| *stopped) => return,
-                        _ = notify.notified() => {},
+                    futures_util::select_biased! {
+                        _ = stopped.wait_for(|stopped| *stopped).fuse() => return,
+                        _ = notify.wait().fuse() => {},
                     }
+                    let mut overflowed = false;
                     loop {
                         if *stopped.borrow() {
                             return;
                         }
                         match subscriber.next() {
                             Ok(Some(item)) => {
+                                if durable && matches!(item.payload, Payload::Durable(_)) {
+                                    continue;
+                                }
                                 let this = this.clone();
                                 locked_work(&work)
                                     .spawn(async move { this.handle(&item.payload).await });
                             }
                             Ok(None) => break,
                             Err(_) => {
-                                tracing::error!("Goal decision subscription failed");
-                                return;
+                                tracing::warn!(
+                                    "Goal decision feed overflowed; resubscribing and draining durable facts"
+                                );
+                                let wake = notify.clone();
+                                match feed.subscribe_types(
+                                    Scope::Global,
+                                    HANDLED_EVENTS,
+                                    move || wake.wake(),
+                                ) {
+                                    Ok(next) => subscriber = next,
+                                    Err(_) => {
+                                        tracing::error!("Goal decision subscription failed");
+                                        return;
+                                    }
+                                }
+                                overflowed = true;
+                                break;
                             }
                         }
+                    }
+                    if durable && !*stopped.borrow() {
+                        this.drain_durable_facts(&stopped).await;
+                    }
+                    if overflowed && !*stopped.borrow() {
+                        let this = this.clone();
+                        locked_work(&work).spawn(async move { this.recover_overflow().await });
                     }
                     locked_work(&work).reap();
                 }
@@ -491,12 +586,11 @@ impl GoalDecisions {
                     tracing::warn!(%error, "Goal question settlement recovery failed");
                 }
             });
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 loop {
-                    let id = tokio::select! {
-                        biased;
-                        _ = stopped.wait_for(|stopped| *stopped) => return,
-                        id = changes.next() => id,
+                    let id = futures_util::select_biased! {
+                        _ = stopped.wait_for(|stopped| *stopped).fuse() => return,
+                        id = changes.next().fuse() => id,
                     };
                     let Some(id) = id else { return };
                     let this = this.clone();
@@ -513,6 +607,140 @@ impl GoalDecisions {
                 (Worker::Reconciliation, reconciliation),
             ],
         ))
+    }
+
+    async fn ensure_durable_consumer(&self) -> bool {
+        let client = self.0.client.clone();
+        match crate::exec::spawn_blocking(move || facts::ensure_consumer(&client, CONSUMER)).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(ycoding_store::Error::UnregisteredTable(_))) => false,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "Goal decision durable cursor unavailable");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("Goal decision durable cursor setup failed");
+                false
+            }
+        }
+    }
+
+    async fn drain_durable_facts(&self, stopped: &watch::Receiver<bool>) {
+        loop {
+            if *stopped.borrow() {
+                return;
+            }
+            let client = self.0.client.clone();
+            let read = crate::exec::spawn_blocking(move || {
+                let snapshot = client.snapshot()?;
+                let batch = facts::read_event_batch(&snapshot, CONSUMER, 64)?;
+                let floor = if batch.behind_floor {
+                    facts::retained_floor(&snapshot)?
+                } else {
+                    0
+                };
+                Ok::<_, ycoding_store::Error>((batch, floor))
+            })
+            .await;
+            let (batch, floor) = match read {
+                Ok(Ok(value)) => value,
+                Ok(Err(ycoding_store::Error::UnregisteredTable(_))) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Goal decision durable fact read failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("Goal decision durable fact read task failed");
+                    return;
+                }
+            };
+            if batch.behind_floor {
+                tracing::warn!(
+                    consumer = CONSUMER,
+                    cursor = batch.position.cursor,
+                    floor,
+                    "Goal decision durable cursor fell behind retained fact floor"
+                );
+            }
+            let target = if batch.behind_floor {
+                batch.last_sequence.max(floor)
+            } else {
+                batch.last_sequence
+            };
+            if target <= batch.position.cursor {
+                return;
+            }
+            for (_, event) in batch.events {
+                if *stopped.borrow() {
+                    return;
+                }
+                if event
+                    .type_
+                    .as_str()
+                    .is_some_and(|kind| HANDLED_EVENTS.contains(&kind))
+                {
+                    self.handle(&Payload::Durable(event)).await;
+                }
+            }
+            let client = self.0.client.clone();
+            match crate::exec::spawn_blocking(move || {
+                facts::advance_consumer(&client, CONSUMER, target)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(ycoding_store::Error::UnregisteredTable(_))) => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Goal decision durable cursor advance failed");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("Goal decision durable cursor advance task failed");
+                    return;
+                }
+            }
+            crate::exec::yield_now().await;
+        }
+    }
+
+    async fn recover_overflow(&self) {
+        if let Err(error) = self.recover_pending_question_settlements().await {
+            tracing::warn!(%error, "Goal question settlement overflow recovery failed");
+        }
+        let owners = match self.active_goal_owners() {
+            Ok(owners) => owners,
+            Err(error) => {
+                tracing::warn!(%error, "Goal overflow recovery could not list goal owners");
+                return;
+            }
+        };
+        for owner in owners {
+            self.inspect(&owner).await;
+        }
+    }
+
+    fn active_goal_owners(&self) -> Fallible<Vec<session::Id>> {
+        let snapshot = self.0.client.snapshot()?;
+        let mut owners = Vec::new();
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let rows = snapshot.scan::<SessionTable>(
+                after.as_deref().map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+                PAGE,
+            )?;
+            let Some(last) = rows.last() else {
+                return Ok(owners);
+            };
+            after = Some(crate::session::key(&last.id));
+            owners.extend(rows.iter().filter_map(|record| {
+                let row = family::to_row(record)?;
+                family::eligible(&row).then_some(row.id)
+            }));
+            if rows.len() < PAGE {
+                return Ok(owners);
+            }
+        }
     }
 
     pub async fn handle(&self, payload: &Payload) {
@@ -625,10 +853,10 @@ impl GoalDecisions {
             }
         }
         drop(guard);
-        done.send_replace(true);
+        let _ = done.send_replace(true);
     }
 
-    async fn lock(&self, owner: &session::Id) -> OwnedMutexGuard<()> {
+    async fn lock(&self, owner: &session::Id) -> OwnedMutexGuard<(), DefaultMutex> {
         let lock = {
             let mut locks = self
                 .0
@@ -639,7 +867,7 @@ impl GoalDecisions {
             match locks.get(owner).and_then(Weak::upgrade) {
                 Some(lock) => lock,
                 None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    let lock = Arc::new(maitake_sync::Mutex::new(()));
                     locks.insert(owner.clone(), Arc::downgrade(&lock));
                     lock
                 }

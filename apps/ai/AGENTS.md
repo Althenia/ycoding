@@ -13,17 +13,17 @@ Core resolves the model, credential and account and drives the Step loop (`apps/
 
 | Path | Responsibility |
 | --- | --- |
-| `src/route.rs`, `src/llm.rs`, `src/tool.rs` | `Route`, `Protocol`, `Executor`, request and event types, tool descriptors. |
+| `src/route.rs`, `src/llm.rs`, `src/tool.rs` | `Route`, `Protocol`, `Executor` (per-core thread-local `cyper::Client` via `Executor::default_http()`), request and event types, tool descriptors. |
 | `src/providers.rs`, `src/auth.rs` | Provider configs and explicit authentication handles. |
 | `src/openai_responses.rs`, `openai_chat.rs`, `openai_codex.rs` | OpenAI Responses, Chat and the Codex subscription backend. |
 | `src/anthropic.rs`, `src/claude_code.rs` | Anthropic Messages and the Claude Code identity. |
 | `src/gemini*.rs`, `src/google*.rs` | Gemini, Google Interactions and Google Images routes. |
-| `src/framing.rs`, `src/websocket.rs` | SSE framing and WebSocket actors. |
+| `src/framing.rs`, `src/websocket.rs` | SSE framing and `compio-ws` WebSocket actors. |
 | `tests/` | One target per file, offline loopback stand-ins, fixtures under `tests/fixtures/`. |
 
 ## Rules
 
-- The only workspace dependency is `ycoding-schema` (`python3 script/rust-workspace-check.py` enforces it).
+- The only workspace dependency is `ycoding-schema` (`python3 script/rust-workspace-check.py` enforces it). Async I/O uses `compio`, `cyper`, `compio-ws`, and runtime-neutral sync primitives (`futures-channel`, `maitake-sync`, `async-channel`), with no direct `tokio` or `reqwest` dependencies.
 - A route reads no ambient configuration or environment variables; callers pass `auth::Credential`, base URL and defaults. Resolution order is route defaults, model defaults, request overrides, and protocol-owned body fields cannot be overlaid.
 - A physical attempt is one `Executor::stream` call and reports attempt `1`. SSE retry directives and failed body reads do not reconnect; Core owns retries and Step settlement. An interrupted, truncated or refused turn must not release a local tool call.
 - Prefix stability is a wire invariant. On the same model, account and instruction epoch, a later request keeps earlier serialized input, system instructions, tool definitions and cache key unchanged. Codex HTTP turn state is keyed by cache key, account and the last of `Request::current_input_ids` (the latest actual user prompt, set by the runner); a request without one neither stores nor sends turn state. [Provider efficiency](../../docs/provider-efficiency.md) lists per-route placement.

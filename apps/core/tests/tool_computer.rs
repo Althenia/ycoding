@@ -24,7 +24,7 @@ impl Invoke for Native {
     fn invoke<'a>(
         &'a self,
         request: Request,
-        _signal: tokio::sync::watch::Receiver<bool>,
+        _signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<Success, NativeError>> {
         Box::pin(async move {
             self.0
@@ -109,7 +109,7 @@ fn the_advertised_definition_carries_the_typescript_contract() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_needs_no_native_dispatch_and_a_denied_computer_permission_blocks_inspection() {
     let fixture = ToolFixture::new();
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -134,7 +134,7 @@ async fn status_needs_no_native_dispatch_and_a_denied_computer_permission_blocks
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn finder_moves_outside_the_repository_run_through_the_boundary_and_native_dispatch() {
     let fixture = ToolFixture::new();
     let outside = std::fs::canonicalize(std::env::temp_dir())
@@ -154,7 +154,7 @@ async fn finder_moves_outside_the_repository_run_through_the_boundary_and_native
         inspected.result,
         ToolResultValue::Text(_) | ToolResultValue::Json(_)
     ));
-    let moved = tokio::time::timeout(
+    let moved = ycoding_core::exec::timeout(
         Duration::from_secs(5),
         invoke(
             &registry,
@@ -199,12 +199,12 @@ async fn settled_without_a_human_reply(
     fixture: &ToolFixture,
     input: serde_json::Value,
 ) -> ycoding_core::tools::materialization::Settlement {
-    tokio::time::timeout(Duration::from_secs(5), invoke(registry, fixture, input))
+    ycoding_core::exec::timeout(Duration::from_secs(5), invoke(registry, fixture, input))
         .await
         .expect("an admitted review must not wait for a human reply")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skip_review_admits_shell_reviews_but_a_deny_still_blocks() {
     let allowed = "touch /elsewhere/file";
     let review = "git reset --hard";
@@ -299,7 +299,7 @@ async fn skip_review_admits_shell_reviews_but_a_deny_still_blocks() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn skip_review_admits_computer_reviews_but_a_deny_still_blocks() {
     for (decision, admitted) in [(RuleDecision::Ask, true), (RuleDecision::Deny, false)] {
         let fixture = ToolFixture::new().with_guardrail_rule(decision, "computer");

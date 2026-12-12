@@ -138,7 +138,7 @@ fn user_input(id: &str, session: &str, delivery: &str) -> pending::Request {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn log_replays_admissions_after_a_cursor_with_a_watermark() {
     let service = Service::new(store());
     let id = session::Id::new("ses_log").unwrap();

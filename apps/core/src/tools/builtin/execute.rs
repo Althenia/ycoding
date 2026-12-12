@@ -103,7 +103,7 @@ impl Tool for Execute {
                 hooks: self.hooks.clone(),
                 context: context.clone(),
                 calls: Arc::new(Mutex::new(vec![])),
-                progress: Arc::new(tokio::sync::Mutex::new(())),
+                progress: Arc::new(maitake_sync::Mutex::new(())),
                 invocations: AtomicUsize::new(0),
                 receipt_error: Mutex::new(None),
                 files: Mutex::new(vec![]),
@@ -200,7 +200,7 @@ struct Host {
     hooks: Arc<Hooks>,
     context: Context,
     calls: Arc<Mutex<Vec<Call>>>,
-    progress: Arc<tokio::sync::Mutex<()>>,
+    progress: Arc<maitake_sync::Mutex<()>>,
     invocations: AtomicUsize,
     receipt_error: Mutex<Option<String>>,
     files: Mutex<Vec<(usize, Vec<ToolContent>)>>,
@@ -300,7 +300,7 @@ fn call_list(calls: &Mutex<Vec<Call>>, settled: bool) -> JsonValue {
 async fn publish(
     context: &Context,
     calls: &Mutex<Vec<Call>>,
-    progress: &tokio::sync::Mutex<()>,
+    progress: &maitake_sync::Mutex<()>,
     content: Vec<ToolContent>,
 ) {
     let _guard = progress.lock().await;

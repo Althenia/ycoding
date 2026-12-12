@@ -1,9 +1,9 @@
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
-use tokio::sync::watch;
 use ycoding_core::platform::{
     computer::Future,
     interaction::{Authority, Driver, Error, Native, Operation, Options},
@@ -87,7 +87,7 @@ async fn activate(authority: &Arc<Authority>, native: &Native) -> String {
     assert!(native.approve(proof).await);
     pending["generation"].as_str().unwrap().to_owned()
 }
-#[tokio::test]
+#[compio::test]
 async fn consent_generation_revision_and_stop_fence_every_dispatch() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;
@@ -130,7 +130,7 @@ async fn consent_generation_revision_and_stop_fence_every_dispatch() {
     assert!(!native.resume(LEASE));
     authority.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn focus_pause_requires_native_resume_and_a_new_observation() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;
@@ -163,7 +163,7 @@ async fn focus_pause_requires_native_resume_and_a_new_observation() {
     assert!(!native.resume(LEASE));
     authority.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn confirmation_is_bound_to_the_exact_action_and_revision() {
     let (authority, native, _) = fixture();
     let generation = activate(&authority, &native).await;
@@ -201,7 +201,7 @@ async fn confirmation_is_bound_to_the_exact_action_and_revision() {
     );
     authority.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn navigation_cannot_leave_the_granted_path_and_runs_consume_revisions() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;
@@ -255,7 +255,7 @@ async fn navigation_cannot_leave_the_granted_path_and_runs_consume_revisions() {
     authority.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pending_platform_confirmation_cannot_be_downgraded_by_a_question_or_action_flag() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;
@@ -334,7 +334,7 @@ async fn a_pending_platform_confirmation_cannot_be_downgraded_by_a_question_or_a
     authority.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_driver_required_approval_fences_a_legacy_action_until_native_confirmation() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;
@@ -390,7 +390,7 @@ async fn a_driver_required_approval_fences_a_legacy_action_until_native_confirma
     authority.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unrelated_control_remains_usable_while_an_element_awaits_confirmation() {
     let (authority, native, driver) = fixture();
     let generation = activate(&authority, &native).await;

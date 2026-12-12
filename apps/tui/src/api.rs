@@ -407,13 +407,11 @@ pub(crate) fn parse(args: Vec<OsString>) -> io::Result<Invocation> {
 #[cfg(unix)]
 pub(crate) fn run(request: Request) -> io::Result<()> {
     use std::io::Write;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = compio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let args = crate::launch::Arguments::operator(request.server, request.standalone);
         let never = std::future::pending::<()>();
-        tokio::pin!(never);
+        let mut never = std::pin::pin!(never);
         let Some((mut target, _, _)) = crate::launch::Target::prepare(args, never.as_mut()).await?
         else {
             return Err(error("connection cancelled"));

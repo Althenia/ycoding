@@ -5,9 +5,13 @@ use super::{
     instructions,
 };
 use crate::{
+    exec::JoinSet,
     resources::{auth::integration, config::Entry},
     tools::context::Context,
 };
+use async_broadcast as broadcast;
+use maitake_sync::Semaphore;
+use see::sync as watch;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -16,10 +20,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-};
-use tokio::{
-    sync::{Semaphore, broadcast, watch},
-    task::JoinSet,
 };
 use ycoding_schema::{
     LosslessString, connection,
@@ -77,7 +77,7 @@ struct Authentication {
     integration_id: Option<LosslessString>,
 }
 pub(super) struct Slot {
-    state: tokio::sync::Mutex<State>,
+    state: maitake_sync::Mutex<State>,
     view: watch::Sender<View>,
     ready: watch::Sender<bool>,
     authentication: watch::Sender<Authentication>,
@@ -91,6 +91,7 @@ struct Inner {
     environment: BTreeMap<String, String>,
     hooks: Hooks,
     events: broadcast::Sender<Event>,
+    _events_inactive: broadcast::InactiveReceiver<Event>,
     tasks: Mutex<JoinSet<()>>,
     closed: AtomicBool,
     apps: Mutex<app::Registry>,
@@ -116,7 +117,9 @@ impl Service {
     ) -> Result<Self, Error> {
         let definitions = configuration::from_entries(entries)
             .map_err(|_| Error::Connect("Invalid MCP configuration".into()))?;
-        let (events, _) = broadcast::channel(256);
+        let (mut events, events_rx) = broadcast::broadcast(256);
+        events.set_overflow(true);
+        let events_inactive = events_rx.deactivate();
         let mut slots = BTreeMap::new();
         for (name, config) in &definitions.servers {
             let name = name
@@ -139,6 +142,7 @@ impl Service {
             environment,
             hooks,
             events,
+            _events_inactive: events_inactive,
             tasks: Mutex::new(JoinSet::new()),
             closed: AtomicBool::new(false),
             apps: Mutex::default(),
@@ -152,8 +156,8 @@ impl Service {
                     let event = match events.recv().await {
                         Ok(integration::Event::ConnectionUpdated(id)) => Some(id),
                         Ok(integration::Event::Updated) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return,
-                        Err(broadcast::error::RecvError::Lagged(_)) => None,
+                        Err(broadcast::RecvError::Closed) => return,
+                        Err(broadcast::RecvError::Overflowed(_)) => None,
                     };
                     let Some(inner) = owner.upgrade() else {
                         return;
@@ -189,7 +193,7 @@ impl Service {
                                     return;
                                 }
                                 if let Err(error) = stop(&inner, &name, &slot, &mut state).await {
-                                    slot.view.send_replace(empty_view(Status::Failed(
+                                    let _ = slot.view.send_replace(empty_view(Status::Failed(
                                         error.to_string().into(),
                                     )));
                                     inner.publish(Event::StatusChanged(name));
@@ -241,7 +245,7 @@ impl Service {
             .ok_or_else(|| Error::NotFound(name.into()))
     }
     pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.0.events.subscribe()
+        self.0.events.new_receiver()
     }
     pub fn servers(&self) -> Result<Vec<ServerInfo>, Error> {
         let mut servers = self
@@ -288,7 +292,7 @@ impl Service {
         }
         state.config = config;
         state.removed = false;
-        slot.ready.send_replace(false);
+        let _ = slot.ready.send_replace(false);
         let registered = if self.0.definitions.capabilities.mcp.allows(&name.into()) {
             registration(name, &state.config, &self.0.hooks)
         } else {
@@ -296,21 +300,22 @@ impl Service {
         };
         match registered {
             Ok((authentication, registration)) => {
-                slot.authentication.send_replace(authentication);
+                let _ = slot.authentication.send_replace(authentication);
                 state.registration = registration;
             }
             Err(error) => {
-                slot.authentication.send_replace(Authentication::default());
-                slot.view
+                let _ = slot.authentication.send_replace(Authentication::default());
+                let _ = slot
+                    .view
                     .send_replace(empty_view(Status::Failed(error.to_string().into())));
-                slot.ready.send_replace(true);
+                let _ = slot.ready.send_replace(true);
                 self.0.publish(Event::StatusChanged(name.into()));
                 return Err(error);
             }
         }
         if disabled(&state.config) {
-            slot.view.send_replace(empty_view(Status::Disabled));
-            slot.ready.send_replace(true);
+            let _ = slot.view.send_replace(empty_view(Status::Disabled));
+            let _ = slot.ready.send_replace(true);
             self.0.publish(Event::StatusChanged(name.into()));
             return Ok(());
         }
@@ -334,9 +339,9 @@ impl Service {
             return Err(Error::NotFound(name.into()));
         }
         stop(&self.0, name, &slot, &mut state).await?;
-        slot.view.send_replace(empty_view(Status::Disabled));
+        let _ = slot.view.send_replace(empty_view(Status::Disabled));
         self.0.publish(Event::StatusChanged(name.into()));
-        slot.ready.send_replace(true);
+        let _ = slot.ready.send_replace(true);
         Ok(())
     }
     pub async fn remove(&self, name: &str) -> Result<(), Error> {
@@ -350,8 +355,8 @@ impl Service {
         if let Some(registration) = state.registration.take() {
             registration.dispose().map_err(|_| Error::Storage)?;
         }
-        slot.authentication.send_replace(Authentication::default());
-        slot.ready.send_replace(true);
+        let _ = slot.authentication.send_replace(Authentication::default());
+        let _ = slot.ready.send_replace(true);
         self.0.slots.lock().map_err(|_| Error::Closed)?.remove(name);
         self.0.publish(Event::StatusChanged(name.into()));
         Ok(())
@@ -687,7 +692,7 @@ impl Service {
         let (Some(slot), Some(connection)) = (app.slot.upgrade(), app.connection.upgrade()) else {
             return Ok(None);
         };
-        let Ok(_permit) = self.0.app_reads.try_acquire() else {
+        let Ok(_permit) = self.0.app_reads.try_acquire(1) else {
             return Ok(None);
         };
         let current = |state: &State| -> Result<bool, Error> {
@@ -765,7 +770,7 @@ impl Service {
                     return Ok::<_, Error>((Vec::new(), Vec::new()));
                 };
                 let (listed, templated) =
-                    tokio::join!(client.resources(), client.resource_templates());
+                    futures_util::join!(client.resources(), client.resource_templates());
                 let resources = listed
                     .unwrap_or_default()
                     .into_iter()
@@ -858,12 +863,9 @@ impl Service {
             if let Some(registration) = state.registration.take() {
                 registration.dispose().map_err(|_| Error::Storage)?;
             }
-            slot.ready.send_replace(true);
+            let _ = slot.ready.send_replace(true);
         }
-        let mut tasks = std::mem::replace(
-            &mut *self.0.tasks.lock().map_err(|_| Error::Closed)?,
-            JoinSet::new(),
-        );
+        let mut tasks = std::mem::take(&mut *self.0.tasks.lock().map_err(|_| Error::Closed)?);
         tasks.abort_all();
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result
@@ -913,7 +915,7 @@ impl Inner {
         {
             eprintln!("MCP event publication failed");
         }
-        let _ = self.events.send(event);
+        let _ = self.events.try_broadcast(event);
     }
     fn spawn(&self, future: impl Future<Output = ()> + Send + 'static) -> Result<(), Error> {
         let mut tasks = self.tasks.lock().map_err(|_| Error::Closed)?;
@@ -938,7 +940,7 @@ fn slot(
     }));
     let (ready, _) = watch::channel(disabled);
     Arc::new(Slot {
-        state: tokio::sync::Mutex::new(State {
+        state: maitake_sync::Mutex::new(State {
             config,
             client: None,
             removed: false,
@@ -1003,10 +1005,16 @@ fn disabled(config: &ServerConfig) -> bool {
 async fn ready(slot: &Slot) -> Result<(), Error> {
     let mut receiver = slot.ready.subscribe();
     loop {
-        if *receiver.borrow() {
+        if *receiver.borrow_and_update() {
             return Ok(());
         }
-        receiver.changed().await.map_err(|_| Error::Closed)?;
+        if receiver.changed().await.is_err() {
+            return if *receiver.borrow_and_update() {
+                Ok(())
+            } else {
+                Err(Error::Closed)
+            };
+        }
     }
 }
 
@@ -1022,27 +1030,28 @@ impl Drop for Startup<'_> {
         if self.finished {
             return;
         }
-        self.slot
+        let _ = self
+            .slot
             .view
             .send_replace(empty_view(Status::Failed("Connection interrupted".into())));
-        self.slot.ready.send_replace(true);
+        let _ = self.slot.ready.send_replace(true);
         self.inner.publish(Event::StatusChanged(self.name.into()));
     }
 }
 
 async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut State) {
     if inner.closed.load(Ordering::Acquire) {
-        slot.ready.send_replace(true);
+        let _ = slot.ready.send_replace(true);
         return;
     }
     if !inner.definitions.capabilities.mcp.allows(&name.into()) {
-        slot.view.send_replace(empty_view(Status::Disabled));
-        slot.ready.send_replace(true);
+        let _ = slot.view.send_replace(empty_view(Status::Disabled));
+        let _ = slot.ready.send_replace(true);
         inner.publish(Event::StatusChanged(name.into()));
         return;
     }
-    slot.ready.send_replace(false);
-    slot.view.send_replace(empty_view(Status::Pending));
+    let _ = slot.ready.send_replace(false);
+    let _ = slot.view.send_replace(empty_view(Status::Pending));
     inner.publish(Event::StatusChanged(name.into()));
     let mut startup = Startup {
         inner,
@@ -1078,7 +1087,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                 ServerConfig::Local(config) => config.codemode,
                 ServerConfig::Remote(config) => config.codemode,
             };
-            slot.view.send_replace(View {
+            let _ = slot.view.send_replace(View {
                 status: Status::Connected,
                 tools: tools
                     .items
@@ -1126,7 +1135,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                 loop {
                     let notification = match notifications.recv().await {
                         Ok(notification) => notification,
-                        Err(broadcast::error::RecvError::Lagged(_)) => Notification {
+                        Err(broadcast::RecvError::Overflowed(_)) => Notification {
                             method: "catalog/resync".into(),
                             params: Value::Null,
                         },
@@ -1147,7 +1156,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                         "connection/closed" => {
                             state.client = None;
                             inner.detach_apps(&connection);
-                            slot.view.send_replace(empty_view(Status::Failed(
+                            let _ = slot.view.send_replace(empty_view(Status::Failed(
                                 "Connection closed".into(),
                             )));
                             inner.publish(Event::ToolsChanged(name.clone()));
@@ -1206,7 +1215,7 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
             });
             if started.is_err() {
                 state.client = None;
-                slot.view.send_replace(empty_view(Status::Failed(
+                let _ = slot.view.send_replace(empty_view(Status::Failed(
                     "MCP task ownership failed".into(),
                 )));
             }
@@ -1218,12 +1227,12 @@ async fn start(inner: &Arc<Inner>, name: &str, slot: &Arc<Slot>, state: &mut Sta
                 Status::Failed(error.to_string().into())
             });
             view.tools_discovery_failed = tools_discovery_failed;
-            slot.view.send_replace(view);
+            let _ = slot.view.send_replace(view);
             inner.publish(Event::StatusChanged(name.into()));
         }
     }
     startup.finished = true;
-    slot.ready.send_replace(true);
+    let _ = slot.ready.send_replace(true);
 }
 
 async fn stop(inner: &Inner, name: &str, slot: &Slot, state: &mut State) -> Result<(), Error> {
@@ -1231,7 +1240,7 @@ async fn stop(inner: &Inner, name: &str, slot: &Slot, state: &mut State) -> Resu
         return Ok(());
     };
     inner.detach_apps(&connection);
-    slot.view.send_replace(empty_view(Status::Pending));
+    let _ = slot.view.send_replace(empty_view(Status::Pending));
     connection.close().await?;
     inner.publish(Event::ToolsChanged(name.into()));
     inner.publish(Event::ResourcesChanged(name.into()));
@@ -1260,21 +1269,24 @@ fn compare(first: &str, second: &str) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resources::mcp::client::Content;
+    use crate::{
+        exec::{TaskHandle, spawn_local, timeout},
+        resources::mcp::client::Content,
+    };
+    use async_lock::Barrier;
+    use compio::{
+        BufResult,
+        io::{AsyncRead, AsyncWriteExt},
+        net::TcpListener,
+    };
     use serde_json::json;
     use std::{sync::atomic::AtomicUsize, time::Duration};
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::TcpListener,
-        sync::Barrier,
-        task::JoinHandle,
-    };
     use ycoding_schema::{DomainDecode, parse_json};
 
     struct MockMcpHttpServer {
         url: String,
         init_count: Arc<AtomicUsize>,
-        task: JoinHandle<()>,
+        task: TaskHandle<()>,
     }
 
     impl MockMcpHttpServer {
@@ -1287,7 +1299,7 @@ mod tests {
             let url = format!("http://{}/mcp", listener.local_addr().unwrap());
             let init_count = Arc::new(AtomicUsize::new(0));
             let inits = Arc::clone(&init_count);
-            let task = tokio::spawn(async move {
+            let task = spawn_local(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
@@ -1295,11 +1307,14 @@ mod tests {
                     let inits = Arc::clone(&inits);
                     let resource_barrier = resource_barrier.clone();
                     let skill_barrier = skill_barrier.clone();
-                    tokio::spawn(async move {
+                    spawn_local(async move {
                         let mut request = Vec::new();
-                        let mut buffer = [0_u8; 2048];
+                        let mut buffer = Vec::with_capacity(2048);
                         let headers_end = loop {
-                            let Ok(length) = stream.read(&mut buffer).await else {
+                            buffer.clear();
+                            let BufResult(res, returned) = stream.read(buffer).await;
+                            buffer = returned;
+                            let Ok(length) = res else {
                                 return;
                             };
                             if length == 0 {
@@ -1323,7 +1338,10 @@ mod tests {
                             })
                             .unwrap_or(0);
                         while request.len() < headers_end + length {
-                            let Ok(n) = stream.read(&mut buffer).await else {
+                            buffer.clear();
+                            let BufResult(res, returned) = stream.read(buffer).await;
+                            buffer = returned;
+                            let Ok(n) = res else {
                                 return;
                             };
                             if n == 0 {
@@ -1407,8 +1425,9 @@ mod tests {
                             "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                             payload.len()
                         );
-                        let _ = stream.write_all(response.as_bytes()).await;
-                    });
+                        let _ = stream.write_all(response.into_bytes()).await;
+                    })
+                    .detach();
                 }
             });
             Self {
@@ -1435,7 +1454,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn catalogs_fetch_connected_servers_concurrently() {
         let resource_barrier = Arc::new(Barrier::new(2));
         let skill_barrier = Arc::new(Barrier::new(2));
@@ -1458,13 +1477,13 @@ mod tests {
         service.add("alpha", first.config()).await.unwrap();
         service.add("beta", second.config()).await.unwrap();
 
-        let resources = tokio::time::timeout(Duration::from_secs(5), service.resource_catalog())
+        let resources = timeout(Duration::from_secs(5), service.resource_catalog())
             .await
             .expect("resource_catalog must run concurrently across servers")
             .unwrap();
         assert_eq!(resources["resources"].as_array().unwrap().len(), 2);
 
-        let skills = tokio::time::timeout(Duration::from_secs(5), service.skill_catalog())
+        let skills = timeout(Duration::from_secs(5), service.skill_catalog())
             .await
             .expect("skill_catalog must run concurrently across servers")
             .unwrap();
@@ -1473,7 +1492,7 @@ mod tests {
         service.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn call_tool_lazy_reconnects_after_connection_closed() {
         let server = MockMcpHttpServer::spawn("reconn", None, None).await;
         let service = Service::new(
@@ -1493,7 +1512,8 @@ mod tests {
             if let Some(client) = state.client.take() {
                 client.close().await.unwrap();
             }
-            slot.view
+            let _ = slot
+                .view
                 .send_replace(empty_view(Status::Failed("Connection closed".into())));
         }
         assert_eq!(
@@ -1514,7 +1534,8 @@ mod tests {
             if let Some(client) = state.client.take() {
                 client.close().await.unwrap();
             }
-            slot.view
+            let _ = slot
+                .view
                 .send_replace(empty_view(Status::Failed("Other failure".into())));
         }
         assert!(

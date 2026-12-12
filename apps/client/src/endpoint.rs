@@ -1,5 +1,6 @@
 use crate::Error;
-use reqwest::{StatusCode, header::AUTHORIZATION};
+use futures_util::{StreamExt, pin_mut};
+use http::{StatusCode, header::AUTHORIZATION};
 use serde::Deserialize;
 use std::{
     fs::File,
@@ -138,7 +139,7 @@ impl Endpoint {
     pub(crate) async fn verify_registration(&self) -> Result<(), Error> {
         if let Some((path, registration)) = &self.managed {
             let path = path.clone();
-            let current = tokio::task::spawn_blocking(move || read_registration(&path))
+            let current = compio::runtime::spawn_blocking(move || read_registration(&path))
                 .await
                 .map_err(|_| Error::InvalidRegistration)??;
             if current != *registration {
@@ -155,7 +156,7 @@ impl Endpoint {
         let health = self.health(&document(response).await?)?;
         self.verify_registration().await?;
 
-        let carrier = tokio::time::timeout(
+        let carrier = compio::time::timeout(
             DIAL_TIMEOUT,
             dial_webtransport(
                 self.carrier_url(health.moq.port)?,
@@ -173,20 +174,23 @@ impl Endpoint {
         Ok((health, carrier))
     }
 
-    async fn health_response(&self) -> Result<(reqwest::Response, Option<Vec<u8>>), Error> {
+    async fn health_response(&self) -> Result<(cyper::Response, Option<Vec<u8>>), Error> {
         let client = http_client()?;
         let request = self.health_request(&client)?;
         let token = request
             .headers()
             .get(AUTHORIZATION)
             .map(|value| value.as_bytes().to_vec());
-        let response = client.execute(request).await.map_err(|error| {
-            if self.managed.is_some() && error.is_connect() && connection_refused(&error) {
-                Error::Transport("health connection refused")
-            } else {
-                Error::Transport("health request")
-            }
-        })?;
+        let response = compio::time::timeout(DIAL_TIMEOUT, client.execute(request))
+            .await
+            .map_err(|_| Error::Transport("health request"))?
+            .map_err(|error| {
+                if self.managed.is_some() && is_connect(&error) && connection_refused(&error) {
+                    Error::Transport("health connection refused")
+                } else {
+                    Error::Transport("health request")
+                }
+            })?;
         Ok((response, token))
     }
 
@@ -222,13 +226,17 @@ impl Endpoint {
         self.verify_registration().await?;
         let mut url = self.origin.clone();
         url.set_path("/api/service/stop");
-        let response = http_client()?
+        let request = http_client()?
             .post(url)
+            .map_err(|_| Error::InvalidEndpoint)?
             .basic_auth("ycoding", self.password.as_deref())
+            .map_err(|_| Error::InvalidEndpoint)?
             .header("content-type", "application/json")
-            .body(serde_json::json!({"instanceID": instance}).to_string())
-            .send()
+            .map_err(|_| Error::InvalidEndpoint)?
+            .body(serde_json::json!({"instanceID": instance}).to_string());
+        let response = compio::time::timeout(DIAL_TIMEOUT, request.send())
             .await
+            .map_err(|_| Error::Transport("service stop was not confirmed"))?
             .map_err(|_| Error::Transport("service stop was not confirmed"))?;
         check_status(response.status(), StatusCode::OK)?;
         let body = serde_json::from_slice::<serde_json::Value>(&document(response).await?)
@@ -240,14 +248,16 @@ impl Endpoint {
         }
     }
 
-    fn health_request(&self, client: &reqwest::Client) -> Result<reqwest::Request, Error> {
+    fn health_request(&self, client: &cyper::Client) -> Result<cyper::Request, Error> {
         let mut health_url = self.origin.clone();
         health_url.set_path("/api/health");
-        let mut request = client.get(health_url);
+        let mut request = client.get(health_url).map_err(|_| Error::InvalidEndpoint)?;
         if let Some(password) = &self.password {
-            request = request.basic_auth("ycoding", Some(password.as_str()));
+            request = request
+                .basic_auth("ycoding", Some(password.as_str()))
+                .map_err(|_| Error::InvalidEndpoint)?;
         }
-        request.build().map_err(|_| Error::InvalidEndpoint)
+        Ok(request.build())
     }
 
     fn carrier_url(&self, port: u16) -> Result<Url, Error> {
@@ -285,32 +295,40 @@ impl Endpoint {
     }
 }
 
-fn http_client() -> Result<reqwest::Client, Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
+fn http_client() -> Result<cyper::Client, Error> {
+    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    cyper::Client::builder()
+        .use_rustls_default()
+        .redirect(cyper::redirect::Policy::none())
         .no_proxy()
-        .timeout(DIAL_TIMEOUT)
         .build()
         .map_err(|_| Error::Transport("health client"))
 }
 
-async fn document(mut response: reqwest::Response) -> Result<Vec<u8>, Error> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::Transport("service response"))?
-    {
-        if chunk.len() > DOCUMENT_BYTES - body.len() {
-            return Err(Error::InvalidHealth);
+async fn document(response: cyper::Response) -> Result<Vec<u8>, Error> {
+    compio::time::timeout(DIAL_TIMEOUT, async {
+        let mut body = Vec::new();
+        let stream = response.bytes_stream();
+        pin_mut!(stream);
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Error::Transport("service response"))?;
+            if chunk.len() > DOCUMENT_BYTES - body.len() {
+                return Err(Error::InvalidHealth);
+            }
+            body.extend_from_slice(&chunk);
         }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
+        Ok(body)
+    })
+    .await
+    .map_err(|_| Error::Transport("service response"))?
 }
 
-fn connection_refused(error: &reqwest::Error) -> bool {
+fn is_connect(error: &cyper::Error) -> bool {
+    matches!(error, cyper::Error::HyperClient(err) if err.is_connect())
+        || matches!(error, cyper::Error::System(_))
+}
+
+fn connection_refused(error: &cyper::Error) -> bool {
     let mut cause: &(dyn std::error::Error + 'static) = error;
     loop {
         if cause
@@ -382,7 +400,9 @@ fn check_status(status: StatusCode, expected: StatusCode) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTHORIZATION, Endpoint, Error, Registration, StatusCode, check_status};
+    use super::{
+        AUTHORIZATION, Endpoint, Error, Registration, StatusCode, check_status, http_client,
+    };
     use std::path::Path;
 
     const MOQ: &str = r#""moq":{"port":4433,"certificateSha256":["00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"]}"#;
@@ -395,8 +415,8 @@ mod tests {
     fn endpoint_auth_stays_on_the_selected_origin() {
         let endpoint =
             Endpoint::explicit("https://example.test:8443", Some("fixture".into())).unwrap();
-        let health = endpoint.health_request(&reqwest::Client::new()).unwrap();
-        assert_eq!(health.method(), reqwest::Method::GET);
+        let health = endpoint.health_request(&http_client().unwrap()).unwrap();
+        assert_eq!(health.method(), &http::Method::GET);
         assert_eq!(
             health.url().as_str(),
             "https://example.test:8443/api/health"
@@ -412,7 +432,7 @@ mod tests {
 
         let health = Endpoint::explicit("http://127.0.0.1:8080", None)
             .unwrap()
-            .health_request(&reqwest::Client::new())
+            .health_request(&http_client().unwrap())
             .unwrap();
         assert!(!health.headers().contains_key(AUTHORIZATION));
         assert!(matches!(
@@ -503,7 +523,7 @@ mod tests {
             Endpoint::from_registration(path, registration.clone(), "another"),
             Err(Error::IdentityMismatch)
         ));
-        let client = reqwest::Client::new();
+        let client = http_client().unwrap();
         for (raw, health_url, carrier_url) in [
             (
                 "http://0.0.0.0:5151",

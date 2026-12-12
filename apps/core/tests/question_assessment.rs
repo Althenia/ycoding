@@ -90,10 +90,10 @@ impl Rig {
         }
     }
 
-    fn spawn(&self) -> tokio::task::JoinHandle<Settlement> {
+    fn spawn(&self) -> ycoding_core::exec::TaskHandle<Settlement> {
         let registry = self.registry.clone();
         let context = self.fixture.context();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             registry
                 .materialize(&[])
                 .invoke("question", parse_json(INPUT).unwrap(), context)
@@ -103,12 +103,12 @@ impl Rig {
     }
 
     async fn pending(&self) -> form::Info {
-        tokio::time::timeout(BOUND, async {
+        ycoding_core::exec::timeout(BOUND, async {
             loop {
                 if let Some(pending) = self.forms.list(None).into_iter().next() {
                     return pending;
                 }
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
         })
         .await
@@ -158,11 +158,11 @@ fn message(result: &Settlement) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_auto_answer_returns_its_via_and_unassessed_fields_without_confidence() {
     for asleep in [false, true] {
         let rig = Rig::new(modes::auto(true), asleep).await;
-        let result = tokio::time::timeout(BOUND, rig.spawn())
+        let result = ycoding_core::exec::timeout(BOUND, rig.spawn())
             .await
             .unwrap()
             .unwrap();
@@ -184,7 +184,7 @@ async fn an_auto_answer_returns_its_via_and_unassessed_fields_without_confidence
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_human_answer_returns_the_unassessed_field_without_automatic_markers() {
     let rig = Rig::new(modes::auto(false), false).await;
     let task = rig.spawn();
@@ -195,7 +195,10 @@ async fn a_human_answer_returns_the_unassessed_field_without_automatic_markers()
             form::Answer::decode(&parse_json(r#"{"q0":"Careful"}"#).unwrap()).unwrap(),
         )
         .unwrap();
-    let result = tokio::time::timeout(BOUND, task).await.unwrap().unwrap();
+    let result = ycoding_core::exec::timeout(BOUND, task)
+        .await
+        .unwrap()
+        .unwrap();
     let out = output(&result);
     assert_contract(out);
     assert_eq!(
@@ -210,7 +213,7 @@ async fn a_human_answer_returns_the_unassessed_field_without_automatic_markers()
     rig.close();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_coordinator_answer_under_manual_returns_its_source() {
     let rig = Rig::new(modes::auto(false), false).await;
     let task = rig.spawn();
@@ -244,7 +247,10 @@ async fn a_coordinator_answer_under_manual_returns_its_source() {
         .await
         .unwrap();
     assert!(settled.settled);
-    let result = tokio::time::timeout(BOUND, task).await.unwrap().unwrap();
+    let result = ycoding_core::exec::timeout(BOUND, task)
+        .await
+        .unwrap()
+        .unwrap();
     let out = output(&result);
     assert_contract(out);
     assert_eq!(
@@ -320,12 +326,12 @@ fn the_advertised_contract_carries_every_canonical_field_and_rejects_unknown_one
     assert!(!input.is_valid(&prompt(serde_json::json!({"unexpected":true}))));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_prompt_with_custom_disabled_creates_a_field_that_forbids_typed_answers() {
     let rig = Rig::new(modes::auto(false), false).await;
     let registry = rig.registry.clone();
     let context = rig.fixture.context();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         registry
             .materialize(&[])
             .invoke(
@@ -348,7 +354,10 @@ async fn a_prompt_with_custom_disabled_creates_a_field_that_forbids_typed_answer
             form::Answer::decode(&parse_json(r#"{"q0":"Fast"}"#).unwrap()).unwrap(),
         )
         .unwrap();
-    let result = tokio::time::timeout(BOUND, task).await.unwrap().unwrap();
+    let result = ycoding_core::exec::timeout(BOUND, task)
+        .await
+        .unwrap()
+        .unwrap();
     assert_contract(output(&result));
     rig.close();
 }

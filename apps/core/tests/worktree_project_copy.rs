@@ -27,7 +27,7 @@ fn branch_destinations_do_not_suffix_and_detached_destinations_try_at_most_ten_n
     assert!(!parent.join("feature-11").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_without_discovered_or_missing_directories_avoids_writer_admission() {
     use std::sync::Arc;
     use ycoding_store::{

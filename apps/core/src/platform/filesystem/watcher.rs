@@ -10,7 +10,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
-use tokio::sync::mpsc;
 use ycoding_schema::filesystem::{ChangedData, ChangedKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -42,16 +41,16 @@ struct Entry {
 }
 #[derive(Default)]
 struct Subscribers {
-    senders: Vec<mpsc::UnboundedSender<io::Result<Update>>>,
+    senders: Vec<async_channel::Sender<io::Result<Update>>>,
     failure: Option<Arc<io::Error>>,
     stopped: bool,
 }
 
 impl Subscribers {
-    fn subscribe(&mut self) -> mpsc::UnboundedReceiver<io::Result<Update>> {
-        let (sender, receiver) = mpsc::unbounded_channel();
+    fn subscribe(&mut self) -> async_channel::Receiver<io::Result<Update>> {
+        let (sender, receiver) = async_channel::unbounded();
         if let Some(error) = &self.failure {
-            let _ = sender.send(Err(io::Error::new(error.kind(), error.clone())));
+            let _ = sender.try_send(Err(io::Error::new(error.kind(), error.clone())));
         } else if !self.stopped {
             self.senders.push(sender);
         }
@@ -60,7 +59,7 @@ impl Subscribers {
 
     fn publish(&mut self, update: Update) {
         self.senders
-            .retain(|sender| sender.send(Ok(update.clone())).is_ok());
+            .retain(|sender| sender.try_send(Ok(update.clone())).is_ok());
     }
 
     fn fail(&mut self, error: io::Error) {
@@ -71,7 +70,7 @@ impl Subscribers {
         let error = Arc::new(error);
         self.failure = Some(error.clone());
         for sender in std::mem::take(&mut self.senders) {
-            let _ = sender.send(Err(io::Error::new(error.kind(), error.clone())));
+            let _ = sender.try_send(Err(io::Error::new(error.kind(), error.clone())));
         }
     }
 }
@@ -160,7 +159,7 @@ pub struct Service {
 pub struct Subscription {
     _entry: Option<Arc<Entry>>,
     _slot: Option<Arc<Slot>>,
-    receiver: mpsc::UnboundedReceiver<io::Result<Update>>,
+    receiver: async_channel::Receiver<io::Result<Update>>,
 }
 
 impl Service {
@@ -208,7 +207,7 @@ impl Service {
         input.ignore.sort();
         input.ignore.dedup();
         if !self.enabled {
-            let (sender, receiver) = mpsc::unbounded_channel();
+            let (sender, receiver) = async_channel::unbounded();
             drop(sender);
             return Ok(Subscription {
                 _entry: None,
@@ -836,7 +835,7 @@ fn status_changed(_path: &Path) -> Option<std::time::SystemTime> {
 
 impl Subscription {
     pub async fn recv(&mut self) -> io::Result<Update> {
-        self.receiver.recv().await.ok_or_else(|| {
+        self.receiver.recv().await.map_err(|_| {
             io::Error::new(io::ErrorKind::NotConnected, "Watcher subscription closed")
         })?
     }
@@ -920,7 +919,13 @@ impl LocationWatcher {
     pub async fn recv(&mut self) -> io::Result<ChangedData> {
         let update = match (&mut self.root, &mut self.git) {
             (Some(root), Some(git)) => {
-                tokio::select! { update = root.recv() => update?, update = git.recv() => update? }
+                use futures_util::FutureExt;
+                let mut root_recv = std::pin::pin!(root.recv().fuse());
+                let mut git_recv = std::pin::pin!(git.recv().fuse());
+                futures_util::select! {
+                    update = root_recv => update?,
+                    update = git_recv => update?,
+                }
             }
             (Some(root), None) => root.recv().await?,
             (None, Some(git)) => git.recv().await?,
@@ -1003,7 +1008,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn recoverable_inventory_emits_one_count_only_summary_and_keeps_receiving_updates() {
         let logs = Logs::default();
         let writer = logs.clone();
@@ -1111,7 +1116,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn event_inventory_recovers_missing_paths_then_propagates_unexpected_errors_in_order() {
         let root = std::env::temp_dir().join(format!(
             "ycoding-watch-event-inventory-{}",
@@ -1211,7 +1216,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn terminal_inventory_and_backend_channel_failures_reach_subscription_recv() {
         let root = std::env::temp_dir().join(format!(
             "ycoding-watch-terminal-inventory-{}",
@@ -1255,7 +1260,7 @@ mod tests {
         fs::remove_file(root).unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn terminal_backend_errors_preserve_prior_updates_and_reach_shared_and_late_receivers() {
         let input = Input {
             path: std::env::temp_dir().join("ycoding-watch-terminal-callback"),
@@ -1310,7 +1315,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn file_callback_failure_and_unexpected_close_are_terminal_but_entry_drop_is_not() {
         for fails in [true, false] {
             let subscribers = Arc::new(Mutex::new(Subscribers::default()));
@@ -1368,7 +1373,7 @@ mod tests {
         assert!(subscribers.lock().unwrap().failure.is_none());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn native_failure_fallback_recursively_reports_real_changes_and_filters_ignores() {
         let root =
             std::env::temp_dir().join(format!("ycoding-watch-fallback-{}", std::process::id()));
@@ -1379,7 +1384,7 @@ mod tests {
             kind: Kind::Directory,
             ignore: vec!["ignored".into()],
         };
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let subscribers = Arc::new(Mutex::new(Subscribers {
             senders: vec![sender],
             ..Subscribers::default()
@@ -1396,7 +1401,7 @@ mod tests {
         let watcher = spawn_directory_watcher(&input, subscribers, setup);
         fs::write(root.join("ignored/hidden"), "hidden").unwrap();
         fs::write(root.join("nested/visible"), "visible").unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        crate::exec::timeout(Duration::from_secs(2), async {
             loop {
                 let event = receiver.recv().await.unwrap().unwrap();
                 assert!(!event.path.starts_with(root.join("ignored")));
@@ -1413,7 +1418,7 @@ mod tests {
             (root.join("new/deep"), UpdateKind::Create),
         ] {
             fs::create_dir(&path).unwrap();
-            tokio::time::timeout(Duration::from_secs(2), async {
+            crate::exec::timeout(Duration::from_secs(2), async {
                 loop {
                     let event = receiver.recv().await.unwrap().unwrap();
                     assert!(!event.path.starts_with(root.join("ignored")));
@@ -1427,7 +1432,7 @@ mod tests {
         }
         let nested = root.join("new/deep/later");
         fs::write(&nested, "later").unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        crate::exec::timeout(Duration::from_secs(2), async {
             loop {
                 let event = receiver.recv().await.unwrap().unwrap();
                 assert!(!event.path.starts_with(root.join("ignored")));
@@ -1443,7 +1448,7 @@ mod tests {
         fs::write(staged.join("inner/file"), "file").unwrap();
         fs::write(staged.join("inner/ignored/hidden"), "hidden").unwrap();
         fs::rename(&staged, root.join("moved")).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        crate::exec::timeout(Duration::from_secs(2), async {
             loop {
                 let event = receiver.recv().await.unwrap().unwrap();
                 assert!(!event.path.starts_with(root.join("ignored")));
@@ -1544,7 +1549,7 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn recursive_native_setup_is_ready_without_inventorying_the_tree() {
         let root = std::env::temp_dir().join(format!(
             "ycoding-watch-recursive-ready-{}",
@@ -1572,18 +1577,18 @@ mod tests {
             "recursive native readiness waited on a full inventory: {:?}",
             setup.known
         );
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let subscribers = Arc::new(Mutex::new(Subscribers {
             senders: vec![sender],
             ..Subscribers::default()
         }));
         let watcher = spawn_directory_watcher(&input, subscribers, setup);
         async fn next(
-            receiver: &mut tokio::sync::mpsc::UnboundedReceiver<io::Result<super::Update>>,
+            receiver: &async_channel::Receiver<io::Result<super::Update>>,
             path: &std::path::Path,
             kind: UpdateKind,
         ) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            crate::exec::timeout(Duration::from_secs(5), async {
                 loop {
                     let event = receiver.recv().await.unwrap().unwrap();
                     if event.path == path && event.kind == kind {
@@ -1596,17 +1601,17 @@ mod tests {
         }
         let created = root.join("nested/created.txt");
         fs::write(&created, "created").unwrap();
-        next(&mut receiver, &created, UpdateKind::Create).await;
+        next(&receiver, &created, UpdateKind::Create).await;
         fs::write(&created, "updated").unwrap();
-        next(&mut receiver, &created, UpdateKind::Update).await;
+        next(&receiver, &created, UpdateKind::Update).await;
         fs::write(&existing, "changed").unwrap();
-        next(&mut receiver, &existing, UpdateKind::Update).await;
+        next(&receiver, &existing, UpdateKind::Update).await;
         let renamed = root.join("nested/renamed.txt");
         fs::rename(&existing, &renamed).unwrap();
-        next(&mut receiver, &existing, UpdateKind::Delete).await;
-        next(&mut receiver, &renamed, UpdateKind::Create).await;
+        next(&receiver, &existing, UpdateKind::Delete).await;
+        next(&receiver, &renamed, UpdateKind::Create).await;
         fs::remove_file(&renamed).unwrap();
-        next(&mut receiver, &renamed, UpdateKind::Delete).await;
+        next(&receiver, &renamed, UpdateKind::Delete).await;
         drop(watcher);
         #[cfg(target_os = "macos")]
         {
@@ -1661,7 +1666,7 @@ mod tests {
             .unwrap()
             .completed
         );
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let subscribers = Arc::new(Mutex::new(Subscribers {
             senders: vec![sender],
             ..Subscribers::default()

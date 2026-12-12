@@ -13,7 +13,7 @@ fn events(sessions: &Service, session: &str) -> usize {
     sessions.log(&id(session), None, 100).unwrap().events.len()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn archive_and_unarchive_toggle_the_archived_time_and_ignore_repeats() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -52,7 +52,7 @@ async fn archive_and_unarchive_toggle_the_archived_time_and_ignore_repeats() {
     assert_eq!(events(&sessions, "ses_two"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -79,7 +79,7 @@ async fn pin_and_unpin_toggle_the_pinned_time_and_ignore_repeats() {
     assert_eq!(events(&sessions, "ses_one"), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin() {
     use std::{future::Future, pin::pin, sync::mpsc, task::Context, task::Waker, time::Duration};
     use ycoding_store::{
@@ -171,7 +171,7 @@ async fn duplicate_pin_leaves_the_file_unchanged_and_pin_follows_a_queued_unpin(
     std::fs::remove_file(path).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_replaces_the_title_and_always_records_an_event() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -197,7 +197,7 @@ async fn rename_replaces_the_title_and_always_records_an_event() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changes_to_an_unknown_session_report_it_missing_and_record_nothing() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -214,7 +214,7 @@ async fn changes_to_an_unknown_session_report_it_missing_and_record_nothing() {
     assert!(sessions.get(&id("ses_missing")).unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn todos_come_back_in_position_order_for_one_session_only() {
     let store = support::store();
     let sessions = Service::new(store.client());

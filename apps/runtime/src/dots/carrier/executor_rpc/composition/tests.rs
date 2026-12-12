@@ -21,7 +21,7 @@ use std::{
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use tokio::task::JoinHandle;
+use ycoding_core::exec::{self, TaskHandle};
 use ycoding_core::{
     cca::executor::{
         PrepareExecutorError, PrepareExecutorInput, PreparedExecutor, prepare_executor,
@@ -284,7 +284,7 @@ fn owned(test: impl FnOnce(Context) -> Pin<Box<dyn Future<Output = ()>>>) {
         );
         return;
     }
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let joined = ProductionOwner::scope(&runtime, |owner| {
         let context = runtime
             .block_on(owner.production_context().unwrap())
@@ -303,7 +303,7 @@ const MCP_PROTOCOL: &str = "2026-07-28";
 struct Served {
     carrier: Harness,
     sessions: Arc<Sessions>,
-    service: JoinHandle<Result<(), ServeFailed>>,
+    service: TaskHandle<Result<(), ServeFailed>>,
     send_seq: u32,
     next_id: u32,
 }
@@ -331,7 +331,7 @@ impl Served {
         let sessions = Sessions::new(Arc::new(clock), 0, diagnostics.clone());
         let mut carrier = Harness::standard();
         let channel = carrier.open(STREAM).await;
-        let service = tokio::spawn((serving.serve)(Opened {
+        let service = exec::spawn((serving.serve)(Opened {
             channel,
             configuration,
             sessions: sessions.clone(),

@@ -5,10 +5,9 @@ use connector_support::{Opening, Relay, WAIT};
 use prost::Message;
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::{insert_session_of, machine, operation, services, world};
-use tokio::time::Instant;
 use ycoding_core::{
     event_feed::{Data, Ephemeral},
     remote::Device,
@@ -26,7 +25,7 @@ use ycoding_runtime::{
 const QUIET: Duration = Duration::from_millis(400);
 const PUSH_WITHIN: Duration = Duration::from_secs(2);
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 fn now() -> i64 {
     SystemTime::now()
@@ -73,7 +72,7 @@ fn is_invalidation(frame: &v5::Frame) -> bool {
 async fn invalidations_within(relay: &mut Relay, generation: usize, window: Duration) -> usize {
     let deadline = Instant::now() + window;
     let mut count = 0;
-    while let Ok(Some(seen)) = tokio::time::timeout_at(deadline, relay.frames.recv()).await {
+    while let Ok(Ok(seen)) = ycoding_core::exec::timeout_at(deadline, relay.frames.recv()).await {
         if seen.generation == generation && seen.frame.as_ref().is_some_and(is_invalidation) {
             count += 1;
         }
@@ -82,7 +81,7 @@ async fn invalidations_within(relay: &mut Relay, generation: usize, window: Dura
 }
 
 async fn first_invalidation(relay: &mut Relay, generation: usize, stage: &str, within: Duration) {
-    tokio::time::timeout(within, async {
+    ycoding_core::exec::timeout(within, async {
         loop {
             let seen = relay.frames.recv().await.unwrap();
             if seen.generation == generation && seen.frame.as_ref().is_some_and(is_invalidation) {
@@ -121,7 +120,7 @@ fn dispatcher() -> Dispatcher {
 
 async fn catch_up() {
     let client = world().store.clone();
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         loop {
             let workspaces = workspace_view::consume(&client).unwrap().position.behind();
             let usage = usage_cells::consume(&client).unwrap().position.behind();
@@ -203,7 +202,7 @@ async fn connect() -> Session {
     control.set(true).await.unwrap();
     let opening = relay.opening().await;
     let mut observer = control.observe();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         WAIT,
         observer.wait_for(|(_, value)| value.state == State::On),
     )
@@ -270,7 +269,7 @@ async fn push_follows_catch_up(change: impl AsyncFn(&str), id: &str, pass_while_
     session.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_session_change_pushes_one_inventory_invalidation_after_the_lagging_views_catch_up() {
     push_follows_catch_up(
         async |id| session_updated(id).await,
@@ -280,7 +279,7 @@ async fn a_session_change_pushes_one_inventory_invalidation_after_the_lagging_vi
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_coordination_change_pushes_one_inventory_invalidation_after_the_lagging_views_catch_up()
 {
     push_follows_catch_up(
@@ -291,7 +290,7 @@ async fn a_coordination_change_pushes_one_inventory_invalidation_after_the_laggi
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn the_push_after_the_views_catch_up_arrives_without_any_tick() {
     push_follows_catch_up(
         async |id| session_updated(id).await,
@@ -301,7 +300,7 @@ async fn the_push_after_the_views_catch_up_arrives_without_any_tick() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_cold_connect_with_lagging_views_pushes_one_ready_invalidation_when_they_catch_up() {
     let _serial = SERIAL.lock().await;
     catch_up().await;
@@ -332,7 +331,7 @@ async fn a_cold_connect_with_lagging_views_pushes_one_ready_invalidation_when_th
     session.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pending_inventory_waits_for_the_last_usage_family_commit() {
     use ycoding_core::ycoding_store::{KeyPart, tuple_key};
     let _serial = SERIAL.lock().await;
@@ -368,7 +367,7 @@ async fn pending_inventory_waits_for_the_last_usage_family_commit() {
     session.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_connect_with_current_views_pushes_no_extra_invalidation() {
     let _serial = SERIAL.lock().await;
     catch_up().await;

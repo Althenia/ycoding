@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::oneshot,
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
+use futures_channel::oneshot;
+use std::collections::BTreeMap;
 use ycoding_core::resources::{
     catalog::{Catalog, models_dev},
     credential,
@@ -21,7 +21,7 @@ mod prepared_support;
 mod quota_support;
 mod report_support;
 
-#[tokio::test]
+#[compio::test]
 async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replaced_account() {
     let store = Store::disposable(
         Options::core(),
@@ -52,7 +52,7 @@ async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replace
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         let mut entered = Some(entered_tx);
         let mut release = Some(release_rx);
         for (path, status, body) in [
@@ -60,8 +60,7 @@ async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replace
             ("/credits", 403, r#"{}"#),
         ] {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut bytes = vec![0; 4096];
-            let size = socket.read(&mut bytes).await.unwrap();
+            let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
             let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
             assert!(request.starts_with(&format!("GET {path} HTTP/1.1")));
             assert!(
@@ -73,7 +72,7 @@ async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replace
                 entered.send(()).unwrap();
                 release.take().unwrap().await.unwrap();
             }
-            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).into_bytes()).await.0.unwrap();
         }
     });
     let usage = Service::new(
@@ -83,7 +82,7 @@ async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replace
     .unwrap();
     let pending = {
         let usage = usage.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             usage
                 .get(provider::Id("openrouter".into()), None, false, 100)
                 .await
@@ -141,12 +140,12 @@ async fn quota_refresh_is_read_only_does_not_block_resolution_and_fences_replace
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rotated_credential_generation_keeps_stale_windows_and_never_serves_unloaded_generation() {
     let (store, credentials, saved) = codex_account([15; 16]).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         for (token, status, body) in [
             ("fixture-access-0", 200, codex(25)),
             ("fixture-access-1", 503, "{}".into()),
@@ -201,14 +200,14 @@ async fn rotated_credential_generation_keeps_stale_windows_and_never_serves_unlo
     drop(store);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn older_generation_refresh_completing_late_neither_joins_nor_replaces_rotated_quota() {
     let (store, credentials, saved) = codex_account([16; 16]).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn_local(async move {
         let (mut older, token) = accept_usage(&listener).await;
         assert_eq!(token, "fixture-access-0");
         entered_tx.send(()).unwrap();
@@ -231,11 +230,11 @@ async fn older_generation_refresh_completing_late_neither_joins_nor_replaces_rot
     let pending = {
         let usage = usage.clone();
         let openai = openai.clone();
-        tokio::spawn(async move { usage.get(openai, None, false, 100).await })
+        ycoding_core::exec::spawn(async move { usage.get(openai, None, false, 100).await })
     };
     entered_rx.await.unwrap();
     rotate(&credentials, &saved, 1, 150).await;
-    let rotated = tokio::time::timeout(
+    let rotated = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(10),
         usage.get(openai.clone(), None, false, 200),
     )
@@ -357,10 +356,9 @@ fn codex(percent: u32) -> String {
     )
 }
 
-async fn accept_usage(listener: &TcpListener) -> (tokio::net::TcpStream, String) {
+async fn accept_usage(listener: &TcpListener) -> (TcpStream, String) {
     let (mut socket, _) = listener.accept().await.unwrap();
-    let mut bytes = vec![0; 4096];
-    let size = socket.read(&mut bytes).await.unwrap();
+    let (size, bytes) = socket.read(Vec::with_capacity(4096)).await.unwrap();
     let request = String::from_utf8(bytes[..size].to_vec()).unwrap();
     assert!(request.starts_with("GET /wham/usage HTTP/1.1"), "{request}");
     let token = request
@@ -374,15 +372,16 @@ async fn accept_usage(listener: &TcpListener) -> (tokio::net::TcpStream, String)
     (socket, token)
 }
 
-async fn respond(socket: &mut tokio::net::TcpStream, status: u16, body: &str) {
+async fn respond(socket: &mut TcpStream, status: u16, body: &str) {
     socket
         .write_all(
             format!(
                 "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             )
-            .as_bytes(),
+            .into_bytes(),
         )
         .await
+        .0
         .unwrap();
 }

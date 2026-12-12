@@ -52,7 +52,7 @@ fn ids(skills: &[Info]) -> Vec<String> {
     skills.iter().map(|s| s.id.to_utf8().unwrap()).collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_skill_directories_with_a_manifest_are_skills() {
     let f = Fixture::new();
     f.write("skills/flat.md", &manifest("flat", ""));
@@ -67,7 +67,7 @@ async fn only_skill_directories_with_a_manifest_are_skills() {
     assert_eq!(ids(&skills), ["child", "real"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn name_must_follow_the_specification_and_match_the_directory() {
     let f = Fixture::new();
     let long = "a".repeat(65);
@@ -89,7 +89,7 @@ async fn name_must_follow_the_specification_and_match_the_directory() {
     assert_eq!(diagnostics.len(), 8, "{diagnostics:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn description_is_required_nonempty_and_at_most_1024_characters() {
     let f = Fixture::new();
     let edge = "d".repeat(1024);
@@ -112,7 +112,7 @@ async fn description_is_required_nonempty_and_at_most_1024_characters() {
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn optional_fields_are_validated_and_unknown_top_level_fields_are_tolerated() {
     let f = Fixture::new();
     let long = "c".repeat(501);
@@ -145,7 +145,7 @@ async fn optional_fields_are_validated_and_unknown_top_level_fields_are_tolerate
     assert_eq!(diagnostics.len(), 5, "{diagnostics:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn extension_metadata_uses_unprefixed_string_keys_only() {
     let f = Fixture::new();
     f.write(
@@ -182,7 +182,7 @@ async fn extension_metadata_uses_unprefixed_string_keys_only() {
     assert_eq!(conflicts.instructions.len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn canonical_activation_layout_selects_only_valid_auto_skills() {
     let f = Fixture::new();
     f.write(
@@ -231,7 +231,7 @@ async fn canonical_activation_layout_selects_only_valid_auto_skills() {
     assert!(service.activation_metadata(by("plain")).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_manifest_at_the_source_root_takes_its_directory_name() {
     let f = Fixture::new();
     f.write("skills/SKILL.md", &manifest("skills", ""));

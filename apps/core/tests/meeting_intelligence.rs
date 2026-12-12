@@ -1,10 +1,10 @@
+use maitake_sync::{Semaphore, WaitQueue};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::config::KnowledgeBinding;
 use ycoding_core::meeting::intelligence::{
@@ -16,7 +16,7 @@ use ycoding_core::meeting::store::{MeetingDatabase, now};
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("intelligence test exceeded 25 seconds")
 }
@@ -227,7 +227,7 @@ fn analyzer(directory: &Directory, generate: Generate) -> Arc<Intelligence> {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn long_meeting_checkpoints_consume_each_final_segment_once_with_bounded_inputs() {
     bounded(async {
         let directory = directory().await;
@@ -293,7 +293,7 @@ async fn long_meeting_checkpoints_consume_each_final_segment_once_with_bounded_i
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_owner_or_deadline_requires_fresh_human_confirmation() {
     for (field, before, after) in [("owner", "Bob", "Alice"), ("deadline", "Monday", "Friday")] {
         bounded(async {
@@ -373,11 +373,11 @@ async fn changed_owner_or_deadline_requires_fresh_human_confirmation() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_coalesced_incremental_request_consumes_evidence_finalized_during_generation() {
     bounded(async {
         let directory = directory().await;
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let first = Arc::new(AtomicBool::new(true));
         let intelligence = analyzer(
@@ -389,8 +389,8 @@ async fn a_coalesced_incremental_request_consumes_evidence_finalized_during_gene
                         (entered.clone(), release.clone(), first.clone());
                     async move {
                         if first.swap(false, Ordering::SeqCst) {
-                            entered.notify_one();
-                            release.acquire().await.unwrap().forget();
+                            entered.wake();
+                            release.acquire(1).await.unwrap().forget();
                             return Ok(extraction("First statement", vec![], vec![]));
                         }
                         Ok(extraction(
@@ -408,7 +408,7 @@ async fn a_coalesced_incremental_request_consumes_evidence_finalized_during_gene
             .await
             .unwrap();
         let initial = intelligence.analyze("meeting", false, false);
-        entered.notified().await;
+        let _ = entered.wait().await;
         database
             .put_segment(&segment("second", 2, "Second statement"))
             .await
@@ -432,13 +432,13 @@ async fn a_coalesced_incremental_request_consumes_evidence_finalized_during_gene
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_final_requests_keep_one_generation_owner_and_settle_all_final_evidence() {
     bounded(async {
         let directory = directory().await;
-        let initial_entered = Arc::new(Notify::new());
+        let initial_entered = Arc::new(WaitQueue::new());
         let initial_release = Arc::new(Semaphore::new(0));
-        let final_entered = Arc::new(Notify::new());
+        let final_entered = Arc::new(WaitQueue::new());
         let final_release = Arc::new(Semaphore::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -460,12 +460,12 @@ async fn concurrent_final_requests_keep_one_generation_owner_and_settle_all_fina
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         maximum.fetch_max(now, Ordering::SeqCst);
                         let summary = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-                            ie.notify_one();
-                            ir.acquire().await.unwrap().forget();
+                            ie.wake();
+                            ir.acquire(1).await.unwrap().forget();
                             "First statement"
                         } else {
-                            fe.notify_one();
-                            fr.acquire().await.unwrap().forget();
+                            fe.wake();
+                            fr.acquire(1).await.unwrap().forget();
                             "Both statements"
                         };
                         active.fetch_sub(1, Ordering::SeqCst);
@@ -480,7 +480,7 @@ async fn concurrent_final_requests_keep_one_generation_owner_and_settle_all_fina
             .await
             .unwrap();
         let pending = vec![intelligence.analyze("meeting", false, false)];
-        initial_entered.notified().await;
+        let _ = initial_entered.wait().await;
         database
             .put_segment(&segment("second", 2, "Second statement"))
             .await
@@ -489,7 +489,7 @@ async fn concurrent_final_requests_keep_one_generation_owner_and_settle_all_fina
         pending.push(intelligence.analyze("meeting", true, false));
         pending.push(intelligence.analyze("meeting", true, false));
         initial_release.add_permits(8);
-        final_entered.notified().await;
+        let _ = final_entered.wait().await;
         final_release.add_permits(8);
         for analysis in pending {
             analysis.wait().await.unwrap();
@@ -508,7 +508,7 @@ async fn concurrent_final_requests_keep_one_generation_owner_and_settle_all_fina
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_final_request_without_any_speech_records_an_explicit_empty_checkpoint() {
     bounded(async {
         let directory = directory().await;
@@ -555,7 +555,7 @@ async fn a_final_request_without_any_speech_records_an_explicit_empty_checkpoint
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_analysis_retains_evidence_records_a_failed_job_and_an_error_state() {
     bounded(async {
         let directory = directory().await;
@@ -774,7 +774,7 @@ fn status(directory: &Directory, id: &str) -> Value {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cached_canonical_references_persist_for_every_requesting_meeting_across_restart() {
     bounded(async {
         let directory = directory().await;
@@ -812,7 +812,7 @@ async fn cached_canonical_references_persist_for_every_requesting_meeting_across
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retrieval_rejects_a_wrong_document_and_an_unavailable_capability() {
     bounded(async {
         struct Wrong;
@@ -889,7 +889,7 @@ async fn retrieval_rejects_a_wrong_document_and_an_unavailable_capability() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_approved_proposal_is_written_with_the_expected_revision_and_verified_by_read_back() {
     bounded(async {
         let wiki = Wiki::new();
@@ -918,7 +918,7 @@ async fn an_approved_proposal_is_written_with_the_expected_revision_and_verified
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unreadable_search_hits_fail_analysis_without_persisting_references_or_proposals() {
     bounded(async {
         let directory = directory().await;
@@ -955,7 +955,7 @@ async fn unreadable_search_hits_fail_analysis_without_persisting_references_or_p
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn approval_degrades_to_manual_stale_uncertain_or_failed_and_never_replays_a_write() {
     bounded(async {
         let readonly = Wiki::new();
@@ -1049,7 +1049,7 @@ async fn approval_degrades_to_manual_stale_uncertain_or_failed_and_never_replays
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_rejected_proposal_is_recorded_without_any_mcp_write_and_unknown_proposals_are_refused() {
     bounded(async {
         let wiki = Wiki::new();
@@ -1071,7 +1071,7 @@ async fn a_rejected_proposal_is_recorded_without_any_mcp_write_and_unknown_propo
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pre_write_verification_failure_marks_the_approved_proposal_failed_without_writing() {
     bounded(async {
         struct Broken(Arc<Wiki>, AtomicBool);
@@ -1154,7 +1154,7 @@ async fn a_pre_write_verification_failure_marks_the_approved_proposal_failed_wit
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_pending_proposals_are_marked_when_newer_canonical_knowledge_is_retrieved() {
     bounded(async {
         let wiki = Wiki::new();
@@ -1176,12 +1176,12 @@ async fn stale_pending_proposals_are_marked_when_newer_canonical_knowledge_is_re
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_plan_needs_confirmed_evidence_and_is_discarded_when_that_evidence_changes_during_generation()
  {
     bounded(async {
         let directory = directory().await;
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let intelligence = analyzer(
             &directory,
@@ -1191,8 +1191,8 @@ async fn a_plan_needs_confirmed_evidence_and_is_discarded_when_that_evidence_cha
                     let (entered, release) = (entered.clone(), release.clone());
                     async move {
                         assert!(prompt.contains("Do not modify source code"));
-                        entered.notify_one();
-                        release.acquire().await.unwrap().forget();
+                        entered.wake();
+                        release.acquire(1).await.unwrap().forget();
                         Ok("Implement the approved release".to_owned())
                     }
                 }
@@ -1206,11 +1206,11 @@ async fn a_plan_needs_confirmed_evidence_and_is_discarded_when_that_evidence_cha
             "sourceSegmentIds": ["evidence"], "confidence": 1, "status": "confirmed", "createdAt": now(),
         });
         database.put_finding(&decision).await.unwrap();
-        let planning = tokio::spawn({
+        let planning = ycoding_core::exec::spawn({
             let intelligence = intelligence.clone();
             async move { intelligence.plan("meeting").await }
         });
-        entered.notified().await;
+        let _ = entered.wait().await;
         database.correct_segment("evidence", "Reject release").await.unwrap();
         release.add_permits(8);
         let error = planning.await.unwrap().unwrap_err();

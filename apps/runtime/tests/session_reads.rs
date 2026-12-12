@@ -3,7 +3,7 @@ mod support;
 use prost::{Message, Name};
 use std::time::Duration;
 use support::*;
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::{DomainDecode, parse_json, session_message, session_pending};
 use ycoding_core::ycoding_store::session::NewEvent;
 use ycoding_protocol::v5;
@@ -35,7 +35,7 @@ fn synthetic_text(info: &v5::SessionMessageInfo) -> String {
     units(&synthetic.text)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_coverage() {
     bounded(async {
         let session = "ses_snapshot_instruction_windows";
@@ -147,7 +147,7 @@ async fn snapshot_limit_one_preserves_instruction_notices_and_backward_wire_cove
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn snapshot_returns_the_newest_hundred_with_cursor_paging_and_one_watermark() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -256,7 +256,7 @@ async fn snapshot_returns_the_newest_hundred_with_cursor_paging_and_one_watermar
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn snapshot_cursor_without_an_explicit_limit_is_rejected() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -293,7 +293,7 @@ async fn snapshot_cursor_without_an_explicit_limit_is_rejected() {
 #[path = "../../core/tests/session_support/checkpoint.rs"]
 mod checkpoint;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoint() {
     bounded(async {
         let world = world();
@@ -382,7 +382,7 @@ async fn messages_and_the_oldest_snapshot_page_start_at_the_compaction_checkpoin
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn snapshot_windows_fit_the_field_bound_and_oversized_reads_fail_alone() {
     bounded(async {
         let session = "ses_field_bound";
@@ -523,7 +523,7 @@ fn message_request(session: &str, message: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn every_message_family_converts_with_its_exact_fields() {
     use v5::session_message_info::Kind;
     bounded(async {
@@ -729,7 +729,7 @@ async fn every_message_family_converts_with_its_exact_fields() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn the_full_transcript_streams_as_typed_bulk() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -757,7 +757,7 @@ async fn the_full_transcript_streams_as_typed_bulk() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn pending_list_returns_user_and_synthetic_inputs_in_admission_order() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

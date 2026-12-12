@@ -81,19 +81,29 @@ pub(crate) async fn install(
         let assets = selected_assets(current, release)?;
         Bundle::new(installed, current).verify().await?;
         let receipt = super::staging::stage(installed, &assets).await?;
-        let mut extract = tokio::process::Command::new("/usr/bin/ditto");
+        let mut extract = compio::process::Command::new("/usr/bin/ditto");
         extract
             .args(["-x", "-k"])
             .arg(receipt.path())
             .arg(receipt.directory())
             .env_clear()
             .stdin(Stdio::null())
+            .unwrap()
             .stdout(Stdio::null())
+            .unwrap()
             .stderr(Stdio::null())
-            .kill_on_drop(true);
-        if !matches!(tokio::time::timeout(Duration::from_secs(120), extract.status()).await,
-            Ok(Ok(status)) if status.success())
-        {
+            .unwrap();
+        let child = extract.spawn().map_err(|_| Error::Archive)?;
+        let mut guard = crate::runtime::KillOnDrop::new(child.id());
+        if !matches!(
+            crate::runtime::timeout(Duration::from_secs(120), async move {
+                let status = child.wait().await;
+                guard.disarm();
+                status
+            })
+            .await,
+            Ok(Ok(status)) if status.success()
+        ) {
             return Err(Error::Archive);
         }
         apply_staged(
@@ -279,7 +289,7 @@ mod tests {
         assert!(selected_assets("1.2.2", &release).is_err());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn synthetic_validation_and_exchange_failure_preserve_the_original() {
         use crate::resources::ResourceError;
         use std::fs;
@@ -352,7 +362,7 @@ mod tests {
         target_arch = "aarch64",
         not(feature = "local-bundle")
     )))]
-    #[tokio::test]
+    #[compio::test]
     async fn unsupported_targets_exit_before_opening_paths_or_network() {
         assert!(!supported());
         assert!(matches!(

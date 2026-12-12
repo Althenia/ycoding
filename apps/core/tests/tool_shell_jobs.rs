@@ -1,12 +1,12 @@
 #![cfg(unix)]
 include!("tool_fixture.rs");
 
+use maitake_sync::WaitQueue;
 use std::{
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Notify;
 use ycoding_core::{
     job::{self, Status},
     platform::shell::Shell,
@@ -29,7 +29,7 @@ struct Harness {
     shell: Arc<Shell>,
     jobs: job::Jobs,
     delivered: Delivered,
-    gate: Arc<Mutex<Option<Arc<Notify>>>>,
+    gate: Arc<Mutex<Option<Arc<WaitQueue>>>>,
     outcome: Arc<Mutex<std::io::ErrorKind>>,
     tool: Arc<ShellTool>,
 }
@@ -63,7 +63,7 @@ impl Harness {
         );
         let jobs = job::Jobs::new();
         let delivered = Delivered::default();
-        let gate = Arc::new(Mutex::new(None::<Arc<Notify>>));
+        let gate = Arc::new(Mutex::new(None::<Arc<WaitQueue>>));
         let outcome = Arc::new(Mutex::new(std::io::ErrorKind::Other));
         let deliver: Deliver = {
             let (delivered, gate, outcome) = (delivered.clone(), gate.clone(), outcome.clone());
@@ -73,7 +73,7 @@ impl Harness {
                 let failure = *outcome.lock().unwrap();
                 Box::pin(async move {
                     if let Some(waiting) = waiting {
-                        waiting.notified().await;
+                        let _ = waiting.wait().await;
                     }
                     match failure {
                         std::io::ErrorKind::Other => Ok(()),
@@ -103,7 +103,7 @@ impl Harness {
     }
 
     async fn call(&self, input: serde_json::Value) -> ycoding_ai::llm::ToolOutput {
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             Duration::from_secs(30),
             self.tool.settle(
                 parse_json(&input.to_string()).unwrap(),
@@ -142,7 +142,7 @@ async fn until<T>(mut probe: impl FnMut() -> Option<T>) -> T {
         if let Some(value) = probe() {
             return value;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("condition not reached within 10 seconds")
 }
@@ -168,7 +168,7 @@ fn synthetic(message: &session_pending::Message) -> (String, Option<String>, Str
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn omitted_background_returns_shell_id_and_delivers_completion() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let output = harness
@@ -185,12 +185,12 @@ async fn omitted_background_returns_shell_id_and_delivers_completion() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_admitted() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let release = harness.fixture.root.join("release");
     let command = release_loop(&release, "echo done");
-    let hold = Arc::new(Notify::new());
+    let hold = Arc::new(WaitQueue::new());
     *harness.gate.lock().unwrap() = Some(hold.clone());
 
     let output = harness
@@ -216,7 +216,7 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
         Status::Running
     );
 
-    hold.notify_one();
+    hold.wake();
     until(|| (!harness.outstanding()).then_some(())).await;
     until(|| (harness.jobs.get("call_tool")?.status == Status::Completed).then_some(())).await;
 
@@ -236,7 +236,7 @@ async fn a_background_shell_stays_outstanding_until_its_completion_notice_is_adm
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completion_notice_that_fails_to_deliver_keeps_the_session_outstanding() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     *harness.outcome.lock().unwrap() = std::io::ErrorKind::BrokenPipe;
@@ -265,7 +265,7 @@ fn shell_rows(store: &ycoding_store::Store) -> usize {
         .len()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completion_notice_for_a_deleted_session_is_discarded_without_keeping_work_outstanding() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     *harness.outcome.lock().unwrap() = std::io::ErrorKind::NotFound;
@@ -282,7 +282,7 @@ async fn a_completion_notice_for_a_deleted_session_is_discarded_without_keeping_
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removing_a_background_shell_delivers_one_cancelled_notice() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let output = harness
@@ -309,7 +309,7 @@ async fn removing_a_background_shell_delivers_one_cancelled_notice() {
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_foreground_shell_that_finishes_is_not_outstanding_and_delivers_nothing() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     assert!(
@@ -326,12 +326,12 @@ async fn a_foreground_shell_that_finishes_is_not_outstanding_and_delivers_nothin
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstanding() {
     let harness = Harness::new(AUTO_BACKGROUND).await;
     let release = harness.fixture.root.join("release");
     let command = release_loop(&release, "echo moved");
-    let running = tokio::spawn({
+    let running = ycoding_core::exec::spawn({
         let (tool, context) = (harness.tool.clone(), harness.fixture.context());
         let input =
             parse_json(&serde_json::json!({"command": command, "background": false}).to_string())
@@ -345,7 +345,7 @@ async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstan
         .background_all(&session::Id::new("ses_tool").unwrap(), Some("shell"));
     assert_eq!(moved.len(), 1);
 
-    let output = tokio::time::timeout(Duration::from_secs(30), running)
+    let output = ycoding_core::exec::timeout(Duration::from_secs(30), running)
         .await
         .unwrap()
         .unwrap()
@@ -365,7 +365,7 @@ async fn a_user_background_request_moves_a_foreground_shell_and_keeps_it_outstan
     harness.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_foreground_deadline_delivers_a_steer_and_keeps_the_shell_outstanding() {
     let harness = Harness::new(Duration::from_millis(100)).await;
     let release = harness.fixture.root.join("release");

@@ -1,6 +1,6 @@
 # ycoding-ai
 
-Provider-native request lowering and incremental response settlement. This AGPL-3.0-only workspace crate depends on `ycoding-schema` and the approved HTTP, WebSocket, Tokio, JSON, error, and tracing libraries. It does not own Sessions, permissions, provider discovery, configuration, credential storage, quota refresh, or durable events. Use Rust 1.98 or newer.
+Provider-native request lowering and incremental response settlement. This AGPL-3.0-only workspace crate depends on `ycoding-schema` and the approved HTTP, WebSocket, Compio, JSON, error, and tracing libraries. It does not own Sessions, permissions, provider discovery, configuration, credential storage, quota refresh, or durable events. Use Rust 1.98 or newer.
 
 ## Supported routes
 
@@ -26,7 +26,7 @@ Resolution applies route defaults, model defaults, then request overrides. `Rout
 
 On Anthropic models that accept mid-conversation system messages, Anthropic Messages, the Claude Code route and the AI SDK Anthropic route send a Session system update as a native `system` message when it follows a user turn. An update that user input follows before the next assistant turn moves after that input, so it keeps system authority and never precedes a user message. An update after an assistant turn, or at the start of history, becomes escaped `<system-update>` text in a user turn. Empty effort-only `output_config` directives stay where Core placed them. The Claude Code route applies the same placement again after its tool-pair repair drops an unpaired call or result.
 
-Inject a configured `reqwest::Client` into `Executor`. `Executor::http_client` disables ambient proxies and redirects, gives connections 30 seconds to open, and limits each read wait to 10 minutes without imposing a total request deadline. HTTP/2 sends keepalive pings during active streams. `Executor::stream` returns an owned `EventStream`; `generate` assembles ordered output. Dropping the stream interrupts transport. `generate_object` forces a named tool; the caller validates its dynamic output schema.
+Inject a configured `cyper::Client` into `Executor`. `Executor::http_client` disables ambient proxies and redirects, and `Executor` limits each read wait to 10 minutes without imposing a total request deadline. `Executor::stream` returns an owned `EventStream`; `generate` assembles ordered output. Dropping the stream interrupts transport. `generate_object` forces a named tool; the caller validates its dynamic output schema.
 
 The executor reports physical attempt `1`. SSE retry directives and failed HTTP body reads do not reconnect. A rejected WebSocket continuation does not become an HTTP request. Core owns bounded retries, interruption, and durable Step settlement. HTTP diagnostics distinguish connection, header, and body failures. They retain the sanitized status, request ID, retry hint and rate-limit scopes when the provider sends them.
 

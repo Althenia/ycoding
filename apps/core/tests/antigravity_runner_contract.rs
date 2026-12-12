@@ -6,7 +6,7 @@ mod runner {
     use super::SETTINGS_PATTERN;
     include!("session_runner_integration.rs");
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_follow_ups_continue_the_live_session_and_restarts_replay_history_once() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
@@ -97,10 +97,12 @@ mod runner {
                 "Normal runner fixture instruction",
             ));
         let service = services.store.clone();
-        let (requests, mut events) = mpsc::unbounded_channel();
+        let (requests, events) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-                requests.send(event).map_err(|error| error.to_string())?;
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -209,26 +211,28 @@ mod runner {
             }
             let launch = message == "msg_foo" || restart;
             checkpoint::admit(&service, "ses_agy_contract", message, text, now).await;
-            let completion = tokio::spawn({
+            let completion = ycoding_core::exec::spawn({
                 let coordinator = coordinator.clone();
                 let id = id.clone();
                 async move { coordinator.run(&id).await }
             });
             if launch {
-                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let asked =
+                    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
                 assert_eq!(asked.type_, "permission.asked");
                 let pending = permissions.list();
                 assert_eq!(pending.len(), 1);
                 permissions
                     .reply(&pending[0].id, permission::Reply("once".into()), None)
                     .unwrap();
-                let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
+                let asked =
+                    ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
                 assert_eq!(asked.type_, "guardrail.asked");
                 let pending = guardrails.list_ordered();
                 assert_eq!(pending.len(), 1);
@@ -236,10 +240,10 @@ mod runner {
                     .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
                     .unwrap();
             }
-            let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-                tokio::select! {
-                    event = events.recv() => panic!("{message} requested a second ACP launch: {:?}", event.map(|event| event.type_)),
-                    done = completion => done,
+            let done = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+                futures_util::select! {
+                    event = futures_util::FutureExt::fuse(events.recv()) => panic!("{message} requested a second ACP launch: {:?}", event.map(|event| event.type_)),
+                    done = futures_util::FutureExt::fuse(completion) => done,
                 }
             })
                 .await
@@ -363,7 +367,7 @@ mod runner {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_recovers_answerless_turn_on_fresh_session_without_relaunch() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
@@ -458,10 +462,12 @@ mod runner {
                 "Normal runner fixture instruction",
             ));
         let service = services.store.clone();
-        let (requests, mut events) = mpsc::unbounded_channel();
+        let (requests, events) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-                requests.send(event).map_err(|error| error.to_string())?;
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -524,12 +530,12 @@ mod runner {
             .await
             .unwrap();
         checkpoint::admit(&service, "ses_agy_recover", "msg_recover", "Answer me", 4).await;
-        let completion = tokio::spawn({
+        let completion = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -538,7 +544,7 @@ mod runner {
         permissions
             .reply(&pending[0].id, permission::Reply("once".into()), None)
             .unwrap();
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -547,10 +553,10 @@ mod runner {
         guardrails
             .reply(&id, &pending[0].1.id, guardrail::Reply::Once)
             .unwrap();
-        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::select! {
-                event = events.recv() => panic!("recovery requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
-                done = completion => done,
+        let done = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("recovery requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = futures_util::FutureExt::fuse(completion) => done,
             }
         })
         .await
@@ -596,7 +602,7 @@ mod runner {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_activated_compaction_checkpoint_reaches_fresh_acp_session_on_next_prompt()
     {
         use std::os::unix::fs::PermissionsExt;
@@ -621,25 +627,27 @@ mod runner {
         use ycoding_store::session::ContextStateTable;
 
         async fn approve_launch(
-            events: &mut mpsc::UnboundedReceiver<Event>,
+            events: &async_channel::Receiver<Event>,
             permissions: &Permissions,
             guardrails: &Guardrails,
             id: &session::Id,
         ) {
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let asked =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(asked.type_, "permission.asked");
             let pending = permissions.list();
             assert_eq!(pending.len(), 1);
             permissions
                 .reply(&pending[0].id, permission::Reply("once".into()), None)
                 .unwrap();
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let asked =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(asked.type_, "guardrail.asked");
             let pending = guardrails.list_ordered();
             assert_eq!(pending.len(), 1);
@@ -774,10 +782,12 @@ mod runner {
                 "Normal runner fixture instruction",
             ));
         let service = services.store.clone();
-        let (requests, mut events) = mpsc::unbounded_channel();
+        let (requests, events) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-                requests.send(event).map_err(|error| error.to_string())?;
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -886,16 +896,16 @@ mod runner {
                 .repeat(120)
         );
         checkpoint::admit(&service, "ses_agy_compact", "msg_1", &turn_one, 4).await;
-        let turn_one_done = tokio::spawn({
+        let turn_one_done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        approve_launch(&mut events, &permissions, &guardrails, &id).await;
-        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::select! {
-                event = events.recv() => panic!("turn 1 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
-                done = turn_one_done => done,
+        approve_launch(&events, &permissions, &guardrails, &id).await;
+        let done = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("turn 1 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = futures_util::FutureExt::fuse(turn_one_done) => done,
             }
         })
         .await
@@ -907,16 +917,16 @@ mod runner {
         let turn_one_session = turn_one_sessions[0].clone();
         assert!(!closes().contains(&turn_one_session));
 
-        let compaction = tokio::spawn({
+        let compaction = ycoding_core::exec::spawn({
             let runner = runner.clone();
             let id = id.clone();
             async move { runner.compact(&id, None).await }
         });
-        approve_launch(&mut events, &permissions, &guardrails, &id).await;
-        let job = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::select! {
-                event = events.recv() => panic!("compaction requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
-                done = compaction => done,
+        approve_launch(&events, &permissions, &guardrails, &id).await;
+        let job = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("compaction requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = futures_util::FutureExt::fuse(compaction) => done,
             }
         })
         .await
@@ -963,15 +973,15 @@ mod runner {
             5,
         )
         .await;
-        let turn_two_done = tokio::spawn({
+        let turn_two_done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::select! {
-                event = events.recv() => panic!("turn 2 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
-                done = turn_two_done => done,
+        let done = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("turn 2 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = futures_util::FutureExt::fuse(turn_two_done) => done,
             }
         })
         .await
@@ -1010,15 +1020,15 @@ mod runner {
             6,
         )
         .await;
-        let turn_three_done = tokio::spawn({
+        let turn_three_done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let done = tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::select! {
-                event = events.recv() => panic!("turn 3 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
-                done = turn_three_done => done,
+        let done = ycoding_core::exec::timeout(std::time::Duration::from_secs(20), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("turn 3 requested an unexpected launch review: {:?}", event.map(|event| event.type_)),
+                done = futures_util::FutureExt::fuse(turn_three_done) => done,
             }
         })
         .await
@@ -1041,7 +1051,7 @@ mod runner {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_compaction_with_active_skills_preserves_acp_prompt_format_across_turns_and_resume()
      {
         use std::os::unix::fs::PermissionsExt;
@@ -1086,25 +1096,27 @@ mod runner {
         }
 
         async fn approve_launch(
-            events: &mut mpsc::UnboundedReceiver<Event>,
+            events: &async_channel::Receiver<Event>,
             permissions: &Permissions,
             guardrails: &Guardrails,
             id: &session::Id,
         ) {
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let asked =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(asked.type_, "permission.asked");
             let pending = permissions.list();
             assert_eq!(pending.len(), 1);
             permissions
                 .reply(&pending[0].id, permission::Reply("once".into()), None)
                 .unwrap();
-            let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            let asked =
+                ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
             assert_eq!(asked.type_, "guardrail.asked");
             let pending = guardrails.list_ordered();
             assert_eq!(pending.len(), 1);
@@ -1245,10 +1257,12 @@ mod runner {
                 "Normal runner fixture instruction",
             ));
         let service = services.store.clone();
-        let (requests, mut events) = mpsc::unbounded_channel();
+        let (requests, events) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-                requests.send(event).map_err(|error| error.to_string())?;
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -1325,20 +1339,20 @@ mod runner {
             "Synthetic context filler for compaction boundary reduction. ".repeat(120)
         );
         checkpoint::admit(&service, "ses_agy_compact_skills", "msg_1", &turn_one, 4).await;
-        let run_one = tokio::spawn({
+        let run_one = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        approve_launch(&events, &permissions, &guardrails, &id).await;
         run_one.await.unwrap().unwrap();
 
-        let compaction = tokio::spawn({
+        let compaction = ycoding_core::exec::spawn({
             let runner = runner.clone();
             let id = id.clone();
             async move { runner.compact(&id, None).await }
         });
-        approve_launch(&mut events, &permissions, &guardrails, &id).await;
+        approve_launch(&events, &permissions, &guardrails, &id).await;
         let job = compaction.await.unwrap().unwrap();
         assert_eq!(job.status.as_str(), Some("ended"));
 
@@ -1379,7 +1393,7 @@ mod runner {
         coordinator.shutdown().await.unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_headless_streams_tools_and_reuses_session_across_turns_and_restarts() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
@@ -1675,10 +1689,12 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
             services.guardrails = guardrails.clone();
             services
         };
-        let (requests, mut events) = mpsc::unbounded_channel();
+        let (requests, events) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if matches!(event.type_, "permission.asked" | "guardrail.asked") {
-                requests.send(event).map_err(|error| error.to_string())?;
+                requests
+                    .try_send(event)
+                    .map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -1754,12 +1770,12 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
 
         // Sandboxed execution asks sandbox_escalation; a rejection launches nothing.
         checkpoint::admit(&service, "ses_agy_headless", "msg_h0", "blocked", 3).await;
-        let done = tokio::spawn({
+        let done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1797,12 +1813,12 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
             4,
         )
         .await;
-        let done = tokio::spawn({
+        let done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1812,7 +1828,7 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
         permissions
             .reply(&pending[0].id, permission::Reply("once".into()), None)
             .unwrap();
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1871,15 +1887,15 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
             5,
         )
         .await;
-        let done = tokio::spawn({
+        let done = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::select! {
-                event = events.recv() => panic!("turn 2 triggered unexpected launch review: {:?}", event.map(|e| e.type_)),
-                done = done => done,
+        let settled = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), async {
+            futures_util::select! {
+                event = futures_util::FutureExt::fuse(events.recv()) => panic!("turn 2 triggered unexpected launch review: {:?}", event.map(|e| e.type_)),
+                done = futures_util::FutureExt::fuse(done) => done,
             }
         })
         .await
@@ -1907,12 +1923,12 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
             6,
         )
         .await;
-        let done = tokio::spawn({
+        let done = ycoding_core::exec::spawn({
             let coordinator = restarted.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
         });
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1924,7 +1940,7 @@ exec /usr/bin/python3 "{headless_py}" "$(dirname "$0")" "$@"
                 None,
             )
             .unwrap();
-        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv())
+        let asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(10), events.recv())
             .await
             .unwrap()
             .unwrap();

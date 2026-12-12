@@ -1,5 +1,7 @@
 mod support;
 
+use futures_channel::oneshot;
+use maitake_sync::WaitQueue;
 use prost::{Message, Name};
 use std::{
     sync::{
@@ -9,12 +11,11 @@ use std::{
     time::Duration,
 };
 use support::*;
-use tokio::sync::{Notify, oneshot};
 use ycoding_protocol::{CONTRACT_DIGEST, OPERATIONS, connection::Outcome, limits, v5};
 use ycoding_runtime::{Dispatcher, Failure, LocalAuth, standard};
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -149,17 +150,17 @@ async fn global_form_publication(cancel: bool) {
     }).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn global_form_reply_is_location_listed_and_published_without_a_session() {
     global_form_publication(false).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn global_form_cancel_is_location_listed_and_published_without_a_session() {
     global_form_publication(true).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn only_form_settlement_events_accept_the_global_owner_sentinel() {
     use ycoding_core::event_feed::{Payload, Scope};
     use ycoding_core::tools::policy::Event;
@@ -197,7 +198,7 @@ async fn only_form_settlement_events_accept_the_global_owner_sentinel() {
     assert!(subscriber.next().unwrap().is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn authenticated_connection_serves_typed_bootstrap_operations() {
     bounded(async {
         let server = start(
@@ -256,7 +257,7 @@ async fn authenticated_connection_serves_typed_bootstrap_operations() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn credential_and_origin_failures_never_upgrade() {
     bounded(async {
         let server = start(
@@ -356,7 +357,7 @@ async fn credential_and_origin_failures_never_upgrade() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn handshake_mismatches_close_before_ready_without_dispatch() {
     bounded(async {
         let (dispatcher, count) = counting();
@@ -443,7 +444,7 @@ async fn handshake_mismatches_close_before_ready_without_dispatch() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn test_024_every_post_ready_frame_class_requires_its_connection_epoch() {
     bounded(async {
         let (dispatcher, count) = counting();
@@ -516,9 +517,10 @@ async fn test_024_every_post_ready_frame_class_requires_its_connection_epoch() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn test_023_retired_http_json_and_sse_routes_cannot_dispatch_application_operations() {
-    use tokio::{
+    use compio::{
+        BufResult,
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
     };
@@ -537,9 +539,9 @@ async fn test_023_retired_http_json_and_sse_routes_cannot_dispatch_application_o
             ("GET", "/ws/v4/local", "application/json"),
         ] {
             let mut socket = TcpStream::connect(server.address()).await.unwrap();
-            socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", server.address()).as_bytes()).await.unwrap();
-            let mut response = Vec::new();
-            socket.read_to_end(&mut response).await.unwrap();
+            socket.write_all(format!("{method} {path} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}", server.address())).await.0.unwrap();
+            let BufResult(res, response) = socket.read_to_end(Vec::new()).await;
+            res.unwrap();
             let response = String::from_utf8(response).unwrap();
             assert_eq!(response.lines().next().unwrap().split_whitespace().nth(1), Some("404"), "{method} {path}: {response}");
             assert!(!response.to_ascii_lowercase().contains("text/event-stream"));
@@ -549,7 +551,7 @@ async fn test_023_retired_http_json_and_sse_routes_cannot_dispatch_application_o
     }).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn invalid_established_frames_close_without_dispatch() {
     bounded(async {
         let (dispatcher, count) = counting();
@@ -620,7 +622,7 @@ async fn invalid_established_frames_close_without_dispatch() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unknown_and_non_local_operations_close_without_dispatch() {
     bounded(async {
         let (dispatcher, count) = counting();
@@ -664,7 +666,7 @@ async fn unknown_and_non_local_operations_close_without_dispatch() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unwired_operations_return_typed_unavailable_errors() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), bare_dispatcher()).await;
@@ -680,7 +682,7 @@ async fn unwired_operations_return_typed_unavailable_errors() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn credential_mutations_use_the_global_store_without_disclosing_secrets() {
     bounded(async {
         use ycoding_core::ycoding_schema::{DomainEncode, credential};
@@ -769,7 +771,7 @@ async fn credential_mutations_use_the_global_store_without_disclosing_secrets() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn every_local_operation_answers_with_a_declared_typed_outcome() {
     bounded(async {
         let dispatcher = standard().unwrap();
@@ -1100,7 +1102,7 @@ async fn every_local_operation_answers_with_a_declared_typed_outcome() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn authorization_hook_runs_before_the_handler() {
     bounded(async {
         let (mut dispatcher, count) = counting();
@@ -1129,7 +1131,7 @@ async fn authorization_hook_runs_before_the_handler() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_get_reads_the_stored_session_and_rejects_unknown_or_mismatched_scope() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -1251,7 +1253,7 @@ async fn wait_for_admission(id: &str) {
         if world().core.sessions.pending(&id).unwrap().is_some() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     panic!("the prompt was never durably admitted");
 }
@@ -1264,7 +1266,7 @@ fn pending_count(session: &str) -> i64 {
     .unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_prompt_admits_durably_and_a_same_id_retry_reconciles_after_a_lost_response() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -1367,7 +1369,7 @@ async fn session_prompt_admits_durably_and_a_same_id_retry_reconciles_after_a_lo
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_prompt_refuses_unresolved_files_and_cross_session_reuse_without_admission() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -1423,7 +1425,7 @@ async fn session_prompt_refuses_unresolved_files_and_cross_session_reuse_without
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn results_wait_for_consumer_credit_and_resume_after_consumption() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), false), standard().unwrap()).await;
@@ -1483,7 +1485,7 @@ async fn results_wait_for_consumer_credit_and_resume_after_consumption() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn dispatched_requests_return_receive_credit_to_the_sender() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), false), standard().unwrap()).await;
@@ -1531,11 +1533,11 @@ impl Drop for DropSignal {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn cancelling_a_read_aborts_it_and_never_answers_it() {
     bounded(async {
         let mut dispatcher = bare_dispatcher();
-        let started = Arc::new(Notify::new());
+        let started = Arc::new(WaitQueue::new());
         let (dropped_tx, dropped_rx) = oneshot::channel();
         let dropped_tx = Arc::new(Mutex::new(Some(dropped_tx)));
         let signal_started = started.clone();
@@ -1545,7 +1547,7 @@ async fn cancelling_a_read_aborts_it_and_never_answers_it() {
                 let sender = dropped_tx.lock().unwrap().take();
                 async move {
                     let _guard = DropSignal(sender);
-                    started.notify_one();
+                    started.wake();
                     std::future::pending::<Result<v5::HealthGetResult, Failure>>().await
                 }
             })
@@ -1568,7 +1570,7 @@ async fn cancelling_a_read_aborts_it_and_never_answers_it() {
                 v5::HealthGetRequest {}.encode_to_vec(),
             )
             .await;
-        started.notified().await;
+        let _ = started.wait().await;
         let now = client.now();
         let settled = client.connection.cancel_request(&id, now).unwrap();
         assert!(matches!(
@@ -1579,7 +1581,7 @@ async fn cancelling_a_read_aborts_it_and_never_answers_it() {
             }]
         ));
         client.pump().await;
-        tokio::time::timeout(Duration::from_secs(5), dropped_rx)
+        ycoding_core::exec::timeout(Duration::from_secs(5), dropped_rx)
             .await
             .expect("the cancelled read future was dropped")
             .unwrap();
@@ -1602,12 +1604,12 @@ async fn cancelling_a_read_aborts_it_and_never_answers_it() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody() {
     bounded(async {
         let mut dispatcher = bare_dispatcher();
-        let started_a = Arc::new(Notify::new());
-        let gate_a = Arc::new(Notify::new());
+        let started_a = Arc::new(WaitQueue::new());
+        let gate_a = Arc::new(WaitQueue::new());
         let (finished_tx, finished_rx) = oneshot::channel();
         let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
         let (a_started, a_gate) = (started_a.clone(), gate_a.clone());
@@ -1618,8 +1620,8 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
                     let (started, gate) = (a_started.clone(), a_gate.clone());
                     let finished = finished_tx.lock().unwrap().take();
                     async move {
-                        started.notify_one();
-                        gate.notified().await;
+                        started.wake();
+                        let _ = gate.wait().await;
                         if let Some(finished) = finished {
                             let _ = finished.send(());
                         }
@@ -1631,15 +1633,15 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
         dispatcher
             .authorize("session.interrupt", |_, _| Ok(()))
             .unwrap();
-        let started_b = Arc::new(Notify::new());
-        let gate_b = Arc::new(Notify::new());
+        let started_b = Arc::new(WaitQueue::new());
+        let gate_b = Arc::new(WaitQueue::new());
         let (b_started, b_gate) = (started_b.clone(), gate_b.clone());
         dispatcher
             .handle("server.get", move |_, _: v5::ServerGetRequest| {
                 let (started, gate) = (b_started.clone(), b_gate.clone());
                 async move {
-                    started.notify_one();
-                    gate.notified().await;
+                    started.wake();
+                    let _ = gate.wait().await;
                     Ok(v5::ServerGetResult {
                         urls: v5::ServerGetResultUrls {
                             items: vec![text("http://replacement")],
@@ -1663,7 +1665,7 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
                 .encode_to_vec(),
             )
             .await;
-        started_a.notified().await;
+        let _ = started_a.wait().await;
         drop(first);
 
         let mut second = Client::open(server.address(), &[]).await.unwrap();
@@ -1675,14 +1677,14 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
             )
             .await;
         assert_eq!(first_id, second_id, "both connections reuse request ID 1");
-        started_b.notified().await;
+        let _ = started_b.wait().await;
 
-        gate_a.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), finished_rx)
+        gate_a.wake();
+        ycoding_core::exec::timeout(Duration::from_secs(5), finished_rx)
             .await
             .expect("the admitted mutation ran to completion after its connection ended")
             .unwrap();
-        gate_b.notify_one();
+        gate_b.wake();
         let urls: v5::ServerGetResult = success(second.settle(&second_id).await);
         assert_eq!(units(&urls.urls.items[0]), "http://replacement");
         second.run_for(Duration::from_millis(200)).await;
@@ -1692,14 +1694,14 @@ async fn a_late_mutation_completion_after_connection_replacement_reaches_nobody(
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn disconnect_clears_staged_uploads_and_late_inflight_uploads_only_for_its_connection() {
     bounded(async {
         let mut dispatcher = bare_dispatcher();
         let environment = Arc::new(Mutex::new(None));
         let captured = environment.clone();
-        let started = Arc::new(Notify::new());
-        let gate = Arc::new(Notify::new());
+        let started = Arc::new(WaitQueue::new());
+        let gate = Arc::new(WaitQueue::new());
         let appended = Arc::new(AtomicUsize::new(0));
         let (handler_started, handler_gate, handler_appended) =
             (started.clone(), gate.clone(), appended.clone());
@@ -1715,8 +1717,8 @@ async fn disconnect_clears_staged_uploads_and_late_inflight_uploads_only_for_its
                         *captured.lock().unwrap() = Some(invocation.environment.clone());
                         let payload = request.payload;
                         if payload.data == b"late" {
-                            started.notify_one();
-                            gate.notified().await;
+                            started.wake();
+                            let _ = gate.wait().await;
                         }
                         let id = units(&payload.upload_id);
                         let Some(v5::scope::Target::Session(session)) = &invocation.scope.target
@@ -1795,11 +1797,11 @@ async fn disconnect_clears_staged_uploads_and_late_inflight_uploads_only_for_its
                 request(late, true, b"late"),
             )
             .await;
-        started.notified().await;
+        let _ = started.wait().await;
         drop(first);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             while environment.uploads.retained() != (1, 5) {
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
         })
         .await
@@ -1815,10 +1817,10 @@ async fn disconnect_clears_staged_uploads_and_late_inflight_uploads_only_for_its
                 .unwrap(),
             b"other"
         );
-        gate.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        gate.wake();
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             while appended.load(Ordering::SeqCst) == 0 || environment.uploads.retained() != (1, 5) {
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
         })
         .await
@@ -1839,13 +1841,13 @@ async fn disconnect_clears_staged_uploads_and_late_inflight_uploads_only_for_its
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sessions() {
     bounded(async {
         let mut dispatcher = bare_dispatcher();
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
-        let gate = Arc::new(Notify::new());
-        let first_started = Arc::new(Notify::new());
+        let gate = Arc::new(WaitQueue::new());
+        let first_started = Arc::new(WaitQueue::new());
         let (handler_log, handler_gate, handler_started) =
             (log.clone(), gate.clone(), first_started.clone());
         dispatcher
@@ -1871,8 +1873,8 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
                             first
                         };
                         if session == "ses_interrupt" && first_for_session {
-                            started.notify_one();
-                            gate.notified().await;
+                            started.wake();
+                            let _ = gate.wait().await;
                         }
                         log.lock().unwrap().push(format!("{session}:done"));
                         Ok(v5::SessionInterruptResult { data: v5::Empty {} })
@@ -1900,7 +1902,7 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
                 request("ses_interrupt"),
             )
             .await;
-        first_started.notified().await;
+        let _ = first_started.wait().await;
         let a2 = client
             .send(
                 "session.interrupt",
@@ -1921,7 +1923,7 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
             ["ses_interrupt:start", "ses_other:start", "ses_other:done"],
             "the second same-Session mutation waits while another Session proceeds"
         );
-        gate.notify_one();
+        gate.wake();
         let _: v5::SessionInterruptResult = success(client.settle(&a1).await);
         let _: v5::SessionInterruptResult = success(client.settle(&a2).await);
         assert_eq!(
@@ -1940,7 +1942,7 @@ async fn mutations_run_in_arrival_order_per_session_and_concurrently_across_sess
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn shutdown_closes_open_connections_with_service_restart() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), false), standard().unwrap()).await;
@@ -1948,7 +1950,7 @@ async fn shutdown_closes_open_connections_with_service_restart() {
         let address = server.address();
         server.shutdown().await.unwrap();
         assert_eq!(client.closed().await.0, 1012);
-        assert!(tokio::net::TcpStream::connect(address).await.is_err());
+        assert!(compio::net::TcpStream::connect(address).await.is_err());
     })
     .await;
 }
@@ -1962,7 +1964,7 @@ fn interrupt_request(session: &str) -> Vec<u8> {
     .encode_to_vec()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_interrupt_completes_idle_sessions_and_rejects_unknown_or_mismatched_scope() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;

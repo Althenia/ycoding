@@ -1,9 +1,16 @@
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
-
-use tokio::{
-    sync::{mpsc, oneshot, watch},
-    task::JoinHandle,
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+
+use async_channel as mpsc;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
+
+use crate::exec::TaskHandle;
 
 use super::{Error, v6};
 
@@ -39,13 +46,13 @@ impl Reloader {
         debounce: Duration,
         stop: watch::Receiver<bool>,
         rebuild: Rebuild,
-    ) -> (Self, Vec<JoinHandle<()>>) {
+    ) -> (Self, Vec<TaskHandle<()>>) {
         let mut senders = Vec::with_capacity(STAGES.len());
         let mut tasks = Vec::with_capacity(STAGES.len());
         for stage in STAGES {
-            let (sender, receiver) = mpsc::channel(REQUEST_CAPACITY);
+            let (sender, receiver) = mpsc::bounded(REQUEST_CAPACITY);
             senders.push(sender);
-            tasks.push(tokio::spawn(worker(
+            tasks.push(crate::exec::spawn(worker(
                 stage,
                 debounce,
                 stop.clone(),
@@ -87,8 +94,8 @@ impl Reloader {
         let (settle, result) = oneshot::channel();
         match self.inner.senders[index].try_send(settle) {
             Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => return Err(Error::Capacity),
-            Err(mpsc::error::TrySendError::Closed(_)) => return Err(Error::Stopped),
+            Err(mpsc::TrySendError::Full(_)) => return Err(Error::Capacity),
+            Err(mpsc::TrySendError::Closed(_)) => return Err(Error::Stopped),
         }
         Ok(result)
     }
@@ -98,57 +105,85 @@ async fn worker(
     stage: v6::TransformStage,
     debounce: Duration,
     mut stop: watch::Receiver<bool>,
-    mut requests: mpsc::Receiver<Waiter>,
+    requests: mpsc::Receiver<Waiter>,
     rebuild: Rebuild,
 ) {
     let mut pending: Vec<Waiter> = Vec::new();
     let mut running: Option<(Vec<Waiter>, RebuildFuture)> = None;
-    let mut deadline: Option<tokio::time::Instant> = None;
+    let mut deadline: Option<Instant> = None;
     let mut requests_open = true;
+    enum Step {
+        Stop(bool),
+        Request(Result<Waiter, mpsc::RecvError>),
+        Timer,
+        Done(Result<(), Error>),
+    }
     loop {
-        if *stop.borrow() {
+        if *stop.borrow_and_update() {
             break;
         }
         if !requests_open && pending.is_empty() && running.is_none() {
             return;
         }
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    break;
+        let fire_at = (running.is_none() && !pending.is_empty())
+            .then_some(deadline)
+            .flatten();
+        let step = {
+            let stop_fut = stop.changed().fuse();
+            let req_fut = async {
+                if requests_open {
+                    requests.recv().await
+                } else {
+                    std::future::pending().await
                 }
             }
-            request = requests.recv(), if requests_open => {
-                match request {
-                    Some(waiter) => {
-                        pending.push(waiter);
-                        deadline = Some(tokio::time::Instant::now() + debounce);
-                    }
-                    None => {
-                        requests_open = false;
-                        if pending.is_empty() && running.is_none() {
-                            return;
-                        }
-                    }
-                }
-            }
-            _ = async {
-                match deadline {
-                    Some(at) => tokio::time::sleep_until(at).await,
+            .fuse();
+            let timer_fut = async {
+                match fire_at {
+                    Some(at) => crate::exec::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
-            }, if running.is_none() && !pending.is_empty() && deadline.is_some() => {
-                let waiters = std::mem::take(&mut pending);
-                deadline = None;
-                running = Some((waiters, rebuild(stage)));
             }
-            result = async {
+            .fuse();
+            let run_fut = async {
                 match running.as_mut() {
                     Some((_, future)) => future.as_mut().await,
                     None => std::future::pending().await,
                 }
-            }, if running.is_some() => {
+            }
+            .fuse();
+            futures_util::pin_mut!(stop_fut, req_fut, timer_fut, run_fut);
+            futures_util::select_biased! {
+                changed = stop_fut => Step::Stop(changed.is_err()),
+                request = req_fut => Step::Request(request),
+                _ = timer_fut => Step::Timer,
+                result = run_fut => Step::Done(result),
+            }
+        };
+        match step {
+            Step::Stop(closed) => {
+                if closed || *stop.borrow_and_update() {
+                    break;
+                }
+            }
+            Step::Request(request) => match request {
+                Ok(waiter) => {
+                    pending.push(waiter);
+                    deadline = Some(Instant::now() + debounce);
+                }
+                Err(_) => {
+                    requests_open = false;
+                    if pending.is_empty() && running.is_none() {
+                        return;
+                    }
+                }
+            },
+            Step::Timer => {
+                let waiters = std::mem::take(&mut pending);
+                deadline = None;
+                running = Some((waiters, rebuild(stage)));
+            }
+            Step::Done(result) => {
                 if let Some((waiters, _)) = running.take() {
                     for waiter in waiters {
                         let _ = waiter.send(result);
@@ -157,7 +192,7 @@ async fn worker(
                 if pending.is_empty() {
                     deadline = None;
                 } else if deadline.is_none() {
-                    deadline = Some(tokio::time::Instant::now() + debounce);
+                    deadline = Some(Instant::now() + debounce);
                 }
                 if !requests_open && pending.is_empty() {
                     return;

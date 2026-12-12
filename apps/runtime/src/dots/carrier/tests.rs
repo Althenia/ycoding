@@ -1,12 +1,12 @@
 use super::{state::Store, test_support::HostFixture};
 
-#[tokio::test]
+#[compio::test]
 async fn installation_identity_is_atomic_private_and_stable_across_loaders() {
     let fixture = HostFixture::new().await;
     let path = fixture.state_path();
     let first = Store::new(path.clone());
     let second = Store::new(path.clone());
-    let (first, second) = tokio::join!(first.load(), second.load());
+    let (first, second) = futures_util::join!(first.load(), second.load());
     let first = first.unwrap();
     assert_eq!(first, second.unwrap());
     assert!(!first.installation_id.is_empty());
@@ -22,7 +22,7 @@ async fn installation_identity_is_atomic_private_and_stable_across_loaders() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn loading_preserves_legacy_enrollments_and_never_replaces_invalid_identity() {
     let fixture = HostFixture::new().await;
     let path = fixture.state_path();

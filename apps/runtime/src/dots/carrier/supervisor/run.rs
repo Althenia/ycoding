@@ -5,8 +5,8 @@ use super::{
     sessions,
 };
 use crate::dots::carrier::{cancelled, relay, rendezvous, until};
+use see::sync as watch;
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
 use ycoding_core::{
     dots::{access, enrollment::registry, native, noise},
     ycoding_schema::{JsonValue, ObjectEncoder},
@@ -331,7 +331,7 @@ async fn connect_once(
             let mut status = access::TransportStatus::connected(&shared.hostname);
             status.name = (shared.source.name)().and_then(|name| name.to_utf8().ok());
             shared.publish_connection(status, Some(environment_id.clone()));
-            shared
+            let _ = shared
                 .placement
                 .send_replace(roots.map(|roots| super::Placement {
                     configuration: fence.configuration().clone(),
@@ -505,12 +505,18 @@ async fn bridge(
         summary: summary.clone(),
         diagnostics: shared.diagnostics.clone(),
     };
-    let outcome = tokio::select! {
-        biased;
-        _ = cancelled(&mut stop) => None,
-        _ = cancelled(&mut ended) => None,
-        _ = cancelled(&mut closed) => None,
-        result = (shared.serve)(opened) => Some(result),
+    let outcome = {
+        use futures_util::FutureExt;
+        let mut stop_fut = std::pin::pin!(cancelled(&mut stop).fuse());
+        let mut ended_fut = std::pin::pin!(cancelled(&mut ended).fuse());
+        let mut closed_fut = std::pin::pin!(cancelled(&mut closed).fuse());
+        let mut serve_fut = std::pin::pin!((shared.serve)(opened).fuse());
+        futures_util::select_biased! {
+            _ = stop_fut => None,
+            _ = ended_fut => None,
+            _ = closed_fut => None,
+            result = serve_fut => Some(result),
+        }
     };
     let over = *stop.borrow() || *ended.borrow();
     let end = match outcome {

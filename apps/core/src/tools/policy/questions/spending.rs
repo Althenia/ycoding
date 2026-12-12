@@ -5,6 +5,7 @@ use crate::{
     session::{key, question_settlement},
     tools::policy::permissions::Permissions,
 };
+use futures_util::FutureExt;
 use std::{future::Future, sync::Arc};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonValue, LosslessString, permission, question, session,
@@ -251,10 +252,9 @@ impl Questions {
         let wait = self.spending_wait(request, approval.clone())?;
         let client = self.0.authority.store.clone();
         Ok((id, async move {
-            let answers = tokio::select! {
-                biased;
-                _ = approval.cancellation.cancelled() => return Err(Error::Rejected),
-                result = wait => result.map_err(|_| Error::Rejected)??,
+            let answers = futures_util::select_biased! {
+                _ = approval.cancellation.cancelled().fuse() => return Err(Error::Rejected),
+                result = wait.fuse() => result.map_err(|_| Error::Rejected)??,
             };
             if !approval.permits(&answers) {
                 return Err(Error::Rejected);

@@ -167,7 +167,7 @@ fn info_reports_the_origin_for_executor_and_unattributed_sessions() {
     assert!(!stringify_json(&ordinary.encode()).contains("origin"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn renaming_never_changes_whether_a_session_is_background() {
     let (_store, service) = seeded();
     for (name, origin, excluded) in [
@@ -193,7 +193,7 @@ async fn renaming_never_changes_whether_a_session_is_background() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fork_of_an_executor_or_unattributed_session_is_an_ordinary_session() {
     let (store, service) = seeded();
     let fork = service.fork(&id("ses_bg_1"), None).await.unwrap();
@@ -230,7 +230,7 @@ fn created(name: &str, origin: Option<&str>) -> NewEvent {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn creation_projects_the_executor_origin_and_keeps_the_first_origin_on_retry() {
     let (store, service) = seeded();
     let unattributed = service

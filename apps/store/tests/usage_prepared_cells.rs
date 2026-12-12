@@ -746,6 +746,9 @@ fn legacy_backfill_is_bounded_resumable_and_handles_writes_behind_its_cursor() {
                             "consumer_cursor",
                             "workspace_view",
                             "workspace_view_source",
+                            "external_invocation",
+                            "session_admission_receipt",
+                            "session_attachment_retirement",
                         ]
                         .contains(&table.name)
                 })
@@ -879,6 +882,9 @@ fn seed_legacy_backend_facts(fixture: &mut Fixture, identity: u8, count: i64) ->
                             "consumer_cursor",
                             "workspace_view",
                             "workspace_view_source",
+                            "external_invocation",
+                            "session_admission_receipt",
+                            "session_attachment_retirement",
                         ]
                         .contains(&table.name)
                 })

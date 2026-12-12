@@ -3,7 +3,7 @@ mod support;
 use prost::Message;
 use std::time::Duration;
 use support::{wire::*, *};
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_core::{
     session::{
         autonomy::{DecisionChange, DecisionMode},
@@ -295,7 +295,7 @@ async fn served() -> (Server, Client) {
     (server, client)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn review_list_and_decide_cover_the_family_and_map_outcomes_to_typed_failures() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = served().await;
@@ -397,7 +397,7 @@ async fn review_list_and_decide_cover_the_family_and_map_outcomes_to_typed_failu
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn sleep_entry_over_the_wire_converts_live_location_requests_and_waking_keeps_them_deferred()
 {
     timeout(Duration::from_secs(60), async {
@@ -452,7 +452,7 @@ async fn sleep_entry_over_the_wire_converts_live_location_requests_and_waking_ke
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_converted_child_question_accepts_only_the_human_review_answer() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = served().await;
@@ -515,7 +515,7 @@ async fn a_converted_child_question_accepts_only_the_human_review_answer() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_restart_recovery_decision_is_refused_without_the_installed_recovery_resolver() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = served().await;
@@ -546,7 +546,7 @@ async fn a_restart_recovery_decision_is_refused_without_the_installed_recovery_r
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn autonomy_reads_report_category_modes_with_inherited_sources_and_answers_stay_session_local()
  {
     timeout(Duration::from_secs(60), async {
@@ -659,7 +659,7 @@ fn request_form(session: &str, request: &str, executor: bool) -> OpenInput {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn review_list_carries_the_executor_origin_marker_only_when_it_is_true() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = served().await;
@@ -682,7 +682,7 @@ async fn review_list_carries_the_executor_origin_marker_only_when_it_is_true() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn session_log_carries_the_executor_origin_marker_only_when_it_is_true() {
     timeout(Duration::from_secs(60), async {
         let (_server, mut client) = served().await;

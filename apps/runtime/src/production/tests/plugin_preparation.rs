@@ -1,7 +1,6 @@
 use super::{alive, fixture};
 use axum::{body::Bytes, extract::State, routing::post};
 use std::{os::unix::fs::PermissionsExt, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use ycoding_core::{
     session::{pending, run_coordinator::Coordinator},
     ycoding_schema::{
@@ -38,7 +37,7 @@ fn field<'a>(value: &'a JsonValue, key: &str) -> &'a JsonValue {
 }
 
 async fn completion(
-    State(requests): State<mpsc::UnboundedSender<JsonValue>>,
+    State(requests): State<async_channel::Sender<JsonValue>>,
     body: Bytes,
 ) -> ([(&'static str, &'static str); 1], &'static str) {
     let request = parse_json(std::str::from_utf8(&body).unwrap()).unwrap();
@@ -48,20 +47,20 @@ async fn completion(
     let completed = messages
         .iter()
         .any(|message| field(message, "role") == &JsonValue::String("tool".into()));
-    requests.send(request).unwrap();
+    requests.try_send(request).unwrap();
     (
         [("content-type", "text/event-stream")],
         if completed { FINAL } else { TOOL },
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn configured_process_callbacks_run_without_importing_legacy_modules() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let (requests, mut received) = mpsc::unbounded_channel::<JsonValue>();
-    let server = tokio::spawn(async move {
-        axum::serve(
+    let (requests, received) = async_channel::unbounded::<JsonValue>();
+    let mut server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(
             listener,
             axum::Router::new()
                 .route("/v1/chat/completions", post(completion))
@@ -164,7 +163,7 @@ async fn configured_process_callbacks_run_without_importing_legacy_modules() {
         .await
         .unwrap();
     let coordinator = Coordinator::new(Arc::new(composed.runner.clone()));
-    let ran = tokio::time::timeout(Duration::from_secs(60), coordinator.run(&id)).await;
+    let ran = ycoding_core::exec::timeout(Duration::from_secs(60), coordinator.run(&id)).await;
     let transcript = f.sessions().transcript(&id).unwrap();
     let bodies = std::iter::from_fn(|| received.try_recv().ok()).collect::<Vec<_>>();
     let starts_after = std::fs::read_to_string(&starts).unwrap();

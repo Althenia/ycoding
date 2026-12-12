@@ -1,10 +1,10 @@
+use maitake_sync::{Semaphore, WaitQueue};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::meeting::BoxFuture;
 use ycoding_core::meeting::config::{MeetingConfig, TranscriptionConfig};
 use ycoding_core::meeting::discovery::Control;
@@ -19,7 +19,7 @@ use ycoding_core::meeting::transcription::{
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("ask test exceeded 25 seconds")
 }
@@ -96,21 +96,29 @@ fn options(directory: &Directory, generate: Option<Generate>) -> (ServiceOptions
 }
 
 async fn send(base: &str, key: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-    let client = reqwest::Client::new();
+    let client = ycoding_core::exec::http_client().unwrap();
     let request = match body {
         Some(body) => client
             .post(format!("{base}{path}"))
+            .unwrap()
             .header("origin", base)
+            .unwrap()
             .header("content-type", "application/json")
+            .unwrap()
             .body(body.to_string()),
-        None => client.get(format!("{base}{path}")),
+        None => client.get(format!("{base}{path}")).unwrap(),
     };
     let response = request
         .header("authorization", format!("Bearer {key}"))
+        .unwrap()
         .send()
         .await
         .unwrap();
-    (response.status().as_u16(), response.json().await.unwrap())
+    let status = response.status().as_u16();
+    (
+        status,
+        serde_json::from_slice(&response.bytes().await.unwrap()).unwrap(),
+    )
 }
 
 async fn view_key(directory: &Path) -> String {
@@ -162,7 +170,7 @@ async fn seed(service: &MeetingService, meeting: &str) {
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
 
-#[tokio::test]
+#[compio::test]
 async fn ask_keeps_fifty_results_per_meeting_and_does_not_leak_history_across_selection_or_restart()
 {
     bounded(async {
@@ -233,7 +241,7 @@ async fn ask_keeps_fifty_results_per_meeting_and_does_not_leak_history_across_se
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ask_labels_omitted_earlier_evidence_and_refuses_an_unrepresentable_bounded_input() {
     bounded(async {
         let directory = Directory::new();
@@ -281,7 +289,7 @@ fn answering(seen: &Seen, reply: &'static str) -> Generate {
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ask_answers_from_the_selected_transcript_in_a_fresh_session_and_keeps_history() {
     bounded(async {
         let directory = Directory::new();
@@ -322,7 +330,7 @@ async fn ask_answers_from_the_selected_transcript_in_a_fresh_session_and_keeps_h
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ask_reports_missing_meeting_missing_transcript_and_failed_generation_distinctly() {
     bounded(async {
         let directory = Directory::new();
@@ -382,19 +390,19 @@ async fn ask_reports_missing_meeting_missing_transcript_and_failed_generation_di
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_second_question_is_rejected_busy_while_the_first_is_generating() {
     bounded(async {
         let directory = Directory::new();
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = Arc::new(Semaphore::new(0));
         let generate: Generate = {
             let (entered, release) = (entered.clone(), release.clone());
             Arc::new(move |_, _| {
                 let (entered, release) = (entered.clone(), release.clone());
                 Box::pin(async move {
-                    entered.notify_one();
-                    release.acquire().await.unwrap().forget();
+                    entered.wake();
+                    release.acquire(1).await.unwrap().forget();
                     Ok("Done".to_owned())
                 })
             })
@@ -405,7 +413,7 @@ async fn a_second_question_is_rejected_busy_while_the_first_is_generating() {
         let base = service.url().to_owned();
         let meeting = armed(&service, &directory).await;
         seed(&service, &meeting).await;
-        let first = tokio::spawn({
+        let first = ycoding_core::exec::spawn({
             let (base, key) = (base.clone(), key.clone());
             async move {
                 send(
@@ -417,7 +425,7 @@ async fn a_second_question_is_rejected_busy_while_the_first_is_generating() {
                 .await
             }
         });
-        entered.notified().await;
+        let _ = entered.wait().await;
         let (_, state) = send(&base, &key, "/view/state", None).await;
         assert_eq!(state["ask"]["busy"], true);
         assert_eq!(state["ask"]["history"][0]["status"], "pending");
@@ -437,7 +445,7 @@ async fn a_second_question_is_rejected_busy_while_the_first_is_generating() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ask_is_unavailable_without_a_generation_seam_and_the_view_has_no_ask_field() {
     bounded(async {
         let directory = Directory::new();

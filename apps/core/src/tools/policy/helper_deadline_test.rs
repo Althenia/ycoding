@@ -9,6 +9,8 @@ use crate::{
     test_support,
     tools::code_mode::Cancellation,
 };
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use std::{
     collections::VecDeque,
     future::{Future, pending, poll_fn},
@@ -22,7 +24,6 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use tokio::sync::Notify;
 use ycoding_ai::llm;
 use ycoding_schema::{JsonValue, parse_json, session};
 use ycoding_store::{IndexOrder, Store, resources, session::EventTable};
@@ -76,7 +77,7 @@ impl Logs {
 
 struct Script {
     events: VecDeque<llm::Event>,
-    consumed: Arc<Notify>,
+    consumed: Arc<WaitQueue>,
     stopped: Arc<AtomicUsize>,
 }
 
@@ -85,7 +86,7 @@ impl Events for Script {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));
         }
-        self.consumed.notify_one();
+        self.consumed.wake();
         pending().await
     }
 }
@@ -104,7 +105,7 @@ struct World {
     session: session::Info,
     resolved: Resolved,
     agent: ycoding_schema::agent::Info,
-    consumed: Arc<Notify>,
+    consumed: Arc<WaitQueue>,
     stopped: Arc<AtomicUsize>,
 }
 
@@ -152,7 +153,7 @@ impl World {
             service,
             resolved,
             agent: agent::empty("decision".into()),
-            consumed: Arc::new(Notify::new()),
+            consumed: Arc::new(WaitQueue::new()),
             stopped: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -303,21 +304,21 @@ impl World {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_deadline_drop_preserves_consumed_usage_and_stops_stream() {
     let world = World::new();
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(world.run(&cancellation, true));
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+    let mut call = Box::pin(world.run(&cancellation, true).fuse());
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await
     .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(10), call)
+        crate::exec::timeout(Duration::from_millis(10), call)
             .await
             .is_err()
     );
@@ -325,7 +326,7 @@ async fn helper_deadline_drop_preserves_consumed_usage_and_stops_stream() {
     world.assert_settled(true).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn standalone_helpers_preserve_the_selected_profile_and_refuse_mismatch_or_closed_state() {
     use crate::resources::{config, credential};
     use crate::session::standalone;
@@ -498,10 +499,11 @@ async fn standalone_helpers_preserve_the_selected_profile_and_refuse_mismatch_or
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_http_traces_exclude_credentials_urls_and_payloads() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use compio::buf::BufResult;
+    use compio::io::{AsyncRead, AsyncWriteExt};
+    use compio::net::TcpListener;
     use tracing::instrument::WithSubscriber;
     use tracing_subscriber::{Layer, layer::SubscriberExt};
     use ycoding_ai::{
@@ -541,12 +543,12 @@ async fn provider_http_traces_exclude_credentials_urls_and_payloads() {
                 assert!(executor.execute(&prepared).await.is_err());
                 continue;
             }
-            let server = tokio::spawn(async move {
+            let server = crate::exec::spawn_local(async move {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
-                let mut chunk = [0; 1024];
                 loop {
-                    let count = socket.read(&mut chunk).await.unwrap();
+                    let BufResult(count, chunk) = socket.read(vec![0u8; 1024]).await;
+                    let count = count.unwrap();
                     assert_ne!(count, 0);
                     bytes.extend_from_slice(&chunk[..count]);
                     if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
@@ -561,9 +563,9 @@ async fn provider_http_traces_exclude_credentials_urls_and_payloads() {
                 assert!(received.contains("trace-credential-marker"));
                 assert!(received.contains("trace-payload-marker"));
                 if mode == "stream" {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\nConnection: close\r\n\r\n").await.unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\nConnection: close\r\n\r\n".to_vec()).await.0.unwrap();
                 } else {
-                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec()).await.0.unwrap();
                 }
             });
             if mode == "stream" {
@@ -604,21 +606,23 @@ async fn provider_http_traces_exclude_credentials_urls_and_payloads() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_outer_cancellation_preserves_consumed_usage_and_stops_stream() {
     let world = World::new();
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(async {
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => None,
-            result = world.run(&cancellation, true) => Some(result),
+    let mut call = Box::pin(
+        async {
+            futures_util::select_biased! {
+                _ = cancellation.cancelled().fuse() => None,
+                result = world.run(&cancellation, true).fuse() => Some(result),
+            }
         }
-    });
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+        .fuse(),
+    );
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await
@@ -628,29 +632,29 @@ async fn helper_outer_cancellation_preserves_consumed_usage_and_stops_stream() {
     world.assert_settled(true).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_cooperative_cancellation_preserves_only_reported_usage() {
     for usage in [true, false] {
         let world = World::new();
         let cancellation = Cancellation::default();
-        let mut call = Box::pin(world.run(&cancellation, usage));
-        tokio::time::timeout(BOUND, async {
-            tokio::select! {
-                _ = world.consumed.notified() => {},
-                _ = &mut call => panic!("provider must remain open"),
+        let mut call = Box::pin(world.run(&cancellation, usage).fuse());
+        crate::exec::timeout(BOUND, async {
+            futures_util::select! {
+                _ = world.consumed.wait().fuse() => {},
+                _ = call => panic!("provider must remain open"),
             }
         })
         .await
         .unwrap();
         cancellation.cancel();
-        let result = tokio::time::timeout(BOUND, call).await.unwrap().unwrap();
+        let result = crate::exec::timeout(BOUND, call).await.unwrap().unwrap();
         assert!(result.cancelled);
         assert_eq!(result.tokens.is_some(), usage);
         world.assert_settled(usage).await;
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_drop_during_queued_settlement_keeps_both_ledger_events() {
     let world = World::new();
     let active_at_commit = Arc::new(AtomicUsize::new(0));
@@ -670,11 +674,11 @@ async fn helper_drop_during_queued_settlement_keeps_both_ledger_events() {
         false
     });
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(world.run(&cancellation, true));
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+    let mut call = Box::pin(world.run(&cancellation, true).fuse());
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await
@@ -708,15 +712,15 @@ async fn helper_drop_during_queued_settlement_keeps_both_ledger_events() {
     assert_eq!(active_at_commit.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_drop_reports_queue_rejection_without_payload_or_error_text() {
     let world = World::new();
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(world.run(&cancellation, true));
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+    let mut call = Box::pin(world.run(&cancellation, true).fuse());
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await
@@ -747,15 +751,15 @@ async fn helper_drop_reports_queue_rejection_without_payload_or_error_text() {
     world.assert_unsettled();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_drop_reports_projection_failure_and_rolls_back_ledger_events() {
     let world = World::new();
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(world.run(&cancellation, true));
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+    let mut call = Box::pin(world.run(&cancellation, true).fuse());
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await
@@ -790,7 +794,7 @@ async fn helper_drop_reports_projection_failure_and_rolls_back_ledger_events() {
     world.assert_unsettled();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_drop_reports_fenced_accepted_work_without_a_receipt() {
     let mut world = World::new();
     let catalog = world.store.catalog();
@@ -829,11 +833,11 @@ async fn helper_drop_reports_fenced_accepted_work_without_a_receipt() {
     world.service = Service::new(store.client());
     world.store = store;
     let cancellation = Cancellation::default();
-    let mut call = Box::pin(world.run(&cancellation, true));
-    tokio::time::timeout(BOUND, async {
-        tokio::select! {
-            _ = world.consumed.notified() => {},
-            _ = &mut call => panic!("provider must remain open after usage"),
+    let mut call = Box::pin(world.run(&cancellation, true).fuse());
+    crate::exec::timeout(BOUND, async {
+        futures_util::select! {
+            _ = world.consumed.wait().fuse() => {},
+            _ = call => panic!("provider must remain open after usage"),
         }
     })
     .await

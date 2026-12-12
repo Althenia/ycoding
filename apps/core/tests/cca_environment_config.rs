@@ -144,7 +144,7 @@ fn trusted(dirs: &[&Path]) -> String {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn no_config_files_answer_empty_stacks_with_the_executor_homes_and_hostname() {
     let base = Scratch::new();
     let home = base.join("home");
@@ -169,7 +169,7 @@ async fn no_config_files_answer_empty_stacks_with_the_executor_homes_and_hostnam
     assert_eq!(result.to_json(), parse_json(&expected).unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn result_json_carries_layers_in_the_wire_shape_and_key_order() {
     let base = Scratch::new();
     let codex_home = base.join("home").join(".codex");
@@ -211,7 +211,7 @@ async fn result_json_carries_layers_in_the_wire_shape_and_key_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_user_config_layer_keeps_only_the_requested_paths() {
     let base = Scratch::new();
     let codex_home = base.join("home").join(".codex");
@@ -247,7 +247,7 @@ async fn a_user_config_layer_keeps_only_the_requested_paths() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trusted_project_layers_load_from_the_project_root_to_cwd_sanitized_and_untrusted_projects_are_skipped()
  {
     let base = Scratch::new();
@@ -342,7 +342,7 @@ async fn trusted_project_layers_load_from_the_project_root_to_cwd_sanitized_and_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn system_config_and_requirements_layers_set_the_cloud_insertion_index() {
     let base = Scratch::new();
     put(
@@ -405,7 +405,7 @@ async fn system_config_and_requirements_layers_set_the_cloud_insertion_index() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bad_paths_and_unreadable_configuration_answer_the_upstream_error_codes() {
     let base = Scratch::new();
     let home = base.join("home");
@@ -486,7 +486,7 @@ async fn bad_paths_and_unreadable_configuration_answer_the_upstream_error_codes(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn codex_home_environment_directory_replaces_the_default_codex_home() {
     let base = Scratch::new();
     let custom = base.join("custom-codex");
@@ -511,7 +511,7 @@ async fn codex_home_environment_directory_replaces_the_default_codex_home() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn syntax_errors_in_every_configuration_file_fail_with_path_line_and_column() {
     let base = Scratch::new();
     let home = base.join("home");
@@ -537,7 +537,7 @@ async fn syntax_errors_in_every_configuration_file_fail_with_path_line_and_colum
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn discovery_settings_reject_invalid_types() {
     let base = Scratch::new();
     let home = base.join("home");
@@ -573,7 +573,7 @@ async fn discovery_settings_reject_invalid_types() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_config_becomes_a_legacy_requirements_layer_after_the_system_requirements() {
     let base = Scratch::new();
     let etc = base.join("etc");
@@ -679,7 +679,7 @@ async fn managed_config_becomes_a_legacy_requirements_layer_after_the_system_req
 const BROKER_ENABLED: &str = "[features.network_proxy]\ncredential_broker = true\nenabled = true\n[features.network_proxy.credentials.custom]\nenv = [\"CUSTOM_KEY\"]\nurl_prefix_from_env = \"CUSTOM_URL\"\n";
 const PROJECT_SHELL: &str = "[shell_environment_policy]\nexperimental_use_profile = true\ninherit = \"all\"\n[shell_environment_policy.set]\nBASH_ENV = \"x\"\nzdotdir = \"y\"\nGH_TOKEN = \"z\"\nCUSTOM_KEY = \"w\"\nCUSTOM_URL = \"u\"\nOPENAI_BASE_URL = \"o\"\nKEEP = \"v\"\n[tui.keymap.chat]\nprevious_permission_mode = \"a\"\nnext_permission_mode = \"b\"\nother = \"c\"\n";
 
-#[tokio::test]
+#[compio::test]
 async fn trusted_project_config_cannot_inject_a_shell_environment_while_the_credential_broker_is_enabled()
  {
     let base = Scratch::new();
@@ -727,7 +727,7 @@ async fn trusted_project_config_cannot_inject_a_shell_environment_while_the_cred
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_boolean_network_proxy_feature_merges_with_a_later_table_when_deciding_the_broker_state()
 {
     let base = Scratch::new();
@@ -809,7 +809,7 @@ fn worktree_fixture(base: &Path) -> (PathBuf, PathBuf) {
     (main, wt)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn linked_worktrees_take_hooks_from_the_matching_root_checkout_layer_and_forged_pointers_gain_no_trust()
  {
     let base = Scratch::new();
@@ -850,7 +850,7 @@ async fn linked_worktrees_take_hooks_from_the_matching_root_checkout_layer_and_f
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_hooks_in_the_root_checkout_and_trusted_project_config_fail_with_labelled_errors()
 {
     let base = Scratch::new();
@@ -880,7 +880,7 @@ async fn malformed_hooks_in_the_root_checkout_and_trusted_project_config_fail_wi
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn a_codex_folder_reached_through_a_symlink_loads_as_a_project_layer() {
     let base = Scratch::new();
     let linked = base.join("linked");
@@ -905,7 +905,7 @@ async fn a_codex_folder_reached_through_a_symlink_loads_as_a_project_layer() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn untrusted_project_config_is_still_read_so_read_errors_fail_and_parse_errors_are_ignored() {
     use std::os::unix::fs::PermissionsExt;
     let base = Scratch::new();
@@ -989,7 +989,7 @@ const STRIPPED: &str = "[shell_environment_policy.set]\nKEEP = \"v\"\n\n[feature
 const UNTOUCHED: &str = "[shell_environment_policy]\nexperimental_use_profile = true\n\n[shell_environment_policy.set]\nBASH_ENV = \"x\"\nKEEP = \"v\"\n\n[features]\nshell_snapshot = true\nnetwork_proxy = true\nkeep = 1\n";
 const DISABLED: &str = "[shell_environment_policy]\nexperimental_use_profile = true\n\n[shell_environment_policy.set]\nBASH_ENV = \"x\"\nKEEP = \"v\"\n\n[features]\nshell_snapshot = true\nkeep = 1\n";
 
-#[tokio::test]
+#[compio::test]
 async fn trusted_credential_masking_turns_on_the_broker_sanitizer_without_a_configured_broker() {
     assert_eq!(
         project_tomls(&broker_setup("[features]\ncredential_masking = true\n", None).await).await,
@@ -1001,7 +1001,7 @@ async fn trusted_credential_masking_turns_on_the_broker_sanitizer_without_a_conf
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn requirements_that_enable_credential_masking_turn_on_the_broker_sanitizer() {
     assert_eq!(
         project_tomls(&broker_setup("", Some("[features]\ncredential_masking = true\n")).await)
@@ -1032,7 +1032,7 @@ async fn requirements_that_enable_credential_masking_turn_on_the_broker_sanitize
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn requirements_can_disable_the_broker_with_network_proxy_false_or_experimental_network_disabled()
  {
     let broker = "[features.network_proxy]\ncredential_broker = true\nenabled = true\n";
@@ -1062,7 +1062,7 @@ async fn requirements_can_disable_the_broker_with_network_proxy_false_or_experim
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_broker_requirements_fail_the_read() {
     for requirements in [
         "[features]\ncredential_masking = \"yes\"\n",

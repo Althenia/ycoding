@@ -139,6 +139,11 @@ mod unix {
     pub(crate) mod service;
     use super::{Arguments, Mode, Selection, VERSION};
     use crate::wire;
+    use compio::{
+        runtime::fd::PollFd,
+        time::{sleep, timeout},
+    };
+    use futures_util::{FutureExt as _, select_biased};
     use serde_json::{Value, json};
     use std::{
         fmt::Write as _,
@@ -146,16 +151,14 @@ mod unix {
         future::Future,
         io::{self, Read},
         net::IpAddr,
-        os::unix::{fs::OpenOptionsExt, process::CommandExt},
+        os::{
+            fd::{AsRawFd as _, OwnedFd},
+            unix::{fs::OpenOptionsExt, process::CommandExt},
+        },
         path::{Component, Path, PathBuf},
         pin::Pin,
-        process::Stdio,
+        process::{Child, ChildStdin, Command, Stdio},
         time::Duration,
-    };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, BufReader},
-        process::{Child, ChildStdin, Command},
-        time::{sleep, timeout},
     };
     use url::{Host, Url};
     use ycoding_client::{Client, Endpoint, Error, Location, Scope};
@@ -189,6 +192,13 @@ mod unix {
         endpoint: Endpoint,
     }
 
+    impl Drop for Private {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.try_wait();
+        }
+    }
+
     struct Bundle {
         runtime: PathBuf,
         frontend: PathBuf,
@@ -214,7 +224,7 @@ mod unix {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            command.as_std_mut().process_group(0);
+            command.process_group(0);
             command
         }
 
@@ -247,10 +257,9 @@ mod unix {
             options: Arguments,
             mut shutdown: Pin<&mut impl Future<Output = ()>>,
         ) -> io::Result<Option<(Self, Location, Selection)>> {
-            tokio::select! {
-                biased;
-                _ = shutdown.as_mut() => return Ok(None),
-                () = std::future::ready(()) => {},
+            select_biased! {
+                _ = shutdown.as_mut().fuse() => return Ok(None),
+                () = std::future::ready(()).fuse() => {},
             }
             let directory = match options.directory {
                 Some(directory) => PathBuf::from(directory).canonicalize()?,
@@ -273,10 +282,9 @@ mod unix {
                     })?)
                 }
                 Mode::Managed => {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.as_mut() => return Ok(None),
-                        managed = Managed::resolve() => Self::Managed(managed?),
+                    select_biased! {
+                        _ = shutdown.as_mut().fuse() => return Ok(None),
+                        managed = Managed::resolve().fuse() => Self::Managed(managed?),
                     }
                 }
                 Mode::Private => {
@@ -317,15 +325,15 @@ mod unix {
         pub(crate) async fn connect_operator(&mut self) -> io::Result<Client> {
             match self {
                 Self::Managed(managed) => match registration(&managed.registration).await? {
-                    Some(current) => match managed.authenticate(&current).await {
+                    Some(current) => match Box::pin(managed.authenticate(&current)).await {
                         Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                            managed.connect().await
+                            Box::pin(managed.connect()).await
                         }
                         result => result,
                     },
-                    None => managed.connect().await,
+                    None => Box::pin(managed.connect()).await,
                 },
-                _ => self.connect().await,
+                _ => Box::pin(self.connect()).await,
             }
         }
 
@@ -354,17 +362,31 @@ mod unix {
     impl Managed {
         async fn resolve() -> io::Result<Self> {
             let bundle = Bundle::resolve()?;
-            let output = timeout(
-                CONNECT_TIMEOUT,
-                bundle
-                    .command()
-                    .arg("--paths")
-                    .stdout(Stdio::piped())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .map_err(|_| io::Error::other("the sibling runtime did not report its paths"))??;
+            let mut command = compio::process::Command::new(&bundle.runtime);
+            command
+                .env("YCODING_VERSION", VERSION)
+                .env("YCODING_CHANNEL", CHANNEL)
+                .arg("--paths")
+                .stdin(Stdio::null())
+                .unwrap()
+                .stdout(Stdio::piped())
+                .unwrap()
+                .stderr(Stdio::null())
+                .unwrap()
+                .process_group(0);
+            let child = command.spawn()?;
+            let pid = child.id();
+            let output = match timeout(CONNECT_TIMEOUT, child.wait_with_output()).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                    return Err(io::Error::other(
+                        "the sibling runtime did not report its paths",
+                    ));
+                }
+            };
             if !output.status.success() {
                 return Err(io::Error::other(
                     "the sibling runtime could not resolve its paths",
@@ -594,45 +616,56 @@ mod unix {
                 .env_remove("YCODING_SERVER_PASSWORD")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .kill_on_drop(true)
                 .spawn()?;
             let mut stdin = child.stdin.take();
-            let stdout = child.stdout.take();
+            let stdout =
+                File::from(OwnedFd::from(child.stdout.take().ok_or_else(|| {
+                    io::Error::other("private readiness pipe is missing")
+                })?));
+            let flags = unsafe { libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0
+                || unsafe {
+                    libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
+                } != 0
+            {
+                let error = io::Error::last_os_error();
+                let _ = close_child(&mut child, &mut stdin).await;
+                return Err(error);
+            }
+            let stdout = PollFd::new(stdout)?;
             let result = {
                 let readiness = async {
-                    let pid = child
-                        .id()
-                        .ok_or_else(|| io::Error::other("the private runtime exited"))?;
-                    let mut reader = BufReader::new(
-                        stdout
-                            .ok_or_else(|| io::Error::other("private readiness pipe is missing"))?
-                            .take(4097),
-                    );
+                    let pid = child.id();
+                    let mut exit_check = compio::time::interval(Duration::from_millis(25));
                     let mut line = Vec::new();
                     let url = timeout(START_TIMEOUT, async {
-                        tokio::select! {
-                            biased;
-                            received = reader.read_until(b'\n', &mut line) => match received {
-                                Ok(length)
-                                    if (1..=4096).contains(&length)
-                                        && line.last() == Some(&b'\n') =>
-                                {
-                                    private_url(&line)
+                        loop {
+                            select_biased! {
+                                received = read_readiness_line(&stdout, &mut line).fuse() => {
+                                    break match received {
+                                        Ok(length)
+                                            if (1..=4096).contains(&length)
+                                                && line.last() == Some(&b'\n') =>
+                                        {
+                                            private_url(&line)
+                                        }
+                                        _ => match child.try_wait()? {
+                                            Some(status) => Err(io::Error::other(format!(
+                                                "the private runtime exited ({status}) before readiness"
+                                            ))),
+                                            None => Err(io::Error::other(
+                                                "the private runtime did not provide readiness",
+                                            )),
+                                        },
+                                    };
                                 }
-                                _ => match child.try_wait()? {
-                                    Some(status) => Err(io::Error::other(format!(
-                                        "the private runtime exited ({status}) before readiness"
-                                    ))),
-                                    None => Err(io::Error::other(
-                                        "the private runtime did not provide readiness",
-                                    )),
-                                },
-                            },
-                            status = child.wait() => {
-                                let status = status?;
-                                Err(io::Error::other(format!(
-                                    "the private runtime exited ({status}) before readiness"
-                                )))
+                                _ = exit_check.tick().fuse() => {
+                                    if let Some(status) = child.try_wait()? {
+                                        break Err(io::Error::other(format!(
+                                            "the private runtime exited ({status}) before readiness"
+                                        )));
+                                    }
+                                }
                             }
                         }
                     })
@@ -645,19 +678,34 @@ mod unix {
                     if stdin.is_none() {
                         return Err(io::Error::other("private ownership pipe is missing"));
                     }
-                    Ok((pid, endpoint, reader.into_inner().into_inner()))
+                    Ok((pid, endpoint))
                 };
-                tokio::select! {
-                    biased;
-                    _ = shutdown => Ok(None),
-                    result = readiness => result.map(Some),
+                select_biased! {
+                    _ = shutdown.fuse() => Ok(None),
+                    result = readiness.fuse() => result.map(Some),
                 }
             };
             match result {
-                Ok(Some((pid, endpoint, mut stdout))) => {
-                    tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
-                    });
+                Ok(Some((pid, endpoint))) => {
+                    compio::runtime::spawn(async move {
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            match (&*stdout).read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                    if stdout.read_ready().await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    })
+                    .detach();
                     Ok(Some(Self {
                         child,
                         stdin,
@@ -681,11 +729,40 @@ mod unix {
         }
     }
 
+    async fn read_readiness_line(stdout: &PollFd<File>, line: &mut Vec<u8>) -> io::Result<usize> {
+        let mut byte = [0u8; 1];
+        while line.len() < 4097 {
+            match (&**stdout).read(&mut byte) {
+                Ok(0) => break,
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    stdout.read_ready().await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(line.len())
+    }
+
     async fn close_child(child: &mut Child, stdin: &mut Option<ChildStdin>) -> io::Result<()> {
         drop(stdin.take());
-        match timeout(SHUTDOWN_TIMEOUT, child.wait()).await {
-            Ok(result) => result.map(|_| ()),
-            Err(_) => child.kill().await,
+        let deadline = std::time::Instant::now() + SHUTDOWN_TIMEOUT;
+        loop {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(());
+            }
+            sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -702,7 +779,7 @@ mod unix {
             .map_err(|_| Error::Transport("connection timed out"))?
     }
 
-    fn managed_readiness_timeout(_: tokio::time::error::Elapsed) -> io::Error {
+    fn managed_readiness_timeout(_: compio::time::Elapsed) -> io::Error {
         io::Error::new(
             io::ErrorKind::TimedOut,
             "timed out waiting for managed runtime readiness",
@@ -817,7 +894,7 @@ mod unix {
     }
 
     async fn registration(path: &Path) -> io::Result<Option<Identity>> {
-        let metadata = match tokio::fs::symlink_metadata(path).await {
+        let metadata = match compio::fs::symlink_metadata(path).await {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
@@ -827,22 +904,31 @@ mod unix {
                 "managed runtime registration is not a regular file",
             ));
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(path);
-        let file = match file {
-            Ok(file) if file.metadata()?.is_file() => tokio::fs::File::from_std(file),
-            Ok(_) => {
-                return Err(io::Error::other(
-                    "managed runtime registration is not a regular file",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        let path = path.to_path_buf();
+        let Some(data) = compio::runtime::spawn_blocking(move || -> io::Result<Option<Vec<u8>>> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+                .open(&path);
+            let file = match file {
+                Ok(file) if file.metadata()?.is_file() => file,
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "managed runtime registration is not a regular file",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let mut data = Vec::new();
+            file.take(65_537).read_to_end(&mut data)?;
+            Ok(Some(data))
+        })
+        .await
+        .map_err(io::Error::from)??
+        else {
+            return Ok(None);
         };
-        let mut data = Vec::new();
-        file.take(65_537).read_to_end(&mut data).await?;
         if data.len() > 65_536 {
             return Err(io::Error::other(
                 "managed runtime registration is too large",
@@ -913,7 +999,7 @@ mod unix {
         use std::{fs, io, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
         use ycoding_client::{Endpoint, Error};
 
-        #[tokio::test]
+        #[compio::test]
         async fn managed_launcher_starts_on_cold_absence_stale_refusal_and_reconnect() {
             let root =
                 std::env::temp_dir().join(format!("ycoding-tui-launch-{}", random_hex().unwrap()));
@@ -961,9 +1047,12 @@ mod unix {
                 }
             }
 
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use compio::{
+                BufResult,
+                io::{AsyncReadExt, AsyncWriteExt},
+            };
             for status in [401, 500] {
-                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                let listener = compio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                     .await
                     .unwrap();
                 let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -972,11 +1061,17 @@ mod unix {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     let mut query = Vec::new();
                     while !query.ends_with(b"\r\n\r\n") {
-                        query.push(socket.read_u8().await.unwrap());
+                        let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                        res.unwrap();
+                        query.push(byte[0]);
                         assert!(query.len() < 4096);
                     }
                     assert!(query.starts_with(b"GET /api/health HTTP/1.1"));
-                    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    socket
+                        .write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                        .await
+                        .0
+                        .unwrap();
                 };
                 let mut managed = Managed {
                     registration: registration.clone(),
@@ -987,8 +1082,8 @@ mod unix {
                     initial: true,
                 };
                 let (connection, ()) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                        tokio::join!(managed.connect(), peer)
+                    compio::time::timeout(std::time::Duration::from_secs(5), async {
+                        futures_util::join!(managed.connect(), peer)
                     })
                     .await
                     .unwrap();
@@ -1044,7 +1139,7 @@ mod unix {
             );
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn managed_connect_preserves_initial_across_failed_attempt() {
             let root =
                 std::env::temp_dir().join(format!("ycoding-tui-initial-{}", random_hex().unwrap()));
@@ -1071,9 +1166,12 @@ mod unix {
             assert!(managed.initial);
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn managed_start_surfaces_startup_error_file_and_handles_incumbent_handoff() {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use compio::{
+                BufResult,
+                io::{AsyncReadExt, AsyncWriteExt},
+            };
 
             let root =
                 std::env::temp_dir().join(format!("ycoding-tui-start-{}", random_hex().unwrap()));
@@ -1116,7 +1214,7 @@ mod unix {
             let error_path = fs::read_to_string(&recorded_error_path).unwrap();
             assert!(!PathBuf::from(error_path).exists());
 
-            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            let listener = compio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1143,7 +1241,9 @@ mod unix {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut query = Vec::new();
                 while !query.ends_with(b"\r\n\r\n") {
-                    query.push(socket.read_u8().await.unwrap());
+                    let BufResult(res, byte) = socket.read_exact([0u8; 1]).await;
+                    res.unwrap();
+                    query.push(byte[0]);
                     assert!(query.len() < 4096);
                 }
                 socket
@@ -1151,10 +1251,11 @@ mod unix {
                         b"HTTP/1.1 500 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await
+                    .0
                     .unwrap();
             };
-            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(managed.start(None), peer)
+            let (result, ()) = compio::time::timeout(Duration::from_secs(5), async {
+                futures_util::join!(managed.start(None), peer)
             })
             .await
             .unwrap();
@@ -1181,7 +1282,7 @@ mod unix {
             assert_eq!(error, "managed runtime version differs from this terminal");
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn connect_operator_recovers_from_stale_connection_refused() {
             let root = std::env::temp_dir()
                 .join(format!("ycoding-tui-operator-{}", random_hex().unwrap()));
@@ -1229,7 +1330,7 @@ mod unix {
             assert!(marker.is_file());
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn private_start_fails_promptly_on_early_exit_with_open_stdout_and_preserves_error() {
             let root =
                 std::env::temp_dir().join(format!("ycoding-tui-private-{}", random_hex().unwrap()));
@@ -1261,9 +1362,9 @@ mod unix {
                 frontend: root.join("ycoding-tui"),
             };
             let shutdown = std::future::pending::<()>();
-            tokio::pin!(shutdown);
+            let shutdown = std::pin::pin!(shutdown);
             let result =
-                tokio::time::timeout(Duration::from_secs(3), Private::start(&bundle, shutdown))
+                compio::time::timeout(Duration::from_secs(3), Private::start(&bundle, shutdown))
                     .await
                     .expect("Private::start must not hang when child exits with open stdout");
             let error = result.err().unwrap().to_string();
@@ -1271,7 +1372,7 @@ mod unix {
             assert!(error.contains("before readiness"), "{error}");
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn target_retry_initial_connect_fails_fast_for_managed_and_private() {
             let managed = Target::Managed(Managed {
                 registration: PathBuf::from("/tmp/unused-service.json"),
@@ -1283,7 +1384,7 @@ mod unix {
             });
             let explicit =
                 Target::Explicit(Endpoint::explicit("http://127.0.0.1:1", None).unwrap());
-            let child = tokio::process::Command::new("/bin/sh")
+            let child = std::process::Command::new("/bin/sh")
                 .args(["-c", "exit 0"])
                 .spawn()
                 .unwrap();
@@ -1344,7 +1445,7 @@ mod unix {
             assert!(!lease_held(&lease).unwrap());
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn private_start_drains_stdout_without_epipe() {
             let root =
                 std::env::temp_dir().join(format!("ycoding-tui-drain-{}", random_hex().unwrap()));
@@ -1373,17 +1474,17 @@ mod unix {
                 frontend: root.join("ycoding-tui"),
             };
             let shutdown = std::future::pending::<()>();
-            tokio::pin!(shutdown);
+            let shutdown = std::pin::pin!(shutdown);
             let mut private =
-                tokio::time::timeout(Duration::from_secs(5), Private::start(&bundle, shutdown))
+                compio::time::timeout(Duration::from_secs(5), Private::start(&bundle, shutdown))
                     .await
                     .unwrap()
                     .unwrap()
                     .unwrap();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
             while !done.is_file() {
-                assert!(tokio::time::Instant::now() < deadline);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                assert!(std::time::Instant::now() < deadline);
+                compio::time::sleep(Duration::from_millis(20)).await;
             }
             assert!(private.child.try_wait().unwrap().is_none());
             private.close().await.unwrap();

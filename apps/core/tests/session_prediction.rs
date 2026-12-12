@@ -12,7 +12,7 @@ use support::{Fixture, Memory, Options, Reply, drain, field, predictions, text};
 const SUGGESTION: &str = "Run the focused tests";
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("operation did not finish within 30 seconds")
 }
@@ -27,7 +27,7 @@ fn plain() -> Input {
     Input::default()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn execution_success_does_not_request_or_publish_a_prediction() {
     within(async {
         let f = ready(Options::default()).await;
@@ -37,14 +37,14 @@ async fn execution_success_does_not_request_or_publish_a_prediction() {
             r#"{"sessionID":"ses_one"}"#,
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(200)).await;
         assert!(f.provider.seen().is_empty());
         assert!(predictions(&drain(&observer)).is_empty());
     })
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn request_returns_the_suggestion_publishes_it_and_includes_a_trimmed_bounded_hint_only_when_set()
  {
     within(async {
@@ -109,7 +109,7 @@ async fn request_returns_the_suggestion_publishes_it_and_includes_a_trimmed_boun
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn one_idle_settled_root_reply_produces_a_bounded_helper_request_and_prediction_ledger_usage()
 {
     within(async {
@@ -135,7 +135,7 @@ async fn one_idle_settled_root_reply_produces_a_bounded_helper_request_and_predi
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn memory_is_searched_only_for_selected_scopes_and_ask_counts_as_consent() {
     within(async {
         let f = ready(Options::default()).await;
@@ -230,7 +230,7 @@ async fn memory_is_searched_only_for_selected_scopes_and_ask_counts_as_consent()
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn ineligible_sessions_return_unavailable_without_a_request_search_or_event() {
     within(async {
         for options in [
@@ -283,7 +283,7 @@ async fn ineligible_sessions_return_unavailable_without_a_request_search_or_even
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn rejected_helper_output_returns_unavailable_without_an_event_but_keeps_the_ledger_row() {
     within(async {
         let f = Fixture::new(Options::default()).await;
@@ -298,26 +298,26 @@ async fn rejected_helper_output_returns_unavailable_without_an_event_but_keeps_t
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_second_request_cancels_the_first_and_the_first_returns_unavailable() {
     within(async {
         let f = ready(Options::default()).await;
         let gate = f.provider.hold();
         let service = f.prediction();
         let observer = f.observe();
-        let first = tokio::spawn({
+        let first = ycoding_core::exec::spawn({
             let (service, id) = (service.clone(), f.id.clone());
             async move { service.request(&id, Input::default()).await }
         });
         f.provider.started().await;
-        let second = tokio::spawn({
+        let second = ycoding_core::exec::spawn({
             let (service, id) = (service.clone(), f.id.clone());
             async move { service.request(&id, Input::default()).await }
         });
         assert_eq!(first.await.unwrap(), None);
         assert!(predictions(&drain(&observer)).is_empty());
         f.provider.started().await;
-        gate.notify_one();
+        gate.wake();
         assert_eq!(second.await.unwrap().as_deref(), Some(SUGGESTION));
         assert_eq!(f.ledger().len(), 2);
         assert_eq!(predictions(&drain(&observer)).len(), 1);
@@ -327,7 +327,7 @@ async fn a_second_request_cancels_the_first_and_the_first_returns_unavailable() 
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn input_admission_execution_start_agent_and_model_selection_interrupt_a_held_helper() {
     within(async {
         for (kind, data) in [
@@ -345,7 +345,7 @@ async fn input_admission_execution_start_agent_and_model_selection_interrupt_a_h
             let f = ready(Options::default()).await;
             f.provider.hold();
             let observer = f.observe();
-            let running = tokio::spawn({
+            let running = ycoding_core::exec::spawn({
                 let (service, id) = (f.prediction(), f.id.clone());
                 async move { service.request(&id, Input::default()).await }
             });
@@ -365,7 +365,7 @@ async fn input_admission_execution_start_agent_and_model_selection_interrupt_a_h
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_rejected_request_or_non_stop_finish_never_publishes_an_otherwise_valid_suggestion() {
     within(async {
         let f = Fixture::new(Options::default()).await;
@@ -380,7 +380,7 @@ async fn a_rejected_request_or_non_stop_finish_never_publishes_an_otherwise_vali
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_complete_follow_up_above_the_old_output_cap_is_published_without_transcript_insertion() {
     within(async {
         let f = Fixture::new(Options::default()).await;
@@ -394,7 +394,7 @@ async fn a_complete_follow_up_above_the_old_output_cap_is_published_without_tran
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn recent_text_is_truncated_to_the_documented_bounds() {
     within(async {
         let f = ready(Options {
@@ -411,7 +411,7 @@ async fn recent_text_is_truncated_to_the_documented_bounds() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unavailable_memory_degrades_to_a_conversation_only_helper() {
     within(async {
         let f = ready(Options {
@@ -440,7 +440,7 @@ async fn unavailable_memory_degrades_to_a_conversation_only_helper() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn outside_git_prediction_searches_shared_knowledge_only() {
     within(async {
         let f = ready(Options {
@@ -525,7 +525,7 @@ fn helper_output_filter_accepts_only_single_line_suggestions_in_bounds() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_unresolvable_helper_model_answers_unavailable_before_any_memory_access() {
     within(async {
         let f = ready(Options {

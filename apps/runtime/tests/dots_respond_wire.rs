@@ -4,7 +4,7 @@ use support::{
     Client, basic, services, start, text, units,
     wire::{location_scope, refuse},
 };
-use tokio::time::timeout;
+use ycoding_core::exec::timeout;
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, standard};
 
@@ -26,7 +26,7 @@ fn approval() -> v5::DotsThreadRespondRequest {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_auth_gates_dots_respond_without_a_session() {
     timeout(std::time::Duration::from_secs(60), async {
         let server = start(
@@ -64,7 +64,7 @@ async fn local_auth_gates_dots_respond_without_a_session() {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn dots_respond_rejects_both_or_neither_answer_forms_before_service_lookup() {
     timeout(std::time::Duration::from_secs(60), async {
         let server = start(

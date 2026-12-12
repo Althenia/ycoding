@@ -6,11 +6,12 @@ use crate::{
     openai_shared::pick,
     route::{Executor, apply_query, redact_http, request_headers},
 };
-use reqwest::{
-    Method, Url,
+use http::{
+    Method,
     header::{HeaderMap, HeaderValue},
 };
 use std::{collections::BTreeMap, fmt};
+use url::Url;
 use ycoding_schema::{JsonValue, LosslessString, model, provider, stringify_json};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

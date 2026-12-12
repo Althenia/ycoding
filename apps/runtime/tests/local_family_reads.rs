@@ -101,7 +101,7 @@ fn patch_with_diff(path: &str, diff: &ycoding_core::ycoding_schema::LosslessStri
         .finish()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn captured_large_diff_and_capped_group_are_available_over_wire() {
     let fixture = Fixture::new().await;
     let content = "x".repeat(70_000);
@@ -158,7 +158,7 @@ async fn captured_large_diff_and_capped_group_are_available_over_wire() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn captured_pages_obey_utf16_array_limits_and_keep_an_oversize_first_group() {
     const LIMIT: usize = 512_000;
     for (target, oversize_first, first_count) in
@@ -303,7 +303,7 @@ async fn captured_pages_obey_utf16_array_limits_and_keep_an_oversize_first_group
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to_the_projection() {
     let fixture = Fixture::new().await;
     message(
@@ -468,7 +468,7 @@ async fn local_captured_changes_read_retained_family_history_and_bind_cursors_to
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn local_economics_reads_selected_core_totals_and_preserves_unreported_diagnostics() {
     let fixture = Fixture::new().await;
     let root = fixture.root.clone();
@@ -553,7 +553,7 @@ async fn local_economics_reads_selected_core_totals_and_preserves_unreported_dia
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn local_activity_uses_each_members_execution_and_omits_idle_activity() {
     let fixture = Fixture::new().await;
     let (server, mut client) = open(&fixture).await;
@@ -602,7 +602,7 @@ async fn local_activity_uses_each_members_execution_and_omits_idle_activity() {
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn local_family_reads_reject_unknown_deleted_foreign_and_unavailable_placement() {
     let fixture = Fixture::new().await;
     let (server, mut client) = open(&fixture).await;
@@ -789,7 +789,7 @@ async fn local_family_reads_reject_unknown_deleted_foreign_and_unavailable_place
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn local_family_selection_accepts_128_members_without_the_remote_15_member_limit() {
     let fixture = Fixture::new().await;
     let ids = (0..128)

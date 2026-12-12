@@ -58,7 +58,7 @@ async fn mark_local(id: &str, origin: &str) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_list_filters_background_sessions_before_paging_and_keeps_the_filter_in_cursors() {
     let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
     let mut client = Client::open(server.address(), &[]).await.unwrap();

@@ -1,8 +1,12 @@
 use super::*;
 use crate::cca::mitm_ca::PrefixedStream;
+use compio::io::compat::AsyncStream;
+use compio_tls::TlsAcceptor;
+use futures_util::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, FutureExt,
+    io::BufReader,
+};
 use std::io;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
-use tokio_rustls::TlsAcceptor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BodyFraming {
@@ -57,6 +61,78 @@ fn latin1(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| char::from(*byte)).collect()
 }
 
+fn parse_request_head(buffer: &[u8]) -> Option<RequestHead> {
+    let end = buffer.windows(4).position(|part| part == b"\r\n\r\n")?;
+    if end + 4 > MAX_REQUEST_HEAD_BYTES {
+        return None;
+    }
+    let text = latin1(&buffer[..end]);
+    let mut lines = text.split("\r\n");
+    let first = lines.next()?.split(' ').collect::<Vec<_>>();
+    if first.len() != 3
+        || first[0].is_empty()
+        || !first[0].bytes().all(token)
+        || first[1].is_empty()
+        || first[1].bytes().any(|byte| byte <= 32 || byte == 127)
+        || !matches!(first[2], "HTTP/1.0" | "HTTP/1.1")
+    {
+        return None;
+    }
+    let mut headers = vec![];
+    for line in lines {
+        let bytes = line
+            .chars()
+            .map(|character| character as u8)
+            .collect::<Vec<_>>();
+        headers.push(header(&bytes)?);
+    }
+    for (_, value) in headers
+        .iter()
+        .filter(|(name, _)| header_is(name, "connection"))
+    {
+        if value.as_str()?.split(',').any(|field| {
+            ["host", "content-length", "transfer-encoding"]
+                .iter()
+                .any(|name| field.trim().eq_ignore_ascii_case(name))
+        }) {
+            return None;
+        }
+    }
+    let lengths = headers
+        .iter()
+        .filter(|(name, _)| header_is(name, "content-length"))
+        .collect::<Vec<_>>();
+    let transfers = headers
+        .iter()
+        .filter(|(name, _)| header_is(name, "transfer-encoding"))
+        .collect::<Vec<_>>();
+    if lengths.len() > 1 || transfers.len() > 1 || (!lengths.is_empty() && !transfers.is_empty()) {
+        return None;
+    }
+    let framing = if let Some((_, value)) = transfers.first() {
+        if !value.as_str()?.eq_ignore_ascii_case("chunked") {
+            return None;
+        }
+        BodyFraming::Chunked
+    } else if let Some((_, value)) = lengths.first() {
+        let value = value.as_str()?;
+        if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        BodyFraming::Length(value.parse().ok()?)
+    } else {
+        BodyFraming::Length(0)
+    };
+    Some(RequestHead {
+        method: first[0].into(),
+        target: first[1].into(),
+        version: first[2].into(),
+        headers,
+        rest: buffer[end + 4..].to_vec(),
+        framing,
+    })
+}
+
 pub(super) async fn read_request_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<RequestHead> {
     let mut buffer = vec![];
     let mut chunk = [0u8; 8192];
@@ -66,83 +142,37 @@ pub(super) async fn read_request_head<S: AsyncRead + Unpin>(stream: &mut S) -> O
             return None;
         }
         buffer.extend_from_slice(&chunk[..count]);
-        let Some(end) = buffer.windows(4).position(|part| part == b"\r\n\r\n") else {
+        if !buffer.windows(4).any(|part| part == b"\r\n\r\n") {
             if buffer.len() > MAX_REQUEST_HEAD_BYTES {
                 return None;
             }
             continue;
-        };
-        if end + 4 > MAX_REQUEST_HEAD_BYTES {
+        }
+        return parse_request_head(&buffer);
+    }
+}
+
+pub(super) async fn read_request_head_compio<S: compio::io::AsyncRead>(
+    stream: &mut S,
+) -> Option<RequestHead> {
+    let mut buffer = vec![];
+    let mut chunk = Vec::with_capacity(8192);
+    loop {
+        chunk.clear();
+        let compio::buf::BufResult(res, returned) = stream.read(chunk).await;
+        chunk = returned;
+        let count = res.ok()?;
+        if count == 0 {
             return None;
         }
-        let text = latin1(&buffer[..end]);
-        let mut lines = text.split("\r\n");
-        let first = lines.next()?.split(' ').collect::<Vec<_>>();
-        if first.len() != 3
-            || first[0].is_empty()
-            || !first[0].bytes().all(token)
-            || first[1].is_empty()
-            || first[1].bytes().any(|byte| byte <= 32 || byte == 127)
-            || !matches!(first[2], "HTTP/1.0" | "HTTP/1.1")
-        {
-            return None;
-        }
-        let mut headers = vec![];
-        for line in lines {
-            let bytes = line
-                .chars()
-                .map(|character| character as u8)
-                .collect::<Vec<_>>();
-            headers.push(header(&bytes)?);
-        }
-        for (_, value) in headers
-            .iter()
-            .filter(|(name, _)| header_is(name, "connection"))
-        {
-            if value.as_str()?.split(',').any(|field| {
-                ["host", "content-length", "transfer-encoding"]
-                    .iter()
-                    .any(|name| field.trim().eq_ignore_ascii_case(name))
-            }) {
+        buffer.extend_from_slice(&chunk[..count]);
+        if !buffer.windows(4).any(|part| part == b"\r\n\r\n") {
+            if buffer.len() > MAX_REQUEST_HEAD_BYTES {
                 return None;
             }
+            continue;
         }
-        let lengths = headers
-            .iter()
-            .filter(|(name, _)| header_is(name, "content-length"))
-            .collect::<Vec<_>>();
-        let transfers = headers
-            .iter()
-            .filter(|(name, _)| header_is(name, "transfer-encoding"))
-            .collect::<Vec<_>>();
-        if lengths.len() > 1
-            || transfers.len() > 1
-            || (!lengths.is_empty() && !transfers.is_empty())
-        {
-            return None;
-        }
-        let framing = if let Some((_, value)) = transfers.first() {
-            if !value.as_str()?.eq_ignore_ascii_case("chunked") {
-                return None;
-            }
-            BodyFraming::Chunked
-        } else if let Some((_, value)) = lengths.first() {
-            let value = value.as_str()?;
-            if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            BodyFraming::Length(value.parse().ok()?)
-        } else {
-            BodyFraming::Length(0)
-        };
-        return Some(RequestHead {
-            method: first[0].into(),
-            target: first[1].into(),
-            version: first[2].into(),
-            headers,
-            rest: buffer[end + 4..].to_vec(),
-            framing,
-        });
+        return parse_request_head(&buffer);
     }
 }
 
@@ -161,7 +191,7 @@ async fn line<R: AsyncBufRead + Unpin>(source: &mut R) -> io::Result<Vec<u8>> {
             return Err(invalid());
         }
         output.extend_from_slice(&available[..count]);
-        source.consume(count);
+        std::pin::Pin::new(&mut *source).consume(count);
         if output.last() == Some(&b'\n') {
             if !output.ends_with(b"\r\n") {
                 return Err(invalid());
@@ -287,29 +317,35 @@ pub(super) async fn forward_request<C, U>(
         bytes.extend_from_slice(b"\r\n");
     }
     bytes.extend_from_slice(b"Connection: close\r\n\r\n");
-    if upstream.write_all(&bytes).await.is_err() {
+    if upstream.write_all(&bytes).await.is_err() || upstream.flush().await.is_err() {
         return;
     }
-    let (client_read, mut client_write) = tokio::io::split(client);
-    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let (client_read, mut client_write) = client.split();
+    let (mut upstream_read, mut upstream_write) = upstream.split();
     let mut source = BufReader::new(PrefixedStream::new(head.rest.clone(), client_read));
     let upload = async {
         forward_body(&mut source, &mut upstream_write, head.framing).await?;
         upstream_write.flush().await
-    };
+    }
+    .fuse();
     let download = async {
-        let result = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-        let _ = client_write.shutdown().await;
+        let result = futures_util::io::copy(&mut upstream_read, &mut client_write).await;
+        let _ = client_write.flush().await;
+        let _ = client_write.close().await;
         result
-    };
-    tokio::pin!(upload);
-    tokio::pin!(download);
-    let mut uploaded = false;
+    }
+    .fuse();
+    let shutdown = shared.shutdown.cancelled().fuse();
+    futures_util::pin_mut!(upload, download, shutdown);
     loop {
-        tokio::select! {
-            _ = &mut download => break,
-            result = &mut upload, if !uploaded => { if result.is_err() { break; } uploaded = true; },
-            _ = shared.shutdown.cancelled() => break,
+        futures_util::select! {
+            _ = download => break,
+            result = upload => {
+                if result.is_err() {
+                    break;
+                }
+            }
+            _ = shutdown => break,
         }
     }
 }
@@ -442,7 +478,8 @@ fn request_url(head: &RequestHead, scheme: &str, host: &str, port: u16) -> Optio
 
 async fn respond<S: AsyncWrite + Unpin>(stream: &mut S, response: String) {
     if stream.write_all(response.as_bytes()).await.is_ok() {
-        let _ = stream.shutdown().await;
+        let _ = stream.flush().await;
+        let _ = stream.close().await;
     }
 }
 
@@ -538,7 +575,15 @@ async fn handle_intercepted<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     } else {
-        forward_request(shared, stream, upstream, &head, &target, &headers).await;
+        forward_request(
+            shared,
+            stream,
+            Box::pin(AsyncStream::new(upstream)),
+            &head,
+            &target,
+            &headers,
+        )
+        .await;
     }
 }
 
@@ -554,11 +599,15 @@ pub(super) async fn run_tunnel(
         forward_opaque(shared, socket, prefix, host, port).await;
         return;
     }
+    let mut buffer = Vec::with_capacity(8192);
     while prefix.is_empty()
         || (prefix[0].is_ascii_uppercase() && !prefix.contains(&b' ') && prefix.len() < 11)
     {
-        let mut buffer = [0u8; 8192];
-        let Ok(count) = socket.read(&mut buffer).await else {
+        buffer.clear();
+        let compio::buf::BufResult(res, returned) =
+            compio::io::AsyncRead::read(&mut socket, buffer).await;
+        buffer = returned;
+        let Ok(count) = res else {
             return;
         };
         if count == 0 {
@@ -576,7 +625,7 @@ pub(super) async fn run_tunnel(
         TunnelTransport::Http => {
             handle_intercepted(
                 shared,
-                PrefixedStream::new(prefix, socket),
+                Box::pin(AsyncStream::new(PrefixedStream::new(prefix, socket))),
                 "http",
                 host,
                 port,

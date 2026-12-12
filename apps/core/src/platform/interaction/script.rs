@@ -1,12 +1,14 @@
 use super::{Error, text, uuid, validation};
 use crate::platform::browser::cdp::{Client, Event};
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    pin::pin,
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::{broadcast, watch};
 
 pub(super) fn source(name: &str) -> &'static str {
     static SCRIPTS: LazyLock<Value> = LazyLock::new(|| {
@@ -138,7 +140,19 @@ impl Runner {
     }
     async fn dispose(&self, world: World) -> Result<(), Error> {
         let signal = super::signal();
-        let (disposed,removed)=tokio::join!(self.send("Runtime.callFunctionOn",json!({"objectId":world.dispose,"functionDeclaration":"function () { this() }","userGesture":false}),signal.clone()),self.send("Page.removeScriptToEvaluateOnNewDocument",json!({"identifier":world.script}),signal.clone()));
+        let (disposed, removed) = futures_util::future::join(
+            self.send(
+                "Runtime.callFunctionOn",
+                json!({"objectId":world.dispose,"functionDeclaration":"function () { this() }","userGesture":false}),
+                signal.clone(),
+            ),
+            self.send(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier":world.script}),
+                signal.clone(),
+            ),
+        )
+        .await;
         let released = self
             .send(
                 "Runtime.releaseObjectGroup",
@@ -179,7 +193,7 @@ impl Runner {
         let mut truncated = false;
         let context = world.context;
         let execution_cancel = cancel.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         let work = async {
             let params = if mode == "code" {
                 json!({"expression":source,"contextId":context,"replMode":true,"awaitPromise":true,"returnByValue":false,"userGesture":false,"objectGroup":group})
@@ -231,20 +245,56 @@ impl Runner {
             });
             Ok(deliver(value))
         };
-        tokio::pin!(work);
+        let mut work = pin!(work.fuse());
         let result = loop {
-            tokio::select! {
-                result=&mut work=>break result?,
-                _=tokio::time::sleep_until(deadline)=>break json!({"outcome":"timeout"}),
-                _=async{let _=cancel.wait_for(|v|*v).await;}=>break json!({"outcome":"stopped"}),
-                event=events.recv()=>match event {
-                    Ok(event)if event.session_id.as_deref()==Some(&self.session)=>{
-                        if event.method=="Page.javascriptDialogOpening"{break json!({"outcome":"paused","reason":"dialog"});}
-                        if event.method=="Page.fileChooserOpened"{break json!({"outcome":"paused","reason":"file_chooser"});}
-                        if let Some(entry)=log_entry(event,world.context){if logs.len()<200{logs.push(entry);}else{truncated=true;}}
-                    },
-                    Ok(_)=>{},Err(broadcast::error::RecvError::Lagged(_))=>return Err(Error("uncertain")),Err(_)=>break json!({"outcome":"stopped"}),
+            enum RunEvent {
+                Work(Result<Value, Error>),
+                Timeout,
+                Stopped,
+                Event(Result<Event, async_broadcast::RecvError>),
+            }
+            let event = {
+                let mut timeout_fut = pin!(crate::exec::sleep_until(deadline).fuse());
+                let mut cancel_fut = pin!(
+                    async {
+                        let _ = cancel.wait_for(|v| *v).await;
+                    }
+                    .fuse()
+                );
+                let mut event_fut = pin!(events.recv().fuse());
+                futures_util::select! {
+                    result = work => RunEvent::Work(result),
+                    () = timeout_fut => RunEvent::Timeout,
+                    () = cancel_fut => RunEvent::Stopped,
+                    event = event_fut => RunEvent::Event(event),
                 }
+            };
+            match event {
+                RunEvent::Work(result) => break result?,
+                RunEvent::Timeout => break json!({"outcome":"timeout"}),
+                RunEvent::Stopped => break json!({"outcome":"stopped"}),
+                RunEvent::Event(Ok(event))
+                    if event.session_id.as_deref() == Some(&self.session) =>
+                {
+                    if event.method == "Page.javascriptDialogOpening" {
+                        break json!({"outcome":"paused","reason":"dialog"});
+                    }
+                    if event.method == "Page.fileChooserOpened" {
+                        break json!({"outcome":"paused","reason":"file_chooser"});
+                    }
+                    if let Some(entry) = log_entry(event, world.context) {
+                        if logs.len() < 200 {
+                            logs.push(entry);
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+                RunEvent::Event(Ok(_)) => {}
+                RunEvent::Event(Err(async_broadcast::RecvError::Overflowed(_))) => {
+                    return Err(Error("uncertain"));
+                }
+                RunEvent::Event(Err(_)) => break json!({"outcome":"stopped"}),
             }
         };
         let mut result = result;

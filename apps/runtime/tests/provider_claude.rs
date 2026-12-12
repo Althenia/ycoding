@@ -6,8 +6,8 @@ mod launcher;
 mod peer;
 
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, time::Duration};
-use tokio::time::timeout;
 use ycoding_client::{Client, Endpoint, Location, Scope, Subscription, from_json, to_json};
+use ycoding_core::exec::timeout;
 use ycoding_core::ycoding_schema::{JsonValue, parse_json, stringify_json};
 
 const PASSWORD: &str = "synthetic-claude-runtime";
@@ -15,7 +15,7 @@ const ANTHROPIC: &str = "claude-haiku-5-5";
 const PROFILE: &str = "Claude fixture primary";
 const SELECTION: &str = r#"{"providerID":"anthropic","id":"claude-haiku-5-5","profile":"Claude fixture primary","variant":"low"}"#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -54,7 +54,7 @@ async fn claude_acp_recovers_an_empty_response_on_a_fresh_provider_session() {
     fixture.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -80,7 +80,7 @@ async fn claude_acp_keeps_adapter_slash_commands_in_model_text() {
     fixture.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -263,7 +263,7 @@ async fn claude_acp_preserves_current_text_through_followups_and_reopen() {
     fixture.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_accounts_final_usage_without_counting_placeholders_or_thinking_twice() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -296,7 +296,7 @@ async fn claude_acp_accounts_final_usage_without_counting_placeholders_or_thinki
     fixture.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_requires_verified_subscription_and_exact_option_receipts() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;
@@ -375,7 +375,7 @@ async fn claude_acp_requires_verified_subscription_and_exact_option_receipts() {
     fixture.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn claude_acp_failed_turns_do_not_replay_or_publish_success() {
     let mut fixture = Fixture::start().await;
     fixture.enroll(PROFILE, "fixture-primary").await;

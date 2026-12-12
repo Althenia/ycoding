@@ -164,6 +164,10 @@ jobs:
         if: matrix.suite == 'tui-runtime' || matrix.suite == 'tui-project'
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_READ_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_READ_SECRET_ACCESS_KEY }}
+          sccache-read-only: true
           cache-profile: linux-debug
           components: ""
 
@@ -275,6 +279,9 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
+          sccache-endpoint: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          sccache-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          sccache-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
           cache-profile: release
           components: ""
 
@@ -364,6 +371,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Report sccache statistics
+        if: ${{ always() }}
+        uses: ./.github/actions/sccache-stats
+
       - name: Compile native release launchers
         if: steps.prepared.outputs.usable != 'true'
         env:
@@ -371,13 +382,18 @@ jobs:
         run: |
           set -euo pipefail
           release=$(cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml | jq -er .target_directory)/release
-          packages=(-p ycoding-desktop --bin ycoding-desktop)
+          packages=()
+          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+            packages+=(-p ycoding-desktop --bin ycoding-desktop)
+          fi
           if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
             packages+=(-p ycoding-tui --bin ycoding-tui)
           fi
           cargo build --locked --release --manifest-path Cargo.toml "${packages[@]}"
           mkdir -p "$RUNNER_TEMP/launchers"
-          install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
+          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+            install -m 755 "$release/ycoding-desktop" "$RUNNER_TEMP/launchers/ycoding-desktop"
+          fi
           if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
             install -m 755 "$release/ycoding-tui" "$RUNNER_TEMP/launchers/ycoding-tui"
           fi
@@ -391,10 +407,12 @@ jobs:
           runtime="$RUNNER_TEMP/ycoding-runtime"
           test "$(lipo -archs "$runtime")" = arm64
           test "$(unset YCODING_VERSION; "$runtime" --version)" = "ycoding-runtime $RELEASE_VERSION"
-          desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
-          test "$(lipo -archs "$desktop")" = arm64
-          digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
-          printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          if [[ "$RELEASE_TARGET" == desktop || "$RELEASE_TARGET" == prepare ]]; then
+            desktop="$RUNNER_TEMP/launchers/ycoding-desktop"
+            test "$(lipo -archs "$desktop")" = arm64
+            digest=$(shasum -a 256 < "$desktop" | cut -d' ' -f1)
+            printf 'desktop-sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$RELEASE_TARGET" == full || "$RELEASE_TARGET" == prepare ]]; then
             tui="$RUNNER_TEMP/launchers/ycoding-tui"
             test "$(lipo -archs "$tui")" = arm64
@@ -533,7 +551,7 @@ jobs:
           retention-days: 7
 
       - name: Build desktop app
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         env:
           YCODING_RELEASE_RUNTIME_DIR: ${{ runner.temp }}/release-runtime
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
@@ -544,7 +562,7 @@ jobs:
             --sign-identity=9dd524184b0db949ffac7f0ada0ae860ac7f5f85
 
       - name: Verify desktop backend version
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         env:
           RECEIPT_SHA256: ${{ steps.runtime.outputs.receipt-sha256 }}
           DESKTOP_LAUNCHER_SHA256: ${{ steps.launchers.outputs.desktop-sha256 }}
@@ -554,13 +572,13 @@ jobs:
             '.version == $version and .runtimeReceiptSha256 == $receipt and .executable.inputSha256 == $launcher' "$RUNNER_TEMP/desktop/build-receipt.json"
 
       - name: Verify desktop signature
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         run: |
           set -euo pipefail
           codesign --verify --deep --strict -R '=identifier "app.ycoding.desktop" and certificate leaf = H"9dd524184b0db949ffac7f0ada0ae860ac7f5f85"' "$RUNNER_TEMP/desktop/YCoding Desktop.app"
 
       - name: Upload Desktop build receipt
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: desktop-build-receipt-darwin-arm64-${{ github.run_attempt }}
@@ -570,11 +588,11 @@ jobs:
           retention-days: 7
 
       - name: Create and validate desktop archive
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         run: bun script/release-archive.ts create-desktop "$RELEASE_VERSION" "$RUNNER_TEMP/desktop/YCoding Desktop.app" dist/release-archive/desktop-darwin-arm64
 
       - name: Verify archived Desktop signatures
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         run: |
           set -euo pipefail
           payload=$(mktemp -d "$RUNNER_TEMP/ycoding-desktop.XXXXXX")
@@ -593,7 +611,7 @@ jobs:
           done
 
       - name: Upload desktop archive
-        if: needs.release-target.outputs.target == 'full' || needs.release-target.outputs.target == 'desktop'
+        if: needs.release-target.outputs.target == 'desktop'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-archive-desktop-darwin-arm64

@@ -1034,7 +1034,7 @@ fn policy_request(host: &str) -> NetworkPolicyRequest {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_decider_relays_the_controller_decision() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let allow = scripted_caller(
@@ -1069,7 +1069,7 @@ async fn network_policy_decider_relays_the_controller_decision() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_decider_denies_on_every_failure() {
     let denied = NetworkDecision::Deny {
         reason: "not_allowed".into(),
@@ -1105,7 +1105,7 @@ async fn network_policy_decider_denies_on_every_failure() {
     assert_eq!(decider.decide(&policy_request("a.test")).await, denied);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_decider_rejects_hosts_without_asking() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let decider = NetworkPolicyDecider::new(
@@ -1132,7 +1132,7 @@ async fn network_policy_decider_rejects_hosts_without_asking() {
     assert!(locked(&calls).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_decider_times_out_and_cancels_the_call() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let decider = NetworkPolicyDecider::new(
@@ -1149,7 +1149,7 @@ async fn network_policy_decider_times_out_and_cancels_the_call() {
     assert!(locked(&calls)[0].2.is_aborted());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_decider_denies_after_shutdown() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let shutdown = Abort::new();
@@ -1160,7 +1160,8 @@ async fn network_policy_decider_denies_after_shutdown() {
         Some(shutdown.signal()),
         None,
     );
-    let waiting = tokio::spawn(async move { decider.decide(&policy_request("a.test")).await });
+    let waiting =
+        ycoding_core::exec::spawn(async move { decider.decide(&policy_request("a.test")).await });
     eventually(|| !locked(&calls).is_empty()).await;
     shutdown.abort();
     assert_eq!(

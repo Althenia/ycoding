@@ -179,7 +179,7 @@ fn message(error: Error) -> String {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unknown_primary_and_callerless_requests_are_rejected_before_any_child_exists() {
     let fixture = fixture();
     let prepare =
@@ -215,7 +215,7 @@ async fn unknown_primary_and_callerless_requests_are_rejected_before_any_child_e
     assert_eq!(open.agent.as_str(), Some("open"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_callers_denials_feed_the_child_ceiling_input() {
     let fixture = fixture();
     let by_parent = fixture
@@ -235,7 +235,7 @@ async fn the_callers_denials_feed_the_child_ceiling_input() {
     assert_ne!(by_caller.caller_permissions, by_parent.caller_permissions);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn spawn_model_beats_agent_model_beats_parent_model() {
     let fixture = fixture();
     let provider = |prepared: Prepared| prepared.model.provider_id.0.to_utf8().unwrap();
@@ -294,7 +294,7 @@ fn secret(value: &str) -> ycoding_store::resources::Secret {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an_explicit_rebind() {
     let fixture = fixture();
     let missing = message(
@@ -430,7 +430,7 @@ async fn profile_models_bind_the_child_session_and_stale_parent_bindings_need_an
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn subagent_launch_permission_follows_the_callers_rules() {
     let fixture = policy::Fixture::default();
     let session = fixture.session("ses_root", None, 0, false, None);
@@ -614,7 +614,7 @@ mod switch {
         PARENT.get_or_init(parent)
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn idle_child_selection_preserves_task_state_launch_identity_and_authoritative_reads() {
         let f = child(4_096).await;
         let before = f.service.get(&parent(), &f.child).unwrap();
@@ -657,7 +657,7 @@ mod switch {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn antigravity_child_switch_reviews_the_capacity_probe_in_the_child_scope() {
         use std::os::unix::fs::PermissionsExt;
         use ycoding_core::{
@@ -674,10 +674,12 @@ mod switch {
         let directory = filesystem::Fixture::new();
         let executable = directory.write("agy", include_str!("fixtures/antigravity/acp.sh"));
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (published, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let (published, events) = async_channel::unbounded();
         let publisher: Publisher = Arc::new(move |event| {
             if event.type_ == "permission.asked" {
-                published.send(event).map_err(|cause| cause.to_string())?;
+                published
+                    .try_send(event)
+                    .map_err(|cause| cause.to_string())?;
             }
             Ok(())
         });
@@ -743,17 +745,17 @@ mod switch {
             let allowed = std::sync::atomic::AtomicBool::new(false);
             let mut input = f.input(&previous, &target);
             input.resolver = &resolver;
-            input.authorize = Some(tokio::sync::Mutex::new(Box::pin(async {
+            input.authorize = Some(maitake_sync::Mutex::new(Box::pin(async {
                 allowed.store(true, std::sync::atomic::Ordering::Release);
                 Ok(())
             })));
-            let switching = f.service.switch_model(input);
-            tokio::pin!(switching);
-            tokio::select! {
-                asked = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()) => {
+            use futures_util::FutureExt;
+            let mut switching = std::pin::pin!(f.service.switch_model(input).fuse());
+            futures_util::select! {
+                asked = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), events.recv()).fuse() => {
                     asked.unwrap().unwrap();
                 }
-                result = &mut switching => panic!("Child switch finished before review: {result:?}"),
+                result = switching.as_mut() => panic!("Child switch finished before review: {result:?}"),
             }
             assert!(allowed.load(std::sync::atomic::Ordering::Acquire));
             assert_eq!(
@@ -785,7 +787,7 @@ mod switch {
         assert!(!directory.0.join("instructions").exists());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn ownership_cas_and_invalid_targets_fail_without_changing_selection() {
         let f = child(4_096).await;
         for child_id in [
@@ -828,7 +830,7 @@ mod switch {
         assert_eq!(f.selected(), target());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn known_selection_failures_carry_diagnostic_messages() {
         let f = child(4_096).await;
         let missing_id = session::Id::new("ses_missing").unwrap();
@@ -847,7 +849,7 @@ mod switch {
         assert!(forbidden.to_string().contains("ses_two"), "{forbidden}");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn nonpositive_target_budget_is_a_compaction_conflict_without_writing() {
         let f = child(128_000).await;
         assert!(matches!(
@@ -857,7 +859,7 @@ mod switch {
         assert_eq!(f.selected(), old());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn context_fit_refusal_reports_blocked_and_leaves_selection_unchanged() {
         let f = child(127_000).await;
         let big = "large retained history ".repeat(1000);
@@ -904,7 +906,7 @@ mod switch {
         assert_eq!(f.selected(), old());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn cancelling_archived_and_foreign_claimed_children_reject_without_writing() {
         let f = child(4_096).await;
         f.fixture
@@ -988,7 +990,7 @@ mod switch {
         assert_eq!(f.selected(), old());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn waiting_and_terminal_children_keep_their_lifecycle_and_question() {
         for change in [
             r#"{"type":"question_asked","question":{"id":"qst_selection","text":"Continue?","time":1}}"#,
@@ -1022,13 +1024,13 @@ mod switch {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn selection_waits_for_the_current_step_and_a_cancelled_selection_never_commits() {
         let f = child(4_096).await;
         let client = f.fixture.store.client();
         let boundary = step_boundary::for_client(&client);
         let step = boundary.step_guard(&f.child).await;
-        let pending = tokio::time::timeout(
+        let pending = ycoding_core::exec::timeout(
             std::time::Duration::from_millis(100),
             f.service.switch_model(f.input(&old(), &target())),
         )
@@ -1036,7 +1038,7 @@ mod switch {
         assert!(pending.is_err(), "selection must wait for the held Step");
         assert_eq!(f.selected(), old());
         drop(step);
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
         assert_eq!(f.selected(), old());
         let selected = f
             .service

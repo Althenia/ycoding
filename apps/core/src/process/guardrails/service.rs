@@ -16,6 +16,7 @@ use crate::{
     },
     tools::policy::{Authority, Effect, Publisher, Reviews, SessionAuthority, Wait, state},
 };
+use futures_channel::oneshot;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ops::Bound,
@@ -25,7 +26,6 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::oneshot;
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonObject, JsonPath, JsonValue, LosslessString, ObjectDecoder,
     ObjectEncoder, guardrail, model_incident, schema::NonNegativeInt, session_id::SessionId,
@@ -668,8 +668,8 @@ impl Guardrails {
         let service = Arc::downgrade(&self.0);
         let root = root.clone();
         let wait = self.0.settings.limits.shell_wait;
-        tokio::spawn(async move {
-            tokio::time::sleep(wait).await;
+        crate::exec::spawn(async move {
+            crate::exec::sleep(wait).await;
             let Some(service) = service.upgrade() else {
                 return;
             };
@@ -688,7 +688,8 @@ impl Guardrails {
                 wait.as_millis() as u64,
             );
             let _ = waiter.sender.send(Err(error));
-        });
+        })
+        .detach();
         id
     }
 
@@ -849,7 +850,7 @@ impl Guardrails {
                 let req = request.clone();
                 let holder = input.holder;
                 let source = input.source;
-                tokio::spawn(async move {
+                crate::exec::spawn(async move {
                     let invocation_key =
                         format!("gr:{}", id_text(&req.id).to_utf8().unwrap_or_default());
                     let outcome = crate::tools::policy::reviewer::review_guardrail(
@@ -860,7 +861,7 @@ impl Guardrails {
                         &invocation_key,
                     )
                     .await;
-                    if cancel_task.is_cancelled() || sender.is_closed() {
+                    if cancel_task.is_cancelled() || sender.is_canceled() {
                         return;
                     }
                     let recheck_input = Input {
@@ -1029,7 +1030,7 @@ impl Guardrails {
                                 .state
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner());
-                            if cancel_task.is_cancelled() || sender.is_closed() {
+                            if cancel_task.is_cancelled() || sender.is_canceled() {
                                 return;
                             }
                             let review = match service.reserve(
@@ -1067,7 +1068,8 @@ impl Guardrails {
                             }
                         }
                     }
-                });
+                })
+                .detach();
                 let service = self.clone();
                 let id = request.id.clone();
                 return Ok(Admission {
@@ -1100,7 +1102,7 @@ impl Guardrails {
             } else {
                 session_review::Reason::Disabled
             };
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let outcome = open_review(
                     &inner,
                     &reviews,
@@ -1114,7 +1116,8 @@ impl Guardrails {
                 )
                 .await;
                 let _ = sender.send(outcome);
-            });
+            })
+            .detach();
             return Ok(Admission {
                 effect: Effect::Ask,
                 request: Some(request),
@@ -1270,9 +1273,11 @@ impl Guardrails {
             let Some(reviewer) = self.0.reviewer.get().cloned() else {
                 return Ok(0);
             };
-            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            if compio::runtime::Runtime::try_current().is_none()
+                && crate::exec::CorePool::global().is_none()
+            {
                 return Ok(0);
-            };
+            }
             let candidates = {
                 let mut state = self
                     .0
@@ -1293,7 +1298,7 @@ impl Guardrails {
                 let service = self.clone();
                 let reviewer = reviewer.clone();
                 let session = session.clone();
-                handle.spawn(async move {
+                crate::exec::spawn(async move {
                     let Some(_claim) = Claim::acquire(&service.0.reconsidering, id.clone()) else {
                         return;
                     };
@@ -1433,7 +1438,8 @@ impl Guardrails {
                             reservation.release_unlocked(&mut state);
                         }
                     }
-                });
+                })
+                .detach();
             }
             return Ok(0);
         }

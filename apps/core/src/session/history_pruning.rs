@@ -342,7 +342,7 @@ struct EventPlan {
 impl Service {
     pub async fn prepare_history_pruning(&self, now: i64) -> Result<bool, Error> {
         let client = self.client.clone();
-        let status = tokio::task::spawn_blocking(move || client.prepare_pruning(now, free_bytes))
+        let status = crate::exec::spawn_blocking(move || client.prepare_pruning(now, free_bytes))
             .await
             .map_err(|_| Error::WriterPanicked)??;
         match status {
@@ -358,7 +358,7 @@ impl Service {
 
     pub(crate) async fn reclaim_history(&self) -> Result<(), Error> {
         for _ in 0..2 {
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
             self.client.reclaim()?.await?;
         }
         Ok(())
@@ -397,7 +397,7 @@ impl Service {
                         Err(error) => sweep.failures.push((id.clone(), error)),
                     }
                 }
-                tokio::task::yield_now().await;
+                crate::exec::yield_now().await;
             }
         }
     }
@@ -573,7 +573,7 @@ impl Service {
                 return Ok(Some(deleted));
             };
             after = Some(next);
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 
@@ -625,7 +625,7 @@ impl Service {
                 return Ok(());
             };
             after = Some(cursor);
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
     }
 
@@ -671,7 +671,7 @@ impl Service {
                         break;
                     };
                     cursor = Some(next);
-                    tokio::task::yield_now().await;
+                    crate::exec::yield_now().await;
                 }
             }
         }
@@ -1081,7 +1081,7 @@ pub async fn sweep_retired_attachments(
     let scan_client = client.clone();
     let scan_attachments = attachments.clone();
     let (lease, unlinked, live, removed) =
-        tokio::task::spawn_blocking(move || -> Result<_, attachment_store::Error> {
+        crate::exec::spawn_blocking(move || -> Result<_, attachment_store::Error> {
             let lease = scan_attachments.retirement_lease()?;
             let snapshot = scan_client.snapshot()?;
             let mut candidates = BTreeSet::new();

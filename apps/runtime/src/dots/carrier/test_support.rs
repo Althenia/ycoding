@@ -431,7 +431,7 @@ impl Drop for HostFixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn consent_rotates_legacy_access_and_rejects_a_same_profile_account_change() {
     let fixture = HostFixture::new().await;
     let initial = fixture.access.status().await.unwrap();
@@ -492,19 +492,38 @@ async fn consent_rotates_legacy_access_and_rejects_a_same_profile_account_change
     ));
 }
 
-pub(super) type TestSocket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
+pub(super) type TestSocket = super::SendSocket;
 pub(super) type TestDial = Arc<dyn Fn() -> native::NativeFuture<'static, TestSocket> + Send + Sync>;
 
-pub(super) fn dial() -> (TestDial, tokio::sync::mpsc::UnboundedReceiver<TestSocket>) {
-    let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+pub(super) fn dial() -> (TestDial, async_channel::Receiver<TestSocket>) {
+    let (send, receive) = async_channel::unbounded();
     let connect = Arc::new(move || {
         let send = send.clone();
         Box::pin(async move {
-            use tokio_tungstenite::tungstenite::protocol::Role;
-            let (client, peer) = tokio::io::duplex(256 * 1024);
-            let client = TestSocket::from_raw_socket(client, Role::Client, None).await;
-            let peer = TestSocket::from_raw_socket(peer, Role::Server, None).await;
-            send.send(peer).map_err(|_| access::Error::Unavailable)?;
+            let task = compio::runtime::spawn(async move {
+                use compio::net::{TcpListener, TcpStream};
+                use compio_ws::{WebSocketStream, tungstenite::protocol::Role};
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|_| access::Error::Unavailable)?;
+                let addr = listener
+                    .local_addr()
+                    .map_err(|_| access::Error::Unavailable)?;
+                let (client_stream, accepted) =
+                    futures_util::join!(TcpStream::connect(addr), listener.accept());
+                let client_stream = client_stream.map_err(|_| access::Error::Unavailable)?;
+                let (peer_stream, _) = accepted.map_err(|_| access::Error::Unavailable)?;
+                let (client_ws, peer_ws) = futures_util::join!(
+                    WebSocketStream::from_raw_socket(client_stream, Role::Client, None),
+                    WebSocketStream::from_raw_socket(peer_stream, Role::Server, None),
+                );
+                let client = super::SendSocket::spawn(client_ws);
+                let peer = super::SendSocket::spawn(peer_ws);
+                Ok::<_, access::Error>((client, peer))
+            });
+            let (client, peer) = task.await.map_err(|_| access::Error::Unavailable)??;
+            send.try_send(peer)
+                .map_err(|_| access::Error::Unavailable)?;
             Ok(client)
         }) as native::NativeFuture<'static, TestSocket>
     });
@@ -513,8 +532,8 @@ pub(super) fn dial() -> (TestDial, tokio::sync::mpsc::UnboundedReceiver<TestSock
 
 #[derive(Clone)]
 pub(super) struct TestClock {
-    now: tokio::sync::watch::Sender<u64>,
-    armed: tokio::sync::mpsc::UnboundedSender<u64>,
+    now: see::sync::Sender<u64>,
+    armed: async_channel::Sender<u64>,
 }
 pub(super) const WALL_BASE: u64 = 1_793_440_800_000;
 
@@ -526,18 +545,18 @@ impl TestClock {
         WALL_BASE + self.now()
     }
     pub fn advance_to(&self, now: u64) {
-        self.now.send_replace(now);
+        let _ = self.now.send_replace(now);
     }
     pub async fn sleep_until(&self, deadline: u64) {
         let mut now = self.now.subscribe();
-        let _ = self.armed.send(deadline);
+        let _ = self.armed.try_send(deadline);
         while *now.borrow_and_update() < deadline {
             now.changed().await.unwrap();
         }
     }
 }
-pub(super) fn clock() -> (TestClock, tokio::sync::mpsc::UnboundedReceiver<u64>) {
-    let (now, _) = tokio::sync::watch::channel(0);
-    let (armed, receive) = tokio::sync::mpsc::unbounded_channel();
+pub(super) fn clock() -> (TestClock, async_channel::Receiver<u64>) {
+    let (now, _) = see::sync::channel(0);
+    let (armed, receive) = async_channel::unbounded();
     (TestClock { now, armed }, receive)
 }

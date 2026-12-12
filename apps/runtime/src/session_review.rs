@@ -83,7 +83,7 @@ pub async fn list(
     let core = invocation.core()?;
     let id = invocation.session(&request.params.session_id)?;
     let reviews = core.reviews.clone();
-    let items = tokio::task::spawn_blocking(move || reviews.list(&id))
+    let items = ycoding_core::exec::spawn_blocking(move || reviews.list(&id))
         .await
         .map_err(|_| Failure::Unavailable("Session review unavailable".into()))?
         .map_err(failure)?;

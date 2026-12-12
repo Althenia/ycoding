@@ -70,7 +70,7 @@ fn without_id(message: &session_message::Info) -> JsonValue {
     JsonValue::Object(message)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pruned_or_unknown_checkpoint_target_returns_history_pruned_without_effect() {
     for prune in [false, true] {
         let store = support::store();
@@ -137,7 +137,7 @@ async fn pruned_or_unknown_checkpoint_target_returns_history_pruned_without_effe
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_message_remains_not_found() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -184,7 +184,7 @@ async fn foreign_message_remains_not_found() {
     assert_eq!(state(&store), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retained_fork_copies_summary_and_only_retained_prefix() {
     for prune in [false, true] {
         let store = support::store();

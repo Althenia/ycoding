@@ -1,7 +1,7 @@
 use super::{Shared, diagnostic::Diagnostic};
 use crate::dots::carrier::executor;
+use see::sync as watch;
 use std::sync::Arc;
-use tokio::sync::watch;
 use ycoding_core::{
     dots::{access, enrollment::registry, native},
     ycoding_schema::LosslessString,

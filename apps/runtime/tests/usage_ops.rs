@@ -2,10 +2,16 @@
 mod prepared_support;
 mod support;
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
 use prost::{Message, Name};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use support::*;
-use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_core::usage_view;
 use ycoding_core::ycoding_schema::{
     DomainDecode, model, parse_json, provider, provider_request, provider_usage,
@@ -24,7 +30,7 @@ use ycoding_core::{
 use ycoding_protocol::v5;
 use ycoding_runtime::{LocalAuth, ProviderUsageServices, standard};
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 const GENERATION: u64 = 1;
 
 async fn publish(
@@ -159,7 +165,7 @@ fn report_query(group: i32) -> v5::SessionUsageReportQuery {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn backend_reads_are_global_preserve_queries_prices_and_validate_zones_on_the_wire() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(60), async {
@@ -378,7 +384,7 @@ fn observe(service: &quota::Service, used: Option<f64>) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_partial_failures() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(60), async {
@@ -397,17 +403,32 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let openrouter_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let (stop, mut stopped) = tokio::sync::oneshot::channel();
-        let worker = tokio::spawn({
+        let (stop, mut stopped) = futures_channel::oneshot::channel();
+        let worker = ycoding_core::exec::spawn({
             let openrouter_mode = openrouter_mode.clone();
             async move {
                 loop {
-                    let (mut socket, _) = tokio::select! {
-                        _ = &mut stopped => break,
-                        accepted = listener.accept() => accepted.unwrap(),
+                    let (mut socket, _) = futures_util::select! {
+                        _ = stopped => break,
+                        accepted = listener.accept().fuse() => accepted.unwrap(),
                     };
-                    let mut line = String::new();
-                    tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(&mut socket), &mut line).await.unwrap();
+                    let mut raw = Vec::new();
+                    let mut buf = Vec::with_capacity(4096);
+                    loop {
+                        buf.clear();
+                        let BufResult(res, next) = socket.read(buf).await;
+                        buf = next;
+                        let count = res.unwrap();
+                        if count == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..count]);
+                        if let Some(pos) = raw.iter().position(|&b| b == b'\n') {
+                            raw.truncate(pos + 1);
+                            break;
+                        }
+                    }
+                    let line = String::from_utf8(raw).unwrap();
                     let mut request = line.split_whitespace();
                     let method = request.next().unwrap();
                     let path = request.next().unwrap();
@@ -421,7 +442,7 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
                         ("GET", "/credits", _) => (403, "{}"),
                         _ => panic!("unexpected synthetic quota route {method} {path}"),
                     };
-                    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await.0.unwrap();
                 }
             }
         });
@@ -497,7 +518,7 @@ async fn quotas_are_location_owned_normalized_and_best_effort_with_stale_and_par
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn quota_resolver_absence_is_unavailable_but_retired_ids_are_rejected() {
     let _serial = SERIAL.lock().await;
     let config = services(LocalAuth::disabled(), true);
@@ -543,7 +564,7 @@ async fn quota_resolver_absence_is_unavailable_but_retired_ids_are_rejected() {
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn response_stream_list_keeps_each_profile_and_the_unbound_observation_separate() {
     let _serial = SERIAL.lock().await;
     timeout(Duration::from_secs(30), async {

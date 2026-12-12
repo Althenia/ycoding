@@ -1,19 +1,20 @@
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
 };
 use ycoding_core::resources::catalog::{Catalog, models_dev};
 use ycoding_schema::{parse_json, provider};
 use ycoding_store::{Metadata, Options, Store, resources};
 
-#[tokio::test]
+#[compio::test]
 async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_keeps_overrides() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-    let worker = tokio::spawn(async move {
+    let worker = ycoding_core::exec::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut bytes = vec![0; 4096];
-        let n = socket.read(&mut bytes).await.unwrap();
+        let BufResult(res, bytes) = socket.read(Vec::with_capacity(4096)).await;
+        let n = res.unwrap();
         let request = String::from_utf8(bytes[..n].to_vec()).unwrap();
         assert!(request.starts_with("GET /v1/models HTTP/1.1"));
         assert!(
@@ -23,14 +24,12 @@ async fn configured_openai_model_discovery_inherits_catalog_capabilities_and_kee
         );
         let body = r#"{"object":"list","data":[{"id":"gpt-reasoning","name":"Local deployment","limit":{"output":9000},"variants":[{"id":"custom","settings":{"effort":"high"}},{"id":9}]},{"id":"local-only"}]}"#;
         socket
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .as_bytes(),
-            )
+            .write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ))
             .await
+            .0
             .unwrap();
     });
     let store = Store::disposable(

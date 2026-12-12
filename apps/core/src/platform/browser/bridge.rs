@@ -2,12 +2,13 @@ use super::{
     admission::{Admission, Mode},
     protocol::{ClientMessage, Kind},
 };
+use futures_channel::oneshot;
+use see::sync as watch;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{oneshot, watch};
 use ycoding_schema::{
     DomainDecode, DomainEncode, JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder,
     browser,
@@ -138,7 +139,7 @@ impl Default for Completion {
 }
 impl Drop for Completion {
     fn drop(&mut self) {
-        self.0.send_replace(true);
+        let _ = self.0.send_replace(true);
     }
 }
 struct State {
@@ -849,7 +850,7 @@ impl Bridge {
             token,
             settled: false,
         };
-        let result = match tokio::time::timeout(duration, receiver).await {
+        let result = match crate::exec::timeout(duration, receiver).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(Error::Unavailable(
                 "Chrome extension bridge disconnected".into(),
@@ -1153,9 +1154,13 @@ impl Bridge {
                     )
                 };
                 if let Some(mut pending) = pending {
-                    pending.wait_for(|done| *done).await.map_err(|_| {
-                        Error::Unavailable("Browser settlement completion was lost".into())
-                    })?;
+                    if pending.wait_for(|done| *done).await.is_err()
+                        && !*pending.borrow_and_update()
+                    {
+                        return Err(Error::Unavailable(
+                            "Browser settlement completion was lost".into(),
+                        ));
+                    }
                     continue;
                 }
                 let call = super::super::identifier("relinquish-")

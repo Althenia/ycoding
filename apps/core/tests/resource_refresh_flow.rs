@@ -32,8 +32,8 @@ struct Server {
     origin: String,
     response: Reply,
     requests: Requests,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    stop: futures_channel::oneshot::Sender<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 impl Server {
     async fn new(body: &str) -> Self {
@@ -60,11 +60,11 @@ impl Server {
                 },
             ))
             .with_state((response.clone(), requests.clone()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+        let (stop, stopped) = futures_channel::oneshot::channel();
+        let task = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = stopped.await;
                 })
@@ -124,7 +124,7 @@ fn documents(config: &Configuration) -> Vec<JsonValue> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn current_models_dev_refresh_changes_real_models_and_failed_refresh_keeps_prior_snapshot() {
     let fixture = Fixture::new();
     let mut source: serde_json::Value = serde_json::from_str(include_str!(
@@ -232,7 +232,7 @@ async fn current_models_dev_refresh_changes_real_models_and_failed_refresh_keeps
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_account_discovery_cannot_publish_replacement_and_credential_changes_bypass_cache() {
     let fixture = Fixture::new();
     let server =
@@ -315,7 +315,7 @@ async fn failed_account_discovery_cannot_publish_replacement_and_credential_chan
     server.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn credential_bound_wellknown_sources_compose_between_project_and_content_and_disappear() {
     let fixture = Fixture::new();
     fixture.write(
@@ -449,7 +449,7 @@ async fn credential_bound_wellknown_sources_compose_between_project_and_content_
     remote.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reference_materialization_advances_only_on_explicit_fetch() {
     let fixture = Fixture::new();
     fixture.repository();
@@ -471,7 +471,7 @@ async fn reference_materialization_advances_only_on_explicit_fetch() {
         "refs/heads/main",
     ]);
     let roots = Roots::development(&fixture.0).unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}/repo.git", listener.local_addr().unwrap());
     let bare = fixture.0.join("origin.git");
     let app = Router::new().route(
@@ -483,7 +483,7 @@ async fn reference_materialization_advances_only_on_explicit_fetch() {
                     if path.split('/').any(|part| part == "..") {
                         return Response::builder().status(400).body(Body::empty()).unwrap();
                     }
-                    match tokio::fs::read(bare.join(path)).await {
+                    match ycoding_core::exec::fs::read(bare.join(path)).await {
                         Ok(bytes) => Response::new(Body::from(bytes)),
                         Err(_) => Response::builder().status(404).body(Body::empty()).unwrap(),
                     }
@@ -491,9 +491,9 @@ async fn reference_materialization_advances_only_on_explicit_fetch() {
             },
         ),
     );
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
-        axum::serve(listener, app)
+    let (stop, stopped) = futures_channel::oneshot::channel();
+    let task = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, app)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -566,9 +566,9 @@ impl std::io::Write for Logs {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_openai_model_discovery_keeps_configured_models_without_failing_composition() {
-    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unreachable = format!("http://{}", unused.local_addr().unwrap());
     drop(unused);
     let server = Server::new("unused").await;

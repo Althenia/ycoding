@@ -433,7 +433,7 @@ impl Services {
             .grant_scoped(expected_revision, expected_profile, expected_binding)
             .await
             .map_err(consent_failure)?;
-        let (environment, attached) = tokio::time::timeout(Duration::from_secs(45), async {
+        let (environment, attached) = ycoding_core::exec::timeout(Duration::from_secs(45), async {
             let environment = supervisor.wait_ready(&configuration).await.map_err(consent_failure)?;
             let attached = self.transport.control.attach_scoped(&configuration, &environment).await
                 .map_err(|problem| Failure::Unavailable(format!("Dots access is on, but attachment was not confirmed. {}", problem.guidance())))?;
@@ -660,7 +660,7 @@ impl Services {
                                     NativeExecutor::Running { supervisor, .. } => {
                                         supervisor.placement.clone()
                                     }
-                                    _ => tokio::sync::watch::channel(None).1,
+                                    _ => see::sync::channel(None).1,
                                 },
                             ) {
                                 Ok(conversation) => Ok((transport, attachment, conversation)),
@@ -775,10 +775,7 @@ fn unavailable() -> Failure {
 fn startup_failure(released: Result<(), Failure>) -> Failure {
     crate::production::bootstrap_failure(unavailable(), released)
 }
-type AccessTask = (
-    tokio::sync::watch::Sender<bool>,
-    tokio::task::JoinHandle<()>,
-);
+type AccessTask = (see::sync::Sender<bool>, ycoding_core::exec::TaskHandle<()>);
 
 struct Backend {
     execution: &'static execution::Execution,
@@ -799,20 +796,21 @@ impl Backend {
         listener: native::Listener,
         on_retire: native::Retirement,
     ) -> Result<native::Subscription, access::Error> {
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
         let wake = {
             let notify = notify.clone();
-            move || notify.notify_one()
+            move || notify.wake()
         };
         let subscriber = match types {
             Some(types) => self.events.subscribe_types(scope, types, wake),
             None => self.events.subscribe(scope, None, wake),
         }
         .map_err(|_| access::Error::Unavailable)?;
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (stop, stopped) = see::sync::channel(false);
         let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
         let tasks = tasks.as_mut().ok_or(access::Error::Unavailable)?;
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
+            use futures_util::FutureExt;
             loop {
                 if *stopped.borrow() {
                     break;
@@ -820,7 +818,12 @@ impl Backend {
                 match subscriber.next() {
                     Ok(Some(item)) => listener(&item),
                     Ok(None) => {
-                        tokio::select! { _ = notify.notified() => {}, _ = stopped.changed() => { break; } }
+                        let mut wait = std::pin::pin!(notify.wait().fuse());
+                        let mut stop = std::pin::pin!(stopped.changed().fuse());
+                        futures_util::select! {
+                            _ = wait => {},
+                            _ = stop => { break; }
+                        }
                     }
                     Err(_) => {
                         tracing::error!("Native Dots event subscription overflowed");
@@ -832,32 +835,32 @@ impl Backend {
         });
         tasks.push((stop.clone(), task));
         Ok(native::Subscription::new(move || {
-            stop.send_replace(true);
+            let _ = stop.send_replace(true);
         }))
     }
 
-    fn watch_access(
-        &self,
-        mut changes: tokio::sync::watch::Receiver<u64>,
-        observe: native::Retirement,
-    ) {
-        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+    fn watch_access(&self, mut changes: see::sync::Receiver<u64>, observe: native::Retirement) {
+        let (stop, stopped) = see::sync::channel(false);
         let mut tasks = self.tasks.lock().unwrap_or_else(|error| error.into_inner());
         let Some(tasks) = tasks.as_mut() else {
             return;
         };
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
+            use futures_util::FutureExt;
             loop {
-                tokio::select! {
-                    biased;
-                    _ = stopped.changed() => break,
-                    changed = changes.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        observe();
+                let changed = {
+                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                    let mut change = std::pin::pin!(changes.changed().fuse());
+                    futures_util::select_biased! {
+                        _ = stop => break,
+                        changed = change => changed,
                     }
+                };
+                if changed.is_err() {
+                    break;
                 }
+                changes.mark_unchanged();
+                observe();
             }
         });
         tasks.push((stop, task));
@@ -872,7 +875,7 @@ impl Backend {
                     .take()
                     .unwrap_or_default();
                 for (stop, _) in &tasks {
-                    stop.send_replace(true);
+                    let _ = stop.send_replace(true);
                 }
                 async move {
                     let mut results = Vec::new();

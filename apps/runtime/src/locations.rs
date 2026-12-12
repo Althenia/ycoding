@@ -76,7 +76,7 @@ struct Inner {
     restored_forms: Mutex<BTreeMap<Key, Forms>>,
     standalone: Mutex<BTreeMap<session::Id, Weak<LocationServices>>>,
     initializers: Mutex<BTreeMap<Key, Weak<Mutex<()>>>>,
-    async_initializers: Mutex<BTreeMap<Key, Weak<tokio::sync::Mutex<()>>>>,
+    async_initializers: Mutex<BTreeMap<Key, Weak<maitake_sync::Mutex<()>>>>,
     lifecycle: RwLock<()>,
     retired: Mutex<Vec<Arc<ServiceSet>>>,
     loads: std::sync::atomic::AtomicU64,
@@ -368,7 +368,7 @@ impl Locations {
         }
         let locations = self.clone();
         let workspace = workspace.cloned();
-        tokio::task::spawn_blocking(move || locations.info(&directory, workspace.as_ref()))
+        ycoding_core::exec::spawn_blocking(move || locations.info(&directory, workspace.as_ref()))
             .await
             .map_err(|_| Failure::Unavailable("Location identity worker failed".into()))?
     }
@@ -1029,7 +1029,7 @@ impl Locations {
             let locations = self.clone();
             let target = info.clone();
             let services =
-                tokio::task::spawn_blocking(move || locations.standalone_session(&target))
+                ycoding_core::exec::spawn_blocking(move || locations.standalone_session(&target))
                     .await
                     .map_err(|_| {
                         Failure::Unavailable("Standalone Session worker failed".into())
@@ -1059,7 +1059,7 @@ impl Locations {
         }
         let locations = self.clone();
         let project_id = info.project_id.clone();
-        let services = tokio::task::spawn_blocking(move || {
+        let services = ycoding_core::exec::spawn_blocking(move || {
             locations.acquire(&directory, workspace.as_ref(), |_| {
                 let snapshot = locations.0.client.snapshot().map_err(unavailable)?;
                 Ok(Project {
@@ -1211,9 +1211,11 @@ impl Locations {
         }
         let locations = self.clone();
         let workspace = workspace.cloned();
-        tokio::task::spawn_blocking(move || locations.location(&directory, workspace.as_ref()))
-            .await
-            .map_err(|_| Failure::Unavailable("Location initialization worker failed".into()))?
+        ycoding_core::exec::spawn_blocking(move || {
+            locations.location(&directory, workspace.as_ref())
+        })
+        .await
+        .map_err(|_| Failure::Unavailable("Location initialization worker failed".into()))?
     }
 
     pub(crate) fn loaded_location(
@@ -1442,7 +1444,7 @@ impl Locations {
             .as_ref()
             .and_then(|composed| composed.catalog_start.as_ref())
         {
-            catalog_start.notify_one();
+            catalog_start.wake();
         }
         if let Some(factory) = &self.0.factory {
             factory.usage_changed(Some(&location::Ref {
@@ -1473,7 +1475,7 @@ impl Locations {
         }
     }
 
-    fn async_initializer(&self, key: &Key) -> Arc<tokio::sync::Mutex<()>> {
+    fn async_initializer(&self, key: &Key) -> Arc<maitake_sync::Mutex<()>> {
         let mut initializers = self
             .0
             .async_initializers
@@ -1483,7 +1485,7 @@ impl Locations {
         match initializers.get(key).and_then(Weak::upgrade) {
             Some(initializer) => initializer,
             None => {
-                let initializer = Arc::new(tokio::sync::Mutex::new(()));
+                let initializer = Arc::new(maitake_sync::Mutex::new(()));
                 initializers.insert(key.clone(), Arc::downgrade(&initializer));
                 initializer
             }
@@ -1762,7 +1764,7 @@ impl Locations {
 
     pub(crate) async fn credentials_changed(&self) -> Result<(), Failure> {
         let locations = self.clone();
-        tokio::task::spawn_blocking(move || locations.reload_current())
+        ycoding_core::exec::spawn_blocking(move || locations.reload_current())
             .await
             .map_err(|_| Failure::Unavailable("credential refresh worker failed".into()))?
     }
@@ -2084,7 +2086,7 @@ impl Locations {
     pub(crate) async fn release_controls(&self, session: &session::Id) -> Result<(), Failure> {
         let locations = self.clone();
         let cancelling = session.clone();
-        let isolated = tokio::task::spawn_blocking(move || {
+        let isolated = ycoding_core::exec::spawn_blocking(move || {
             let (sets, restored) = {
                 let services = locations
                     .0
@@ -2260,7 +2262,7 @@ impl Locations {
         }
         let locations = self.clone();
         let target = directory.clone();
-        let resolved = tokio::task::spawn_blocking(move || locations.resolve(&target))
+        let resolved = ycoding_core::exec::spawn_blocking(move || locations.resolve(&target))
             .await
             .map_err(|_| Failure::Unavailable("Project identity resolution failed".into()))??;
         let now = crate::ids::now_millis();
@@ -2788,7 +2790,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[compio::test]
     async fn cold_location_initialization_does_not_starve_workers_or_block_pending_request_lists() {
         use prost::Message;
         use ycoding_core::session::execution::Execution;
@@ -2901,7 +2903,7 @@ mod tests {
             let dispatcher = dispatcher.clone();
             let environment = environment.clone();
             let scope = location_scope.clone();
-            waiters.push(tokio::spawn(async move {
+            waiters.push(ycoding_core::exec::spawn(async move {
                 dispatcher
                     .invoke(
                         environment,
@@ -2922,7 +2924,7 @@ mod tests {
         }
 
         // Allow all 6 tasks to enter location_async and queue behind the cold initializer.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(50)).await;
 
         let invoke_ok = |op: &str, req_id: &str, scope: v5::Scope, payload: Vec<u8>| {
             let dispatcher = dispatcher.clone();
@@ -2931,7 +2933,7 @@ mod tests {
             let op_name = op.to_owned();
             let req_id = req_id.to_owned();
             async move {
-                let settled = tokio::time::timeout(
+                let settled = ycoding_core::exec::timeout(
                     Duration::from_secs(2),
                     dispatcher.invoke(
                         environment,
@@ -3016,7 +3018,7 @@ mod tests {
         release.send(()).unwrap();
         let initial = initializer.join().unwrap().unwrap();
         for waiter in waiters {
-            let settled = tokio::time::timeout(Duration::from_secs(2), waiter)
+            let settled = ycoding_core::exec::timeout(Duration::from_secs(2), waiter)
                 .await
                 .expect("waiting Location RPC timed out after initializer release")
                 .unwrap();

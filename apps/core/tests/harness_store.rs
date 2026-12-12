@@ -73,7 +73,7 @@ async fn assert_reopen_rejects(dir: &StoreDir, id: &VersionId) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reopens_valid_canonical_versions_and_rolls_back() {
     let dir = StoreDir::new();
     let genesis = rules::genesis();
@@ -104,7 +104,7 @@ async fn reopens_valid_canonical_versions_and_rolls_back() {
     assert_eq!(dir.open().current().await.unwrap(), genesis);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_a_valid_snapshot_under_the_wrong_id() {
     let dir = StoreDir::new();
     let (first, second) = {
@@ -118,7 +118,7 @@ async fn rejects_a_valid_snapshot_under_the_wrong_id() {
     assert_reopen_rejects(&dir, &second.id).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_a_modified_harness_with_the_original_id() {
     let dir = StoreDir::new();
     let mut child = publish_child(&dir.open(), &rules::genesis(), "a").await;
@@ -128,7 +128,7 @@ async fn rejects_a_modified_harness_with_the_original_id() {
     assert_reopen_rejects(&dir, &child.id).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_a_modified_parent_with_the_original_id() {
     let dir = StoreDir::new();
     let genesis = rules::genesis();
@@ -143,7 +143,7 @@ async fn rejects_a_modified_parent_with_the_original_id() {
     assert_reopen_rejects(&dir, &child.id).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_malformed_snapshot_json() {
     let dir = StoreDir::new();
     let child = publish_child(&dir.open(), &rules::genesis(), "a").await;
@@ -152,7 +152,7 @@ async fn rejects_malformed_snapshot_json() {
     assert_reopen_rejects(&dir, &child.id).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn concurrent_publishes_share_one_persisted_cas() {
     let dir = StoreDir::new();
     let first = dir.open();
@@ -167,16 +167,17 @@ async fn concurrent_publishes_share_one_persisted_cas() {
     assert_eq!(empty.get(&a.id).await.unwrap(), None);
     assert!(!absent.exists());
 
-    let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let start = std::sync::Arc::new(async_lock::Barrier::new(2));
     let publish = |store: FileVersions, version: Version| {
         let start = start.clone();
         let expected = genesis.id.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             start.wait().await;
             store.publish(version, &expected).await
         })
     };
-    let (a_result, b_result) = tokio::join!(publish(first, a.clone()), publish(second, b.clone()));
+    let (a_result, b_result) =
+        futures_util::join!(publish(first, a.clone()), publish(second, b.clone()));
     let (winner, loser) = match (a_result.unwrap(), b_result.unwrap()) {
         (Ok(()), Err(Error::Conflict(_))) => (a, b),
         (Err(Error::Conflict(_)), Ok(())) => (b, a),

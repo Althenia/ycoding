@@ -10,7 +10,13 @@ pub(super) enum Acquisition {
 }
 
 pub(super) struct Lease {
-    _file: File,
+    file: File,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 pub(super) fn acquire(path: &Path) -> Result<Acquisition, ()> {
@@ -38,5 +44,5 @@ pub(super) fn acquire(path: &Path) -> Result<Acquisition, ()> {
     file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
     write!(file, "{}", std::process::id()).map_err(|_| ())?;
     file.sync_data().map_err(|_| ())?;
-    Ok(Acquisition::Owned(Lease { _file: file }))
+    Ok(Acquisition::Owned(Lease { file }))
 }

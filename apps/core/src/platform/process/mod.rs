@@ -1,19 +1,19 @@
+use crate::exec::TaskHandle;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use maitake_sync::{Semaphore, WaitQueue};
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     io,
     path::PathBuf,
+    pin::pin,
     process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Notify, mpsc, oneshot, watch},
-    task::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 #[cfg(unix)]
 mod fds;
@@ -25,6 +25,7 @@ pub use tree::{
 };
 const FORCED_DRAIN_IDLE: Duration = Duration::from_millis(100);
 const FORCED_DRAIN_TOTAL: Duration = Duration::from_secs(1);
+const OUTPUT_CAPACITY: usize = 16;
 #[derive(Debug)]
 pub struct Command {
     pub program: String,
@@ -96,7 +97,7 @@ pub enum Input {
     Ignore,
     Inherit,
     Bytes(Vec<u8>),
-    Stream(mpsc::Receiver<io::Result<Vec<u8>>>),
+    Stream(async_channel::Receiver<io::Result<Vec<u8>>>),
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Output {
@@ -157,7 +158,7 @@ pub struct Exit {
 #[derive(Default)]
 pub struct RunOptions {
     pub stdin: Option<Input>,
-    pub signal: Option<tokio::sync::watch::Receiver<bool>>,
+    pub signal: Option<watch::Receiver<bool>>,
     pub max_output_bytes: Option<usize>,
     pub max_error_bytes: Option<usize>,
     pub combine_output: bool,
@@ -200,6 +201,23 @@ pub struct Chunk {
     pub kind: StreamKind,
     pub bytes: Vec<u8>,
 }
+pub struct OutputReceiver {
+    rx: async_channel::Receiver<(Chunk, maitake_sync::semaphore::OwnedPermit)>,
+}
+impl OutputReceiver {
+    pub async fn recv(&self) -> Result<Chunk, async_channel::RecvError> {
+        self.rx.recv().await.map(|(chunk, _permit)| chunk)
+    }
+    pub fn try_recv(&self) -> Result<Chunk, async_channel::TryRecvError> {
+        self.rx.try_recv().map(|(chunk, _permit)| chunk)
+    }
+    pub fn close(&self) -> bool {
+        self.rx.close()
+    }
+    pub fn is_closed(&self) -> bool {
+        self.rx.is_closed()
+    }
+}
 enum Request {
     Signal(KillSignal, oneshot::Sender<io::Result<()>>),
     Release(oneshot::Sender<()>),
@@ -224,9 +242,9 @@ pub struct Teardown {
 pub struct Control {
     running: Arc<AtomicBool>,
     pid: u32,
-    sender: mpsc::Sender<Request>,
-    group: Arc<tokio::sync::Mutex<tree::Group>>,
-    abandon: Arc<Notify>,
+    sender: async_channel::Sender<Request>,
+    group: Arc<maitake_sync::Mutex<tree::Group>>,
+    abandon: Arc<WaitQueue>,
     teardown: watch::Receiver<Teardown>,
 }
 impl Control {
@@ -251,7 +269,7 @@ impl Control {
         if self.sender.is_closed() {
             return;
         }
-        self.abandon.notify_one();
+        self.abandon.wake();
     }
     pub fn teardown(&self) -> watch::Receiver<Teardown> {
         self.teardown.clone()
@@ -347,12 +365,13 @@ pub struct Process {
     started: Option<String>,
     force_on_drop: bool,
     control: Control,
-    output: Option<mpsc::Receiver<Chunk>>,
-    task: Option<JoinHandle<io::Result<Exit>>>,
+    output: Option<OutputReceiver>,
+    task: Option<TaskHandle<io::Result<Exit>>>,
     exit: Option<Exit>,
     owned: Vec<Process>,
-    pumps: Vec<JoinHandle<io::Result<()>>>,
-    cancellation: Option<JoinHandle<()>>,
+    pumps: Vec<TaskHandle<io::Result<()>>>,
+    pump_error: Arc<std::sync::Mutex<Option<io::Error>>>,
+    cancellation: Option<TaskHandle<()>>,
 }
 impl Process {
     pub fn is_running(&self) -> bool {
@@ -367,7 +386,7 @@ impl Process {
             }
             self.control.signal(KillSignal::Term).await?;
         }
-        match tokio::time::timeout(grace, self.wait()).await {
+        match crate::exec::timeout(grace, self.wait()).await {
             Ok(exit) => exit.map(Some),
             Err(_) => Ok(None),
         }
@@ -398,7 +417,7 @@ impl Process {
     pub fn control(&self) -> Control {
         self.control.clone()
     }
-    pub fn take_output(&mut self) -> Option<tokio::sync::mpsc::Receiver<Chunk>> {
+    pub fn take_output(&mut self) -> Option<OutputReceiver> {
         self.output.take()
     }
     pub async fn write(&self, bytes: Vec<u8>) -> io::Result<()> {
@@ -450,11 +469,19 @@ impl Process {
             }
         }
         self.pumps.clear();
+        if let Some(error) = self
+            .pump_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            return Err(error);
+        }
         for child in &mut self.owned {
             Box::pin(child.wait()).await?;
         }
         self.owned.clear();
-        if let Some(task) = self.cancellation.take() {
+        if let Some(mut task) = self.cancellation.take() {
             task.abort();
             let _ = task.await;
         }
@@ -464,10 +491,10 @@ impl Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        if let Some(task) = &self.cancellation {
+        if let Some(task) = &mut self.cancellation {
             task.abort();
         }
-        for task in &self.pumps {
+        for task in &mut self.pumps {
             task.abort();
         }
         if self.task.is_some() && self.force_on_drop {
@@ -499,12 +526,12 @@ pub async fn spawn(mut command: Command) -> io::Result<Process> {
     }
     let mut process = spawn_standard(command).await?;
     if let Some((mut upstream, options)) = upstream {
-        let mut output = upstream
+        let output = upstream
             .take_output()
             .ok_or_else(|| io::Error::other("Pipeline output already taken"))?;
         let control = process.control();
-        process.pumps.push(tokio::spawn(async move {
-            while let Some(chunk) = output.recv().await {
+        process.pumps.push(crate::exec::spawn(async move {
+            while let Ok(chunk) = output.recv().await {
                 let selected = match options.from {
                     PipeSource::Stdout => chunk.kind == StreamKind::Stdout,
                     PipeSource::Stderr => chunk.kind == StreamKind::Stderr,
@@ -528,12 +555,13 @@ pub async fn spawn(mut command: Command) -> io::Result<Process> {
         process.owned.push(upstream);
     } else if matches!(input, Input::Bytes(_) | Input::Stream(_)) {
         let control = process.control();
-        process.pumps.push(tokio::spawn(async move {
+        let pump_error = process.pump_error.clone();
+        process.pumps.push(crate::exec::spawn(async move {
             let feed = async {
                 match input {
                     Input::Bytes(bytes) => control.write(bytes).await?,
-                    Input::Stream(mut stream) => {
-                        while let Some(bytes) = stream.recv().await {
+                    Input::Stream(stream) => {
+                        while let Ok(bytes) = stream.recv().await {
                             control.write(bytes?).await?;
                         }
                     }
@@ -542,204 +570,247 @@ pub async fn spawn(mut command: Command) -> io::Result<Process> {
                 control.close_input().await
             }
             .await;
-            if feed.is_err() {
-                control.terminate(Termination::Cancelled).await?;
+            if let Err(error) = feed {
+                {
+                    let mut slot = pump_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if slot.is_none() {
+                        *slot = Some(io::Error::new(error.kind(), error.to_string()));
+                    }
+                }
+                let _ = control.terminate(Termination::Cancelled).await;
+                return Err(error);
             }
-            feed
+            Ok(())
         }));
     }
     Ok(process)
 }
 
 async fn spawn_standard(command: Command) -> io::Result<Process> {
-    #[cfg(unix)]
-    let extra = fds::prepare(&command.additional_fds)?;
-    #[cfg(windows)]
-    if !command.additional_fds.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Additional process FDs are unavailable on Windows",
-        ));
-    }
-    let routed = command.shell.as_ref().map(|route| {
-        let shell = match route {
-            ShellRoute::Path(path) => path.clone(),
-            ShellRoute::System => {
-                if cfg!(windows) {
-                    command
-                        .env
-                        .get("COMSPEC")
-                        .map(PathBuf::from)
-                        .or_else(|| {
-                            command
-                                .extend_env
-                                .then(|| std::env::var_os("COMSPEC").map(PathBuf::from))
-                                .flatten()
-                        })
-                        .unwrap_or_else(|| "cmd.exe".into())
-                } else {
-                    "/bin/sh".into()
+    crate::exec::spawn_local(async move {
+        #[cfg(unix)]
+        let extra = fds::prepare(&command.additional_fds)?;
+        #[cfg(windows)]
+        if !command.additional_fds.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Additional process FDs are unavailable on Windows",
+            ));
+        }
+        let routed = command.shell.as_ref().map(|route| {
+            let shell = match route {
+                ShellRoute::Path(path) => path.clone(),
+                ShellRoute::System => {
+                    if cfg!(windows) {
+                        command
+                            .env
+                            .get("COMSPEC")
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                command
+                                    .extend_env
+                                    .then(|| std::env::var_os("COMSPEC").map(PathBuf::from))
+                                    .flatten()
+                            })
+                            .unwrap_or_else(|| "cmd.exe".into())
+                    } else {
+                        "/bin/sh".into()
+                    }
                 }
-            }
-        };
-        let args = if cfg!(windows)
-            && shell
-                .file_stem()
-                .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cmd"))
-        {
-            vec!["/d".into(), "/s".into(), "/c".into(), command.describe()]
-        } else {
-            vec!["-c".into(), command.describe()]
-        };
-        (shell, args)
-    });
-    let mut cmd = tokio::process::Command::new(
-        routed
-            .as_ref()
-            .map_or_else(|| PathBuf::from(&command.program), |route| route.0.clone()),
-    );
-    cmd.args(routed.as_ref().map_or(&command.args, |route| &route.1))
-        .stdin(match command.stdin {
+            };
+            let args = if cfg!(windows)
+                && shell
+                    .file_stem()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("cmd"))
+            {
+                vec!["/d".into(), "/s".into(), "/c".into(), command.describe()]
+            } else {
+                vec!["-c".into(), command.describe()]
+            };
+            (shell, args)
+        });
+        let mut cmd = compio::process::Command::new(
+            routed
+                .as_ref()
+                .map_or_else(|| PathBuf::from(&command.program), |route| route.0.clone()),
+        );
+        cmd.args(routed.as_ref().map_or(&command.args, |route| &route.1));
+        let _ = cmd.stdin(match command.stdin {
             Input::Inherit => Stdio::inherit(),
             Input::Ignore => Stdio::null(),
             _ => Stdio::piped(),
-        })
-        .stdout(stdio(command.stdout))
-        .stderr(stdio(command.stderr));
-    if !command.extend_env {
-        cmd.env_clear();
-    }
-    cmd.envs(&command.env);
-    if let Some(cwd) = &command.cwd {
-        cmd.current_dir(cwd);
-    }
-    #[cfg(unix)]
-    unsafe {
-        let detached = command.detached;
-        let child_fds = extra.child;
-        cmd.pre_exec(move || {
-            if detached && libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            use std::os::fd::AsRawFd;
-            for (target, source) in &child_fds {
-                if libc::dup2(source.as_raw_fd(), *target) == -1 {
+        });
+        let _ = cmd.stdout(stdio(command.stdout));
+        let _ = cmd.stderr(stdio(command.stderr));
+        if !command.extend_env {
+            cmd.env_clear();
+        }
+        cmd.envs(&command.env);
+        if let Some(cwd) = &command.cwd {
+            cmd.current_dir(cwd);
+        }
+        #[cfg(unix)]
+        unsafe {
+            let detached = command.detached;
+            let child_fds = extra.child;
+            cmd.pre_exec(move || {
+                if detached && libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-            }
-            Ok(())
-        });
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let mut child = tree::Owned::new(cmd.spawn()?, command.detached);
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("Spawn returned no process ID"))?;
-    let (sender, receiver) = mpsc::channel(16);
-    let (output, receive) = mpsc::channel(16);
-    let group = tree::Group::new(command.system.clone(), pid, command.detached).await;
-    let started = group.started();
-    let group = Arc::new(tokio::sync::Mutex::new(group));
-    let abandon = Arc::new(Notify::new());
-    let (teardown_sender, teardown) = watch::channel(Teardown::default());
-    let control = Control {
-        running: Arc::new(AtomicBool::new(true)),
-        pid,
-        sender,
-        group: group.clone(),
-        abandon: abandon.clone(),
-        teardown,
-    };
-    #[cfg(unix)]
-    let parents = extra.parent;
-    let mut inputs: BTreeMap<u32, Box<dyn tokio::io::AsyncWrite + Unpin + Send>> = BTreeMap::new();
-    let mut readers: Vec<JoinHandle<io::Result<()>>> = Vec::new();
-    #[cfg(unix)]
-    for (fd, (direction, stream)) in parents {
-        match direction {
-            FdDirection::Input => {
-                inputs.insert(fd, Box::new(stream));
-            }
-            FdDirection::Output => {
-                let output = output.clone();
-                let control = control.clone();
-                readers.push(tokio::spawn(async move {
-                    let result = read_fd(stream, fd, output).await;
-                    if result.is_err() {
-                        control.terminate(Termination::Cancelled).await?;
+                use std::os::fd::AsRawFd;
+                for (target, source) in &child_fds {
+                    if libc::dup2(source.as_raw_fd(), *target) == -1 {
+                        return Err(io::Error::last_os_error());
                     }
-                    result
-                }));
+                }
+                Ok(())
+            });
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        let spawned = cmd.spawn()?;
+        crate::exec::set_nonblocking_pipes(&spawned)?;
+        let mut child = tree::Owned::new(spawned, command.detached);
+        let pid = child
+            .id()
+            .ok_or_else(|| io::Error::other("Spawn returned no process ID"))?;
+        let (sender, receiver) = async_channel::bounded(16);
+        let (output, receive) = async_channel::unbounded();
+        let output_budget = Arc::new(Semaphore::new(OUTPUT_CAPACITY));
+        let group = tree::Group::new(command.system.clone(), pid, command.detached).await;
+        let started = group.started();
+        let group = Arc::new(maitake_sync::Mutex::new(group));
+        let abandon = Arc::new(WaitQueue::new());
+        let (teardown_sender, teardown) = watch::channel(Teardown::default());
+        let control = Control {
+            running: Arc::new(AtomicBool::new(true)),
+            pid,
+            sender,
+            group: group.clone(),
+            abandon: abandon.clone(),
+            teardown,
+        };
+        #[cfg(unix)]
+        let parents = extra.parent;
+        let mut inputs: BTreeMap<u32, InputSink> = BTreeMap::new();
+        let mut readers: Vec<TaskHandle<io::Result<()>>> = Vec::new();
+        #[cfg(unix)]
+        for (fd, (direction, stream)) in parents {
+            let stream = compio::net::UnixStream::from_std(stream)?;
+            match direction {
+                FdDirection::Input => {
+                    inputs.insert(fd, InputSink::Unix(stream));
+                }
+                FdDirection::Output => {
+                    let output = output.clone();
+                    let budget = output_budget.clone();
+                    let control = control.clone();
+                    readers.push(crate::exec::spawn_local(async move {
+                        let result = read_fd(stream, fd, output, budget).await;
+                        if result.is_err() {
+                            control.terminate(Termination::Cancelled).await?;
+                        }
+                        result
+                    }));
+                }
             }
         }
-    }
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let running = control.running.clone();
-    let task = tokio::spawn(async move {
-        let root = supervise(
-            child,
-            Streams {
-                stdin,
-                stdout,
-                stderr,
-                inputs,
-            },
-            receiver,
-            output,
-            Settings {
-                running,
-                timeout: command.timeout,
-                kill: command.kill,
-                group,
-                cleanup: command.group_cleanup,
-                abandon,
-                teardown: teardown_sender,
-            },
-        );
-        let extra = async {
-            for task in readers {
-                task.await.map_err(io::Error::other)??;
-            }
-            Ok::<_, io::Error>(())
-        };
-        let (root, extra) = tokio::join!(root, extra);
-        extra?;
-        root
-    });
-    Ok(Process {
-        started,
-        force_on_drop: true,
-        control,
-        output: Some(receive),
-        task: Some(task),
-        exit: None,
-        owned: Vec::new(),
-        pumps: Vec::new(),
-        cancellation: None,
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let running = control.running.clone();
+        let task = crate::exec::spawn_local(async move {
+            let root = supervise(
+                child,
+                Streams {
+                    stdin,
+                    stdout,
+                    stderr,
+                    inputs,
+                },
+                receiver,
+                output,
+                output_budget,
+                Settings {
+                    running,
+                    timeout: command.timeout,
+                    kill: command.kill,
+                    group,
+                    cleanup: command.group_cleanup,
+                    abandon,
+                    teardown: teardown_sender,
+                },
+            );
+            let extra = async {
+                for task in readers {
+                    task.await.map_err(io::Error::other)??;
+                }
+                Ok::<_, io::Error>(())
+            };
+            let (root, extra) = futures_util::future::join(root, extra).await;
+            extra?;
+            root
+        });
+        Ok(Process {
+            started,
+            force_on_drop: true,
+            control,
+            output: Some(OutputReceiver { rx: receive }),
+            task: Some(task),
+            exit: None,
+            owned: Vec::new(),
+            pumps: Vec::new(),
+            pump_error: Arc::new(std::sync::Mutex::new(None)),
+            cancellation: None,
+        })
     })
+    .await
+    .map_err(io::Error::other)?
 }
 
+enum InputSink {
+    Stdin(compio::process::ChildStdin),
+    #[cfg(unix)]
+    Unix(compio::net::UnixStream),
+}
+impl InputSink {
+    async fn write_all(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        use compio::io::AsyncWriteExt;
+        match self {
+            Self::Stdin(stdin) => stdin.write_all(bytes).await.0,
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write_all(bytes).await.0,
+        }
+    }
+    async fn shutdown(&mut self) -> io::Result<()> {
+        use compio::io::AsyncWrite;
+        match self {
+            Self::Stdin(stdin) => stdin.shutdown().await,
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.shutdown().await,
+        }
+    }
+}
 struct Streams {
-    stdin: Option<tokio::process::ChildStdin>,
-    stdout: Option<tokio::process::ChildStdout>,
-    stderr: Option<tokio::process::ChildStderr>,
-    inputs: BTreeMap<u32, Box<dyn tokio::io::AsyncWrite + Unpin + Send>>,
+    stdin: Option<compio::process::ChildStdin>,
+    stdout: Option<compio::process::ChildStdout>,
+    stderr: Option<compio::process::ChildStderr>,
+    inputs: BTreeMap<u32, InputSink>,
 }
 struct Settings {
     running: Arc<AtomicBool>,
     timeout: Duration,
     kill: KillOptions,
-    group: Arc<tokio::sync::Mutex<tree::Group>>,
+    group: Arc<maitake_sync::Mutex<tree::Group>>,
     cleanup: bool,
-    abandon: Arc<Notify>,
+    abandon: Arc<WaitQueue>,
     teardown: watch::Sender<Teardown>,
 }
 async fn attempt(
-    group: &tokio::sync::Mutex<tree::Group>,
-    child: &mut tokio::process::Child,
+    group: &maitake_sync::Mutex<tree::Group>,
+    child: &mut tree::Owned,
     options: KillOptions,
     teardown: &watch::Sender<Teardown>,
 ) -> io::Result<Option<std::process::ExitStatus>> {
@@ -756,28 +827,30 @@ async fn attempt(
 async fn supervise(
     mut child: tree::Owned,
     streams: Streams,
-    mut requests: mpsc::Receiver<Request>,
-    output: mpsc::Sender<Chunk>,
+    requests: async_channel::Receiver<Request>,
+    output: async_channel::Sender<(Chunk, maitake_sync::semaphore::OwnedPermit)>,
+    output_budget: Arc<Semaphore>,
     settings: Settings,
 ) -> io::Result<Exit> {
+    use compio::io::AsyncRead;
     let mut stdout = streams.stdout;
     let mut stderr = streams.stderr;
     let mut inputs = streams.inputs;
     if let Some(stdin) = streams.stdin {
-        inputs.insert(0, Box::new(stdin));
+        inputs.insert(0, InputSink::Stdin(stdin));
     }
     let kill = settings.kill;
     let group = settings.group.clone();
     let cleanup = settings.cleanup;
     let abandon = settings.abandon.clone();
     let teardown = &settings.teardown;
-    let (input, mut input_requests) = mpsc::channel(16);
-    let input_task = tokio::spawn(async move {
-        while let Some(request) = input_requests.recv().await {
+    let (input, input_requests) = async_channel::bounded(16);
+    let mut input_task = crate::exec::spawn_local(async move {
+        while let Ok(request) = input_requests.recv().await {
             match request {
                 InputRequest::Write(fd, bytes, reply) => {
                     let result = match inputs.get_mut(&fd) {
-                        Some(stdin) => stdin.write_all(&bytes).await,
+                        Some(stdin) => stdin.write_all(bytes).await,
                         None if fd != 0 => Ok(()),
                         None => Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
@@ -796,8 +869,11 @@ async fn supervise(
             }
         }
     });
-    let mut out = vec![0; 65536];
-    let mut err = vec![0; 65536];
+    let mut out_buf = Some(Vec::with_capacity(65536));
+    let mut err_buf = Some(Vec::with_capacity(65536));
+    type PipeRead<P> = TaskHandle<(P, io::Result<usize>, Vec<u8>)>;
+    let mut stdout_read: Option<PipeRead<compio::process::ChildStdout>> = None;
+    let mut stderr_read: Option<PipeRead<compio::process::ChildStderr>> = None;
     let mut out_open = stdout.is_some();
     let mut err_open = stderr.is_some();
     let mut output = Some(output);
@@ -815,154 +891,439 @@ async fn supervise(
     let mut final_attempt = false;
     let result = async {
         while exit.is_none() || out_open || err_open || unresolved {
-            if !out_open && !err_open && pending.is_none() { output = None; }
-            if exit.is_some() { settings.running.store(false, Ordering::Release); }
-            let drain_end = forced.map(|forced| (last_data.max(forced) + FORCED_DRAIN_IDLE).min(forced + FORCED_DRAIN_TOTAL));
-            tokio::select! {
-                sent = async { output.as_ref().expect("pending output has a sender").reserve().await }, if pending.is_some() => {
-                    match sent {
-                        Ok(permit) => { permit.send(pending.take().expect("pending output selected")); }
-                        Err(_) => {
-                            pending = None;
-                            discard = true;
-                            if exit.is_none() && !released {
-                                match attempt(&group, &mut child, kill, teardown).await {
-                                    Ok(status) => {
-                                        reason = Termination::Cancelled;
-                                        if let Some(status) = status { exit = Some(status); }
-                                        if cleanup && forced.is_none() { forced = Some(Instant::now()); }
-                                        unresolved = false;
-                                    }
-                                    Err(_) => { unresolved = true; }
-                                }
-                            } else if cleanup {
-                                out_open = false;
-                                err_open = false;
+            if !out_open && !err_open && pending.is_none() {
+                output = None;
+            }
+            if exit.is_some() {
+                settings.running.store(false, Ordering::Release);
+            }
+            if out_open
+                && pending.is_none()
+                && stdout_read.is_none()
+                && let (Some(mut stream), Some(mut buf)) = (stdout.take(), out_buf.take())
+            {
+                buf.clear();
+                stdout_read = Some(crate::exec::spawn_local(async move {
+                    let compio::BufResult(res, buf) = stream.read(buf).await;
+                    (stream, res, buf)
+                }));
+            }
+            if err_open
+                && pending.is_none()
+                && stderr_read.is_none()
+                && let (Some(mut stream), Some(mut buf)) = (stderr.take(), err_buf.take())
+            {
+                buf.clear();
+                stderr_read = Some(crate::exec::spawn_local(async move {
+                    let compio::BufResult(res, buf) = stream.read(buf).await;
+                    (stream, res, buf)
+                }));
+            }
+            let drain_end = forced.map(|forced| {
+                (last_data.max(forced) + FORCED_DRAIN_IDLE).min(forced + FORCED_DRAIN_TOTAL)
+            });
+            let deadline_target = (exit.is_none() || (cleanup && forced.is_none() && !unresolved))
+                .then_some(deadline)
+                .flatten();
+            enum LoopEvent {
+                Sent(Result<maitake_sync::semaphore::OwnedPermit, ()>),
+                DrainEnd,
+                Stdout(
+                    Result<
+                        (compio::process::ChildStdout, io::Result<usize>, Vec<u8>),
+                        crate::exec::TaskError,
+                    >,
+                ),
+                Stderr(
+                    Result<
+                        (compio::process::ChildStderr, io::Result<usize>, Vec<u8>),
+                        crate::exec::TaskError,
+                    >,
+                ),
+                Exit(io::Result<std::process::ExitStatus>),
+                Abandon,
+                Request(Result<Request, async_channel::RecvError>),
+                Deadline,
+            }
+            let event = {
+                let mut sent_fut = pin!(
+                    async {
+                        if pending.is_some() {
+                            let sender = output.as_ref().expect("pending output has a sender");
+                            let mut closed_fut = pin!(sender.closed().fuse());
+                            let mut acquire_fut = pin!(output_budget.acquire_owned(1).fuse());
+                            futures_util::select_biased! {
+                                _ = closed_fut => Err(()),
+                                permit = acquire_fut => permit.map_err(|_| ()),
                             }
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut drain_fut = pin!(
+                    async {
+                        match drain_end {
+                            Some(at) => crate::exec::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                let mut out_fut = pin!(
+                    async {
+                        if out_open && pending.is_none() {
+                            match stdout_read.as_mut() {
+                                Some(handle) => handle.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut err_fut = pin!(
+                    async {
+                        if err_open && pending.is_none() {
+                            match stderr_read.as_mut() {
+                                Some(handle) => handle.await,
+                                None => std::future::pending().await,
+                            }
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut exit_fut = pin!(
+                    async {
+                        if exit.is_none() {
+                            child.wait().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut abandon_fut = pin!(
+                    async {
+                        if !abandoned {
+                            let _ = abandon.wait().await;
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut req_fut = pin!(
+                    async {
+                        if !released && !closed {
+                            requests.recv().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    }
+                    .fuse()
+                );
+                let mut deadline_fut = pin!(
+                    async {
+                        match deadline_target {
+                            Some(at) => crate::exec::sleep_until(at).await,
+                            None => std::future::pending().await,
+                        }
+                    }
+                    .fuse()
+                );
+                futures_util::select! {
+                    sent = sent_fut => LoopEvent::Sent(sent),
+                    () = drain_fut => LoopEvent::DrainEnd,
+                    read = out_fut => LoopEvent::Stdout(read),
+                    read = err_fut => LoopEvent::Stderr(read),
+                    status = exit_fut => LoopEvent::Exit(status),
+                    () = abandon_fut => LoopEvent::Abandon,
+                    request = req_fut => LoopEvent::Request(request),
+                    () = deadline_fut => LoopEvent::Deadline,
+                }
+            };
+            match event {
+                LoopEvent::Sent(sent) => {
+                    let delivered = match sent {
+                        Ok(permit) => {
+                            let chunk = pending.take().expect("pending output selected");
+                            output
+                                .as_ref()
+                                .expect("pending output has a sender")
+                                .try_send((chunk, permit))
+                                .is_ok()
+                        }
+                        Err(()) => false,
+                    };
+                    if !delivered {
+                        pending = None;
+                        discard = true;
+                        if exit.is_none() && !released {
+                            match attempt(&group, &mut child, kill, teardown).await {
+                                Ok(status) => {
+                                    reason = Termination::Cancelled;
+                                    if let Some(status) = status {
+                                        exit = Some(status);
+                                    }
+                                    if cleanup && forced.is_none() {
+                                        forced = Some(Instant::now());
+                                    }
+                                    unresolved = false;
+                                }
+                                Err(_) => {
+                                    unresolved = true;
+                                }
+                            }
+                        } else if cleanup {
+                            out_open = false;
+                            err_open = false;
+                            stdout_read = None;
+                            stderr_read = None;
                         }
                     }
                 }
-                () = async { match drain_end { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } }, if drain_end.is_some() => {
-                    if let Some(chunk) = pending.take() && let Some(sender) = &output { let _ = sender.try_send(chunk); }
+                LoopEvent::DrainEnd => {
+                    if let Some(chunk) = pending.take()
+                        && let Some(sender) = &output
+                        && let Ok(permit) = output_budget.try_acquire_owned(1)
+                    {
+                        let _ = sender.try_send((chunk, permit));
+                    }
                     out_open = false;
                     err_open = false;
+                    stdout_read = None;
+                    stderr_read = None;
                 }
-                read = async { stdout.as_mut().expect("open stdout").read(&mut out).await }, if out_open && pending.is_none() => {
-                    let count = read?;
+                LoopEvent::Stdout(read) => {
+                    stdout_read = None;
+                    let (stream, res, buf) = read.map_err(io::Error::other)?;
+                    let count = res?;
                     out_open = count != 0;
-                    if count != 0 { last_data = Instant::now(); if !discard { pending = Some(Chunk { kind: StreamKind::Stdout, bytes: out[..count].to_vec() }); } }
+                    if count != 0 {
+                        last_data = Instant::now();
+                        if !discard {
+                            pending = Some(Chunk {
+                                kind: StreamKind::Stdout,
+                                bytes: buf[..count].to_vec(),
+                            });
+                        }
+                    }
+                    stdout = Some(stream);
+                    out_buf = Some(buf);
                 }
-                read = async { stderr.as_mut().expect("open stderr").read(&mut err).await }, if err_open && pending.is_none() => {
-                    let count = read?;
+                LoopEvent::Stderr(read) => {
+                    stderr_read = None;
+                    let (stream, res, buf) = read.map_err(io::Error::other)?;
+                    let count = res?;
                     err_open = count != 0;
-                    if count != 0 { last_data = Instant::now(); if !discard { pending = Some(Chunk { kind: StreamKind::Stderr, bytes: err[..count].to_vec() }); } }
+                    if count != 0 {
+                        last_data = Instant::now();
+                        if !discard {
+                            pending = Some(Chunk {
+                                kind: StreamKind::Stderr,
+                                bytes: buf[..count].to_vec(),
+                            });
+                        }
+                    }
+                    stderr = Some(stream);
+                    err_buf = Some(buf);
                 }
-                status = child.wait(), if exit.is_none() => {
+                LoopEvent::Exit(status) => {
                     exit = Some(status?);
                     if cleanup && cfg!(unix) && reason == Termination::Exit && !unresolved {
                         unresolved = attempt(&group, &mut child, kill, teardown).await.is_err();
                     }
                 }
-                () = abandon.notified(), if !abandoned => {
+                LoopEvent::Abandon => {
                     abandoned = true;
                     if exit.is_none() || unresolved || cleanup {
                         match attempt(&group, &mut child, kill, teardown).await {
                             Ok(status) => {
-                                if exit.is_none() { reason = Termination::Killed; }
-                                if let Some(status) = status { exit = Some(status); }
-                                if cleanup && forced.is_none() { forced = Some(Instant::now()); }
+                                if exit.is_none() {
+                                    reason = Termination::Killed;
+                                }
+                                if let Some(status) = status {
+                                    exit = Some(status);
+                                }
+                                if cleanup && forced.is_none() {
+                                    forced = Some(Instant::now());
+                                }
                                 unresolved = false;
                             }
-                            Err(error) => { tracing::error!("Process group cleanup failed during abandonment"); final_attempt = true; return Err(error); }
+                            Err(error) => {
+                                tracing::error!("Process group cleanup failed during abandonment");
+                                final_attempt = true;
+                                return Err(error);
+                            }
                         }
                     }
                 }
-                request = requests.recv(), if !released && !closed => {
-                    match request {
-                        Some(Request::Release(reply)) => { released = true; child.released = true; let _ = reply.send(()); }
-                        Some(Request::Signal(signal, reply)) => {
-                            reason = Termination::Killed;
-                            let result = if exit.is_none() { group.lock().await.signal(signal).await } else { Ok(()) };
-                            let _ = reply.send(result);
+                LoopEvent::Request(request) => match request {
+                    Ok(Request::Release(reply)) => {
+                        released = true;
+                        child.released = true;
+                        let _ = reply.send(());
+                    }
+                    Ok(Request::Signal(signal, reply)) => {
+                        reason = Termination::Killed;
+                        let result = if exit.is_none() {
+                            group.lock().await.signal(signal).await
+                        } else {
+                            Ok(())
+                        };
+                        let _ = reply.send(result);
+                    }
+                    Ok(Request::Write(bytes, reply)) => {
+                        if let Err(error) = input.try_send(InputRequest::Write(0, bytes, reply))
+                            && let InputRequest::Write(_, _, reply) = error.into_inner()
+                        {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Process input queue full or closed",
+                            )));
                         }
-                        Some(Request::Write(bytes, reply)) => {
-                            if let Err(error) = input.try_send(InputRequest::Write(0, bytes, reply)) && let InputRequest::Write(_, _, reply) = error.into_inner() { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Process input queue full or closed"))); }
+                    }
+                    Ok(Request::CloseInput(reply)) => {
+                        if let Err(error) = input.try_send(InputRequest::Close(0, reply))
+                            && let InputRequest::Close(_, reply) = error.into_inner()
+                        {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Process input queue full or closed",
+                            )));
                         }
-                        Some(Request::CloseInput(reply)) => {
-                            if let Err(error) = input.try_send(InputRequest::Close(0, reply)) && let InputRequest::Close(_, reply) = error.into_inner() { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Process input queue full or closed"))); }
+                    }
+                    Ok(Request::WriteFd(fd, bytes, reply)) => {
+                        if let Err(error) = input.try_send(InputRequest::Write(fd, bytes, reply))
+                            && let InputRequest::Write(_, _, reply) = error.into_inner()
+                        {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Process input queue full or closed",
+                            )));
                         }
-                        Some(Request::WriteFd(fd, bytes, reply)) => {
-                            if let Err(error) = input.try_send(InputRequest::Write(fd, bytes, reply)) && let InputRequest::Write(_, _, reply) = error.into_inner() { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Process input queue full or closed"))); }
+                    }
+                    Ok(Request::CloseFd(fd, reply)) => {
+                        if let Err(error) = input.try_send(InputRequest::Close(fd, reply))
+                            && let InputRequest::Close(_, reply) = error.into_inner()
+                        {
+                            let _ = reply.send(Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "Process input queue full or closed",
+                            )));
                         }
-                        Some(Request::CloseFd(fd, reply)) => {
-                            if let Err(error) = input.try_send(InputRequest::Close(fd, reply)) && let InputRequest::Close(_, reply) = error.into_inner() { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "Process input queue full or closed"))); }
-                        }
-                        Some(Request::Timeout(duration)) => { deadline = (!duration.is_zero()).then(|| Instant::now() + duration); }
-                        Some(Request::Terminate(termination, reply)) => {
-                            if exit.is_none() || unresolved {
-                                match attempt(&group, &mut child, kill, teardown).await {
-                                    Ok(status) => {
-                                        if exit.is_none() { reason = termination; }
-                                        if let Some(status) = status { exit = Some(status); }
-                                        if cleanup && forced.is_none() { forced = Some(Instant::now()); }
-                                        unresolved = false;
-                                        let _ = reply.send(Ok(()));
-                                    }
-                                    Err(error) => {
-                                        unresolved = true;
-                                        let _ = reply.send(Err(io::Error::new(error.kind(), error.to_string())));
-                                    }
-                                }
-                            } else {
-                                if cleanup && forced.is_none() { forced = Some(Instant::now()); }
-                                let _ = reply.send(Ok(()));
-                            }
-                        }
-                        Some(Request::Kill(options, reply)) => {
-                            if exit.is_some() && !cleanup && !unresolved { let _ = reply.send(Ok(())); continue; }
-                            match attempt(&group, &mut child, options, teardown).await {
+                    }
+                    Ok(Request::Timeout(duration)) => {
+                        deadline = (!duration.is_zero()).then(|| Instant::now() + duration);
+                    }
+                    Ok(Request::Terminate(termination, reply)) => {
+                        if exit.is_none() || unresolved {
+                            match attempt(&group, &mut child, kill, teardown).await {
                                 Ok(status) => {
-                                    if exit.is_none() { reason = Termination::Killed; }
-                                    if let Some(status) = status { exit = Some(status); }
-                                    if cleanup && forced.is_none() { forced = Some(Instant::now()); }
+                                    if exit.is_none() {
+                                        reason = termination;
+                                    }
+                                    if let Some(status) = status {
+                                        exit = Some(status);
+                                    }
+                                    if cleanup && forced.is_none() {
+                                        forced = Some(Instant::now());
+                                    }
                                     unresolved = false;
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(error) => {
                                     unresolved = true;
-                                    let _ = reply.send(Err(io::Error::new(error.kind(), error.to_string())));
+                                    let _ = reply
+                                        .send(Err(io::Error::new(error.kind(), error.to_string())));
                                 }
                             }
+                        } else {
+                            if cleanup && forced.is_none() {
+                                forced = Some(Instant::now());
+                            }
+                            let _ = reply.send(Ok(()));
                         }
-                        None => {
-                            closed = true;
-                            if exit.is_none() || unresolved {
-                                match attempt(&group, &mut child, kill, teardown).await {
-                                    Ok(status) => {
-                                        if exit.is_none() { reason = Termination::Cancelled; }
-                                        if let Some(status) = status { exit = Some(status); }
-                                        if cleanup && forced.is_none() { forced = Some(Instant::now()); }
-                                        unresolved = false;
+                    }
+                    Ok(Request::Kill(options, reply)) => {
+                        if exit.is_some() && !cleanup && !unresolved {
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        match attempt(&group, &mut child, options, teardown).await {
+                            Ok(status) => {
+                                if exit.is_none() {
+                                    reason = Termination::Killed;
+                                }
+                                if let Some(status) = status {
+                                    exit = Some(status);
+                                }
+                                if cleanup && forced.is_none() {
+                                    forced = Some(Instant::now());
+                                }
+                                unresolved = false;
+                                let _ = reply.send(Ok(()));
+                            }
+                            Err(error) => {
+                                unresolved = true;
+                                let _ = reply
+                                    .send(Err(io::Error::new(error.kind(), error.to_string())));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        closed = true;
+                        if exit.is_none() || unresolved {
+                            match attempt(&group, &mut child, kill, teardown).await {
+                                Ok(status) => {
+                                    if exit.is_none() {
+                                        reason = Termination::Cancelled;
                                     }
-                                    Err(error) => { tracing::error!("Process group cleanup failed during abandonment"); final_attempt = true; return Err(error); }
+                                    if let Some(status) = status {
+                                        exit = Some(status);
+                                    }
+                                    if cleanup && forced.is_none() {
+                                        forced = Some(Instant::now());
+                                    }
+                                    unresolved = false;
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        "Process group cleanup failed during abandonment"
+                                    );
+                                    final_attempt = true;
+                                    return Err(error);
                                 }
                             }
                         }
                     }
-                }
-                () = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } }, if exit.is_none() || (cleanup && forced.is_none() && !unresolved) => {
+                },
+                LoopEvent::Deadline => {
                     deadline = None;
                     if exit.is_none() {
                         match attempt(&group, &mut child, kill, teardown).await {
                             Ok(status) => {
                                 reason = Termination::Timeout;
-                                if let Some(status) = status { exit = Some(status); }
-                                if cleanup && forced.is_none() { forced = Some(Instant::now()); }
+                                if let Some(status) = status {
+                                    exit = Some(status);
+                                }
+                                if cleanup && forced.is_none() {
+                                    forced = Some(Instant::now());
+                                }
                                 unresolved = false;
                             }
-                            Err(_) => { unresolved = true; }
+                            Err(_) => {
+                                unresolved = true;
+                            }
                         }
-                    } else if cleanup && forced.is_none() { forced = Some(Instant::now()); }
+                    } else if cleanup && forced.is_none() {
+                        forced = Some(Instant::now());
+                    }
                 }
             }
         }
@@ -970,11 +1331,22 @@ async fn supervise(
         #[cfg(unix)]
         {
             use std::os::unix::process::ExitStatusExt;
-            Ok(Exit { code: status.code(), signal: status.signal(), reason })
+            Ok(Exit {
+                code: status.code(),
+                signal: status.signal(),
+                reason,
+            })
         }
         #[cfg(windows)]
-        Ok(Exit { code: status.code(), signal: None, reason })
-    }.await;
+        Ok(Exit {
+            code: status.code(),
+            signal: None,
+            reason,
+        })
+    }
+    .await;
+    drop(stdout_read);
+    drop(stderr_read);
     if result.is_err() && !final_attempt {
         if released {
             child.wait().await?;
@@ -1024,7 +1396,7 @@ pub async fn run(mut command: Command, mut options: RunOptions) -> io::Result<Ru
     process.cancellation = options
         .signal
         .map(|signal| cancel_on(signal, process.control()));
-    let mut output = process
+    let output = process
         .take_output()
         .ok_or_else(|| io::Error::other("Output already taken"))?;
     let capture = async {
@@ -1034,7 +1406,7 @@ pub async fn run(mut command: Command, mut options: RunOptions) -> io::Result<Ru
         let mut stdout_truncated = false;
         let mut stderr_truncated = false;
         let mut combined_truncated = false;
-        while let Some(chunk) = output.recv().await {
+        while let Ok(chunk) = output.recv().await {
             if options.combine_output {
                 if matches!(chunk.kind, StreamKind::Fd(_)) {
                     continue;
@@ -1108,11 +1480,11 @@ pub struct StreamOptions {
     pub include_stderr: bool,
     pub ok_exit_codes: Option<Vec<i32>>,
     pub max_error_bytes: Option<usize>,
-    pub signal: Option<tokio::sync::watch::Receiver<bool>>,
+    pub signal: Option<watch::Receiver<bool>>,
 }
 pub struct TextStream {
     process: Process,
-    output: mpsc::Receiver<Chunk>,
+    output: OutputReceiver,
     options: StreamOptions,
     held: Vec<u8>,
     line: String,
@@ -1151,7 +1523,7 @@ impl TextStream {
                 return Ok(None);
             }
             match self.output.recv().await {
-                Some(chunk) => {
+                Ok(chunk) => {
                     if matches!(chunk.kind, StreamKind::Fd(_)) {
                         continue;
                     }
@@ -1185,7 +1557,7 @@ impl TextStream {
                         }
                     }
                 }
-                None => {
+                Err(_) => {
                     self.ended = true;
                     self.line.push_str(&String::from_utf8_lossy(&self.held));
                     self.held.clear();
@@ -1233,10 +1605,13 @@ fn stdio(mode: Output) -> Stdio {
         Output::Inherit => Stdio::inherit(),
     }
 }
-fn cancel_on(mut signal: tokio::sync::watch::Receiver<bool>, control: Control) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        while !*signal.borrow() {
+fn cancel_on(mut signal: watch::Receiver<bool>, control: Control) -> TaskHandle<()> {
+    crate::exec::spawn(async move {
+        while !*signal.borrow_and_update() {
             if signal.changed().await.is_err() {
+                if *signal.borrow_and_update() {
+                    break;
+                }
                 return;
             }
         }
@@ -1245,22 +1620,40 @@ fn cancel_on(mut signal: tokio::sync::watch::Receiver<bool>, control: Control) -
 }
 #[cfg(unix)]
 async fn read_fd(
-    mut stream: tokio::net::UnixStream,
+    mut stream: compio::net::UnixStream,
     fd: u32,
-    output: mpsc::Sender<Chunk>,
+    output: async_channel::Sender<(Chunk, maitake_sync::semaphore::OwnedPermit)>,
+    budget: Arc<Semaphore>,
 ) -> io::Result<()> {
-    let mut bytes = vec![0; 65536];
+    use compio::io::AsyncRead;
+    let mut bytes = Vec::with_capacity(65536);
     loop {
-        let count = stream.read(&mut bytes).await?;
+        bytes.clear();
+        let compio::BufResult(res, buf) = stream.read(bytes).await;
+        bytes = buf;
+        let count = res?;
         if count == 0 {
             return Ok(());
         }
+        let permit = {
+            let mut closed_fut = pin!(output.closed().fuse());
+            let mut acquire_fut = pin!(budget.acquire_owned(1).fuse());
+            futures_util::select_biased! {
+                _ = closed_fut => return Ok(()),
+                permit = acquire_fut => match permit {
+                    Ok(permit) => permit,
+                    Err(_) => return Ok(()),
+                },
+            }
+        };
         if output
-            .send(Chunk {
-                kind: StreamKind::Fd(fd),
-                bytes: bytes[..count].to_vec(),
-            })
-            .await
+            .try_send((
+                Chunk {
+                    kind: StreamKind::Fd(fd),
+                    bytes: bytes[..count].to_vec(),
+                },
+                permit,
+            ))
             .is_err()
         {
             return Ok(());

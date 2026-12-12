@@ -26,7 +26,7 @@ fn create(command: &str, retained: u64) -> CreateInput {
     CreateInput::decode(&JsonValue::Object(value)).unwrap()
 }
 async fn until(attachment: &mut ycoding_core::platform::pty::Attachment, needle: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         let mut text = String::from_utf8_lossy(&attachment.replay.data).into_owned();
         while !text.contains(needle) {
             let delivery = attachment.recv().await.unwrap();
@@ -41,7 +41,7 @@ async fn until(attachment: &mut ycoding_core::platform::pty::Attachment, needle:
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_pty_input_resize_exit_and_ownership_fences() {
     let pty = Pty::new(PathBuf::from("/tmp"));
     let info = pty
@@ -83,17 +83,18 @@ async fn native_pty_input_resize_exit_and_ownership_fences() {
         .unwrap();
     let text = until(&mut attachment, "VALUE:input").await;
     assert!(text.contains("31 97"));
-    let final_info = tokio::time::timeout(Duration::from_secs(5), pty.wait(&info.id, &owner))
-        .await
-        .unwrap()
-        .unwrap();
+    let final_info =
+        ycoding_core::exec::timeout(Duration::from_secs(5), pty.wait(&info.id, &owner))
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(final_info.status, pty::Status::Exited);
     assert_eq!(final_info.exit_code.unwrap().get(), 0);
     pty.remove(&info.id, &owner).await.unwrap();
     pty.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retained_replay_control_transitions_and_stale_writer_rejection() {
     let pty = Pty::new(PathBuf::from("/tmp"));
     let info = pty
@@ -171,7 +172,7 @@ async fn retained_replay_control_transitions_and_stale_writer_rejection() {
     pty.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pty_runtime_limit_can_interrupt_a_backpressured_input_write() {
     let pty = Pty::new(PathBuf::from("/tmp"));
     let mut input = create(
@@ -186,13 +187,14 @@ async fn pty_runtime_limit_can_interrupt_a_backpressured_input_write() {
         .unwrap();
     attachment.activate();
     until(&mut attachment, "READY").await;
-    let result = tokio::time::timeout(
+    let result = ycoding_core::exec::timeout(
         Duration::from_secs(4),
         pty.write(&info.id, &owner, 1, 1, Actor::Agent, &"x".repeat(65536)),
     )
     .await;
-    let exited = tokio::time::timeout(Duration::from_secs(5), pty.wait(&info.id, &owner)).await;
-    let shutdown = tokio::time::timeout(Duration::from_secs(5), pty.shutdown()).await;
+    let exited =
+        ycoding_core::exec::timeout(Duration::from_secs(5), pty.wait(&info.id, &owner)).await;
+    let shutdown = ycoding_core::exec::timeout(Duration::from_secs(5), pty.shutdown()).await;
     assert!(
         result.is_ok(),
         "PTY runtime limit must not wait behind an input write"
@@ -207,7 +209,7 @@ async fn pty_runtime_limit_can_interrupt_a_backpressured_input_write() {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_publishes_deleted_without_a_native_exit_notice() {
     let pty = Pty::new(PathBuf::from("/tmp"));
     let mut events = pty.subscribe();
@@ -222,7 +224,7 @@ async fn removal_publishes_deleted_without_a_native_exit_notice() {
     attachment.activate();
     until(&mut attachment, "READY").await;
     pty.remove(&info.id, &owner).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             let event = events.recv().await.unwrap();
             assert!(

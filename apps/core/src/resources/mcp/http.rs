@@ -1,24 +1,493 @@
-use super::oauth;
-use crate::resources::credential::{Info, Service};
-use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE,
-};
-use rmcp::{
-    model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
-    transport::{
-        common::client_side_sse::BoxedSseResponse,
-        common::http_header::{
-            EVENT_STREAM_MIME_TYPE, HEADER_LAST_EVENT_ID, HEADER_SESSION_ID, JSON_MIME_TYPE,
-        },
-        streamable_http_client::{
-            AuthRequiredError, InsufficientScopeError, StreamableHttpClient, StreamableHttpError,
-            StreamableHttpPostResponse,
-        },
+use super::{
+    oauth,
+    protocol::{
+        ClientJsonRpcMessage, EVENT_STREAM_MIME_TYPE, ErrorData, HEADER_LAST_EVENT_ID,
+        HEADER_SESSION_ID, JSON_MIME_TYPE, JsonRpcMessage, ServerJsonRpcMessage, SseDecoder,
+        SseEvent, validate_custom_header,
     },
+    session::TransportError,
 };
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
-use tokio::sync::Mutex;
+use crate::resources::credential::{Info, Service};
+use futures_util::StreamExt;
+use http::{
+    HeaderMap, StatusCode,
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, WWW_AUTHENTICATE},
+};
+use maitake_sync::Mutex;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+    fmt,
+    future::Future,
+    sync::Arc,
+};
 use ycoding_schema::{LosslessString, credential, mcp::RemoteConfig};
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StreamableHttpError {
+    #[error("SSE error: {0}")]
+    Sse(String),
+    #[error("Client error: {0}")]
+    Client(#[from] cyper::Error),
+    #[error("unexpected end of stream")]
+    UnexpectedEndOfStream,
+    #[error("unexpected server response: {0}")]
+    UnexpectedServerResponse(Cow<'static, str>),
+    #[error("Unexpected content type: {0:?}")]
+    UnexpectedContentType(Option<String>),
+    #[error("Server does not support SSE")]
+    ServerDoesNotSupportSse,
+    #[error("Deserialize error: {0}")]
+    Deserialize(#[from] serde_json::Error),
+    #[error("Transport channel closed")]
+    TransportChannelClosed,
+    #[error("Credential store error: {0}")]
+    CredentialStore(String),
+    #[error("authorization required: {www_authenticate_header}")]
+    AuthRequired { www_authenticate_header: String },
+    #[error("insufficient scope: {www_authenticate_header}")]
+    InsufficientScope { www_authenticate_header: String },
+    #[error("Header name '{0}' is reserved and conflicts with default headers")]
+    ReservedHeaderConflict(String),
+    #[error("Session expired (HTTP 404)")]
+    SessionExpired,
+    #[error("Session recovery timed out")]
+    SessionRecoveryTimeout,
+    #[error("Control POST timed out")]
+    ControlRequestTimeout,
+}
+
+impl TransportError for StreamableHttpError {
+    fn auth_challenge(&self) -> Option<&str> {
+        match self {
+            Self::AuthRequired {
+                www_authenticate_header,
+            }
+            | Self::InsufficientScope {
+                www_authenticate_header,
+            } => Some(www_authenticate_header),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) struct SseStream {
+    response: cyper::Response,
+    decoder: SseDecoder,
+    pending: VecDeque<SseEvent>,
+    finished: bool,
+}
+
+impl SseStream {
+    pub(crate) fn new(response: cyper::Response, max_event_size: usize) -> Self {
+        Self {
+            response,
+            decoder: SseDecoder::new(max_event_size),
+            pending: VecDeque::new(),
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn next(&mut self) -> Option<Result<SseEvent, StreamableHttpError>> {
+        if let Some(event) = self.pending.pop_front() {
+            return Some(Ok(event));
+        }
+        if self.finished {
+            return None;
+        }
+        loop {
+            match self.response.next().await {
+                Some(Ok(chunk)) => match self.decoder.push(&chunk) {
+                    Ok(events) => {
+                        self.pending.extend(events);
+                        if let Some(event) = self.pending.pop_front() {
+                            return Some(Ok(event));
+                        }
+                    }
+                    Err(error) => {
+                        self.finished = true;
+                        return Some(Err(StreamableHttpError::Sse(error)));
+                    }
+                },
+                None => {
+                    self.finished = true;
+                    return None;
+                }
+                Some(Err(error)) => {
+                    self.finished = true;
+                    return Some(Err(StreamableHttpError::Client(error)));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) enum StreamableHttpPostResponse {
+    Accepted,
+    Json(ServerJsonRpcMessage, Option<String>),
+    Sse(Box<SseStream>, Option<String>),
+}
+
+impl fmt::Debug for StreamableHttpPostResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accepted => f.write_str("Accepted"),
+            Self::Json(message, session) => {
+                f.debug_tuple("Json").field(message).field(session).finish()
+            }
+            Self::Sse(_, session) => f.debug_tuple("Sse").field(session).finish(),
+        }
+    }
+}
+
+impl StreamableHttpPostResponse {
+    pub(crate) async fn expect_initialized(
+        self,
+    ) -> Result<(ServerJsonRpcMessage, Option<String>), StreamableHttpError> {
+        match self {
+            Self::Json(message, session) => Ok((message, session)),
+            Self::Sse(mut stream, session) => {
+                while let Some(event) = stream.next().await {
+                    let event = event?;
+                    let payload = event.data.unwrap_or_default();
+                    if payload.trim().is_empty() {
+                        continue;
+                    }
+                    let message = super::transport::server_message(payload.as_bytes())?;
+                    if matches!(
+                        message,
+                        ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
+                    ) {
+                        return Ok((message, session));
+                    }
+                }
+                Err(StreamableHttpError::UnexpectedServerResponse(
+                    "empty sse stream".into(),
+                ))
+            }
+            Self::Accepted => Err(StreamableHttpError::UnexpectedServerResponse(
+                "expect initialized, accepted".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn expect_accepted_or_json(self) -> Result<(), StreamableHttpError> {
+        match self {
+            Self::Accepted | Self::Json(..) => Ok(()),
+            other => Err(StreamableHttpError::UnexpectedServerResponse(
+                format!("expect accepted or json, got {other:?}").into(),
+            )),
+        }
+    }
+}
+
+pub(crate) trait StreamableHttpClient: Clone + Send + Sync + 'static {
+    fn post_message_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<StreamableHttpPostResponse, StreamableHttpError>> + Send + '_;
+
+    fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> impl Future<Output = Result<SseStream, StreamableHttpError>> + Send + '_;
+
+    fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+    ) -> impl Future<Output = Result<(), StreamableHttpError>> + Send + '_;
+}
+
+fn apply_custom_headers(
+    mut builder: cyper::RequestBuilder,
+    custom_headers: HashMap<HeaderName, HeaderValue>,
+) -> Result<cyper::RequestBuilder, StreamableHttpError> {
+    for (name, value) in custom_headers {
+        validate_custom_header(&name).map_err(StreamableHttpError::ReservedHeaderConflict)?;
+        builder = builder.header(name, value)?;
+    }
+    Ok(builder)
+}
+
+fn parse_json_rpc_error(body: &str) -> Option<ServerJsonRpcMessage> {
+    match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(message @ JsonRpcMessage::Error(_)) => Some(message),
+        _ => None,
+    }
+}
+
+fn legacy_discover_response(
+    message: &ClientJsonRpcMessage,
+    session_was_attached: bool,
+    status: StatusCode,
+    body: &str,
+) -> Option<StreamableHttpPostResponse> {
+    if session_was_attached
+        || !status.is_client_error()
+        || matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+    {
+        return None;
+    }
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return None;
+    };
+    if request.method != "server/discover" {
+        return None;
+    }
+    let error = match serde_json::from_str::<ServerJsonRpcMessage>(body) {
+        Ok(ServerJsonRpcMessage::Error(error)) => error.error,
+        _ => ErrorData::invalid_request(
+            format!("server/discover rejected with HTTP {status}: {body}"),
+            None,
+        ),
+    };
+    Some(StreamableHttpPostResponse::Json(
+        ServerJsonRpcMessage::error(error, Some(request.id.clone())),
+        None,
+    ))
+}
+
+fn body_preview(body: &[u8]) -> Cow<'static, str> {
+    if body.is_empty() {
+        return Cow::Borrowed("<empty>");
+    }
+    let lossy = String::from_utf8_lossy(body);
+    if lossy.len() <= 256 {
+        return Cow::Owned(lossy.into_owned());
+    }
+    let mut end = 256;
+    while end > 0 && !lossy.is_char_boundary(end) {
+        end -= 1;
+    }
+    Cow::Owned(lossy[..end].to_owned())
+}
+
+fn auth_challenge_error(
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Result<Option<StreamableHttpError>, StreamableHttpError> {
+    if !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        return Ok(None);
+    }
+    let Some(header) = headers.get(WWW_AUTHENTICATE) else {
+        return Ok(None);
+    };
+    let challenge = header
+        .to_str()
+        .map_err(|_| {
+            StreamableHttpError::UnexpectedServerResponse(
+                "invalid www-authenticate header value".into(),
+            )
+        })?
+        .to_owned();
+    Ok(Some(if status == StatusCode::UNAUTHORIZED {
+        StreamableHttpError::AuthRequired {
+            www_authenticate_header: challenge,
+        }
+    } else {
+        StreamableHttpError::InsufficientScope {
+            www_authenticate_header: challenge,
+        }
+    }))
+}
+
+async fn raw_post_message(
+    client: &crate::exec::HttpClient,
+    uri: &str,
+    message: &ClientJsonRpcMessage,
+    session_id: Option<&str>,
+    auth_token: Option<&str>,
+    custom_headers: HashMap<HeaderName, HeaderValue>,
+    max_sse_event_size: usize,
+) -> Result<StreamableHttpPostResponse, StreamableHttpError> {
+    let mut request = client.post(uri)?.header(
+        ACCEPT,
+        format!("{EVENT_STREAM_MIME_TYPE}, {JSON_MIME_TYPE}"),
+    )?;
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token)?;
+    }
+    request = apply_custom_headers(request, custom_headers)?;
+    let session_was_attached = session_id.is_some();
+    if let Some(session_id) = session_id {
+        request = request.header(HEADER_SESSION_ID, session_id)?;
+    }
+    let payload = serde_json::to_vec(message)?;
+    let response = request
+        .header(CONTENT_TYPE, JSON_MIME_TYPE)?
+        .body(payload)
+        .send()
+        .await?;
+    let status = response.status();
+    if let Some(error) = auth_challenge_error(status, response.headers())? {
+        return Err(error);
+    }
+    if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
+        return Ok(StreamableHttpPostResponse::Accepted);
+    }
+    if status == StatusCode::NOT_FOUND && session_was_attached {
+        return Err(StreamableHttpError::SessionExpired);
+    }
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .map(|ct| String::from_utf8_lossy(ct.as_bytes()).into_owned());
+    let content_length = response.content_length();
+    let response_session_id = response
+        .headers()
+        .get(HEADER_SESSION_ID)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let is_one_way = matches!(
+        message,
+        ClientJsonRpcMessage::Notification(_)
+            | ClientJsonRpcMessage::Response(_)
+            | ClientJsonRpcMessage::Error(_)
+    );
+    if status.is_success() && content_length == Some(0) && is_one_way {
+        return Ok(StreamableHttpPostResponse::Accepted);
+    }
+    if !status.is_success() {
+        let body = response
+            .text()
+            .await
+            .unwrap_or_else(|_| "<failed to read response body>".to_owned());
+        if let Some(response) =
+            legacy_discover_response(message, session_was_attached, status, &body)
+        {
+            return Ok(response);
+        }
+        if content_type
+            .as_deref()
+            .is_some_and(|ct| ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()))
+            && let Some(parsed) = parse_json_rpc_error(&body)
+        {
+            return Ok(StreamableHttpPostResponse::Json(
+                parsed,
+                response_session_id,
+            ));
+        }
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            format!("HTTP {status}: {body}"),
+        )));
+    }
+    match content_type.as_deref() {
+        Some(ct) if ct.as_bytes().starts_with(EVENT_STREAM_MIME_TYPE.as_bytes()) => {
+            Ok(StreamableHttpPostResponse::Sse(
+                Box::new(SseStream::new(response, max_sse_event_size)),
+                response_session_id,
+            ))
+        }
+        Some(ct) if ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()) => {
+            let body = response.bytes().await?;
+            match super::transport::server_message(&body) {
+                Ok(parsed) => Ok(StreamableHttpPostResponse::Json(
+                    parsed,
+                    response_session_id,
+                )),
+                Err(_) if is_one_way => Ok(StreamableHttpPostResponse::Accepted),
+                Err(error) => Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                    format!(
+                        "could not parse JSON response as ServerJsonRpcMessage: {error}: {}",
+                        body_preview(&body)
+                    ),
+                ))),
+            }
+        }
+        _ => Err(StreamableHttpError::UnexpectedContentType(content_type)),
+    }
+}
+
+async fn raw_get_stream(
+    client: &crate::exec::HttpClient,
+    uri: &str,
+    session_id: Option<&str>,
+    last_event_id: Option<&str>,
+    auth_token: Option<&str>,
+    custom_headers: HashMap<HeaderName, HeaderValue>,
+    max_sse_event_size: usize,
+) -> Result<SseStream, StreamableHttpError> {
+    let mut request = client.get(uri)?.header(
+        ACCEPT,
+        format!("{EVENT_STREAM_MIME_TYPE}, {JSON_MIME_TYPE}"),
+    )?;
+    let session_was_attached = session_id.is_some();
+    if let Some(session_id) = session_id {
+        request = request.header(HEADER_SESSION_ID, session_id)?;
+    }
+    if let Some(last_event_id) = last_event_id {
+        request = request.header(HEADER_LAST_EVENT_ID, last_event_id)?;
+    }
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token)?;
+    }
+    request = apply_custom_headers(request, custom_headers)?;
+    let response = request.send().await?;
+    let status = response.status();
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        return Err(StreamableHttpError::ServerDoesNotSupportSse);
+    }
+    if status == StatusCode::NOT_FOUND && session_was_attached {
+        return Err(StreamableHttpError::SessionExpired);
+    }
+    if let Some(error) = auth_challenge_error(status, response.headers())? {
+        return Err(error);
+    }
+    if !status.is_success() {
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            format!("HTTP {status}"),
+        )));
+    }
+    match response.headers().get(CONTENT_TYPE) {
+        Some(ct)
+            if ct.as_bytes().starts_with(EVENT_STREAM_MIME_TYPE.as_bytes())
+                || ct.as_bytes().starts_with(JSON_MIME_TYPE.as_bytes()) => {}
+        Some(ct) => {
+            return Err(StreamableHttpError::UnexpectedContentType(Some(
+                String::from_utf8_lossy(ct.as_bytes()).into_owned(),
+            )));
+        }
+        None => return Err(StreamableHttpError::UnexpectedContentType(None)),
+    }
+    Ok(SseStream::new(response, max_sse_event_size))
+}
+
+async fn raw_delete_session(
+    client: &crate::exec::HttpClient,
+    uri: &str,
+    session_id: &str,
+    auth_token: Option<&str>,
+    custom_headers: HashMap<HeaderName, HeaderValue>,
+) -> Result<(), StreamableHttpError> {
+    let mut request = client.delete(uri)?.header(HEADER_SESSION_ID, session_id)?;
+    if let Some(token) = auth_token {
+        request = request.bearer_auth(token)?;
+    }
+    request = apply_custom_headers(request, custom_headers)?;
+    let response = request.send().await?;
+    if response.status() == StatusCode::METHOD_NOT_ALLOWED {
+        return Ok(());
+    }
+    if !response.status().is_success() {
+        return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+            format!("HTTP {}", response.status()),
+        )));
+    }
+    Ok(())
+}
 
 struct Authentication {
     service: Service,
@@ -27,16 +496,14 @@ struct Authentication {
     current: Option<Info>,
     last_scope_header: Option<String>,
 }
+
 impl Authentication {
-    // Other connections and processes rotate the same credential row, so every request starts from it.
-    fn reload(&mut self) -> Result<(), StreamableHttpError<reqwest::Error>> {
+    fn reload(&mut self) -> Result<(), StreamableHttpError> {
         let Some(id) = &self.credential else {
             return Ok(());
         };
         self.current = self.service.get(id).map_err(|_| {
-            StreamableHttpError::Auth(rmcp::transport::auth::AuthError::CredentialStoreError(
-                "MCP credential storage failed".into(),
-            ))
+            StreamableHttpError::CredentialStore("MCP credential storage failed".into())
         })?;
         Ok(())
     }
@@ -44,9 +511,10 @@ impl Authentication {
 
 #[derive(Clone)]
 pub(crate) struct Http {
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
     authentication: Option<Arc<Mutex<Authentication>>>,
 }
+
 impl Http {
     async fn post_app(
         &self,
@@ -55,54 +523,39 @@ impl Http {
         session: Option<&str>,
         token: Option<&str>,
         custom: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<reqwest::Error>> {
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError> {
         let ClientJsonRpcMessage::Request(request) = message else {
             return Err(StreamableHttpError::UnexpectedEndOfStream);
         };
         let mut post = self
             .client
-            .post(uri)
-            .header(ACCEPT, "application/json, text/event-stream");
+            .post(uri)?
+            .header(ACCEPT, "application/json, text/event-stream")?;
         if let Some(token) = token {
-            post = post.bearer_auth(token);
+            post = post.bearer_auth(token)?;
         }
         if let Some(session) = session {
-            post = post.header(HEADER_SESSION_ID, session);
+            post = post.header(HEADER_SESSION_ID, session)?;
         }
-        for (key, value) in custom {
-            if ["accept", HEADER_SESSION_ID, HEADER_LAST_EVENT_ID]
-                .iter()
-                .any(|name| key.as_str().eq_ignore_ascii_case(name))
-            {
-                return Err(StreamableHttpError::ReservedHeaderConflict(key.to_string()));
-            }
-            post = post.header(key, value);
-        }
-        let mut response = post.json(message).send().await?;
+        post = apply_custom_headers(post, custom)?;
+        let payload = serde_json::to_vec(message)?;
+        let mut response = post
+            .header(CONTENT_TYPE, JSON_MIME_TYPE)?
+            .body(payload)
+            .send()
+            .await?;
         let status = response.status();
-        if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+        if status == StatusCode::NOT_FOUND && session.is_some() {
             return Err(StreamableHttpError::SessionExpired);
         }
-        if let Some(challenge) = response
-            .headers()
-            .get(WWW_AUTHENTICATE)
-            .and_then(|header| header.to_str().ok())
-        {
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                return Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
-                    challenge.to_owned(),
-                )));
-            }
-            if status == reqwest::StatusCode::FORBIDDEN {
-                return Err(StreamableHttpError::InsufficientScope(
-                    InsufficientScopeError::new(
-                        challenge.to_owned(),
-                        oauth::header_field(challenge, "scope").map(str::to_owned),
-                    ),
-                ));
-            }
+        if let Some(error) = auth_challenge_error(status, response.headers())? {
+            return Err(error);
         }
-        response = response.error_for_status()?;
+        if !status.is_success() {
+            return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
+                format!("HTTP {status}"),
+            )));
+        }
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
@@ -117,7 +570,8 @@ impl Http {
         let mut buffer = Vec::new();
         let mut sse = ycoding_ai::framing::Sse::default();
         let mut remaining = 2 * 1024 * 1024_usize;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.next().await {
+            let chunk = chunk?;
             remaining = remaining
                 .checked_sub(chunk.len())
                 .ok_or(StreamableHttpError::UnexpectedEndOfStream)?;
@@ -142,6 +596,7 @@ impl Http {
             None,
         ))
     }
+
     pub(crate) fn new(
         name: &str,
         config: &RemoteConfig,
@@ -149,10 +604,7 @@ impl Http {
     ) -> Result<Self, oauth::Error> {
         let service =
             service.filter(|_| !matches!(config.oauth, Some(ycoding_schema::mcp::OAuth::Disabled)));
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| oauth::Error::Discovery)?;
+        let client = crate::exec::HttpClient::default_client();
         Ok(Self {
             client,
             authentication: service
@@ -169,14 +621,15 @@ impl Http {
                 .transpose()?,
         })
     }
+
     async fn call<T, F, Fut>(
         &self,
         auth: Option<String>,
         invoke: F,
-    ) -> Result<T, StreamableHttpError<reqwest::Error>>
+    ) -> Result<T, StreamableHttpError>
     where
         F: Fn(Option<String>) -> Fut + Send + Sync,
-        Fut: Future<Output = Result<T, StreamableHttpError<reqwest::Error>>> + Send,
+        Fut: Future<Output = Result<T, StreamableHttpError>> + Send,
         T: Send,
     {
         let Some(authentication) = &self.authentication else {
@@ -195,16 +648,17 @@ impl Http {
                 authentication.lock().await.last_scope_header = None;
                 return result;
             }
-            let upscoping = matches!(&result, Err(StreamableHttpError::InsufficientScope(_)));
+            let upscoping = matches!(&result, Err(StreamableHttpError::InsufficientScope { .. }));
             let challenge = match &result {
-                Err(StreamableHttpError::AuthRequired(error)) => {
-                    Some(error.www_authenticate_header.clone())
-                }
-                Err(StreamableHttpError::InsufficientScope(error))
-                    if oauth::header_field(&error.www_authenticate_header, "error")
-                        == Some("insufficient_scope") =>
+                Err(StreamableHttpError::AuthRequired {
+                    www_authenticate_header,
+                }) => Some(www_authenticate_header.clone()),
+                Err(StreamableHttpError::InsufficientScope {
+                    www_authenticate_header,
+                }) if oauth::header_field(www_authenticate_header, "error")
+                    == Some("insufficient_scope") =>
                 {
-                    Some(error.www_authenticate_header.clone())
+                    Some(www_authenticate_header.clone())
                 }
                 _ => None,
             };
@@ -230,22 +684,26 @@ impl Http {
                     Ok(current.clone())
                 }
                 (Some(current), _) => {
-                    oauth::renew(
+                    Box::pin(oauth::renew(
                         &authentication.service,
                         current,
                         &authentication.config,
                         Some(&challenge),
-                    )
+                    ))
                     .await
                 }
                 (None, _) => {
-                    oauth::prepare_authorization(&authentication.config, &challenge, None)
-                        .await
-                        .map_err(|_| {
-                            StreamableHttpError::UnexpectedServerResponse(
-                                "MCP OAuth authorization preparation failed".into(),
-                            )
-                        })?;
+                    Box::pin(oauth::prepare_authorization(
+                        &authentication.config,
+                        &challenge,
+                        None,
+                    ))
+                    .await
+                    .map_err(|_| {
+                        StreamableHttpError::UnexpectedServerResponse(
+                            "MCP OAuth authorization preparation failed".into(),
+                        )
+                    })?;
                     prepared = true;
                     Err(oauth::Error::NeedsAuth)
                 }
@@ -255,20 +713,18 @@ impl Http {
                 Err(oauth::Error::NeedsAuth) => {
                     authentication.current = match &authentication.current {
                         Some(info) => authentication.service.get(info.id()).map_err(|_| {
-                            StreamableHttpError::Auth(
-                                rmcp::transport::auth::AuthError::CredentialStoreError(
-                                    "MCP credential storage failed".into(),
-                                ),
+                            StreamableHttpError::CredentialStore(
+                                "MCP credential storage failed".into(),
                             )
                         })?,
                         None => None,
                     };
                     if !prepared {
-                        oauth::prepare_authorization(
+                        Box::pin(oauth::prepare_authorization(
                             &authentication.config,
                             &challenge,
                             authentication.current.as_ref(),
-                        )
+                        ))
                         .await
                         .map_err(|_| {
                             StreamableHttpError::UnexpectedServerResponse(
@@ -276,15 +732,13 @@ impl Http {
                             )
                         })?;
                     }
-                    return Err(StreamableHttpError::AuthRequired(AuthRequiredError::new(
-                        challenge,
-                    )));
+                    return Err(StreamableHttpError::AuthRequired {
+                        www_authenticate_header: challenge,
+                    });
                 }
                 Err(oauth::Error::Storage) => {
-                    return Err(StreamableHttpError::Auth(
-                        rmcp::transport::auth::AuthError::CredentialStoreError(
-                            "MCP credential storage failed".into(),
-                        ),
+                    return Err(StreamableHttpError::CredentialStore(
+                        "MCP credential storage failed".into(),
                     ));
                 }
                 Err(_) => {
@@ -302,7 +756,8 @@ impl Http {
         }
     }
 }
-fn access(info: Option<&Info>) -> Result<Option<String>, StreamableHttpError<reqwest::Error>> {
+
+fn access(info: Option<&Info>) -> Result<Option<String>, StreamableHttpError> {
     info.map(|info| {
         let credential::Value::OAuth(value) = info.secret().domain().map_err(|_| {
             StreamableHttpError::UnexpectedServerResponse("Invalid MCP credential".into())
@@ -318,6 +773,7 @@ fn access(info: Option<&Info>) -> Result<Option<String>, StreamableHttpError<req
     })
     .transpose()
 }
+
 fn headers(
     mut headers: HashMap<HeaderName, HeaderValue>,
     token: &Option<String>,
@@ -327,19 +783,8 @@ fn headers(
     }
     headers
 }
+
 impl StreamableHttpClient for Http {
-    type Error = reqwest::Error;
-    async fn post_message(
-        &self,
-        uri: Arc<str>,
-        message: ClientJsonRpcMessage,
-        session: Option<Arc<str>>,
-        auth: Option<String>,
-        custom: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.post_message_with_max_sse_event_size(uri, message, session, auth, custom, usize::MAX)
-            .await
-    }
     async fn post_message_with_max_sse_event_size(
         &self,
         uri: Arc<str>,
@@ -348,42 +793,38 @@ impl StreamableHttpClient for Http {
         auth: Option<String>,
         custom: HashMap<HeaderName, HeaderValue>,
         max: usize,
-    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError> {
         if super::transport::app_read(&message) {
             return self
                 .call(auth, |token| {
                     let custom = headers(custom.clone(), &token);
                     let (uri, message, session) = (&uri, &message, session.as_deref());
                     async move {
-                        self.post_app(uri, message, session, token.as_deref(), custom)
+                        Box::pin(self.post_app(uri, message, session, token.as_deref(), custom))
                             .await
                     }
                 })
                 .await;
         }
         self.call(auth, |token| {
-            self.client.post_message_with_max_sse_event_size(
-                uri.clone(),
-                message.clone(),
-                session.clone(),
-                token.clone(),
-                headers(custom.clone(), &token),
-                max,
-            )
+            let custom = headers(custom.clone(), &token);
+            let (uri, message, session) = (&uri, &message, session.as_deref());
+            async move {
+                Box::pin(raw_post_message(
+                    &self.client,
+                    uri,
+                    message,
+                    session,
+                    token.as_deref(),
+                    custom,
+                    max,
+                ))
+                .await
+            }
         })
         .await
     }
-    async fn get_stream(
-        &self,
-        uri: Arc<str>,
-        session: Option<Arc<str>>,
-        last: Option<String>,
-        auth: Option<String>,
-        custom: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
-        self.get_stream_with_max_sse_event_size(uri, session, last, auth, custom, usize::MAX)
-            .await
-    }
+
     async fn get_stream_with_max_sse_event_size(
         &self,
         uri: Arc<str>,
@@ -392,33 +833,39 @@ impl StreamableHttpClient for Http {
         auth: Option<String>,
         custom: HashMap<HeaderName, HeaderValue>,
         max: usize,
-    ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+    ) -> Result<SseStream, StreamableHttpError> {
         self.call(auth, |token| {
-            self.client.get_stream_with_max_sse_event_size(
-                uri.clone(),
-                session.clone(),
-                last.clone(),
-                token.clone(),
-                headers(custom.clone(), &token),
-                max,
-            )
+            let custom = headers(custom.clone(), &token);
+            let (uri, session, last) = (&uri, session.as_deref(), last.as_deref());
+            async move {
+                Box::pin(raw_get_stream(
+                    &self.client,
+                    uri,
+                    session,
+                    last,
+                    token.as_deref(),
+                    custom,
+                    max,
+                ))
+                .await
+            }
         })
         .await
     }
+
     async fn delete_session(
         &self,
         uri: Arc<str>,
         session: Arc<str>,
         auth: Option<String>,
         custom: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<(), StreamableHttpError<Self::Error>> {
+    ) -> Result<(), StreamableHttpError> {
         self.call(auth, |token| {
-            self.client.delete_session(
-                uri.clone(),
-                session.clone(),
-                token.clone(),
-                headers(custom.clone(), &token),
-            )
+            let custom = headers(custom.clone(), &token);
+            let (uri, session) = (&uri, session.as_ref());
+            async move {
+                raw_delete_session(&self.client, uri, session, token.as_deref(), custom).await
+            }
         })
         .await
     }

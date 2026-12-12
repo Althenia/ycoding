@@ -218,7 +218,7 @@ fn windows_shell_always_uses_exact_line_only() {
     assert_eq!(strs(&always), [command]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_always_is_durable_root_family_scoped_mode_tagged_and_never_writes_project_table()
  {
     let fixture = Fixture::default();
@@ -391,7 +391,7 @@ fn legacy_permission_approved_without_execution_defaults_to_sandboxed() {
     permissions.cancel(&in_full.id);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_permissions_settle_explicit_decision_and_ignore_prior_human_rejection() {
     let fixture = Fixture::default();
     fixture.rules.lock().unwrap().push(permission::Rule {
@@ -450,7 +450,7 @@ async fn auto_permissions_settle_explicit_decision_and_ignore_prior_human_reject
     assert!(permissions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_answers_external_acknowledgements_and_question_output_matches_typed_answer() {
     let fixture = Fixture::default();
     fixture.rules.lock().unwrap().push(permission::Rule {
@@ -507,7 +507,7 @@ async fn auto_answers_external_acknowledgements_and_question_output_matches_type
 
     let manual = fixture.session_with("ses_man", None, ["manual", "manual", "manual"], false, None);
     let manual_id = manual.clone();
-    let manual_task = tokio::spawn({
+    let manual_task = ycoding_core::exec::spawn({
         let tool_forms = forms.clone();
         let leaf = Arc::new(LeafPolicy {
             permissions: fixture.permissions(),
@@ -545,7 +545,7 @@ async fn auto_answers_external_acknowledgements_and_question_output_matches_type
         if let Some(item) = forms.list(Some(manual.as_lossless())).into_iter().next() {
             break item;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        ycoding_core::exec::sleep(std::time::Duration::from_millis(5)).await;
     };
     forms
         .reply(

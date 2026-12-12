@@ -157,7 +157,7 @@ fn admission(seq: i64) -> AdmitInput {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_step_request_after_a_long_goal_run_begins_attributed_to_the_original_user_prompt() {
     let (_store, service, _) = long_goal_run().await;
     let pending = service
@@ -167,7 +167,7 @@ async fn a_step_request_after_a_long_goal_run_begins_attributed_to_the_original_
     assert_eq!(pending.usage_anchor, Some(anchor(SESSION, USER)));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_admitted_after_a_long_goal_run_is_attributed_to_the_original_user_prompt() {
     let (_store, service, seq) = long_goal_run().await;
     let job = service
@@ -182,7 +182,7 @@ async fn compaction_admitted_after_a_long_goal_run_is_attributed_to_the_original
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_attribution_is_kept_verbatim_after_a_long_goal_run() {
     let (_store, service, seq) = long_goal_run().await;
     let foreign = anchor("ses_two", "msg_scan_elsewhere");

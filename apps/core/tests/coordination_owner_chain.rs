@@ -55,9 +55,9 @@ const HARD: &str = "git reset --hard";
 const CUSTOM: &str = "touch custom-target";
 
 async fn until(condition: impl Fn() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -252,7 +252,7 @@ impl Chain {
     ) -> (
         permission::Id,
         LosslessString,
-        tokio::task::JoinHandle<Result<(), PermissionError>>,
+        ycoding_core::exec::TaskHandle<Result<(), PermissionError>>,
     ) {
         let request = permission::Request {
             id: permission::Id::new(id).unwrap(),
@@ -269,7 +269,7 @@ impl Chain {
             coordination_escalation: None,
         };
         let id = request.id.clone();
-        let waiting = tokio::spawn({
+        let waiting = ycoding_core::exec::spawn({
             let permissions = self.permissions.clone();
             async move { permissions.assert(request, None).await }
         });
@@ -291,12 +291,15 @@ impl Chain {
 }
 
 async fn joined(
-    waiting: tokio::task::JoinHandle<Result<(), PermissionError>>,
+    waiting: ycoding_core::exec::TaskHandle<Result<(), PermissionError>>,
 ) -> Result<(), PermissionError> {
-    tokio::time::timeout(BOUND, waiting).await.unwrap().unwrap()
+    ycoding_core::exec::timeout(BOUND, waiting)
+        .await
+        .unwrap()
+        .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_approval_settles_any_member_permission_once_under_manual_permissions() {
     let chain = chain(["manual", "manual", "manual"]).await;
     for (id, resource) in [
@@ -318,7 +321,7 @@ async fn owner_approval_settles_any_member_permission_once_under_manual_permissi
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_decline_settles_an_explicit_decision_request_under_manual_permissions() {
     let chain = chain(["manual", "manual", "manual"]).await;
     let (id, fingerprint, waiting) = chain
@@ -346,7 +349,7 @@ async fn owner_decline_settles_an_explicit_decision_request_under_manual_permiss
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_decline_is_respected_when_a_pending_request_switches_to_yolo() {
     let chain = chain(["manual", "manual", "manual"]).await;
     let (id, fingerprint, waiting) = chain
@@ -366,7 +369,7 @@ async fn owner_decline_is_respected_when_a_pending_request_switches_to_yolo() {
     assert!(joined(waiting).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_approval_never_overrides_a_deny_rule_current_at_settlement() {
     let chain = chain(["manual", "manual", "manual"]).await;
     let (id, fingerprint, waiting) = chain.ask("per_denied", "shell", "bun test", None).await;
@@ -418,7 +421,7 @@ async fn review(
     (id_text(&request.id), fingerprint, admission.wait.unwrap())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_settles_an_outside_repository_review_under_manual_guardrails() {
     let chain = chain(["manual", "manual", "manual"]).await;
     let (id, fingerprint, wait) = review(&chain, OUTSIDE).await;
@@ -445,7 +448,7 @@ async fn owner_settles_an_outside_repository_review_under_manual_guardrails() {
     assert_eq!(result.outcome, DecisionOutcome::Allowed, "{result:?}");
     assert!(result.settled);
     assert_eq!(via(&result).as_deref(), Some("coordination"));
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .unwrap()
         .unwrap()
@@ -453,7 +456,7 @@ async fn owner_settles_an_outside_repository_review_under_manual_guardrails() {
         .release();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_decline_settles_a_review_under_manual_guardrails() {
     let chain = chain(["manual", "manual", "manual"]).await;
     let (id, fingerprint, wait) = review(&chain, OUTSIDE).await;
@@ -463,7 +466,7 @@ async fn owner_decline_settles_a_review_under_manual_guardrails() {
     assert_eq!(result.outcome, DecisionOutcome::Denied, "{result:?}");
     assert!(result.settled);
     assert!(
-        tokio::time::timeout(BOUND, wait)
+        ycoding_core::exec::timeout(BOUND, wait)
             .await
             .unwrap()
             .unwrap()
@@ -471,7 +474,7 @@ async fn owner_decline_settles_a_review_under_manual_guardrails() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_owner_answer_settles_a_member_question_under_manual_answers_without_an_evaluator()
 {
     let chain = chain(["manual", "manual", "manual"]).await;
@@ -503,7 +506,10 @@ async fn explicit_owner_answer_settles_a_member_question_under_manual_answers_wi
     assert_eq!(result.outcome, DecisionOutcome::Allowed, "{result:?}");
     assert!(result.settled);
     assert_eq!(via(&result).as_deref(), Some("coordination"));
-    let state = tokio::time::timeout(BOUND, wait).await.unwrap().unwrap();
+    let state = ycoding_core::exec::timeout(BOUND, wait)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         stringify_json(&state.encode()).contains("coordinator text"),
         "{}",
@@ -511,7 +517,7 @@ async fn explicit_owner_answer_settles_a_member_question_under_manual_answers_wi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owner_approval_settles_hard_and_custom_rule_reviews_under_manual_guardrails() {
     let chain = chain(["manual", "manual", "manual"]).await;
     for (command, expected_rule) in [(HARD, "destructive-git"), (CUSTOM, "custom.owner-chain")] {
@@ -553,7 +559,7 @@ async fn owner_approval_settles_hard_and_custom_rule_reviews_under_manual_guardr
         );
         assert!(result.settled, "{command}");
         assert_eq!(via(&result).as_deref(), Some("coordination"), "{command}");
-        tokio::time::timeout(BOUND, wait)
+        ycoding_core::exec::timeout(BOUND, wait)
             .await
             .unwrap()
             .unwrap()
@@ -574,7 +580,7 @@ fn coordinator_delegation_classes_encode_as_labels() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn coordinators_cannot_edit_or_run_mutating_shell_commands() {
     let chain = chain(["manual", "manual", "manual"]).await;
     chain.fixture.rules.lock().unwrap().clear();
@@ -637,7 +643,7 @@ async fn coordinators_cannot_edit_or_run_mutating_shell_commands() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_restart_keeps_projects_active_and_a_user_pause_persists() {
     let fixture = Fixture::default();
     let master = fixture.session_with("ses_master", None, ["manual"; 3], false, None);
@@ -824,7 +830,7 @@ fn send(id: &str, text: &str, delivery: Delivery, message: Option<&str>) -> Send
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_master_learns_where_the_user_answers()
  {
     let fixture = Fixture::default();
@@ -926,7 +932,7 @@ async fn a_member_waiting_on_a_pending_request_refuses_project_input_and_the_mas
         .unwrap();
     assert!(reconciled.reconciled);
     assert_eq!(admitted(), 1, "refused sends admit nothing");
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         wakes.load(Ordering::SeqCst),
         woken,
@@ -1031,7 +1037,7 @@ fn task_state(store: &ycoding_store::Store, id: &str) -> String {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completed_coordinator_wakes_and_revives_for_its_subagent_notification() {
     let (store, service, wakes) = notifier("completed");
     assert_eq!(service.dispatch_notifications().await.unwrap(), 1);
@@ -1039,7 +1045,7 @@ async fn a_completed_coordinator_wakes_and_revives_for_its_subagent_notification
     assert!(wakes.0.lock().unwrap().contains(&"ses_child".to_owned()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handback_text_reaches_the_parent_without_waking_it() {
     let (store, service, wakes) = notifier("handback");
     assert_eq!(service.dispatch_notifications().await.unwrap(), 1);

@@ -25,7 +25,7 @@ fn settings_default_to_seven_thirty_and_thirty_days() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn records_idle_longer_than_records_days_are_deleted_with_a_strict_boundary() {
     let store = harness::store();
     let h = Harness::new();
@@ -60,7 +60,7 @@ async fn records_idle_longer_than_records_days_are_deleted_with_a_strict_boundar
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn records_days_is_read_again_at_every_sweep() {
     let store = harness::store();
     let h = Harness::new();
@@ -78,7 +78,7 @@ async fn records_days_is_read_again_at_every_sweep() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_usage_cutoff_never_moves_backward() {
     let store = harness::store();
     let h = Harness::new();
@@ -101,7 +101,7 @@ async fn the_usage_cutoff_never_moves_backward() {
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn one_session_is_deleted_in_bounded_batches_that_recheck_the_session_between_batches() {
     let store = harness::store();
     let h = Harness::new();
@@ -141,7 +141,7 @@ async fn one_session_is_deleted_in_bounded_batches_that_recheck_the_session_betw
     drop(reports);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_blocked_backup_prevents_every_record_deletion_until_a_verified_backup_exists() {
     let h = Harness::new();
     std::fs::create_dir_all(&h.root).unwrap();
@@ -187,7 +187,7 @@ async fn a_blocked_backup_prevents_every_record_deletion_until_a_verified_backup
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sweeps_without_a_deletion_candidate_never_create_a_backup() {
     let h = Harness::new();
     std::fs::create_dir_all(&h.root).unwrap();
@@ -218,7 +218,7 @@ async fn sweeps_without_a_deletion_candidate_never_create_a_backup() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_first_deletion_candidate_creates_a_verified_backup_holding_every_pre_deletion_row() {
     let h = Harness::new();
     std::fs::create_dir_all(&h.root).unwrap();

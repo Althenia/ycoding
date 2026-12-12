@@ -851,7 +851,7 @@ pub(crate) async fn read(
             })
             .or_else(|| report.rows.first().and_then(|row| row.incident.as_ref()));
         if let Some(target) = target {
-            let (recent, (guidance, guidance_clear)) = tokio::join!(
+            let (recent, (guidance, guidance_clear)) = futures_util::join!(
                 incident_recent(workspace, &lease, target),
                 incident_guidance(workspace, &lease, selected, target),
             );

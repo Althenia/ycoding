@@ -6,6 +6,7 @@ use crate::{
         policy::helper::{self, Models, Role, StreamInput, TitleMode},
     },
 };
+use futures_util::FutureExt;
 use std::{
     collections::BTreeSet,
     ops::Bound,
@@ -107,7 +108,7 @@ impl Service {
                         session.id.clone(),
                         attribution.anchor().cloned(),
                     );
-                    match tokio::select! {biased; _ = cancellation.cancelled() => return Ok(()), resolved = self.models.role(session, Role::Title, agent) => resolved}
+                    match futures_util::select_biased! { _ = cancellation.cancelled().fuse() => return Ok(()), resolved = self.models.role(session, Role::Title, agent).fuse() => resolved }
                     {
                         Err(_) => local,
                         Ok(resolved) => {

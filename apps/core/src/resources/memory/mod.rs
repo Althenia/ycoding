@@ -1291,7 +1291,7 @@ async fn lock(root: &Path) -> Result<fs::File, Error> {
         if started.elapsed() >= Duration::from_secs(300) {
             return Err(Error::Unavailable);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        crate::exec::sleep(Duration::from_millis(100)).await;
     }
 }
 fn read_bounded(target: &Path, limit: usize) -> Result<String, Error> {
@@ -1741,7 +1741,7 @@ mod experience_writer_tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn producer_rejects_invalid_experience_before_creating_a_bundle() {
         let fixture = Fixture::new();
         let mut input = sample();
@@ -1756,7 +1756,7 @@ mod experience_writer_tests {
         assert!(!fixture.root.join("data/memory").exists());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn producer_stores_valid_experience() {
         let fixture = Fixture::new();
         let input = sample();

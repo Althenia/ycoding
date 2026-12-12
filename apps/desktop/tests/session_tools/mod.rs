@@ -47,7 +47,7 @@ fn admission(body: &ycoding_protocol::domain_json::Domain, kind: &str) -> Value 
     json!({"data":{"id":text_of(get(payload,"id")),"sessionID":text_of(get(get(body,"params"),"sessionID")),"admittedSeq":1,"timeCreated":1,"type":kind,"delivery":"steer"}})
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_shell_editor_and_parent_use_the_confirmed_owner() {
     let client = Script::new(|incoming| {
         Box::pin(async move {
@@ -130,7 +130,7 @@ fn json_domain(value: impl Into<Value>) -> ycoding_protocol::domain_json::Domain
     super::json_domain(value.into())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_block_running_shell_and_staged_editor_context() {
     for staged in [false, true] {
         let client = Script::new(move |incoming| {
@@ -165,7 +165,7 @@ async fn session_tools_block_running_shell_and_staged_editor_context() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_side_chat_seeds_history_and_cancellation_stops_later_writes() {
     for (explicit, cancel_after_context) in [(true, false), (false, true), (false, false)] {
         let cancellation = Cancellation::default();
@@ -267,7 +267,7 @@ async fn session_tools_side_chat_seeds_history_and_cancellation_stops_later_writ
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_assistance_returns_reviewable_text_and_preserves_memory_choices() {
     let client = Script::new(|incoming| {
         Box::pin(async move {
@@ -335,7 +335,7 @@ async fn session_tools_assistance_returns_reviewable_text_and_preserves_memory_c
     assert_eq!(client.calls().len(), 4);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_terminals_check_location_and_selected_owner() {
     let client = Script::new(|incoming| {
         Box::pin(async move {
@@ -396,7 +396,7 @@ async fn session_tools_terminals_check_location_and_selected_owner() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_tools_undo_stages_only_the_reviewed_boundary() {
     let client = Script::new(|incoming| {
         Box::pin(async move {

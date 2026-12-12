@@ -1,9 +1,9 @@
-use std::sync::Arc;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use futures_util::FutureExt;
+use std::sync::Arc;
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -30,8 +30,8 @@ async fn server(
     replies: Vec<&'static str>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_status(replies.into_iter().map(|reply| (200, reply)).collect()).await
 }
@@ -40,8 +40,8 @@ async fn server_status(
     replies: Vec<(u16, &'static str)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_headers(
         replies
@@ -56,30 +56,29 @@ async fn server_headers(
     replies: Vec<(u16, &'static str, &'static str)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     server_headers_gated(replies, None).await
 }
 
 async fn server_headers_gated(
     replies: Vec<(u16, &'static str, &'static str)>,
-    mut gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    mut gate: Option<futures_channel::oneshot::Receiver<()>>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, extra, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -96,7 +95,7 @@ async fn server_headers_gated(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -136,7 +135,7 @@ async fn server_headers_gated(
                     ycoding_schema::JsonValue::String(variant.into()),
                 );
             }
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             if let Some(gate) = gate.take() {
                 gate.await.unwrap();
             }
@@ -149,7 +148,7 @@ async fn server_headers_gated(
                 },
                 reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
@@ -341,7 +340,7 @@ fn responses_local_with_mode(
     Local::new(services)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_stored_continuation_sends_only_tool_result_delta() {
     let store = support::store();
     initial_context(&store);
@@ -349,7 +348,7 @@ async fn responses_stored_continuation_sends_only_tool_result_delta() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_mode(
         &store,
         &endpoint,
@@ -531,7 +530,7 @@ fn assert_order(input: &[serde_json::Value], expected_markers_in_order: &[&str],
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -539,7 +538,7 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server(vec![RESPONSES_TOOL, RESPONSES_EMPTY, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store, &endpoint, tools,
@@ -565,7 +564,7 @@ async fn responses_tool_round_and_empty_recovery_keep_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_shell_escalation_result_preserves_prefix() {
     use ycoding_core::{
         platform::shell::Shell,
@@ -576,7 +575,7 @@ async fn responses_shell_escalation_result_preserves_prefix() {
     };
     struct NoJobs;
     impl Jobs for NoJobs {
-        fn foreground(&self, _: &Job, _: Arc<tokio::sync::Notify>) -> Lease {
+        fn foreground(&self, _: &Job, _: Arc<maitake_sync::WaitQueue>) -> Lease {
             Box::new(())
         }
         fn background(&self, _: &Job) -> Lease {
@@ -629,7 +628,7 @@ async fn responses_shell_escalation_result_preserves_prefix() {
             ycoding_core::tools::registry::Options::direct(),
         )
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![SHELL, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![SHELL, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store, &endpoint, tools,
     )));
@@ -650,13 +649,13 @@ async fn responses_shell_escalation_result_preserves_prefix() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_queued_input_and_session_state_extend_prefix() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store,
         &endpoint,
@@ -694,13 +693,13 @@ async fn responses_queued_input_and_session_state_extend_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_team_view_change_appends_after_prior_input() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store,
         &endpoint,
@@ -723,13 +722,13 @@ async fn responses_team_view_change_appends_after_prior_input() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_replayed_reasoning_stays_at_its_original_position() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server(vec![RESPONSES_REASONING, RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store,
@@ -752,12 +751,12 @@ async fn responses_replayed_reasoning_stays_at_its_original_position() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_recall_slot_keeps_recalled_memory_at_its_original_position() {
     recall_slot(false).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_recall_slot_keeps_recalled_memory_at_its_original_position() {
     recall_slot(true).await;
 }
@@ -846,7 +845,7 @@ async fn recall_slot(anthropic: bool) {
     } else {
         vec![RESPONSES_TOOL, RESPONSES_TEXT]
     };
-    let (endpoint, mut requests, server) = server(replies).await;
+    let (endpoint, requests, server) = server(replies).await;
     let local = if anthropic {
         anthropic_local(&store, &endpoint, "fixture", tools)
     } else {
@@ -879,7 +878,7 @@ async fn recall_slot(anthropic: bool) {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_compaction_starts_a_new_prefix_epoch() {
     use ycoding_core::session::{
         compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
@@ -895,7 +894,7 @@ async fn responses_compaction_starts_a_new_prefix_epoch() {
         "steer",
     )
     .await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
         &store,
         &endpoint,
@@ -979,14 +978,14 @@ async fn responses_compaction_starts_a_new_prefix_epoch() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_move_and_revert_are_not_reported_as_stable_hits() {
     for kind in ["session.moved.1", "session.revert.committed.1"] {
         let store = support::store();
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, server) =
+        let (endpoint, requests, server) =
             server(vec![RESPONSES_CACHED, RESPONSES_CACHED, RESPONSES_CACHED]).await;
         let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
             &store,
@@ -1051,7 +1050,7 @@ async fn responses_move_and_revert_are_not_reported_as_stable_hits() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_step_limit_appends_notice_without_changing_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -1059,7 +1058,7 @@ async fn responses_step_limit_appends_notice_without_changing_prefix() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls);
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TOOL, RESPONSES_TEXT]).await;
     let mut build = agent::empty("build".into());
     build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
     let coordinator = Coordinator::new(Arc::new(responses_local_with_agent(
@@ -1077,7 +1076,7 @@ async fn responses_step_limit_appends_notice_without_changing_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_mid_drain_steer_extends_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -1085,8 +1084,8 @@ async fn responses_mid_drain_steer_extends_prefix() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls);
-    let (release, gate) = tokio::sync::oneshot::channel();
-    let (endpoint, mut requests, server) = server_headers_gated(
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = server_headers_gated(
         vec![(200, "", RESPONSES_TOOL), (200, "", RESPONSES_TEXT)],
         Some(gate),
     )
@@ -1096,7 +1095,7 @@ async fn responses_mid_drain_steer_extends_prefix() {
     )));
     let id = session::Id::new("ses_one").unwrap();
     let running = coordinator.clone();
-    let task = tokio::spawn(async move { running.run(&id).await });
+    let task = ycoding_core::exec::spawn(async move { running.run(&id).await });
     let first = requests.recv().await.unwrap();
     admit_input(&service, "steer", "Mid-drain steer", "steer").await;
     release.send(()).unwrap();
@@ -1108,7 +1107,7 @@ async fn responses_mid_drain_steer_extends_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_instruction_update_appends_without_rewriting_initial_system() {
     use ycoding_core::instructions::{Observation, Source};
     let current = Arc::new(std::sync::Mutex::new(
@@ -1142,7 +1141,7 @@ async fn responses_instruction_update_appends_without_rewriting_initial_system()
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let (endpoint, requests, server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(responses_local_with_sources(
         &store,
         &endpoint,
@@ -1218,7 +1217,7 @@ fn anthropic_local_with_sources(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_instruction_update_preserves_prefix() {
     use ycoding_core::instructions::{Observation, Source};
     let current = Arc::new(std::sync::Mutex::new("Initial guidance".to_owned()));
@@ -1250,7 +1249,7 @@ async fn anthropic_instruction_update_preserves_prefix() {
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![THINKING, THINKING]).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING]).await;
     let coordinator = Coordinator::new(Arc::new(anthropic_local_with_sources(
         &store,
         &endpoint,
@@ -1279,7 +1278,7 @@ async fn anthropic_instruction_update_preserves_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_step_limit_preserves_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -1287,7 +1286,7 @@ async fn anthropic_step_limit_preserves_prefix() {
     admit(&service).await;
     let (tools, _registration) =
         responses_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-    let (endpoint, mut requests, server) = server(vec![ANTHROPIC_TOOL, THINKING]).await;
+    let (endpoint, requests, server) = server(vec![ANTHROPIC_TOOL, THINKING]).await;
     let mut build = agent::empty("build".into());
     build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
     let coordinator = Coordinator::new(Arc::new(anthropic_local_with_agent(
@@ -1318,7 +1317,7 @@ async fn anthropic_step_limit_preserves_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_mid_drain_steer_preserves_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -1326,8 +1325,8 @@ async fn anthropic_mid_drain_steer_preserves_prefix() {
     admit(&service).await;
     let (tools, _registration) =
         responses_registry(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-    let (release, gate) = tokio::sync::oneshot::channel();
-    let (endpoint, mut requests, server) = server_headers_gated(
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, server) = server_headers_gated(
         vec![(200, "", ANTHROPIC_TOOL), (200, "", THINKING)],
         Some(gate),
     )
@@ -1337,7 +1336,7 @@ async fn anthropic_mid_drain_steer_preserves_prefix() {
     )));
     let id = session::Id::new("ses_one").unwrap();
     let running = coordinator.clone();
-    let task = tokio::spawn(async move { running.run(&id).await });
+    let task = ycoding_core::exec::spawn(async move { running.run(&id).await });
     let first: serde_json::Value = serde_json::from_str(&ycoding_schema::stringify_json(
         &requests.recv().await.unwrap(),
     ))
@@ -1450,7 +1449,7 @@ fn assert_anthropic_prefix(first: &serde_json::Value, next: &serde_json::Value) 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
     let store = support::store();
     initial_context(&store);
@@ -1458,7 +1457,7 @@ async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
     admit(&service).await;
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         server(vec![ANTHROPIC_TOOL, ANTHROPIC_EMPTY, THINKING]).await;
     let coordinator = Coordinator::new(Arc::new(anthropic_local(
         &store, &endpoint, "fixture", tools,
@@ -1490,12 +1489,12 @@ async fn anthropic_tool_round_and_empty_recovery_preserve_prefix() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_thinking_and_queued_input_preserve_prior_messages() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![THINKING, THINKING, THINKING]).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING, THINKING]).await;
     let coordinator = Coordinator::new(Arc::new(anthropic_local(
         &store,
         &endpoint,
@@ -1524,13 +1523,13 @@ async fn anthropic_thinking_and_queued_input_preserve_prior_messages() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_session_and_team_updates_preserve_prefix() {
     let store = support::store();
     initial_context(&store);
     let service = Service::new(store.client());
     admit(&service).await;
-    let (endpoint, mut requests, server) = server(vec![THINKING, THINKING]).await;
+    let (endpoint, requests, server) = server(vec![THINKING, THINKING]).await;
     let coordinator = Coordinator::new(Arc::new(anthropic_local(
         &store,
         &endpoint,
@@ -1674,22 +1673,21 @@ async fn admit_synthetic(service: &Service, name: &str, text: &str, delivery: &s
 
 async fn server_post_write_gated(
     replies: Vec<(u16, &'static str, &'static str)>,
-    mut gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    mut gate: Option<futures_channel::oneshot::Receiver<()>>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, extra, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -1706,14 +1704,14 @@ async fn server_post_write_gated(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
             let body =
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap();
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{reply}",
                 if status == 200 {
@@ -1723,7 +1721,7 @@ async fn server_post_write_gated(
                 },
                 reply.len() + usize::from(extra.contains("x-fixture-truncate: true"))
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
             stream.flush().await.unwrap();
             if let Some(gate) = gate.take() {
                 gate.await.unwrap();
@@ -1737,19 +1735,18 @@ async fn server_unlimited(
     reply: &'static str,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 if read == 0 {
                     break 0;
                 }
@@ -1771,7 +1768,7 @@ async fn server_unlimited(
                 })
                 .unwrap_or(0);
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 if read == 0 {
                     break;
                 }
@@ -1780,29 +1777,28 @@ async fn server_unlimited(
             let body =
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap();
-            let _ = send.send(body);
+            let _ = send.try_send(body);
             let response = format!(
                 "HTTP/1.1 200 Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.write_all(response.into_bytes()).await;
         }
     });
     (address, receive, task)
 }
 
 async fn console_refresh_server(
-    hit: tokio::sync::oneshot::Sender<()>,
-    gate: tokio::sync::oneshot::Receiver<()>,
-) -> (String, tokio::task::JoinHandle<()>) {
+    hit: futures_channel::oneshot::Sender<()>,
+    gate: futures_channel::oneshot::Receiver<()>,
+) -> (String, ycoding_core::exec::TaskHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
-        let mut buffer = [0u8; 4096];
         let boundary = loop {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
             if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -1819,7 +1815,7 @@ async fn console_refresh_server(
             })
             .unwrap_or(0);
         while request.len() - boundary < length {
-            let read = stream.read(&mut buffer).await.unwrap();
+            let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
             assert!(read > 0);
             request.extend_from_slice(&buffer[..read]);
         }
@@ -1830,7 +1826,7 @@ async fn console_refresh_server(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
             reply.len()
         );
-        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.write_all(response.into_bytes()).await.0.unwrap();
     });
     (address, task)
 }
@@ -1998,7 +1994,7 @@ fn agent_allowing_skills(name: &str) -> ycoding_schema::agent::Info {
     info
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_or_team_view() {
     use ycoding_schema::DomainEncode;
 
@@ -2007,8 +2003,8 @@ async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_
     let service = Service::new(store.client());
     admit_input(&service, "initial", "Initial prompt", "steer").await;
 
-    let (refresh_hit_tx, refresh_hit_rx) = tokio::sync::oneshot::channel();
-    let (refresh_gate_tx, refresh_gate_rx) = tokio::sync::oneshot::channel();
+    let (refresh_hit_tx, refresh_hit_rx) = futures_channel::oneshot::channel();
+    let (refresh_gate_tx, refresh_gate_rx) = futures_channel::oneshot::channel();
     let (console_url, console_server) =
         console_refresh_server(refresh_hit_tx, refresh_gate_rx).await;
 
@@ -2037,7 +2033,7 @@ async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (endpoint, mut requests, llm_server) = server_status(vec![
+    let (endpoint, requests, llm_server) = server_status(vec![
         (401, r#"{"error":{"message":"invalid token"}}"#),
         (200, RESPONSES_TOOL),
         (200, RESPONSES_TEXT),
@@ -2079,17 +2075,17 @@ async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_
     let id = session::Id::new("ses_one").unwrap();
     let running = coordinator.clone();
     let run_id = id.clone();
-    let mut task = tokio::spawn(async move { running.run(&run_id).await });
+    let mut task = ycoding_core::exec::spawn(async move { running.run(&run_id).await });
 
-    let first = tokio::select! {
-        req = requests.recv() => req.expect("first request"),
-        res = &mut task => panic!("runner exited before first request: {res:?}"),
+    let first = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("first request"),
+        res = (&mut task).fuse() => panic!("runner exited before first request: {res:?}"),
     };
     assert_eq!(to_serde(&first)["_testAuthorization"], "Bearer at-old");
 
-    tokio::select! {
-        hit = refresh_hit_rx => hit.expect("console refresh request"),
-        res = &mut task => panic!("runner exited before console refresh: {res:?}"),
+    futures_util::select! {
+        hit = refresh_hit_rx.fuse() => hit.expect("console refresh request"),
+        res = (&mut task).fuse() => panic!("runner exited before console refresh: {res:?}"),
     }
     admit_synthetic(
         &service,
@@ -2105,13 +2101,13 @@ async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_
         .unwrap();
     refresh_gate_tx.send(()).unwrap();
 
-    let restarted = tokio::select! {
-        req = requests.recv() => req.expect("restarted step 1 request"),
-        res = &mut task => panic!("runner exited before restarted step 1: {res:?}"),
+    let restarted = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("restarted step 1 request"),
+        res = (&mut task).fuse() => panic!("runner exited before restarted step 1: {res:?}"),
     };
-    let step_two = tokio::select! {
-        req = requests.recv() => req.expect("step 2 request"),
-        res = &mut task => panic!("runner exited before step 2: {res:?}"),
+    let step_two = futures_util::select! {
+        req = requests.recv().fuse() => req.expect("step 2 request"),
+        res = (&mut task).fuse() => panic!("runner exited before step 2: {res:?}"),
     };
     task.await.unwrap().unwrap();
     llm_server.await.unwrap();
@@ -2148,7 +2144,7 @@ async fn auth_refresh_restart_does_not_invert_assistant_before_concurrent_steer_
     assert_prefix(&restarted, &step_two, "auth refresh restart to step 2");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fallback_reroute_restart_does_not_invert_assistant_before_observations() {
     let store = support::store();
     initial_context(&store);
@@ -2157,8 +2153,8 @@ async fn fallback_reroute_restart_does_not_invert_assistant_before_observations(
 
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (tools, _registration) = responses_registry(calls.clone());
-    let (release, gate) = tokio::sync::oneshot::channel();
-    let (endpoint, mut requests, llm_server) = server_headers_gated(
+    let (release, gate) = futures_channel::oneshot::channel();
+    let (endpoint, requests, llm_server) = server_headers_gated(
         vec![
             (
                 503,
@@ -2200,7 +2196,7 @@ async fn fallback_reroute_restart_does_not_invert_assistant_before_observations(
     let id = session::Id::new("ses_one").unwrap();
     let running = coordinator.clone();
     let run_id = id.clone();
-    let task = tokio::spawn(async move { running.run(&run_id).await });
+    let task = ycoding_core::exec::spawn(async move { running.run(&run_id).await });
 
     let primary = requests.recv().await.unwrap();
     assert_eq!(to_serde(&primary)["model"], "gpt-5.5");
@@ -2262,7 +2258,7 @@ async fn fallback_reroute_restart_does_not_invert_assistant_before_observations(
     assert_prefix(&rerouted, &step_two, "fallback reroute step 1 to step 2");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_prompt() {
     let mut failures = Vec::new();
 
@@ -2271,7 +2267,7 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, llm_server) = server(vec![
+        let (endpoint, requests, llm_server) = server(vec![
             RESPONSES_REASONING_ONLY,
             RESPONSES_TEXT,
             RESPONSES_TEXT,
@@ -2339,7 +2335,7 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, llm_server) =
+        let (endpoint, requests, llm_server) =
             server(vec![ANTHROPIC_THINKING_ONLY, THINKING, THINKING]).await;
         let coordinator = Coordinator::new(Arc::new(anthropic_opus_local(
             &store,
@@ -2379,7 +2375,7 @@ async fn stripped_unfinished_assistant_tail_does_not_reappear_on_next_user_promp
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
     let mut failures = Vec::new();
 
@@ -2390,7 +2386,7 @@ async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
         admit(&service).await;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let tools = registry();
-        let (released, gate) = tokio::sync::oneshot::channel();
+        let (released, gate) = futures_channel::oneshot::channel();
         let released = Arc::new(std::sync::Mutex::new(Some(released)));
         let called = calls.clone();
         let _registration = tools
@@ -2449,7 +2445,7 @@ async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
                 None,
             )
         };
-        let (endpoint, mut requests, llm_server) = server_post_write_gated(replies, gate).await;
+        let (endpoint, requests, llm_server) = server_post_write_gated(replies, gate).await;
         let local = if anthropic {
             anthropic_opus_local(&store, &endpoint, tools, Arc::new(SteadyClock::new()))
         } else {
@@ -2465,7 +2461,7 @@ async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
             ))
         };
         let coordinator = Coordinator::new(Arc::new(local));
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             std::time::Duration::from_secs(10),
             coordinator.run(&session::Id::new("ses_one").unwrap()),
         )
@@ -2524,7 +2520,7 @@ async fn tool_recovery_retains_tool_definitions_on_responses_and_anthropic() {
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_promotion_preserves_admission_order_when_steer_precedes_queue_and_skips_withdrawn()
 {
     use ycoding_core::instructions::{Observation, Source};
@@ -2539,7 +2535,7 @@ async fn pending_promotion_preserves_admission_order_when_steer_precedes_queue_a
         admit_input(&service, "queue_1", "Queue one", "queue").await;
         admit_input(&service, "steer_2", "Steer two", "steer").await;
 
-        let (endpoint, mut requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(responses_local_with_registry(
             &store,
             &endpoint,
@@ -2611,7 +2607,7 @@ async fn pending_promotion_preserves_admission_order_when_steer_precedes_queue_a
             removed: None,
         };
 
-        let (endpoint, mut requests, llm_server) = server_unlimited(RESPONSES_TEXT).await;
+        let (endpoint, requests, mut llm_server) = server_unlimited(RESPONSES_TEXT).await;
         let coordinator = Coordinator::new(Arc::new(responses_local_with_sources(
             &store,
             &endpoint,
@@ -2652,7 +2648,7 @@ async fn pending_promotion_preserves_admission_order_when_steer_precedes_queue_a
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlier_skill_prefix() {
     use ycoding_core::session::{
         compaction, compaction_execution, compaction_job, compaction_policy, runner::Clock,
@@ -2666,7 +2662,7 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
         let store = support::store();
         initial_context(&store);
         let service = Service::new(store.client());
-        let (endpoint, mut requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT]).await;
         let mut services = responses_services_custom(
             &store,
             &endpoint,
@@ -2704,8 +2700,7 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
         let store = support::store();
         initial_context(&store);
         let service = Service::new(store.client());
-        let (endpoint, mut requests, llm_server) =
-            server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
         let mut services = responses_services_custom(
             &store,
             &endpoint,
@@ -2754,8 +2749,7 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
         let store = support::store();
         initial_context(&store);
         let service = Service::new(store.client());
-        let (endpoint, mut requests, llm_server) =
-            server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+        let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
         let mut services = responses_services_custom(
             &store,
             &endpoint,
@@ -2872,7 +2866,7 @@ async fn ingress_load_skill_persists_in_prompt_and_reactivation_preserves_earlie
     assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_stored_continuation_handles_empty_assistant_without_dropping_next_user_input() {
     let mut failures = Vec::new();
 
@@ -2881,7 +2875,7 @@ async fn responses_stored_continuation_handles_empty_assistant_without_dropping_
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, llm_server) = server(vec![
+        let (endpoint, requests, llm_server) = server(vec![
             RESPONSES_WHITESPACE_SETTLED,
             RESPONSES_EMPTY,
             RESPONSES_TEXT,
@@ -2923,7 +2917,7 @@ async fn responses_stored_continuation_handles_empty_assistant_without_dropping_
         initial_context(&store);
         let service = Service::new(store.client());
         admit(&service).await;
-        let (endpoint, mut requests, llm_server) = server(vec![
+        let (endpoint, requests, llm_server) = server(vec![
             RESPONSES_WHITESPACE_SETTLED,
             RESPONSES_RECOVERED,
             RESPONSES_TEXT,
@@ -3359,7 +3353,7 @@ async fn compact_through_latest(service: &Service, id: &session::Id) {
     assert_eq!(settled.status.as_str(), Some("ended"), "{settled:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_order_and_breakpoints()
  {
     let store = support::store();
@@ -3437,7 +3431,7 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
         .unwrap();
 
     let (recall, recall_context) = RecallHarness::new(&store, &tools).await;
-    let (endpoint, mut requests, llm_server) = server(vec![
+    let (endpoint, requests, llm_server) = server(vec![
         RESPONSES_TOOL,
         RESPONSES_MID_ANSWER,
         RESPONSES_EMPTY,
@@ -3614,7 +3608,7 @@ async fn gpt56_public_responses_multi_feature_gauntlet_preserves_exact_prefix_or
     assert!(has_responses_breakpoint(&i5[16]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_and_rolling_anchors()
  {
     let store = support::store();
@@ -3692,7 +3686,7 @@ async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_
         .unwrap();
 
     let (recall, recall_context) = RecallHarness::new(&store, &tools).await;
-    let (endpoint, mut requests, llm_server) = server(vec![
+    let (endpoint, requests, llm_server) = server(vec![
         ANTHROPIC_THINKING_TOOL_1,
         ANTHROPIC_THINKING_MID,
         ANTHROPIC_THINKING_TOOL_3,
@@ -3782,11 +3776,11 @@ async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_
         );
     }
 
-    assert_eq!(anthropic_marked_message_indices(&r1), vec![0, 1]);
-    assert_eq!(anthropic_marked_message_indices(&r2), vec![1, 8]);
-    assert_eq!(anthropic_marked_message_indices(&r3), vec![8, 12]);
-    assert_eq!(anthropic_marked_message_indices(&r4), vec![12, 15]);
-    assert_eq!(anthropic_marked_message_indices(&r5), vec![15, 18]);
+    assert_eq!(anthropic_marked_message_indices(&r1), vec![0, 2]);
+    assert_eq!(anthropic_marked_message_indices(&r2), vec![2, 6]);
+    assert_eq!(anthropic_marked_message_indices(&r3), vec![6, 9]);
+    assert_eq!(anthropic_marked_message_indices(&r4), vec![9, 12]);
+    assert_eq!(anthropic_marked_message_indices(&r5), vec![12, 15]);
 
     let m1 = r1["messages"].as_array().unwrap();
     assert_eq!(m1.len(), 3, "step 1 messages: {m1:#?}");
@@ -3801,24 +3795,24 @@ async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_
             .unwrap()
             .contains("Demo skill instructions")
     );
-    assert_eq!(m1[1]["role"], "system");
+    assert_eq!(m1[1]["role"], "user");
     assert!(
         m1[1]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("Authoritative current Session state (JSON):")
+            .contains("renderer fixture shares one backend harness")
     );
-    assert_eq!(m1[2]["role"], "user");
+    assert!(m1[1]["content"][0].get("cache_control").is_none());
+    assert_eq!(m1[2]["role"], "system");
     assert!(
         m1[2]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("renderer fixture shares one backend harness")
+            .contains("Authoritative current Session state (JSON):")
     );
-    assert!(m1[2]["content"][0].get("cache_control").is_none());
 
     let m2 = r2["messages"].as_array().unwrap();
-    assert_eq!(m2.len(), 9, "step 2 messages: {m2:#?}");
+    assert_eq!(m2.len(), 7, "step 2 messages: {m2:#?}");
     assert_eq!(m2[3]["role"], "assistant");
     assert_eq!(m2[3]["content"][0]["type"], "thinking");
     assert_eq!(m2[3]["content"][0]["signature"], "sig_step1");
@@ -3832,6 +3826,19 @@ async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_
             .to_string()
             .contains("step-one")
     );
+    assert_eq!(m2[4]["content"][1]["text"], "Subagent notification");
+    assert!(
+        m2[4]["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("child work")
+    );
+    assert!(
+        m2[4]["content"][2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"state\":\"running\"")
+    );
     assert_eq!(m2[5]["role"], "system");
     assert!(
         m2[5]["content"][0]["text"]
@@ -3839,106 +3846,90 @@ async fn anthropic_claude55_multi_feature_gauntlet_preserves_exact_prefix_order_
             .unwrap()
             .contains("Updated guidance")
     );
-    assert_eq!(m2[6]["role"], "user");
-    assert_eq!(m2[6]["content"][0]["text"], "Subagent notification");
-    assert_eq!(m2[7]["role"], "system");
+    assert_eq!(m2[6]["role"], "system");
     assert!(
-        m2[7]["content"][0]["text"]
+        m2[6]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Verify anthropic prefix")
     );
     assert!(
-        m2[7]["content"][0]["text"]
+        m2[6]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("in_progress")
     );
-    assert_eq!(m2[8]["role"], "user");
+
+    let m3 = r3["messages"].as_array().unwrap();
+    assert_eq!(m3.len(), 10, "step 3 messages: {m3:#?}");
+    assert_eq!(m3[7]["role"], "assistant");
+    assert_eq!(m3[7]["content"][0]["type"], "thinking");
+    assert_eq!(m3[7]["content"][0]["signature"], "sig_step2");
+    assert_eq!(m3[7]["content"][1]["type"], "text");
+    assert_eq!(m3[7]["content"][1]["text"], "Mid answer");
+    assert_eq!(m3[8]["role"], "user");
+    assert_eq!(m3[8]["content"][0]["text"], "Queued followup");
     assert!(
-        m2[8]["content"][0]["text"]
+        m3[8]["content"][1]["text"]
             .as_str()
             .unwrap()
             .contains("child work")
     );
     assert!(
-        m2[8]["content"][0]["text"]
+        m3[8]["content"][1]["text"]
             .as_str()
             .unwrap()
-            .contains("\"state\":\"running\"")
+            .contains("\"state\":\"completed\"")
     );
-
-    let m3 = r3["messages"].as_array().unwrap();
-    assert_eq!(m3.len(), 13, "step 3 messages: {m3:#?}");
-    assert_eq!(m3[9]["role"], "assistant");
-    assert_eq!(m3[9]["content"][0]["type"], "thinking");
-    assert_eq!(m3[9]["content"][0]["signature"], "sig_step2");
-    assert_eq!(m3[9]["content"][1]["type"], "text");
-    assert_eq!(m3[9]["content"][1]["text"], "Mid answer");
-    assert_eq!(m3[10]["role"], "user");
-    assert_eq!(m3[10]["content"][0]["text"], "Queued followup");
-    assert_eq!(m3[11]["role"], "system");
+    assert_eq!(m3[9]["role"], "system");
     assert!(
-        m3[11]["content"][0]["text"]
+        m3[9]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("Verify anthropic prefix")
     );
     assert!(
-        m3[11]["content"][0]["text"]
+        m3[9]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("completed")
     );
-    assert_eq!(m3[12]["role"], "user");
-    assert!(
-        m3[12]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("child work")
-    );
-    assert!(
-        m3[12]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("\"state\":\"completed\"")
-    );
 
     let m4 = r4["messages"].as_array().unwrap();
-    assert_eq!(m4.len(), 16, "step 4 step-limit messages: {m4:#?}");
+    assert_eq!(m4.len(), 13, "step 4 step-limit messages: {m4:#?}");
     assert_eq!(r4["tool_choice"], serde_json::json!({"type": "none"}));
-    assert_eq!(m4[13]["role"], "assistant");
-    assert_eq!(m4[13]["content"][0]["signature"], "sig_step3");
-    assert_eq!(m4[13]["content"][1]["id"], "call_step3");
-    assert_eq!(m4[14]["role"], "user");
-    assert_eq!(m4[14]["content"][0]["type"], "tool_result");
-    assert_eq!(m4[14]["content"][0]["tool_use_id"], "call_step3");
-    assert_eq!(m4[15]["role"], "system");
+    assert_eq!(m4[10]["role"], "assistant");
+    assert_eq!(m4[10]["content"][0]["signature"], "sig_step3");
+    assert_eq!(m4[10]["content"][1]["id"], "call_step3");
+    assert_eq!(m4[11]["role"], "user");
+    assert_eq!(m4[11]["content"][0]["type"], "tool_result");
+    assert_eq!(m4[11]["content"][0]["tool_use_id"], "call_step3");
+    assert_eq!(m4[12]["role"], "system");
     assert!(
-        m4[15]["content"][0]["text"]
+        m4[12]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("CRITICAL - MAXIMUM STEPS REACHED")
     );
 
     let m5 = r5["messages"].as_array().unwrap();
-    assert_eq!(m5.len(), 19, "step 5 reset messages: {m5:#?}");
+    assert_eq!(m5.len(), 16, "step 5 reset messages: {m5:#?}");
     assert!(r5.get("tool_choice").is_none());
-    assert_eq!(m5[16]["role"], "assistant");
-    assert_eq!(m5[16]["content"][0]["signature"], "sig_step4");
-    assert_eq!(m5[16]["content"][1]["text"], "Step limit summary");
-    assert_eq!(m5[17]["role"], "user");
-    assert_eq!(m5[17]["content"][0]["text"], "Final question");
-    assert_eq!(m5[18]["role"], "system");
+    assert_eq!(m5[13]["role"], "assistant");
+    assert_eq!(m5[13]["content"][0]["signature"], "sig_step4");
+    assert_eq!(m5[13]["content"][1]["text"], "Step limit summary");
+    assert_eq!(m5[14]["role"], "user");
+    assert_eq!(m5[14]["content"][0]["text"], "Final question");
+    assert_eq!(m5[15]["role"], "system");
     assert!(
-        m5[18]["content"][0]["text"]
+        m5[15]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("maximum-step constraint from an earlier user input no longer applies")
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_and_anthropic_compaction_starts_clean_epoch_and_stays_prefix_stable_afterward() {
     {
         let store = support::store();
@@ -3947,7 +3938,7 @@ async fn responses_and_anthropic_compaction_starts_clean_epoch_and_stays_prefix_
         let id = session::Id::new("ses_one").unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tools, _registration) = responses_registry(calls.clone());
-        let (endpoint, mut requests, llm_server) = server(vec![
+        let (endpoint, requests, llm_server) = server(vec![
             RESPONSES_TEXT,
             RESPONSES_POST_COMPACT_TOOL,
             RESPONSES_MID_ANSWER,
@@ -4065,7 +4056,7 @@ async fn responses_and_anthropic_compaction_starts_clean_epoch_and_stays_prefix_
         let id = session::Id::new("ses_one").unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (tools, _registration) = responses_registry(calls.clone());
-        let (endpoint, mut requests, llm_server) = server(vec![
+        let (endpoint, requests, llm_server) = server(vec![
             THINKING,
             ANTHROPIC_POST_COMPACT_TOOL,
             ANTHROPIC_THINKING_MID,
@@ -4186,7 +4177,7 @@ async fn responses_and_anthropic_compaction_starts_clean_epoch_and_stays_prefix_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_team_view_revision_only_churn_emits_zero_extra_wire_messages() {
     let store = support::store();
     initial_context(&store);
@@ -4200,7 +4191,7 @@ async fn responses_team_view_revision_only_churn_emits_zero_extra_wire_messages(
         .unwrap();
     admit_input(&service, "turn_1", "First prompt", "steer").await;
 
-    let (endpoint, mut requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
+    let (endpoint, requests, llm_server) = server(vec![RESPONSES_TEXT, RESPONSES_TEXT]).await;
     let services = gpt56_services(
         &store,
         &endpoint,

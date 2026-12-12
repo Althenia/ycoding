@@ -1,14 +1,14 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::mpsc,
-};
 use ycoding_core::{
     meeting::{
         ask::Questions,
@@ -41,7 +41,7 @@ mod support;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 async fn bounded<T>(work: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(25), work)
+    ycoding_core::exec::timeout(Duration::from_secs(25), work)
         .await
         .expect("session seam test exceeded 25 seconds")
 }
@@ -68,19 +68,19 @@ async fn loopback(
     replies: Vec<String>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<ycoding_schema::JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<ycoding_schema::JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn(async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                let read = res.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -97,19 +97,20 @@ async fn loopback(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                let read = res.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
             let body =
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap();
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let response = format!(
                 "HTTP/1.1 200 Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response).await.0.unwrap();
         }
     });
     (address, receive, task)
@@ -187,13 +188,13 @@ fn local(
 struct Seam {
     generator: Arc<Generator>,
     coordinator: Coordinator,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 
 async fn seam(
     store: &ycoding_store::Store,
     replies: Vec<String>,
-) -> (Seam, mpsc::UnboundedReceiver<ycoding_schema::JsonValue>) {
+) -> (Seam, async_channel::Receiver<ycoding_schema::JsonValue>) {
     let analysis = Analysis::new(32_000);
     let (endpoint, requests, task) = loopback(replies).await;
     let coordinator = Coordinator::new(Arc::new(local(
@@ -240,12 +241,12 @@ fn extraction(summary: &str) -> String {
     json!({"summary": summary, "findings": [], "proposals": []}).to_string()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_backed_summary_sends_the_analysis_prompt_as_one_tool_free_request() {
     bounded(async {
         let root = scratch("summary");
         let store = support::store();
-        let (seam, mut requests) =
+        let (seam, requests) =
             seam(&store, vec![sse(&extraction("Discussed authentication"))]).await;
         let session = seam.generator.create_session(None).await.unwrap();
         let created_events = store
@@ -317,12 +318,12 @@ async fn session_backed_summary_sends_the_analysis_prompt_as_one_tool_free_reque
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_backed_ask_answers_from_transcript_in_a_registered_session() {
     bounded(async {
         let root = scratch("ask");
         let store = support::store();
-        let (seam, mut requests) = seam(&store, vec![sse("Friday, citing seg-1")]).await;
+        let (seam, requests) = seam(&store, vec![sse("Friday, citing seg-1")]).await;
         let database = MeetingDatabase::open(&root.join("meetings.redb")).unwrap();
         let factory: SessionFactory = {
             let generator = seam.generator.clone();
@@ -380,7 +381,7 @@ async fn session_backed_ask_answers_from_transcript_in_a_registered_session() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn service_start_registers_persisted_analysis_sessions() {
     bounded(async {
         let root = scratch("register");
@@ -405,7 +406,7 @@ async fn service_start_registers_persisted_analysis_sessions() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn service_mcp_constructor_adapts_the_live_core_service() {
     bounded(async {
         let root = scratch("mcp");
@@ -424,12 +425,11 @@ async fn service_mcp_constructor_adapts_the_live_core_service() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn analysis_prompts_commit_a_staged_revert_before_running() {
     bounded(async {
         let store = support::store();
-        let (seam, mut requests) =
-            seam(&store, vec![sse("first answer"), sse("second answer")]).await;
+        let (seam, requests) = seam(&store, vec![sse("first answer"), sse("second answer")]).await;
         let sessions = SessionStore::new(store.client());
         let session = seam.generator.create_session(None).await.unwrap();
         let created_events = store

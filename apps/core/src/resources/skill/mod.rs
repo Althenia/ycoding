@@ -231,12 +231,12 @@ impl Service {
                 )],
                 Source::Url(s) => {
                     if !self.pulled.contains_key(&s.url) {
-                        let result = discovery::pull(
+                        let result = Box::pin(discovery::pull(
                             s.url
                                 .as_str()
                                 .ok_or(Error::Rejected("Invalid skill source URL"))?,
                             &self.cache,
-                        )
+                        ))
                         .await?;
                         self.diagnostics.extend(result.diagnostics);
                         self.pulled.insert(s.url.clone(), result.directories);

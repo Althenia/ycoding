@@ -12,7 +12,7 @@ async fn next(
     path: &std::path::Path,
     kind: UpdateKind,
 ) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             let event = subscription.recv().await.unwrap();
             if event.path == path && event.kind == kind {
@@ -24,7 +24,7 @@ async fn next(
     .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn real_recursive_watch_publishes_create_update_delete_and_shared_lifetime() {
     let fixture = Fixture::new();
     let service = Service::new(true);
@@ -47,7 +47,7 @@ async fn real_recursive_watch_publishes_create_update_delete_and_shared_lifetime
     assert_eq!(service.active_count().unwrap(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_file_watch_ignores_siblings_and_reports_updates_for_created_target() {
     let fixture = Fixture::new();
     let service = Service::new(true);
@@ -61,7 +61,7 @@ async fn exact_file_watch_ignores_siblings_and_reports_updates_for_created_targe
         .unwrap();
     fixture.write("sibling.json", "sibling");
     fs::write(&path, "target").unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+    let event = ycoding_core::exec::timeout(Duration::from_secs(5), subscription.recv())
         .await
         .unwrap()
         .unwrap();
@@ -69,7 +69,7 @@ async fn exact_file_watch_ignores_siblings_and_reports_updates_for_created_targe
     assert_eq!(event.kind, UpdateKind::Update);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn location_watch_filters_nested_builds_and_git_index_but_keeps_head() {
     let fixture = Fixture::new();
     fixture.repository();
@@ -90,7 +90,7 @@ async fn location_watch_filters_nested_builds_and_git_index_but_keeps_head() {
     fixture.write("nested/dist/index.js", "ignored");
     fixture.write(".git/index", "ignored");
     let sentinel = fixture.write("visible.txt", "visible");
-    let event = tokio::time::timeout(Duration::from_secs(5), async {
+    let event = ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             let event = location.recv().await.unwrap();
             let file = event.file.to_utf8().unwrap();
@@ -109,7 +109,7 @@ async fn location_watch_filters_nested_builds_and_git_index_but_keeps_head() {
     assert_eq!(event.file.to_utf8().unwrap(), sentinel.to_str().unwrap());
     assert_eq!(event.event, ChangedKind::Add);
     fixture.write(".git/HEAD", "ref: refs/heads/other\n");
-    let event = tokio::time::timeout(Duration::from_secs(5), async {
+    let event = ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             let event = location.recv().await.unwrap();
             let file = event.file.to_utf8().unwrap();
@@ -132,7 +132,7 @@ async fn location_watch_filters_nested_builds_and_git_index_but_keeps_head() {
     assert_eq!(event.event, ChangedKind::Change);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn non_vcs_home_disabled_and_configured_git_ignores_have_no_subscriptions() {
     let fixture = Fixture::new();
     let watcher = Service::new(true);
@@ -173,7 +173,7 @@ async fn non_vcs_home_disabled_and_configured_git_ignores_have_no_subscriptions(
     assert!(subscription.recv().await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn directory_rename_publishes_deleted_source_and_created_destination() {
     let fixture = Fixture::new();
     let source = fixture.write("source.txt", "before");
@@ -187,7 +187,7 @@ async fn directory_rename_publishes_deleted_source_and_created_destination() {
         })
         .unwrap();
     fs::rename(&source, &target).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         let mut deleted = false;
         let mut created = false;
         while !deleted || !created {

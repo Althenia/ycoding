@@ -32,8 +32,8 @@ type Requests = Arc<Mutex<Vec<(String, axum::http::HeaderMap, serde_json::Value)
 struct Fixture {
     base: String,
     requests: Requests,
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    stop: futures_channel::oneshot::Sender<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 impl Fixture {
     async fn new(body: &'static str) -> Self {
@@ -77,11 +77,11 @@ impl Fixture {
                 },
             ))
             .with_state((requests.clone(), body));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let (stop, done) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+        let (stop, done) = futures_channel::oneshot::channel();
+        let task = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(listener, app)
                 .with_graceful_shutdown(async {
                     let _ = done.await;
                 })
@@ -118,7 +118,7 @@ fn info(package: &str, settings: serde_json::Value) -> ycoding_schema::model::In
     info
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() {
     for (package, stream, path, auth) in [
         (
@@ -175,7 +175,7 @@ async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() 
         let model = context.model(&resolved.info, None).await.unwrap();
         let mut request = llm::Request::new(model);
         request.messages.push(llm::Message::user("hello"));
-        let response = tokio::time::timeout(
+        let response = ycoding_core::exec::timeout(
             Duration::from_secs(5),
             Executor::new(Executor::http_client().unwrap()).generate(&request),
         )
@@ -199,7 +199,7 @@ async fn configured_bundled_families_reach_real_core_resolution_and_http_wire() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn selected_account_metadata_controls_subscription_routes_not_http_body() {
     let context = ProviderContext::new(BTreeMap::new(), "fixture").unwrap();
     let value = ycoding_schema::credential::Value::decode(&parse_json(r#"{"type":"oauth","methodID":"chatgpt-headless","access":"prepared","refresh":"refresh","expires":9007199254740991,"metadata":{"accountID":"account-a"}}"#).unwrap()).unwrap();
@@ -342,7 +342,7 @@ fn runner_services(
         session_tools: None,
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn runner_admitted_routes_publish_real_assistant_messages_without_a_bridge() {
     use ycoding_core::session::{pending, run_coordinator::Coordinator, store::Service};
     for (provider, package, stream, codex) in [
@@ -381,7 +381,7 @@ async fn runner_admitted_routes_publish_real_assistant_messages_without_a_bridge
             .endpoints
             .insert("openai-codex-responses".into(), fixture.base.clone());
         let coordinator = Coordinator::new(Arc::new(runner(&store, catalog, context)));
-        tokio::time::timeout(Duration::from_secs(10), coordinator.run(&session.id))
+        ycoding_core::exec::timeout(Duration::from_secs(10), coordinator.run(&session.id))
             .await
             .unwrap_or_else(|error| panic!("{provider}: {error}"))
             .unwrap_or_else(|error| panic!("{provider}: {error:?}"));
@@ -405,7 +405,7 @@ async fn runner_admitted_routes_publish_real_assistant_messages_without_a_bridge
         store.shutdown().unwrap();
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn account_catalog_preserves_key_inventory_and_fences_plan_entitlements() {
     use ycoding_core::resources::{auth::Preparation, catalog::AccountCatalog, credential};
     use ycoding_schema::DomainEncode;
@@ -566,7 +566,7 @@ fn live_model_resolver_replaces_one_catalog_authority_without_changing_prior_sna
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_environment_keys_authenticate_when_no_credential_or_setting_supplies_one() {
     for (package, settings, variable, header, expected) in [
         (

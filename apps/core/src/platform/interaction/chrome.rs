@@ -1,22 +1,22 @@
 use super::{
     Authority, Driver, Error, Native, Operation, now, refused, text, uuid, valid, validation,
 };
-use crate::platform::computer::Future;
+use crate::{exec::TaskHandle, platform::computer::Future};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use icu_properties::{CodePointMapData, props::GeneralCategory};
 use ring::digest::{SHA256, digest};
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    pin::pin,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
-};
-use tokio::{
-    sync::{oneshot, watch},
-    task::JoinHandle,
 };
 use url::Url;
 
@@ -99,7 +99,7 @@ impl Transport {
             origin: url.origin().ascii_serialization(),
             profiles: Profiles {
                 path: profiles,
-                serial: tokio::sync::Mutex::new(()),
+                serial: maitake_sync::Mutex::new(()),
             },
             confirm,
             current: Mutex::new(None),
@@ -145,8 +145,15 @@ impl Transport {
         });
         let weak = Arc::downgrade(&connection);
         let mut cancel = connection.cancel.subscribe();
-        let timer = tokio::spawn(async move {
-            tokio::select! {_=tokio::time::sleep(Duration::from_secs(8))=>if let Some(c)=weak.upgrade() && c.stage.load(Ordering::Acquire)==0{c.disconnect(1008);},_=cancel.wait_for(|v|*v)=>{}}
+        let timer = crate::exec::spawn(async move {
+            let mut sleep_fut = pin!(crate::exec::sleep(Duration::from_secs(8)).fuse());
+            let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+            futures_util::select! {
+                () = sleep_fut => if let Some(c) = weak.upgrade() && c.stage.load(Ordering::Acquire) == 0 {
+                    c.disconnect(1008);
+                },
+                _ = cancel_fut => {}
+            }
         });
         connection
             .tasks
@@ -177,11 +184,11 @@ impl Drop for Transport {
 }
 struct Profiles {
     path: PathBuf,
-    serial: tokio::sync::Mutex<()>,
+    serial: maitake_sync::Mutex<()>,
 }
 impl Profiles {
     async fn read(&self) -> Result<Vec<Value>, Error> {
-        match tokio::fs::read(&self.path).await {
+        match crate::exec::fs::read(&self.path).await {
             Ok(bytes) => {
                 let value: Value = serde_json::from_slice(&bytes).map_err(|_| Error("profiles"))?;
                 if value["version"] != 1 {
@@ -216,31 +223,35 @@ impl Profiles {
             profiles.push(profile);
         }
         let parent = self.path.parent().ok_or(Error("profiles"))?;
-        tokio::fs::create_dir_all(parent)
+        crate::exec::fs::create_dir_all(parent)
             .await
             .map_err(|_| Error("profiles"))?;
         let staged = parent.join(format!("interaction-profiles-{}.tmp", uuid()?));
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        use tokio::io::AsyncWriteExt;
-        let mut file = options.open(&staged).await.map_err(|_| Error("profiles"))?;
-        let result = async {
-            file.write_all(
-                json!({"version":1,"profiles":profiles})
-                    .to_string()
-                    .as_bytes(),
-            )
-            .await?;
-            file.flush().await?;
-            tokio::fs::rename(&staged, &self.path).await
-        }
-        .await;
+        let payload = json!({"version":1,"profiles":profiles})
+            .to_string()
+            .into_bytes();
+        let staged_write = staged.clone();
+        let written = crate::exec::spawn_blocking(move || {
+            use std::io::Write;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&staged_write)?;
+            file.write_all(&payload)?;
+            file.flush()
+        })
+        .await
+        .map_err(|_| Error("profiles"))?;
+        let result = match written {
+            Ok(()) => crate::exec::fs::rename(&staged, &self.path).await,
+            Err(error) => Err(error),
+        };
         if result.is_err() {
-            tokio::fs::remove_file(&staged)
-                .await
-                .map_err(|_| Error("profiles"))?;
+            let _ = crate::exec::fs::remove_file(&staged).await;
             return Err(Error("profiles"));
         }
         Ok(())
@@ -266,7 +277,7 @@ struct Connection {
     leases: Mutex<HashMap<String, Lease>>,
     revoked: Mutex<HashSet<String>>,
     cancel: watch::Sender<bool>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
 }
 impl Connection {
     fn native(&self) -> Result<Native, Error> {
@@ -291,7 +302,7 @@ impl Connection {
         if self.ended.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
         if let Some(native) = self.native.lock().unwrap_or_else(|e| e.into_inner()).take() {
             native.disconnect();
         }
@@ -337,7 +348,12 @@ impl Connection {
             id: id.clone(),
         };
         if !self.send(json!({"type":"request","id":id,"op":op,"input":input,"deadline":now()+timeout.as_millis() as u64})){return Err(Error("disconnected"));}
-        tokio::select! {result=tokio::time::timeout(timeout,receive)=>result.map_err(|_|Error("uncertain"))?.map_err(|_|Error("disconnected"))?,_=cancel.wait_for(|v|*v)=>Err(Error("uncertain"))}
+        let mut recv_fut = pin!(crate::exec::timeout(timeout, receive).fuse());
+        let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+        futures_util::select! {
+            result = recv_fut => result.map_err(|_| Error("uncertain"))?.map_err(|_| Error("disconnected"))?,
+            _ = cancel_fut => Err(Error("uncertain")),
+        }
     }
     async fn handshake(self: &Arc<Self>, frame: Value) -> Result<(), Error> {
         if self
@@ -363,7 +379,7 @@ impl Connection {
                     return Ok(());
                 }
                 let _enrolling = Enrolling(&transport.enrolling);
-                let allowed = tokio::time::timeout(
+                let allowed = crate::exec::timeout(
                     Duration::from_secs(75),
                     (transport.confirm)(
                         json!({"profileLabel":label,"matchCode":match_code(id)}),
@@ -443,9 +459,35 @@ impl Connection {
         }
         let weak = Arc::downgrade(self);
         let mut cancel = self.cancel.subscribe();
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             loop {
-                tokio::select! {_=cancel.wait_for(|v|*v)=>break,event=events.recv()=>match event{Ok((key,request))if key=="chrome"=>if let Some(connection)=weak.upgrade(){connection.tell_pending(request);},Ok(_)=>{},Err(_)=>{if let Some(connection)=weak.upgrade(){connection.disconnect(1008);}break;}}}
+                enum LoopEvent {
+                    Cancel,
+                    Event(Result<(String, Value), async_broadcast::RecvError>),
+                }
+                let event = {
+                    let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                    let mut recv_fut = pin!(events.recv().fuse());
+                    futures_util::select! {
+                        _ = cancel_fut => LoopEvent::Cancel,
+                        event = recv_fut => LoopEvent::Event(event),
+                    }
+                };
+                match event {
+                    LoopEvent::Cancel => break,
+                    LoopEvent::Event(Ok((key, request))) if key == "chrome" => {
+                        if let Some(connection) = weak.upgrade() {
+                            connection.tell_pending(request);
+                        }
+                    }
+                    LoopEvent::Event(Ok(_)) => {}
+                    LoopEvent::Event(Err(_)) => {
+                        if let Some(connection) = weak.upgrade() {
+                            connection.disconnect(1008);
+                        }
+                        break;
+                    }
+                }
             }
         });
         self.tasks
@@ -474,7 +516,7 @@ impl Connection {
             return;
         };
         let weak = Arc::downgrade(self);
-        let task = tokio::spawn(async move {
+        let task = crate::exec::spawn(async move {
             native.inventory(&id).await;
             if let Some(c) = weak.upgrade()
                 && c.ended.load(Ordering::Acquire)

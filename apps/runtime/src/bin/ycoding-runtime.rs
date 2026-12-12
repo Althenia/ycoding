@@ -71,10 +71,7 @@ fn main() -> ExitCode {
                     std::env::remove_var("YCODING_SERVER_PASSWORD");
                 }
             }
-            let runtime = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            {
+            let runtime = match compio::runtime::Runtime::new() {
                 Ok(runtime) => runtime,
                 Err(error) => {
                     record_startup_error(&config, &LaunchError::Io(error));

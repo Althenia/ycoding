@@ -462,7 +462,7 @@ impl orchestration::Execution for Recorder {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfinished_not_running()
 {
     let (store, _service, _feed) = fixture();
@@ -500,7 +500,7 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
         }
     }
     set_task_state(&store, "ses_leaf", "completed");
-    let (release, held) = tokio::sync::oneshot::channel::<Result<String, String>>();
+    let (release, held) = futures_channel::oneshot::channel::<Result<String, String>>();
     let mut metadata = serde_json::Map::new();
     metadata.insert(
         "sessionID".into(),
@@ -538,7 +538,7 @@ async fn u5_outstanding_propagates_running_to_ancestors_and_supervising_is_unfin
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn u5_runtime_owner_routing_supervising_lifecycle_and_member_creation() {
     use ycoding_core::resources::{
         attachment_store,

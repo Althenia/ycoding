@@ -162,7 +162,7 @@ impl Local {
             _ => 1,
         }
     }
-    pub(super) fn ingress_lock(&self, key: LosslessString) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn ingress_lock(&self, key: LosslessString) -> Arc<maitake_sync::Mutex<()>> {
         self.0
             .ingress
             .lock()
@@ -416,180 +416,189 @@ impl Local {
         admission: Option<crate::dots::authority::Admission>,
     ) -> Result<model_switch::Outcome, IngressError> {
         coordinator
-            .with_transition(id, async {
-                if let Some(admission) = &admission {
-                    admission.validate(&self.0.services.store, Some(id))?;
-                }
-                let current = self.require_session(id)?;
-                let external = self.uses_antigravity_cli(target);
-                if target.provider_id.is_retired() && !external {
-                    return Err(super::model_resolution_error(
-                        target,
-                        model::Error::ProviderRetired,
-                        None,
-                    )
-                    .into());
-                }
-                if external {
-                    self.validate_antigravity(target).await?;
-                }
-                if current.model.as_ref() == Some(target) && target.profile.is_none() {
-                    return Ok(model_switch::Outcome::Switched);
-                }
-                let (binding, budget) = if external {
-                    let budget = if self
-                        .0
-                        .services
-                        .store
-                        .model_history(id)?
-                        .iter()
-                        .all(|entry| matches!(entry.message, session_message::Info::System(_)))
-                    {
-                        None
+            .with_transition(
+                id,
+                Box::pin(async {
+                    if let Some(admission) = &admission {
+                        admission.validate(&self.0.services.store, Some(id))?;
+                    }
+                    let current = self.require_session(id)?;
+                    let external = self.uses_antigravity_cli(target);
+                    if target.provider_id.is_retired() && !external {
+                        return Err(super::model_resolution_error(
+                            target,
+                            model::Error::ProviderRetired,
+                            None,
+                        )
+                        .into());
+                    }
+                    if external {
+                        self.validate_antigravity(target).await?;
+                    }
+                    if current.model.as_ref() == Some(target) && target.profile.is_none() {
+                        return Ok(model_switch::Outcome::Switched);
+                    }
+                    let (binding, budget) = if external {
+                        let budget = if self
+                            .0
+                            .services
+                            .store
+                            .model_history(id)?
+                            .iter()
+                            .all(|entry| matches!(entry.message, session_message::Info::System(_)))
+                        {
+                            None
+                        } else {
+                            let agent = self.0.services.agents.snapshot();
+                            let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
+                                error("agent.not-found", "Selected agent is unavailable")
+                            })?;
+                            let context = antigravity::launch_context(
+                                id,
+                                &agent.id,
+                                session_message::Id::from_event(&projector::random_event_id()?),
+                            );
+                            Some(self.antigravity_switch_budget(target, &context).await?)
+                        };
+                        (None, budget)
                     } else {
-                        let agent = self.0.services.agents.snapshot();
-                        let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
-                            error("agent.not-found", "Selected agent is unavailable")
-                        })?;
-                        let context = antigravity::launch_context(
-                            id,
-                            &agent.id,
-                            session_message::Id::from_event(&projector::random_event_id()?),
-                        );
-                        Some(self.antigravity_switch_budget(target, &context).await?)
-                    };
-                    (None, budget)
-                } else {
-                    let saved = self
-                        .0
-                        .services
-                        .credentials
-                        .all()
-                        .map_err(|error| IngressError::Invalid(error.to_string()))?;
-                    let resolved = self.resolve_model(target, &saved, None).await?;
-                    if resolved
-                        .resolved
-                        .info
-                        .package
-                        .as_ref()
-                        .and_then(LosslessString::as_str)
-                        == Some(crate::resources::auth::claude::sdk::PACKAGE)
-                        && let Some(connection) = resolved.connection.as_ref()
-                        && let Some(host) = self.0.services.claude.as_ref()
-                        && let Some(sdk) = host.accounts.sdk()
-                    {
-                        let agent = self.0.services.agents.snapshot();
-                        let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
-                            error("agent.not-found", "Selected agent is unavailable")
-                        })?;
-                        let context = antigravity::launch_context(
-                            id,
-                            &agent.id,
-                            session_message::Id::from_event(&projector::random_event_id()?),
-                        );
-                        sdk.verify_selection(host, connection, &resolved.resolved.info, &context)
+                        let saved = self
+                            .0
+                            .services
+                            .credentials
+                            .all()
+                            .map_err(|error| IngressError::Invalid(error.to_string()))?;
+                        let resolved = self.resolve_model(target, &saved, None).await?;
+                        if resolved
+                            .resolved
+                            .info
+                            .package
+                            .as_ref()
+                            .and_then(LosslessString::as_str)
+                            == Some(crate::resources::auth::claude::sdk::PACKAGE)
+                            && let Some(connection) = resolved.connection.as_ref()
+                            && let Some(host) = self.0.services.claude.as_ref()
+                            && let Some(sdk) = host.accounts.sdk()
+                        {
+                            let agent = self.0.services.agents.snapshot();
+                            let agent = agent.resolve(current.agent.as_ref()).ok_or_else(|| {
+                                error("agent.not-found", "Selected agent is unavailable")
+                            })?;
+                            let context = antigravity::launch_context(
+                                id,
+                                &agent.id,
+                                session_message::Id::from_event(&projector::random_event_id()?),
+                            );
+                            sdk.verify_selection(
+                                host,
+                                connection,
+                                &resolved.resolved.info,
+                                &context,
+                            )
                             .await
                             .map_err(|err| error("model.claude", &err.to_string()))?;
-                    }
-                    let budget = context_pressure::effective_input_window(&resolved.resolved.info)
-                        - self.0.services.compaction.context_safety_margin_tokens;
-                    if budget <= 0 {
-                        return Err(IngressError::Compaction(
-                            compaction_job::CompactionError::Conflict {
-                                id: None,
-                                message: "Target model has no positive compaction input budget"
-                                    .into(),
-                            },
-                        ));
-                    }
-                    (resolved.binding, Some(budget))
-                };
-                if let Some(admission) = &admission {
-                    admission.validate(&self.0.services.store, Some(id))?;
-                }
-                if coordinator.is_active(id) {
-                    coordinator.interrupt(id, InterruptReason::User).await?;
-                    coordinator.await_idle(id).await;
-                }
-                if let Some(admission) = &admission {
-                    admission.validate(&self.0.services.store, Some(id))?;
-                }
-                let session = self.require_session(id)?;
-                if session.model.as_ref() == Some(target) && target.profile.is_none() {
-                    return Ok(model_switch::Outcome::Switched);
-                }
-                if let Some(budget) = budget {
-                    let checked = self.check_model_switch(&session, target, budget)?;
-                    if matches!(checked, model_switch::Outcome::Blocked(_))
-                        && !self
-                            .compact_for_switch(&session, target, budget, admission.as_ref())
-                            .await?
-                    {
-                        return Ok(checked);
-                    }
-                }
-                let reloaded = self.require_session(id)?;
-                let changed = reloaded.model.as_ref() != Some(target);
-                let selected = target.clone();
-                let attempted_id = id;
-                let id = id.clone();
-                let now = self.0.services.clock.now();
-                self.0
-                    .services
-                    .store
-                    .client
-                    .submit(move |tx| {
-                        if let Some(admission) = &admission {
-                            admission.validate_in(tx, Some(&id))?;
                         }
-                        projector::append(
-                            tx,
-                            &NewEvent {
-                                id: projector::random_event_id()?.as_lossless().clone(),
-                                aggregate_id: id.as_lossless().clone(),
-                                created: now,
-                                type_: "session.model.selected.1".into(),
-                                data: ObjectEncoder::new()
-                                    .field("sessionID", &id)
-                                    .field("model", &selected)
-                                    .finish(),
-                            },
-                        )?;
-                        if binding.is_some()
-                            || reloaded
-                                .model
-                                .as_ref()
-                                .is_some_and(|model| model.profile.is_some())
+                        let budget =
+                            context_pressure::effective_input_window(&resolved.resolved.info)
+                                - self.0.services.compaction.context_safety_margin_tokens;
+                        if budget <= 0 {
+                            return Err(IngressError::Compaction(
+                                compaction_job::CompactionError::Conflict {
+                                    id: None,
+                                    message: "Target model has no positive compaction input budget"
+                                        .into(),
+                                },
+                            ));
+                        }
+                        (resolved.binding, Some(budget))
+                    };
+                    if let Some(admission) = &admission {
+                        admission.validate(&self.0.services.store, Some(id))?;
+                    }
+                    if coordinator.is_active(id) {
+                        coordinator.interrupt(id, InterruptReason::User).await?;
+                        coordinator.await_idle(id).await;
+                    }
+                    if let Some(admission) = &admission {
+                        admission.validate(&self.0.services.store, Some(id))?;
+                    }
+                    let session = self.require_session(id)?;
+                    if session.model.as_ref() == Some(target) && target.profile.is_none() {
+                        return Ok(model_switch::Outcome::Switched);
+                    }
+                    if let Some(budget) = budget {
+                        let checked = self.check_model_switch(&session, target, budget)?;
+                        if matches!(checked, model_switch::Outcome::Blocked(_))
+                            && !self
+                                .compact_for_switch(&session, target, budget, admission.as_ref())
+                                .await?
                         {
+                            return Ok(checked);
+                        }
+                    }
+                    let reloaded = self.require_session(id)?;
+                    let changed = reloaded.model.as_ref() != Some(target);
+                    let selected = target.clone();
+                    let attempted_id = id;
+                    let id = id.clone();
+                    let now = self.0.services.clock.now();
+                    self.0
+                        .services
+                        .store
+                        .client
+                        .submit(move |tx| {
+                            if let Some(admission) = &admission {
+                                admission.validate_in(tx, Some(&id))?;
+                            }
                             projector::append(
                                 tx,
                                 &NewEvent {
                                     id: projector::random_event_id()?.as_lossless().clone(),
                                     aggregate_id: id.as_lossless().clone(),
                                     created: now,
-                                    type_: "session.profile.bound.1".into(),
+                                    type_: "session.model.selected.1".into(),
                                     data: ObjectEncoder::new()
                                         .field("sessionID", &id)
-                                        .optional("binding", &binding)
+                                        .field("model", &selected)
                                         .finish(),
                                 },
                             )?;
-                        }
-                        Ok(())
-                    })?
-                    .await?;
-                if changed
-                    && let Some(sdk) = self
-                        .0
-                        .services
-                        .claude
-                        .as_ref()
-                        .and_then(|host| host.accounts.sdk())
-                {
-                    sdk.cancel(attempted_id.as_lossless()).await;
-                }
-                Ok(model_switch::Outcome::Switched)
-            })
+                            if binding.is_some()
+                                || reloaded
+                                    .model
+                                    .as_ref()
+                                    .is_some_and(|model| model.profile.is_some())
+                            {
+                                projector::append(
+                                    tx,
+                                    &NewEvent {
+                                        id: projector::random_event_id()?.as_lossless().clone(),
+                                        aggregate_id: id.as_lossless().clone(),
+                                        created: now,
+                                        type_: "session.profile.bound.1".into(),
+                                        data: ObjectEncoder::new()
+                                            .field("sessionID", &id)
+                                            .optional("binding", &binding)
+                                            .finish(),
+                                    },
+                                )?;
+                            }
+                            Ok(())
+                        })?
+                        .await?;
+                    if changed
+                        && let Some(sdk) = self
+                            .0
+                            .services
+                            .claude
+                            .as_ref()
+                            .and_then(|host| host.accounts.sdk())
+                    {
+                        sdk.cancel(attempted_id.as_lossless()).await;
+                    }
+                    Ok(model_switch::Outcome::Switched)
+                }),
+            )
             .await?
     }
     fn check_model_switch(
@@ -747,13 +756,13 @@ impl Local {
                 &agent.id,
                 session_message::Id::from_event(&projector::random_event_id()?),
             );
-            self.antigravity_capacity(&selected, &context).await
+            Box::pin(self.antigravity_capacity(&selected, &context)).await
         } else {
-            self.resolve_model(
+            Box::pin(self.resolve_model(
                 &selected,
                 &saved,
                 self.0.services.store.profile_binding(id)?.as_ref(),
-            )
+            ))
             .await
             .map(|resolved| context_pressure::effective_input_window(&resolved.resolved.info))
         }
@@ -806,7 +815,7 @@ impl Local {
                     .await?
             }
         };
-        Ok(self.run_compaction(&session, &selected, &job).await?)
+        Ok(Box::pin(self.run_compaction(&session, &selected, &job)).await?)
     }
     fn compaction_input(
         &self,

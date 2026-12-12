@@ -226,7 +226,7 @@ async fn asleep(harness: &Harness, session: &SessionId) {
     harness.autonomy.set_defer(session, true).await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_question_without_auto_answer_defers_disabled_and_a_human_answer_is_admitted() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 2, false, None);
@@ -272,7 +272,7 @@ async fn a_sleeping_question_without_auto_answer_defers_disabled_and_a_human_ans
     assert!(harness.autonomy.get(&root).unwrap().is_deferred());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_free_text_question_answers_with_auto_answer_on_and_defers_unsatisfiable() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -310,7 +310,7 @@ async fn a_sleeping_free_text_question_answers_with_auto_answer_on_and_defers_un
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_awake_question_waits_for_the_human_without_a_review_item() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -324,7 +324,7 @@ async fn an_awake_question_waits_for_the_human_without_a_review_item() {
     assert!(harness.events("question.deferred").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_full_review_box_reports_the_limit_without_recording_a_question() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -350,7 +350,7 @@ async fn a_full_review_box_reports_the_limit_without_recording_a_question() {
     assert_eq!(harness.events("question.deferred").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_required_free_text_form_answers_its_explicit_default_with_auto_answer_on() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -371,7 +371,7 @@ async fn a_sleeping_required_free_text_form_answers_its_explicit_default_with_au
     assert!(harness.events("form.deferred").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_required_free_text_form_without_a_default_answers_with_auto_answer_on() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -396,7 +396,7 @@ async fn a_sleeping_required_free_text_form_without_a_default_answers_with_auto_
     assert!(harness.events("form.deferred").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_permission_ask_defers_and_a_once_grant_admits_one_identical_reissue() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -447,7 +447,7 @@ async fn a_sleeping_permission_ask_defers_and_a_once_grant_admits_one_identical_
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_auto_approval_and_awake_asks_do_not_defer() {
     let harness = harness();
     let automatic = harness.fixture.session("ses_auto", None, 1, false, None);
@@ -466,7 +466,7 @@ async fn permission_auto_approval_and_awake_asks_do_not_defer() {
     assert!(harness.items(&automatic).is_empty() && harness.items(&awake).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sleeping_guardrail_review_defers_redacted_and_grants_one_identical_reissue() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -527,7 +527,7 @@ async fn a_sleeping_guardrail_review_defers_redacted_and_grants_one_identical_re
     assert_eq!(harness.items(&root).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_guardrail_reviews_reach_the_human_and_auto_approves_awake_or_asleep() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -550,7 +550,7 @@ async fn manual_guardrail_reviews_reach_the_human_and_auto_approves_awake_or_asl
     assert!(harness.items(&automatic).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_full_review_box_declines_a_sleeping_guardrail_review_without_recording_it() {
     let harness = harness();
     let root = harness.fixture.session("ses_root", None, 0, false, None);
@@ -570,7 +570,7 @@ async fn a_full_review_box_declines_a_sleeping_guardrail_review_without_recordin
     assert!(guardrails.for_session(&root).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sleep_entry_converts_every_pending_request_beyond_the_cap_and_settles_waiters_as_deferred()
 {
     let harness = harness();
@@ -668,7 +668,7 @@ fn boolean_form(session: &SessionId, id: &str) -> form::Info {
     ).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sleeping_auto_answers_questions_and_forms_with_original_values_without_a_review() {
     let harness = harness();
     let root = harness
@@ -703,7 +703,7 @@ async fn sleeping_auto_answers_questions_and_forms_with_original_values_without_
     assert_eq!(harness.events("form.replied").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sleeping_manual_forms_defer_without_answering() {
     let harness = harness();
     let root = harness.fixture.session("ses_manual", None, 0, false, None);

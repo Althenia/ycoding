@@ -335,7 +335,7 @@ fn state(harness: &Harness, child: &session::Id) -> State {
         .state
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_human_review_answer_commits_the_decision_admission_and_task_answer_together() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;
@@ -387,7 +387,7 @@ async fn a_human_review_answer_commits_the_decision_admission_and_task_answer_to
     assert_eq!(answered(&harness.store, &child), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_withdrawal_before_commit_leaves_no_decision_admission_or_task_answer() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;
@@ -413,7 +413,7 @@ async fn a_withdrawal_before_commit_leaves_no_decision_admission_or_task_answer(
     assert_eq!(harness.recorder.woken().len(), woken);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_concurrent_deferral_before_commit_retries_and_answers_exactly_once() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;
@@ -432,7 +432,7 @@ async fn a_concurrent_deferral_before_commit_retries_and_answers_exactly_once() 
     assert_eq!(answer_admissions(&harness.store, &child).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_waiting_child_withdraws_its_open_question_items_with_the_cancel_request() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;
@@ -486,7 +486,7 @@ async fn cancelling_a_waiting_child_withdraws_its_open_question_items_with_the_c
     assert_eq!(events(&harness.store, &child, WITHDRAWN).len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_child_without_review_items_keeps_its_cancellation_order() {
     let harness = harness();
     let (child, _) = waiting_child(&harness).await;
@@ -503,7 +503,7 @@ async fn cancelling_a_child_without_review_items_keeps_its_cancellation_order() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_answers_are_refused_while_the_review_box_owns_the_question() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;
@@ -540,7 +540,7 @@ async fn ordinary_answers_are_refused_while_the_review_box_owns_the_question() {
     assert!(events(&harness.store, &child, DECIDED).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_answers_to_unreviewed_questions_keep_their_existing_behavior() {
     let harness = harness();
     let (child, question) = waiting_child(&harness).await;

@@ -83,7 +83,7 @@ fn asset(value: Domain, expected_digest: &str) -> io::Result<Vec<u8>> {
 
 pub(crate) async fn read(client: &Client, session: &str, digest: &str) -> io::Result<Vec<u8>> {
     let request = wire::encode(json!({"params":{"sessionID":session,"digest":digest}}));
-    let value = tokio::time::timeout(
+    let value = compio::time::timeout(
         wire::READ_TIMEOUT,
         client.call(
             "session.attachment.read",

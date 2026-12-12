@@ -172,7 +172,7 @@ fn destination(project: &str, directory: &str) -> location::Info {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn no_op_and_same_project_moves_keep_agent_and_publish_only_the_move() {
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
@@ -206,7 +206,7 @@ async fn no_op_and_same_project_moves_keep_agent_and_publish_only_the_move() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_waits_for_an_exclusive_session_transition_before_changing_placement() {
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));
@@ -228,7 +228,7 @@ async fn move_waits_for_an_exclusive_session_transition_before_changing_placemen
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_subpath_is_lexically_relative_even_when_the_project_has_another_path_prefix() {
     let fixture = Fixture::new().await;
     let coordinator = Coordinator::new(Arc::new(fixture.runner.clone()));

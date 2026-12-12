@@ -128,7 +128,7 @@ impl Authorization for Authority {
 pub enum Reply {
     Status(u16),
     Failure(Failure),
-    Wait(Arc<tokio::sync::Notify>),
+    Wait(Arc<maitake_sync::WaitQueue>),
 }
 
 #[derive(Default)]
@@ -185,7 +185,7 @@ impl Transport for Callback {
                 }),
                 Reply::Failure(error) => Err(error),
                 Reply::Wait(started) => {
-                    started.notify_one();
+                    started.wake();
                     cancellation.cancelled().await;
                     Err(failure("callback_endpoint", "endpoint_unreachable"))
                 }

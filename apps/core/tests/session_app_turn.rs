@@ -1,8 +1,8 @@
 #[path = "session_support/mod.rs"]
 mod support;
 
+use maitake_sync::Semaphore;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{Semaphore, mpsc};
 use ycoding_core::session::{
     execution::{Execution, Locations, Runner},
     pending::Request,
@@ -15,7 +15,7 @@ use ycoding_schema::{
 };
 
 struct ScriptedRunner {
-    started: mpsc::UnboundedSender<()>,
+    started: async_channel::Sender<()>,
     release: Arc<Semaphore>,
     sessions: Service,
 }
@@ -36,8 +36,8 @@ impl Runner for ScriptedRunner {
         let started = self.started.clone();
         let release = self.release.clone();
         Box::pin(async move {
-            started.send(()).unwrap();
-            release.acquire().await.unwrap().forget();
+            started.try_send(()).unwrap();
+            release.acquire(1).await.unwrap().forget();
             store.promote_steers(&request.session_id, 40).await?;
             Ok(())
         })
@@ -54,7 +54,7 @@ fn input(id: &session::Id, suffix: &str) -> Request {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -67,7 +67,7 @@ async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
         .directory
         .as_lossless()
         .clone();
-    let (started, mut drains) = mpsc::unbounded_channel();
+    let (started, drains) = async_channel::unbounded();
     let runner = Arc::new(ScriptedRunner {
         started,
         release: Arc::new(Semaphore::new(0)),
@@ -94,7 +94,7 @@ async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
         .admit_app_turn(one.clone(), directory.clone(), None)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), drains.recv())
+    ycoding_core::exec::timeout(Duration::from_secs(5), drains.recv())
         .await
         .unwrap()
         .unwrap();
@@ -147,7 +147,7 @@ async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
         );
     }
     runner.release.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(5), execution.await_idle(&id))
+    ycoding_core::exec::timeout(Duration::from_secs(5), execution.await_idle(&id))
         .await
         .unwrap();
     assert!(sessions.pending_list(&id).unwrap().is_empty());
@@ -158,7 +158,7 @@ async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
         .admit_app_turn(two, directory.clone(), None)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), drains.recv())
+    ycoding_core::exec::timeout(Duration::from_secs(5), drains.recv())
         .await
         .unwrap()
         .unwrap();
@@ -178,7 +178,7 @@ async fn only_the_exact_native_turn_can_admit_steers_or_interrupt_its_runner() {
     let other = input(&id, "ordinary_pending");
     let other_id = other.id.clone();
     execution.prompt(other, Some(false)).await.unwrap();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         Duration::from_secs(5),
         execution.interrupt_app_turn(&id, &directory, &second),
     )

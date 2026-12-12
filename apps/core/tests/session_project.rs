@@ -192,7 +192,7 @@ fn lone_surrogates_compare_as_replacement_scalars_with_lossless_tiebreaks() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn inventory_ports_recorded_session_counts_availability_search_and_forget_family() {
     let (store, service) = setup();
     let root =

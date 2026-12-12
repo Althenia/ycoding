@@ -18,11 +18,12 @@ use crate::{
     Configuration, Core, LocationServices, Locations, SnapshotSettings, dispatch::Failure, ids,
 };
 use futures_util::{FutureExt, future::Shared};
+use see::sync as watch;
 use std::{
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, task::JoinHandle};
+use ycoding_core::exec::TaskHandle;
 use ycoding_core::{
     event_feed::Feed,
     platform::git,
@@ -78,7 +79,7 @@ pub struct Composed {
     paired: Arc<ycoding_core::platform::browser::service::Service>,
     pub commands: DomainState<command::Service>,
     pub references: DomainState<reference::Service>,
-    pub skills: Arc<tokio::sync::Mutex<skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<skill::Service>>,
     pub generate: Arc<generate::Service>,
     pub session_generate: Arc<ycoding_core::session::generate::Service>,
     pub activation: Arc<ycoding_core::extension::Activation>,
@@ -89,10 +90,10 @@ pub struct Composed {
     pub plugins: Vec<ycoding_core::ycoding_schema::plugin::Info>,
     launch: ycoding_core::extension::Launch,
     pub(crate) generation: u64,
-    pub(crate) catalog_start: Option<Arc<tokio::sync::Notify>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    pub(crate) catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
     watch_stop: watch::Sender<bool>,
-    mcp_tools: tokio::sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
+    mcp_tools: maitake_sync::Mutex<Option<ycoding_core::tools::builtin::mcp::McpTools>>,
     mcp_owner: Arc<mcp_owner::Owner>,
     pending: crate::locations::Pending,
     closed: std::sync::atomic::AtomicBool,
@@ -109,7 +110,7 @@ pub(crate) struct Prepared {
     builtin_agents: agent::Service,
     repository: Option<git::Repository>,
     repository_resources: Option<std::path::PathBuf>,
-    skills: Arc<tokio::sync::Mutex<skill::Service>>,
+    skills: Arc<maitake_sync::Mutex<skill::Service>>,
     refresh: reference::Refresh,
     models_updated: watch::Receiver<u64>,
     wellknown_updated: watch::Receiver<u64>,
@@ -442,7 +443,7 @@ impl Core {
             Ok::<(), Failure>(())
         };
         let config_fut = async move {
-            tokio::task::spawn_blocking(move || {
+            ycoding_core::exec::spawn_blocking(move || {
                 let global = load_global_configuration(&config_options)?;
                 let settings = retention_settings_with_initial(&config_options, &global);
                 Ok::<_, Failure>((global, settings))
@@ -499,7 +500,7 @@ impl Core {
             shell_res,
             sleep_res,
             remote_res,
-        ) = tokio::join!(
+        ) = futures_util::join!(
             catalog_fut,
             config_fut,
             backfill_fut,
@@ -551,9 +552,7 @@ impl Core {
                 std::env::var_os("PATH").unwrap_or_default(),
                 std::env::home_dir(),
             ),
-            executor: Arc::new(Executor::new(
-                Executor::http_client().map_err(|_| unavailable("provider execution"))?,
-            )),
+            executor: Arc::new(Executor::default_http()),
             git,
             publisher: Arc::new(move |event| {
                 feed.publish(crate::services::ephemeral(&event)?);
@@ -677,7 +676,7 @@ impl Core {
                             .await
                             .map_err(|_| "Model discovery refresh failed".to_owned())?;
                     }
-                    tokio::task::spawn_blocking(move || locations.reload(&info))
+                    ycoding_core::exec::spawn_blocking(move || locations.reload(&info))
                         .await
                         .map_err(|_| "Location reload worker failed".to_owned())?
                         .map_err(|_| "Location reload failed".to_owned())
@@ -701,7 +700,7 @@ impl Core {
                             let locations = resolve_locations.clone();
                             Box::pin(async move {
                                 let resolved = locations.clone();
-                                let (info, _) = tokio::task::spawn_blocking(move || {
+                                let (info, _) = ycoding_core::exec::spawn_blocking(move || {
                                     resolved.resolve_move(&reference)
                                 })
                                 .await
@@ -716,7 +715,7 @@ impl Core {
                         invalidate: Arc::new(move |reference| {
                             let locations = invalidate_locations.clone();
                             Box::pin(async move {
-                                tokio::task::spawn_blocking(move || {
+                                ycoding_core::exec::spawn_blocking(move || {
                                     locations.evict(
                                         reference.directory.as_lossless(),
                                         reference.workspace_id.as_ref().map(|id| id.as_lossless()),
@@ -1002,7 +1001,7 @@ impl Core {
             crate::launch::startup_stage("pending_forms", forms_started);
             Ok::<(), Failure>(())
         };
-        let (tasks_res, dots_res, forms_res) = tokio::join!(tasks_fut, dots_fut, forms_fut);
+        let (tasks_res, dots_res, forms_res) = futures_util::join!(tasks_fut, dots_fut, forms_fut);
         if let Ok(dots) = &dots_res {
             started.dots = Some(dots.clone());
         }
@@ -1028,11 +1027,17 @@ impl Core {
         };
         if let Some(mut ready) = started.ready.take() {
             let mut stop = maintenance.stop.subscribe();
-            let task = tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    result = ready.wait_for(|ready| *ready) => if result.is_err() { return Ok(()); },
-                    _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+            let task = ycoding_core::exec::spawn(async move {
+                let ready_ok = {
+                    let ready_wait = std::pin::pin!(ready.wait_for(|ready| *ready));
+                    let stop_wait = std::pin::pin!(stop.wait_for(|stopped| *stopped));
+                    match futures_util::future::select(ready_wait, stop_wait).await {
+                        futures_util::future::Either::Left((result, _)) => result.is_ok(),
+                        futures_util::future::Either::Right(_) => return Ok(()),
+                    }
+                };
+                if !ready_ok && !*ready.borrow_and_update() {
+                    return Ok(());
                 }
                 let result = start.await;
                 if let Err(error) = &result {
@@ -1584,7 +1589,7 @@ impl Factory {
             builtin_agents: agent::Service::new(builtin_agents),
             repository,
             repository_resources,
-            skills: Arc::new(tokio::sync::Mutex::new(skills)),
+            skills: Arc::new(maitake_sync::Mutex::new(skills)),
             refresh: if force {
                 reference::Refresh::Fetch
             } else {
@@ -1860,7 +1865,7 @@ impl Factory {
             let materialized = references.clone();
             let repositories = self.globals.repositories.clone();
             let refresh = prepared.refresh;
-            tokio::task::spawn_blocking(move || materialized.materialize(&repositories, refresh))
+            ycoding_core::exec::spawn_blocking(move || materialized.materialize(&repositories, refresh))
                 .await
                 .map_err(|_| unavailable("reference acquisition worker"))?
                 .map_err(|_| unavailable("reference acquisition"))?;
@@ -2017,7 +2022,7 @@ impl Factory {
             let (watch_stop, stopped) = watch::channel(false);
             let catalog_start = prepared
                 .pending_catalog_discovery
-                .then(|| Arc::new(tokio::sync::Notify::new()));
+                .then(|| Arc::new(maitake_sync::WaitQueue::new()));
             let watcher = self.watch(
                 &prepared,
                 generation,
@@ -2217,7 +2222,7 @@ impl Factory {
                             let activation = activation.upgrade().ok_or(Error::Stopped)?;
                             let extensions = activation.extensions().await;
                             let extensions = extensions.iter().map(Arc::as_ref).collect::<Vec<_>>();
-                            let next = tokio::time::timeout(
+                            let next = ycoding_core::exec::timeout(
                                 Duration::from_secs(120),
                                 resources.materialize_stage(stage, &extensions, None),
                             ).await.map_err(|_| Error::Timeout)??;
@@ -2505,7 +2510,7 @@ impl Factory {
                 catalog_start,
                 tasks: Mutex::new(reload_tasks),
                 watch_stop,
-                mcp_tools: tokio::sync::Mutex::new(Some(mcp_tools)),
+                mcp_tools: maitake_sync::Mutex::new(Some(mcp_tools)),
                 mcp_owner,
                 pending,
                 closed: std::sync::atomic::AtomicBool::new(false),
@@ -2576,13 +2581,24 @@ impl Factory {
                 );
                 let domain_extensions = composed.activation.extensions().await;
                 let domain_extensions = domain_extensions.iter().map(Arc::as_ref).collect::<Vec<_>>();
-                let materialized = tokio::select! {
-                    result = tokio::time::timeout(
+                let materialized = {
+                    let mat = std::pin::pin!(ycoding_core::exec::timeout(
                         Duration::from_secs(120),
                         resources.materialize(&domain_extensions, None),
-                    ) => result.unwrap_or(Err(ycoding_core::extension::Error::Timeout)),
-                    () = composed.launch.cancellation.cancelled() => Err(ycoding_core::extension::Error::Cancelled),
-                }.map_err(|error| Failure::Unavailable(format!("plugin domain materialization: {error}")))?;
+                    ));
+                    let cancel = std::pin::pin!(composed.launch.cancellation.cancelled());
+                    match futures_util::future::select(mat, cancel).await {
+                        futures_util::future::Either::Left((result, _)) => {
+                            result.unwrap_or(Err(ycoding_core::extension::Error::Timeout))
+                        }
+                        futures_util::future::Either::Right(_) => {
+                            Err(ycoding_core::extension::Error::Cancelled)
+                        }
+                    }
+                }
+                .map_err(|error| {
+                    Failure::Unavailable(format!("plugin domain materialization: {error}"))
+                })?;
                 let mut agents = post.agents(&materialized.agents)?;
                 let mut commands = post.commands(&materialized.commands)?;
                 let mut skills = post.skills(&materialized.skills)?;
@@ -2662,13 +2678,13 @@ impl Factory {
                 .tasks
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(tokio::spawn(watcher));
+                .push(ycoding_core::exec::spawn(watcher));
             if !composed.activation.extensions().await.is_empty() {
                 composed
                     .tasks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(tokio::spawn(self.forward_plugin_events(
+                    .push(ycoding_core::exec::spawn(self.forward_plugin_events(
                         composed.activation.clone(),
                         reference.clone(),
                         composed.watch_stop.subscribe(),
@@ -2681,7 +2697,7 @@ impl Factory {
                     .tasks
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push(tokio::spawn(async move {
+                    .push(ycoding_core::exec::spawn(async move {
                         if copies.refresh(project).await.is_err() {
                             tracing::warn!("project copy refresh failed");
                         }
@@ -2807,17 +2823,17 @@ impl Factory {
         &self,
         activation: Arc<ycoding_core::extension::Activation>,
         reference: location::Ref,
-        mut stopped: watch::Receiver<bool>,
+        stopped: watch::Receiver<bool>,
     ) -> crate::dispatch::Boxed<()> {
         let feed = self.events.clone();
         let sessions = Service::new(self.client.clone());
         Box::pin(async move {
-            let notify = Arc::new(tokio::sync::Notify::new());
+            let notify = Arc::new(maitake_sync::WaitQueue::new());
             let subscribe = |feed: &ycoding_core::event_feed::Feed,
-                             notify: &Arc<tokio::sync::Notify>| {
+                             notify: &Arc<maitake_sync::WaitQueue>| {
                 let wake = notify.clone();
                 feed.subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                    wake.notify_one()
+                    wake.wake()
                 })
             };
             let Ok(mut subscriber) = subscribe(&feed, &notify) else {
@@ -2865,9 +2881,15 @@ impl Factory {
                 if *stopped.borrow() {
                     return;
                 }
-                tokio::select! {
-                    _ = stopped.changed() => return,
-                    _ = notify.notified() => {}
+                if matches!(
+                    futures_util::future::select(
+                        std::pin::pin!(stopped.changed()),
+                        std::pin::pin!(notify.wait()),
+                    )
+                    .await,
+                    futures_util::future::Either::Left(_)
+                ) {
+                    return;
                 }
             }
         })
@@ -2880,8 +2902,8 @@ impl Factory {
         prepared: &Prepared,
         generation: u64,
         info: location::Info,
-        mut stopped: watch::Receiver<bool>,
-        catalog_start: Option<Arc<tokio::sync::Notify>>,
+        stopped: watch::Receiver<bool>,
+        catalog_start: Option<Arc<maitake_sync::WaitQueue>>,
     ) -> Result<crate::dispatch::Boxed<()>, Failure> {
         use ycoding_core::platform::filesystem::watcher::{Input, Kind};
         let disk = &prepared.disk;
@@ -2945,25 +2967,25 @@ impl Factory {
         let locations = self.locations.get().cloned();
         let mut models = prepared.models_updated.clone();
         let mut wellknown = prepared.wellknown_updated.clone();
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
         let notified = notify.clone();
         let connections = self
             .events
             .subscribe_types(
                 ycoding_core::event_feed::Scope::Global,
                 &["integration.connection.updated"],
-                move || notified.notify_one(),
+                move || notified.wake(),
             )
             .map_err(|_| unavailable("connection source subscription"))?;
         Ok(Box::pin(async move {
             let Some(locations) = locations else { return };
-            let (sender, mut updates) = tokio::sync::mpsc::unbounded_channel();
-            let mut forwarders = tokio::task::JoinSet::new();
+            let (sender, updates) = async_channel::unbounded();
+            let mut forwarders = ycoding_core::exec::JoinSet::new();
             for mut subscription in subscriptions {
                 let sender = sender.clone();
                 forwarders.spawn(async move {
                     while subscription.recv().await.is_ok() {
-                        if sender.send(()).is_err() {
+                        if sender.try_send(()).is_err() {
                             return;
                         }
                     }
@@ -2971,26 +2993,65 @@ impl Factory {
             }
             drop(sender);
             loop {
-                tokio::select! {
-                    _ = stopped.changed() => break,
-                    _ = async {
-                        match catalog_start.as_deref() {
-                            Some(notify) => notify.notified().await,
-                            None => std::future::pending().await,
+                enum WatchWake {
+                    Stop,
+                    Continue,
+                    Models(Result<(), see::error::RecvError>),
+                    WellKnown(Result<(), see::error::RecvError>),
+                    Connections,
+                    Update(Result<(), async_channel::RecvError>),
+                }
+                let wake = {
+                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                    let mut catalog = std::pin::pin!(
+                        async {
+                            match catalog_start.as_deref() {
+                                Some(notify) => {
+                                    let _ = notify.wait().await;
+                                }
+                                None => std::future::pending().await,
+                            }
                         }
-                    } => {},
-                    result = models.changed() => if result.is_err() { break; },
-                    result = wellknown.changed() => if result.is_err() { break; },
-                    _ = notify.notified() => {
-                        while let Ok(Some(_)) = connections.next() {}
-                    },
-                    Some(()) = updates.recv() => {},
+                        .fuse()
+                    );
+                    let mut models_wait = std::pin::pin!(models.changed().fuse());
+                    let mut wellknown_wait = std::pin::pin!(wellknown.changed().fuse());
+                    let mut conn_wait = std::pin::pin!(notify.wait().fuse());
+                    let mut update_wait = std::pin::pin!(updates.recv().fuse());
+                    futures_util::select! {
+                        _ = stop => WatchWake::Stop,
+                        _ = catalog => WatchWake::Continue,
+                        result = models_wait => WatchWake::Models(result),
+                        result = wellknown_wait => WatchWake::WellKnown(result),
+                        _ = conn_wait => WatchWake::Connections,
+                        result = update_wait => WatchWake::Update(result),
+                    }
+                };
+                match wake {
+                    WatchWake::Stop => break,
+                    WatchWake::Continue => {}
+                    WatchWake::Models(Ok(())) => models.mark_unchanged(),
+                    WatchWake::Models(Err(_)) => break,
+                    WatchWake::WellKnown(Ok(())) => wellknown.mark_unchanged(),
+                    WatchWake::WellKnown(Err(_)) => break,
+                    WatchWake::Connections => while let Ok(Some(_)) = connections.next() {},
+                    WatchWake::Update(Err(_)) => continue,
+                    WatchWake::Update(Ok(())) => {}
                 }
                 loop {
-                    tokio::select! {
-                        _ = stopped.changed() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => break,
-                        Some(()) = updates.recv() => {},
+                    let mut stop = std::pin::pin!(stopped.changed().fuse());
+                    let mut debounce = std::pin::pin!(
+                        ycoding_core::exec::sleep(Duration::from_millis(100)).fuse()
+                    );
+                    let mut update_wait = std::pin::pin!(updates.recv().fuse());
+                    futures_util::select! {
+                        _ = stop => break,
+                        _ = debounce => break,
+                        result = update_wait => {
+                            if result.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
                 if *stopped.borrow() {
@@ -3000,7 +3061,7 @@ impl Factory {
                     break;
                 };
                 let info = info.clone();
-                match tokio::task::spawn_blocking(move || {
+                match ycoding_core::exec::spawn_blocking(move || {
                     locations.reload_generation(&info, generation)
                 })
                 .await
@@ -3235,13 +3296,13 @@ fn reconcile_retention_analytics(
 
 pub(crate) struct Maintenance {
     stop: watch::Sender<bool>,
-    startup: Mutex<Option<JoinHandle<Result<(), Failure>>>>,
-    task: Mutex<Option<JoinHandle<()>>>,
-    telemetry: Mutex<Option<JoinHandle<()>>>,
+    startup: Mutex<Option<TaskHandle<Result<(), Failure>>>>,
+    task: Mutex<Option<TaskHandle<()>>>,
+    telemetry: Mutex<Option<TaskHandle<()>>>,
     credentials: credential::Service,
     globals: Arc<globals::Globals>,
     cleanups: Mutex<Option<ycoding_core::session::cleanups::Maintenance>>,
-    notifications: Mutex<Option<JoinHandle<()>>>,
+    notifications: Mutex<Option<TaskHandle<()>>>,
     coordination: Mutex<Option<crate::coordination::Worker>>,
     goal: Mutex<Option<ycoding_core::session::goal_decisions::Started>>,
     shutdown: Shutdown,
@@ -3431,25 +3492,26 @@ impl Maintenance {
         autonomy: autonomy::Changes,
         consumers: AutonomyConsumers,
     ) -> Result<(), Failure> {
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let notify = Arc::new(maitake_sync::WaitQueue::new());
         let notified = notify.clone();
         let subscriber = factory
             .events
             .subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                notified.notify_one()
+                notified.wake()
             })
             .map_err(|_| unavailable("task notifications subscription"))?;
         *self
             .notifications
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(tokio::spawn(notifications(
-            self.stop.subscribe(),
-            factory.events.clone(),
-            subscriber,
-            notify,
-            autonomy,
-            consumers,
-        )));
+            .unwrap_or_else(PoisonError::into_inner) =
+            Some(ycoding_core::exec::spawn(notifications(
+                self.stop.subscribe(),
+                factory.events.clone(),
+                subscriber,
+                notify,
+                autonomy,
+                consumers,
+            )));
         Ok(())
     }
 
@@ -3461,10 +3523,10 @@ impl Maintenance {
         clock: Arc<dyn runner::Clock>,
         active: Arc<dyn Fn() -> Vec<ycoding_core::ycoding_schema::session::Id> + Send + Sync>,
     ) {
-        let mut stopped = self.stop.subscribe();
-        let mut eviction_stopped = self.stop.subscribe();
-        let mut memory_stopped = self.stop.subscribe();
-        let mut settle_stopped = self.stop.subscribe();
+        let stopped = self.stop.subscribe();
+        let eviction_stopped = self.stop.subscribe();
+        let memory_stopped = self.stop.subscribe();
+        let settle_stopped = self.stop.subscribe();
         let (deadlines, mut due) =
             watch::channel(std::collections::BTreeSet::<(i64, session::Id)>::new());
         let deadlines = Arc::new(deadlines);
@@ -3473,7 +3535,7 @@ impl Maintenance {
             let Some(updates) = updates.upgrade() else {
                 return false;
             };
-            updates.send_if_modified(|pending| {
+            let _ = updates.send_if_modified(|pending| {
                 let mut changed = false;
                 for event in events {
                     if event
@@ -3494,7 +3556,7 @@ impl Maintenance {
             });
             true
         });
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             let limit = {
                 let factory = factory.clone();
                 move |directory: &LosslessString| {
@@ -3536,7 +3598,7 @@ impl Maintenance {
                                     let client = factory.client.clone();
                                     let deleted = sweep.deleted;
                                     if !matches!(
-                                        tokio::task::spawn_blocking(move || {
+                                        ycoding_core::exec::spawn_blocking(move || {
                                             reconcile_retention_analytics(&client, deleted)
                                         })
                                         .await,
@@ -3562,7 +3624,7 @@ impl Maintenance {
                     if let Ok(now) = u64::try_from(clock.now()) {
                         let roots = factory.options.roots.clone();
                         let time = std::time::UNIX_EPOCH + std::time::Duration::from_millis(now);
-                        match tokio::task::spawn_blocking(move || {
+                        match ycoding_core::exec::spawn_blocking(move || {
                             let failures = stages.run(&roots.cache, &roots.data, time);
                             (stages, failures)
                         })
@@ -3618,9 +3680,15 @@ impl Maintenance {
                     if *stopped.borrow() {
                         break;
                     }
-                    tokio::select! {
-                        _ = stopped.changed() => break,
-                        _ = clock.sleep(60 * 60 * 1000) => {},
+                    if matches!(
+                        futures_util::future::select(
+                            std::pin::pin!(stopped.changed()),
+                            std::pin::pin!(clock.sleep(60 * 60 * 1000)),
+                        )
+                        .await,
+                        futures_util::future::Either::Left(_)
+                    ) {
+                        break;
                     }
                 }
             };
@@ -3630,7 +3698,7 @@ impl Maintenance {
                         break;
                     }
                     let locations_for_eviction = locations.clone();
-                    match tokio::task::spawn_blocking(move || {
+                    match ycoding_core::exec::spawn_blocking(move || {
                         locations_for_eviction.evict_idle(Instant::now())
                     })
                     .await
@@ -3641,9 +3709,15 @@ impl Maintenance {
                         }
                     }
                     locations.prune_idle_acp().await;
-                    tokio::select! {
-                        _ = eviction_stopped.changed() => break,
-                        _ = clock.sleep(60 * 1000) => {},
+                    if matches!(
+                        futures_util::future::select(
+                            std::pin::pin!(eviction_stopped.changed()),
+                            std::pin::pin!(clock.sleep(60 * 1000)),
+                        )
+                        .await,
+                        futures_util::future::Either::Left(_)
+                    ) {
+                        break;
                     }
                 }
             };
@@ -3655,9 +3729,15 @@ impl Maintenance {
                     }
                     let (bound, standalone, full) = locations.memory_counts();
                     telemetry.sample(bound, standalone, full, factory.globals.generation.active());
-                    tokio::select! {
-                        _ = memory_stopped.changed() => break,
-                        _ = clock.sleep(60 * 1000) => {},
+                    if matches!(
+                        futures_util::future::select(
+                            std::pin::pin!(memory_stopped.changed()),
+                            std::pin::pin!(clock.sleep(60 * 1000)),
+                        )
+                        .await,
+                        futures_util::future::Either::Left(_)
+                    ) {
+                        break;
                     }
                 }
             };
@@ -3665,11 +3745,26 @@ impl Maintenance {
                 while !*settle_stopped.borrow() {
                     let next = due.borrow_and_update().first().cloned();
                     let Some((deadline, id)) = next else {
-                        tokio::select! { _ = settle_stopped.changed() => break, _ = due.changed() => continue }
+                        match futures_util::future::select(
+                            std::pin::pin!(settle_stopped.changed()),
+                            std::pin::pin!(due.changed()),
+                        )
+                        .await
+                        {
+                            futures_util::future::Either::Left(_) => break,
+                            futures_util::future::Either::Right(_) => continue,
+                        }
                     };
                     let delay = deadline.saturating_sub(clock.now());
                     if delay > 0 {
-                        tokio::select! { _ = settle_stopped.changed() => break, _ = due.changed() => continue, _ = clock.sleep(delay as u64) => continue }
+                        let mut stop = std::pin::pin!(settle_stopped.changed().fuse());
+                        let mut updated = std::pin::pin!(due.changed().fuse());
+                        let mut timer = std::pin::pin!(clock.sleep(delay as u64).fuse());
+                        futures_util::select! {
+                            _ = stop => break,
+                            _ = updated => continue,
+                            _ = timer => continue,
+                        }
                     }
                     deadlines.send_modify(|pending| {
                         pending.remove(&(deadline, id.clone()));
@@ -3683,14 +3778,14 @@ impl Maintenance {
                     }
                 }
             };
-            tokio::join!(retention, eviction, memory, settled);
+            futures_util::join!(retention, eviction, memory, settled);
         });
         *self.task.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
     }
 
     #[cfg(test)]
     async fn stop(self: &Arc<Self>) -> Result<(), Failure> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         let goal = self.stop_goal().await;
         let coordination = self.stop_coordination().await;
         let workers = self.stop_workers().await;
@@ -3698,7 +3793,7 @@ impl Maintenance {
     }
 
     async fn stop_workers(self: &Arc<Self>) -> Result<(), Failure> {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         self.shutdown
             .run(|| {
                 let maintenance = self.clone();
@@ -3773,25 +3868,46 @@ impl Maintenance {
 // Drains the subagent notification outbox after durable task updates. A failed drain leaves the
 // rows undelivered for the next update, and feed overflow resubscribes and drains once.
 async fn notifications(
-    mut stopped: watch::Receiver<bool>,
+    stopped: watch::Receiver<bool>,
     feed: Feed,
     mut subscriber: ycoding_core::event_feed::Subscriber,
-    notify: Arc<tokio::sync::Notify>,
+    notify: Arc<maitake_sync::WaitQueue>,
     mut autonomy: autonomy::Changes,
     consumers: AutonomyConsumers,
 ) {
     loop {
-        tokio::select! {
-            _ = stopped.changed() => return,
-            changed = autonomy.next() => {
+        enum Event {
+            Stop,
+            Autonomy(Option<session::Id>),
+            Wake,
+        }
+        let event = {
+            let mut stop = std::pin::pin!(stopped.changed().fuse());
+            let mut changed = std::pin::pin!(autonomy.next().fuse());
+            let mut woke = std::pin::pin!(notify.wait().fuse());
+            futures_util::select! {
+                _ = stop => Event::Stop,
+                changed = changed => Event::Autonomy(changed),
+                _ = woke => Event::Wake,
+            }
+        };
+        match event {
+            Event::Stop => return,
+            Event::Autonomy(changed) => {
                 let Some(id) = changed else { return };
-                tokio::select! {
-                    _ = stopped.changed() => return,
-                    _ = reconcile_autonomy(&consumers, &id) => {}
+                if matches!(
+                    futures_util::future::select(
+                        std::pin::pin!(stopped.changed()),
+                        std::pin::pin!(reconcile_autonomy(&consumers, &id)),
+                    )
+                    .await,
+                    futures_util::future::Either::Left(_)
+                ) {
+                    return;
                 }
                 continue;
             }
-            _ = notify.notified() => {}
+            Event::Wake => {}
         }
         let mut updated = false;
         loop {
@@ -3804,7 +3920,7 @@ async fn notifications(
                     updated = true;
                     let notified = notify.clone();
                     match feed.subscribe(ycoding_core::event_feed::Scope::Global, None, move || {
-                        notified.notify_one()
+                        notified.wake()
                     }) {
                         Ok(resubscribed) => subscriber = resubscribed,
                         Err(_) => {
@@ -3939,14 +4055,15 @@ impl Composed {
             .as_ref()
             .ok_or_else(|| unavailable("MCP registry"))?
             .readiness();
-        ready
-            .wait_for(|ready| *ready)
-            .await
-            .map_err(|_| unavailable("MCP registry"))?;
-        Ok(())
+        let ok = ready.wait_for(|ready| *ready).await.is_ok();
+        if ok || *ready.borrow_and_update() {
+            Ok(())
+        } else {
+            Err(unavailable("MCP registry"))
+        }
     }
     async fn stop_tasks(&self) -> Result<(), Failure> {
-        self.watch_stop.send_replace(true);
+        let _ = self.watch_stop.send_replace(true);
         let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
         let mut failure = None;
         for task in tasks {
@@ -4046,9 +4163,9 @@ impl Composed {
 
 impl Drop for Maintenance {
     fn drop(&mut self) {
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         for task in [self.task.get_mut(), self.notifications.get_mut()] {
-            if let Some(task) = task.unwrap_or_else(PoisonError::into_inner).take() {
+            if let Some(mut task) = task.unwrap_or_else(PoisonError::into_inner).take() {
                 task.abort();
             }
         }
@@ -4056,7 +4173,7 @@ impl Drop for Maintenance {
 }
 
 struct SkillResolver(
-    Arc<tokio::sync::Mutex<ycoding_core::resources::skill::Service>>,
+    Arc<maitake_sync::Mutex<ycoding_core::resources::skill::Service>>,
     Arc<ycoding_core::resources::recall::semantic::Semantic>,
 );
 

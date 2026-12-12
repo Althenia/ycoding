@@ -105,7 +105,7 @@ mod tests {
         assert_ne!(first, identity(&provider, &model, &"account-two".into()));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn identities_of_one_session_coexist_and_never_cross_sessions() {
         let store = crate::test_support::store();
         let service = Service::new(store.client());
@@ -147,7 +147,7 @@ mod tests {
         store.shutdown().unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn remembering_requires_an_existing_session() {
         let store = crate::test_support::store();
         let service = Service::new(store.client());
@@ -169,7 +169,7 @@ mod tests {
         store.shutdown().unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn deleting_a_session_removes_only_its_binding() {
         let store = crate::test_support::store();
         let service = Service::new(store.client());

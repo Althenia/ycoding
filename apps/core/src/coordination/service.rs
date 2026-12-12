@@ -82,7 +82,7 @@ pub struct Service {
 }
 struct Shared {
     live: Mutex<BTreeMap<c::GroupId, Live>>,
-    locks: Mutex<BTreeMap<c::GroupId, Weak<tokio::sync::Mutex<()>>>>,
+    locks: Mutex<BTreeMap<c::GroupId, Weak<maitake_sync::Mutex<()>>>>,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Live {
@@ -211,7 +211,7 @@ impl Service {
             if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
                 lock
             } else {
-                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                let lock = Arc::new(maitake_sync::Mutex::new(()));
                 locks.insert(id.clone(), Arc::downgrade(&lock));
                 lock
             }

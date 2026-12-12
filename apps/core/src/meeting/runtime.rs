@@ -12,6 +12,7 @@ use super::transcription::{
     TranscribeContext, Transcript, TranscriptionError, TranscriptionProvider, create_provider,
     install_model, list_models, sanitize_error,
 };
+use crate::exec::TaskHandle;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
@@ -19,7 +20,6 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::task::JoinHandle;
 use ycoding_schema::JsonValue;
 use ycoding_store::meeting as records;
 
@@ -141,7 +141,7 @@ struct State {
     provisional: Option<Value>,
     previous: HashMap<String, Value>,
     shutdown: bool,
-    work: Vec<JoinHandle<()>>,
+    work: Vec<TaskHandle<()>>,
 }
 
 pub struct MeetingRuntime {
@@ -152,8 +152,8 @@ pub struct MeetingRuntime {
     intelligence: Arc<Intelligence>,
     heartbeat_timeout: Duration,
     state: Mutex<State>,
-    control_turn: tokio::sync::Mutex<()>,
-    closed: tokio::sync::Mutex<Option<Result<(), RuntimeError>>>,
+    control_turn: maitake_sync::Mutex<()>,
+    closed: maitake_sync::Mutex<Option<Result<(), RuntimeError>>>,
 }
 
 struct Control {
@@ -222,8 +222,8 @@ impl MeetingRuntime {
                 shutdown: false,
                 work: Vec::new(),
             }),
-            control_turn: tokio::sync::Mutex::new(()),
-            closed: tokio::sync::Mutex::new(None),
+            control_turn: maitake_sync::Mutex::new(()),
+            closed: maitake_sync::Mutex::new(None),
         }))
     }
 
@@ -1462,7 +1462,7 @@ impl MeetingRuntime {
     }
 
     fn schedule(&self, work: impl Future<Output = ()> + Send + 'static) {
-        let handle = tokio::spawn(work);
+        let handle = crate::exec::spawn(work);
         let mut state = self.state();
         state.work.retain(|work| !work.is_finished());
         state.work.push(handle);

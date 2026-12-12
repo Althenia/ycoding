@@ -158,11 +158,11 @@ test("keeps branch pushes out of CI while retaining pull requests and manual run
     expect(events).toHaveProperty("pull_request")
     expect(events).toHaveProperty("workflow_dispatch")
   }
-  const warmEvents = workflowEvents("warm-rust-cache")
-  expect(warmEvents).not.toHaveProperty("push")
-  expect(warmEvents).toHaveProperty("schedule")
-  expect(warmEvents).toHaveProperty("workflow_dispatch")
-  expect(workflowEvents("release").push).toEqual({ tags: ["v*", "desktop-v*", "web-v*"] })
+  expect(workflowEvents("release").push).toEqual({
+    tags: ["v*", "desktop-v*", "web-v*"],
+    branches: ["main"],
+    paths: ["docs/releases/**"],
+  })
   expect(workflowEvents("release")).toHaveProperty("workflow_dispatch")
   const selector = workflowJobs("test")["build-inputs"]?.steps.find((step) => step.id === "select")
   expect(selector?.shell).toBe("bash")
@@ -257,7 +257,7 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   const releaseTag = "startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/desktop-v') || startsWith(github.ref, 'refs/tags/web-v')"
   const target = (name: string) => `needs.release-target.outputs.target == '${name}'`
   const tagPush = "github.event_name == 'push' && !github.event.deleted"
-  expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag})) }}`)
+  expect(jobs["release-target"]?.if).toBe(`\${{ github.event_name == 'workflow_dispatch' || (${tagPush} && (${releaseTag} || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) }}`)
   const packaging = `${target("full")} || ${target("desktop")}`
   expect(jobs["verify-source"]?.if).toBe("needs.release-target.outputs.target != 'prepare'")
   expect(jobs["build-desktop-runtime"]?.if).toBe(`\${{ ${packaging} || ${target("prepare")} }}`)
@@ -288,7 +288,7 @@ test("standalone Web tags verify an artifact and only opted-in full releases can
   expect(verify[buildWeb]?.if).toBe("matrix.suite == 'web'")
   expect(verify[uploadWeb]).toMatchObject({ if: "matrix.suite == 'web'", with: { name: "verified-web" } })
   const desktop = jobs["build-desktop-runtime"]?.steps.find((step) => step.name === "Build desktop app")
-  expect(desktop?.if).toBe(packaging)
+  expect(desktop?.if).toBe("needs.release-target.outputs.target == 'desktop'")
   expect(desktop?.run).toContain("/bin/sh script/build-desktop-release.sh")
   const directory = mkdtempSync(path.join(tmpdir(), "ycoding-release-suites-"))
   try {

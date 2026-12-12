@@ -135,10 +135,9 @@ fn configured_and_request_http_auth_overlays_have_baseline_precedence() {
     request.model.config.auth = Auth::custom(|mut input| {
         assert_eq!(input.method, "POST");
         assert!(input.body.contains(r#""quality":"request""#));
-        input.headers.insert(
-            "x-custom-auth",
-            reqwest::header::HeaderValue::from_static("custom"),
-        );
+        input
+            .headers
+            .insert("x-custom-auth", http::HeaderValue::from_static("custom"));
         Ok(input.headers)
     });
     let prepared = request.model.prepare(&request).unwrap();

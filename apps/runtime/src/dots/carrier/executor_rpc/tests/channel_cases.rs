@@ -22,7 +22,7 @@ fn id_of(response: &JsonValue) -> i64 {
 }
 
 async fn finished(run: Run) -> Result<RunResult, ChannelRpcError> {
-    tokio::time::timeout(Duration::from_secs(5), run)
+    ycoding_core::exec::timeout(Duration::from_secs(5), run)
         .await
         .expect("runner finished in time")
         .expect("runner did not panic")
@@ -32,7 +32,7 @@ fn records(served: &Served) -> Vec<DiagnosticRecord> {
     locked(&served.diagnostics).clone()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_served_channel_answers_requests_and_reports_counts() {
     let mut served = serve(Backend::new());
     served.peer.handshake().await;
@@ -48,7 +48,7 @@ async fn a_served_channel_answers_requests_and_reports_counts() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_frames_do_not_end_the_channel() {
     let mut served = serve(Backend::new());
     served.peer.send_bytes(vec![0xff]);
@@ -60,7 +60,7 @@ async fn malformed_frames_do_not_end_the_channel() {
     assert!(finished(served.run).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_requests_are_answered_while_an_ordinary_request_is_blocked() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -83,7 +83,7 @@ async fn control_requests_are_answered_while_an_ordinary_request_is_blocked() {
     assert!(finished(served.run).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn at_most_sixty_four_ordinary_requests_are_in_flight() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -95,7 +95,7 @@ async fn at_most_sixty_four_ordinary_requests_are_in_flight() {
             .send(&request(100 + offset, "process/read", PID));
     }
     eventually(|| served.peer.consumed.load(Ordering::SeqCst) == HANDSHAKE_FRAMES + 65).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         served.peer.consumed.load(Ordering::SeqCst),
         HANDSHAKE_FRAMES + 65
@@ -116,7 +116,7 @@ async fn at_most_sixty_four_ordinary_requests_are_in_flight() {
     assert_eq!(result.responses, 2 + 66);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn control_requests_have_their_own_sixty_four_request_cap() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -143,7 +143,7 @@ async fn control_requests_have_their_own_sixty_four_request_cap() {
     ));
     eventually(|| served.peer.consumed.load(Ordering::SeqCst) == HANDSHAKE_FRAMES + 64 + 1 + 1)
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert_eq!(backend.signals_entered.load(Ordering::SeqCst), 1);
 
     backend.signal_gate.add_permits(65);
@@ -155,7 +155,7 @@ async fn control_requests_have_their_own_sixty_four_request_cap() {
     assert!(finished(served.run).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_ids_may_be_reused_across_requests() {
     let mut served = serve(Backend::new());
     served.peer.handshake().await;
@@ -172,7 +172,7 @@ async fn request_ids_may_be_reused_across_requests() {
     assert!(finished(served.run).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn in_flight_requests_finish_before_a_closed_input_ends_the_run() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -181,14 +181,14 @@ async fn in_flight_requests_finish_before_a_closed_input_ends_the_run() {
     served.peer.send(&request(10, "process/read", PID));
     eventually(|| backend.reads_entered.load(Ordering::SeqCst) == 1).await;
     served.peer.end_input();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(100)).await;
     assert!(!served.run.is_finished());
     backend.read_gate.add_permits(1);
     assert_eq!(id_of(&served.peer.recv().await), 10);
     assert!(finished(served.run).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_send_ends_the_run_with_a_send_failure() {
     let mut served = serve(Backend::new());
     served.peer.handshake().await;
@@ -209,13 +209,13 @@ async fn a_failed_send_ends_the_run_with_a_send_failure() {
 }
 
 async fn finished_ref(served: &mut Served) -> Result<RunResult, ChannelRpcError> {
-    tokio::time::timeout(Duration::from_secs(5), &mut served.run)
+    ycoding_core::exec::timeout(Duration::from_secs(5), &mut served.run)
         .await
         .expect("runner finished in time")
         .expect("runner did not panic")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_external_abort_stops_the_run_with_an_abort_error() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -230,7 +230,7 @@ async fn an_external_abort_stops_the_run_with_an_abort_error() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_closed_channel_stops_the_run_cleanly() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -242,7 +242,7 @@ async fn a_closed_channel_stops_the_run_cleanly() {
     assert!(finished_ref(&mut served).await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streamed_bodies_and_process_events_are_counted_as_notifications() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -284,7 +284,7 @@ async fn streamed_bodies_and_process_events_are_counted_as_notifications() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn diagnostics_describe_requests_responses_and_notifications() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
@@ -337,7 +337,7 @@ async fn diagnostics_describe_requests_responses_and_notifications() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failing_diagnostic_observer_fails_the_run_after_it_completes() {
     let diagnostics = Arc::new(Mutex::new(Vec::new()));
     let observer: DiagnosticObserver = Arc::new(
@@ -352,13 +352,13 @@ async fn a_failing_diagnostic_observer_fails_the_run_after_it_completes() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn server_initiated_calls_complete_through_the_channel() {
     let backend = Backend::new();
     let mut served = serve(backend.clone());
     served.peer.handshake().await;
     let caller = locked(&backend.init_context).clone().unwrap().caller;
-    let call = tokio::spawn(caller.call(
+    let call = ycoding_core::exec::spawn(caller.call(
         "network/policyRequest",
         parse(r#"{"x":1}"#),
         CallOptions::default(),

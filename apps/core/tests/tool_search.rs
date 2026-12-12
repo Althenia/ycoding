@@ -9,7 +9,7 @@ use ycoding_core::{
 };
 use ycoding_schema::{JsonValue, parse_json};
 
-#[tokio::test]
+#[compio::test]
 async fn search_bounds_defaults_checks_paths_and_read_denials_before_returning_matches() {
     let fixture = ToolFixture::new();
     for index in 0..101 {
@@ -118,7 +118,7 @@ async fn search_bounds_defaults_checks_paths_and_read_denials_before_returning_m
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn managed_tool_output_can_be_searched_without_external_directory_approval() {
     let fixture = ToolFixture::new();
     let outside = fixture
@@ -244,16 +244,16 @@ mod ripgrep_cancellation {
     }
 
     async fn reaped(pids: &[String]) -> bool {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        ycoding_core::exec::timeout(Duration::from_secs(1), async {
             while pids.iter().any(|pid| alive(pid)) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .is_ok()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn execute_keeps_sibling_live_and_cancellation_reaps_both_silent_searches() {
         let fixture = ToolFixture::new();
         let registry = fixture.registry();
@@ -282,9 +282,9 @@ mod ripgrep_cancellation {
             .unwrap();
         let materialized = registry.materialize(&[]);
         let mut context = fixture.context();
-        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let (send, receive) = async_channel::unbounded();
         context.invocation_settled = Some(Arc::new(move |receipt| {
-            let _ = send.send(receipt);
+            let _ = send.try_send(receipt);
             Box::pin(async { Ok(()) })
         }));
         let cancellation = context.cancellation.clone();
@@ -297,15 +297,15 @@ mod ripgrep_cancellation {
                 {
                     break [first, second];
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
             };
             let both_live = pids.iter().all(|pid| alive(pid));
             cancellation.cancel();
             (sibling, pids, both_live)
         };
         let start = Instant::now();
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::join!(execution, interrupt)
+        let outcome = ycoding_core::exec::timeout(Duration::from_secs(2), async {
+            futures_util::join!(execution, interrupt)
         })
         .await;
         let elapsed = start.elapsed();
@@ -344,7 +344,7 @@ mod ripgrep_cancellation {
         eprintln!("Sibling and both cancelled calls settled in {elapsed:?}");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn execute_deadline_reaps_search_that_closes_stdout_before_exit() {
         let fixture = ToolFixture::new();
         let registry = fixture.registry();
@@ -357,23 +357,24 @@ mod ripgrep_cancellation {
                 parse_json(r#"{"code":"return await tools.grep({pattern: 'waiting'})"}"#).unwrap(),
                 fixture.context(),
             );
-            tokio::pin!(execution);
-            let started = tokio::time::timeout(Duration::from_secs(2), async {
+            use futures_util::FutureExt;
+            let mut execution = std::pin::pin!(execution.fuse());
+            let started = ycoding_core::exec::timeout(Duration::from_secs(2), async {
                 loop {
                     if let Some(child) = pid(&fixture.root, "waiting") {
                         break child;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    ycoding_core::exec::sleep(Duration::from_millis(10)).await;
                 }
             });
-            let child = tokio::select! {
-                child = started => child.ok(),
-                _ = &mut execution => None,
+            let child = futures_util::select! {
+                child = started.fuse() => child.ok(),
+                _ = execution.as_mut() => None,
             };
             match child {
                 Some(child) => {
                     let started = Instant::now();
-                    tokio::time::timeout(Duration::from_millis(300), execution)
+                    ycoding_core::exec::timeout(Duration::from_millis(300), execution)
                         .await
                         .is_err()
                         .then(|| (child, started.elapsed()))

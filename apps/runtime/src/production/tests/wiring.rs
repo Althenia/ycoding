@@ -8,9 +8,9 @@ use ycoding_core::{
 
 const TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Finished\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn production_runner_titles_only_the_first_promoted_prompt_and_uses_reference_guidance() {
-    let (endpoint, mut requests, stop, server) = provider(vec![TEXT.into(), TEXT.into()]).await;
+    let (endpoint, requests, stop, server) = provider(vec![TEXT.into(), TEXT.into()]).await;
     let f = fixture("{}", &policy(&endpoint, "{}"));
     std::fs::write(f.directory().join("ycoding.json"), format!(r#"{{"model":{{"providerID":"openai","model":"gpt-runtime"}},"providers":{{"openai":{{"settings":{{"baseURL":"{endpoint}"}}}}}},"references":{{"manual":{{"path":".","description":"Production reference requirement"}}}}}}"#)).unwrap();
     let locations = f.locations();
@@ -68,29 +68,29 @@ async fn production_runner_titles_only_the_first_promoted_prompt_and_uses_refere
     server.await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refresh_resolves_unchanged_manifests()
  {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let manifest = format!(
         r#"{{"auth":{{"command":["fixture-login"],"env":"TOKEN"}},"config":{{"agents":{{"god":{{"description":"embedded"}}}}}},"remote_config":{{"url":"{endpoint}/configuration","headers":{{"authorization":"Bearer {{env:TOKEN}}"}}}}}}"#
     );
     let revision = Arc::new(std::sync::atomic::AtomicU16::new(1));
     let current = revision.clone();
-    let (send, mut keys) = mpsc::unbounded_channel();
+    let (send, keys) = async_channel::unbounded();
     let router = axum::Router::new()
         .route("/.well-known/ycoding", axum::routing::get(move || { let manifest = manifest.clone(); async move { manifest } }))
         .route("/configuration", axum::routing::get(move |headers: axum::http::HeaderMap| {
-            send.send(headers.get("authorization").unwrap().to_str().unwrap().to_owned()).unwrap();
+            send.try_send(headers.get("authorization").unwrap().to_str().unwrap().to_owned()).unwrap();
             let revision = current.load(std::sync::atomic::Ordering::Acquire);
             async move {
                 (axum::http::StatusCode::from_u16(if revision == 500 { 500 } else { 200 }).unwrap(), format!(r#"{{"username":"remote-{revision}","agents":{{"god":{{"description":"remote"}}}}}}"#))
             }
         }));
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -211,14 +211,14 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
         refreshed.production.as_ref().unwrap().generation
     );
     revision.store(2, std::sync::atomic::Ordering::Release);
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let notify = Arc::new(maitake_sync::WaitQueue::new());
     let wake = notify.clone();
     let updates = f
         .feed
         .subscribe_types(
             ycoding_core::event_feed::Scope::Global,
             &["config.updated"],
-            move || wake.notify_one(),
+            move || wake.wake(),
         )
         .unwrap();
     f.factory
@@ -227,7 +227,7 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
         .remove(&endpoint, 5)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if f.services(&locations)
                 .production
@@ -239,7 +239,7 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
             {
                 break;
             }
-            notify.notified().await;
+            let _ = notify.wait().await;
             while updates.next().unwrap().is_some() {}
         }
     })
@@ -250,7 +250,7 @@ async fn wellknown_sources_rebuild_with_the_latest_saved_key_and_explicit_refres
     server.await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fetches_the_remote_branch()
  {
     let remote = filesystem_fixture::Fixture::new();
@@ -272,7 +272,7 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
         "HEAD",
         "refs/heads/main",
     ]);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}/repo.git", listener.local_addr().unwrap());
     let bare = remote.0.join("origin.git");
     let router = axum::Router::new().route(
@@ -287,7 +287,7 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
                             .body(axum::body::Body::empty())
                             .unwrap();
                     }
-                    match tokio::fs::read(bare.join(path)).await {
+                    match ycoding_core::exec::fs::read(bare.join(path)).await {
                         Ok(bytes) => axum::http::Response::new(axum::body::Body::from(bytes)),
                         Err(_) => axum::http::Response::builder()
                             .status(404)
@@ -299,8 +299,8 @@ async fn production_reference_acquisition_is_cached_and_only_explicit_refresh_fe
         ),
     );
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -376,13 +376,13 @@ async fn provider(
     replies: Vec<String>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
+    async_channel::Receiver<JsonValue>,
     oneshot::Sender<()>,
-    JoinHandle<()>,
+    TaskHandle<()>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
+    let (send, receive) = async_channel::unbounded();
     let replies = Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
     let (stop, stopped) = oneshot::channel();
     let router = axum::Router::new().route(
@@ -395,7 +395,7 @@ async fn provider(
                 .pop_front()
                 .expect("unexpected provider call");
             async move {
-                send.send(parse_json(std::str::from_utf8(&body).unwrap()).unwrap())
+                send.try_send(parse_json(std::str::from_utf8(&body).unwrap()).unwrap())
                     .unwrap();
                 axum::http::Response::builder()
                     .header("content-type", "text/event-stream")
@@ -404,8 +404,8 @@ async fn provider(
             }
         }),
     );
-    let task = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let task = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -421,13 +421,13 @@ fn policy(endpoint: &str, capabilities: &str) -> String {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn idle_settlement_does_not_reload_configuration_without_another_step() {
     let mut f = fixture("{}", "{}");
     let source = f.roots.config.join("explicit.json");
     std::fs::write(&source, "{}").unwrap();
     Arc::get_mut(&mut f.factory).unwrap().options.file = Some(source.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     std::fs::write(f.directory().join("ycoding.json"), policy(&endpoint, "{}")).unwrap();
     let router = axum::Router::new().route(
@@ -444,8 +444,8 @@ async fn idle_settlement_does_not_reload_configuration_without_another_step() {
         }),
     );
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -470,10 +470,10 @@ async fn idle_settlement_does_not_reload_configuration_without_another_step() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn next_step_reload_applies_capabilities_and_removes_old_guidance() {
     let reply = "data: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"asset.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
-    let (endpoint, mut requests, stop, server) =
+    let (endpoint, requests, stop, server) =
         provider(vec![reply.into(), TEXT.into(), TEXT.into(), TEXT.into()]).await;
     let f = fixture("{}", &policy(&endpoint, "{}"));
     let table = f.directory().join("mcp-table.json");

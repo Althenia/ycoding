@@ -11,7 +11,7 @@ use ycoding_core::ycoding_schema::{
 use ycoding_protocol::v5;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(Duration::from_secs(60), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -74,7 +74,7 @@ fn reply(session: &str, id: &str, reply: v5::PermissionReply) -> v5::SessionPerm
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn permission_requests_are_asked_listed_replied_and_never_cross_sessions() {
     bounded(async {
         insert_session("ses_perm_a", "/loc/perm", None).await;
@@ -334,7 +334,7 @@ fn reject(session: &str, id: &str, message: Option<&str>) -> v5::SessionPermissi
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn request_scoped_rejection_settles_only_the_named_permission() {
     bounded(async {
         insert_session("ses_perm_reject_a", "/loc/perm-reject", None).await;
@@ -402,7 +402,7 @@ async fn request_scoped_rejection_settles_only_the_named_permission() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn workspaces_are_separate_location_graphs() {
     bounded(async {
         insert_session("ses_ws_plain", "/loc/ws", None).await;
@@ -474,7 +474,7 @@ fn question_request(id: &str, session: &str) -> question::Request {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn questions_are_listed_replied_and_rejected_only_through_their_owning_session() {
     bounded(async {
         insert_session("ses_q_a", "/loc/question", None).await;
@@ -643,7 +643,7 @@ fn review(session: &str, command: &str) -> Input {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_location() {
     bounded(async {
         insert_session("ses_g_root", "/loc/guard", None).await;
@@ -812,7 +812,7 @@ async fn guardrail_reviews_are_listed_counted_and_replied_through_the_session_lo
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn guardrail_always_reply_records_a_durable_directory_approval_for_the_root_family() {
     use ycoding_core::ycoding_store::{
         IndexOrder, IndexQuery, KeyPart, session::EventTable, tuple_key,

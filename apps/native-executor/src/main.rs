@@ -1,13 +1,11 @@
 use native_executor::{native::Native, server::serve};
-use std::{
-    env, io,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(unix)]
+use std::path::Path;
+use std::{env, io, path::PathBuf, sync::Arc};
 
 const USAGE: &str = "native-executor [app-server] --registration PATH --workspace DIRECTORY [--listen stdio://|unix://ABSOLUTE_PATH]";
 
-#[tokio::main]
+#[compio::main]
 async fn main() -> io::Result<()> {
     ycoding_crash::install(
         "native-executor",
@@ -57,8 +55,8 @@ async fn main() -> io::Result<()> {
     match listen.to_str() {
         Some("stdio://") => {
             serve(
-                tokio::io::stdin(),
-                tokio::io::stdout(),
+                compio::fs::stdin(),
+                compio::fs::stdout(),
                 Arc::new(Native::new(registration, workspace.clone())),
                 &workspace,
                 home,
@@ -98,23 +96,129 @@ async fn socket(path: &Path, registration: &Path, workspace: &Path, home: &Path)
     if !dir.is_dir() || dir.mode() & 0o077 != 0 {
         return Err(io::Error::other("Socket directory must be private (0700)"));
     }
-    let listener = tokio::net::UnixListener::bind(path)?;
+    let listener = compio::net::UnixListener::bind(path).await?;
     let file = std::fs::symlink_metadata(path)?;
     let _owned = SocketFile(path.to_owned(), (file.dev(), file.ino()));
     if file.uid() != dir.uid() {
         return Err(io::Error::other("Socket directory has a different owner"));
     }
     eprintln!("Listening on the private app-server socket");
-    let mut clients = tokio::task::JoinSet::new();
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+    let mut incoming = listener.incoming();
+    let mut clients = FuturesUnordered::new();
+    let mut ctrl_c = std::pin::pin!(compio::signal::ctrl_c().fuse());
+    let mut terminate = std::pin::pin!(compio::signal::unix::signal(libc::SIGTERM).fuse());
     loop {
-        tokio::select! {
-            _=tokio::signal::ctrl_c()=>return Ok(()), _=terminate.recv()=>return Ok(()),
-            Some(_)=clients.join_next(),if !clients.is_empty()=>{},
-            next=listener.accept()=>{let(stream,_)=next?;if stream.peer_cred()?.uid()!=file.uid(){continue}
-                let workspace=workspace.to_owned();let native=Arc::new(Native::new(registration.to_owned(),workspace.clone()));let home=home.to_owned();
-                clients.spawn(async move{let(input,output)=stream.into_split();serve(input,output,native,&workspace,home).await});
+        futures_util::select! {
+            _ = ctrl_c => return Ok(()),
+            _ = terminate => return Ok(()),
+            _ = clients.select_next_some() => {},
+            next = incoming.select_next_some() => {
+                let stream = next?;
+                if peer_uid(&stream)? != file.uid() {
+                    continue;
+                }
+                let workspace = workspace.to_owned();
+                let native = Arc::new(Native::new(registration.to_owned(), workspace.clone()));
+                let home = home.to_owned();
+                clients.push(compio::runtime::spawn(async move {
+                    let (input, output) = stream.into_split();
+                    serve(input, output, native, &workspace, home).await
+                }));
             }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn peer_uid(stream: &compio::net::UnixStream) -> io::Result<libc::uid_t> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "aix",
+    ))]
+    {
+        let mut uid = std::mem::MaybeUninit::uninit();
+        let mut gid = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::getpeereid(stream.as_raw_fd(), uid.as_mut_ptr(), gid.as_mut_ptr()) } == 0
+        {
+            Ok(unsafe { uid.assume_init() })
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "openbsd",
+        target_os = "redox",
+        target_os = "haiku",
+        target_os = "cygwin",
+    ))]
+    {
+        #[cfg(target_os = "openbsd")]
+        use libc::sockpeercred as ucred;
+        #[cfg(not(target_os = "openbsd"))]
+        use libc::ucred;
+        let mut cred = ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<ucred>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if ret == 0 && len as usize == std::mem::size_of::<ucred>() {
+            Ok(cred.uid)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        let mut cred = libc::unpcbid {
+            unp_pid: 0,
+            unp_euid: 0,
+            unp_egid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::unpcbid>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::LOCAL_PEEREID,
+                (&raw mut cred).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if ret == 0 && len as usize == std::mem::size_of::<libc::unpcbid>() {
+            Ok(cred.unp_euid)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        let mut cred = std::ptr::null_mut();
+        if unsafe { libc::getpeerucred(stream.as_raw_fd(), &raw mut cred) } == 0 {
+            let uid = unsafe { libc::ucred_geteuid(cred) };
+            unsafe { libc::ucred_free(cred) };
+            Ok(uid)
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 }

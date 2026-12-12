@@ -62,6 +62,11 @@ mod guardrails;
 #[path = "session_support/mod.rs"]
 mod support;
 
+use compio::{
+    io::{AsyncBufRead, AsyncRead, AsyncWriteExt, BufReader},
+    net::TcpListener,
+};
+use maitake_sync::WaitQueue;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -69,11 +74,6 @@ use std::{
     process::Command,
     sync::{Arc, Mutex},
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::{Notify, mpsc},
 };
 use ycoding_ai::llm::{ToolOutput, ToolResultValue};
 use ycoding_core::{
@@ -121,7 +121,7 @@ use ycoding_schema::{
 const WAIT: Duration = Duration::from_secs(30);
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(WAIT, future)
+    ycoding_core::exec::timeout(WAIT, future)
         .await
         .expect("operation exceeded the bounded harness deadline")
 }
@@ -284,7 +284,7 @@ const BRANCH_MAP: &[(&str, &str)] = &[
     ("write", "valid+invalid+denied-zero-effect+error"),
 ];
 
-#[tokio::test]
+#[compio::test]
 async fn test045_active_tool_manifest_matches_branch_map_and_agent_sets() {
     let world = tool_world();
     let roots = Roots::development(&world.fixture.root).unwrap();
@@ -343,7 +343,7 @@ async fn test045_active_tool_manifest_matches_branch_map_and_agent_sets() {
     world.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test045_each_active_tool_drives_valid_invalid_denied_and_error_branches() {
     let world = tool_world();
     fs::write(world.fixture.root.join("note.txt"), "before\nneedle\n").unwrap();
@@ -519,7 +519,7 @@ struct Recorder {
     foreground: Mutex<Vec<Job>>,
 }
 impl Jobs for Recorder {
-    fn foreground(&self, job: &Job, _: Arc<Notify>) -> Lease {
+    fn foreground(&self, job: &Job, _: Arc<WaitQueue>) -> Lease {
         self.foreground.lock().unwrap().push(job.clone());
         Box::new(())
     }
@@ -605,7 +605,7 @@ fn structured(output: &ToolOutput) -> serde_json::Value {
     serde_json::from_str(&stringify_json(&output.structured)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test045_oversize_output_is_bounded_and_cancel_settles_without_effect() {
     let world = ShellWorld::new().await;
     let registry = world.fixture.registry();
@@ -705,19 +705,18 @@ async fn provider_server(
     replies: Vec<&'static str>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -734,11 +733,11 @@ async fn provider_server(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
-            send.send(
+            send.try_send(
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap(),
             )
@@ -747,7 +746,7 @@ async fn provider_server(
                 "HTTP/1.1 200 Response\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
@@ -859,7 +858,7 @@ async fn admit(service: &Service) {
 const TEXT_REPLY: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
 const READ_TOOL_REPLY: &str = "data: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_read\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
 
-#[tokio::test]
+#[compio::test]
 async fn test045_runner_promotes_provider_tool_call_through_real_read_to_consumer() {
     let fixture = ToolFixture::new();
     fixture.authority.session("ses_one", None, 0, false, None);
@@ -886,7 +885,7 @@ async fn test045_runner_promotes_provider_tool_call_through_real_read_to_consume
             Options::direct(),
         )
         .unwrap();
-    let (endpoint, mut requests, server) = provider_server(vec![READ_TOOL_REPLY, TEXT_REPLY]).await;
+    let (endpoint, requests, server) = provider_server(vec![READ_TOOL_REPLY, TEXT_REPLY]).await;
     let coordinator = Coordinator::new(Arc::new(runner_local(
         &store,
         &endpoint,
@@ -912,7 +911,7 @@ async fn test045_runner_promotes_provider_tool_call_through_real_read_to_consume
 // TEST-046: file, repository and shell effects.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[compio::test]
 async fn test046_file_repository_and_shell_effects_reach_the_consumer() {
     let world = tool_world();
     // Unicode content through write -> read, with the value forms accepted.
@@ -1029,7 +1028,7 @@ async fn test046_file_repository_and_shell_effects_reach_the_consumer() {
     shell.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
     use ycoding_core::session::{revert, snapshot::GitSnapshots};
     // Snapshot project with a tracked file, edited by a real runner tool call.
@@ -1084,7 +1083,7 @@ async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
         )
         .unwrap();
     const EDIT_TOOL_REPLY: &str = "data: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_edit\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"tracked.txt\\\",\\\"oldString\\\":\\\"original\\\",\\\"newString\\\":\\\"changed\\\"}\"}},{\"index\":1,\"id\":\"call_write\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"new file\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
-    let (endpoint, mut requests, server) = provider_server(vec![EDIT_TOOL_REPLY, TEXT_REPLY]).await;
+    let (endpoint, requests, server) = provider_server(vec![EDIT_TOOL_REPLY, TEXT_REPLY]).await;
     let snapshots = Arc::new(GitSnapshots::new(
         Arc::new(git::Service::new(16 * 1024 * 1024)),
         project_root.join("data"),
@@ -1163,7 +1162,7 @@ async fn test046_runner_revert_restores_real_edit_and_write_tool_effects() {
 // TEST-047: CodeMode.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[compio::test]
 async fn test047_codemode_domain_values_reach_tool_json_and_consumer() {
     let registry = Registry::new(
         Arc::new(ycoding_core::resources::tool_output_store::Store::new(
@@ -1277,7 +1276,7 @@ fn mcp_table_config(fixture: &ToolFixture, name: &str, table: serde_json::Value)
     state
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test048_mcp_stdio_and_http_peers_cover_catalog_auth_pagination_and_reconnect() {
     use ycoding_core::resources::mcp::client::{Connection, Hooks};
     // Real stdio peer driven by the shared mcp_table.py stand-in.
@@ -1366,7 +1365,7 @@ fn peer_skill_entry(name: &str, second: &str) -> serde_json::Value {
 
 struct HttpPeer {
     url: String,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
     reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -1375,21 +1374,20 @@ impl HttpPeer {
         Self::start(sse, None).await
     }
 
-    async fn start(sse: bool, discovery: Option<(Arc<Notify>, Arc<Notify>)>) -> Self {
+    async fn start(sse: bool, discovery: Option<(Arc<WaitQueue>, Arc<WaitQueue>)>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = reads.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let reads = counter.clone();
                 let discovery = discovery.clone();
-                tokio::spawn(async move {
+                ycoding_core::exec::spawn_local(async move {
                     let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
                     let headers_end = loop {
-                        let read = stream.read(&mut buffer).await.unwrap();
+                        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                         if read == 0 {
                             return;
                         }
@@ -1410,7 +1408,7 @@ impl HttpPeer {
                         })
                         .unwrap_or(0);
                     while request.len() < headers_end + length {
-                        let read = stream.read(&mut buffer).await.unwrap();
+                        let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                         if read == 0 {
                             return;
                         }
@@ -1425,7 +1423,7 @@ impl HttpPeer {
                             "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                             body.len()
                         );
-                        stream.write_all(response.as_bytes()).await.unwrap();
+                        stream.write_all(response.into_bytes()).await.0.unwrap();
                         return;
                     }
                     let body: serde_json::Value =
@@ -1433,7 +1431,7 @@ impl HttpPeer {
                             .unwrap();
                     if body.get("id").is_none() {
                         let response = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                        stream.write_all(response.as_bytes()).await.unwrap();
+                        stream.write_all(response.as_bytes()).await.0.unwrap();
                         return;
                     }
                     let params = &body["params"];
@@ -1455,8 +1453,8 @@ impl HttpPeer {
                         "tools/list" => {
                             if params.get("cursor").is_none() {
                                 if let Some((entered, release)) = discovery {
-                                    entered.notify_one();
-                                    release.notified().await;
+                                    entered.wake();
+                                    let _ = release.wait().await;
                                 }
                                 serde_json::json!({"tools": [{"name": "first", "inputSchema": {"type": "object"}}], "nextCursor": "page-2"})
                             } else {
@@ -1488,7 +1486,7 @@ impl HttpPeer {
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                                 payload.len()
                             );
-                            stream.write_all(response.as_bytes()).await.unwrap();
+                            stream.write_all(response.into_bytes()).await.0.unwrap();
                             return;
                         }
                     };
@@ -1507,8 +1505,9 @@ impl HttpPeer {
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
                         payload.len()
                     );
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                });
+                    stream.write_all(response.into_bytes()).await.0.unwrap();
+                })
+                .detach();
             }
         });
         Self { url, task, reads }
@@ -1529,15 +1528,15 @@ impl HttpPeer {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp_calls() {
     use ycoding_core::{resources::mcp, tools::builtin::mcp::McpTools};
     use ycoding_schema::DomainEncode;
 
     let fixture = ToolFixture::new();
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let peer = HttpPeer::start(false, Some((entered.clone(), release.clone()))).await;
+    let entered = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
+    let mut peer = HttpPeer::start(false, Some((entered.clone(), release.clone()))).await;
     let service = Arc::new(
         mcp::Service::new(
             &[ycoding_core::resources::config::Entry::Document {
@@ -1592,7 +1591,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
         fixture.policy.clone(),
         None,
     );
-    within(entered.notified()).await;
+    let _ = within(entered.wait()).await;
 
     let invoke = |code: &str| {
         let registry = registry.clone();
@@ -1607,7 +1606,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
         }
     };
     let start = std::time::Instant::now();
-    let builtin = tokio::time::timeout(
+    let builtin = ycoding_core::exec::timeout(
         Duration::from_secs(1),
         invoke(
             r#"
@@ -1623,7 +1622,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
         start.elapsed()
     );
     assert!(!registry.available(&[]).contains("peer_first"));
-    release.notify_one();
+    release.wake();
     let builtin =
         builtin.expect("the built-in program must settle before MCP discovery is released");
     let ToolResultValue::Text(JsonValue::String(text)) = builtin.result else {
@@ -1636,7 +1635,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
 
     within(async {
         while !registry.available(&[]).contains("peer_first") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await;
@@ -1667,7 +1666,7 @@ async fn execute_finishes_while_mcp_discovery_is_pending_and_uses_policy_for_mcp
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test048_http_peer_auth_pagination_deadline_elicitation_and_denied_effect() {
     use ycoding_core::resources::mcp::client::{Connection, Hooks};
     let fixture = ToolFixture::new();
@@ -1675,7 +1674,7 @@ async fn test048_http_peer_auth_pagination_deadline_elicitation_and_denied_effec
     // HTTP and SSE peers: auth failure first, then auth success with a
     // paginated catalog and resource read.
     for sse in [false, true] {
-        let peer = HttpPeer::new(sse).await;
+        let mut peer = HttpPeer::new(sse).await;
         let rejected = Connection::connect(
             "http-peer",
             &peer.config(Some("wrong")),
@@ -1845,7 +1844,7 @@ for line in sys.stdin:
         fixture.policy.clone(),
         None,
     );
-    let advertised = tokio::time::timeout(WAIT, async {
+    let advertised = ycoding_core::exec::timeout(WAIT, async {
         loop {
             if registry
                 .materialize(&[])
@@ -1855,7 +1854,7 @@ for line in sys.stdin:
             {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -1910,7 +1909,7 @@ fn git_output(directory: &std::path::Path, args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test046_git_worktree_and_project_copy_outcomes_are_inspected() {
     use ycoding_core::platform::{project_copy, worktree};
     let world = tool_world();
@@ -2075,7 +2074,7 @@ async fn pty_until(
     .await
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test046_pty_input_resize_output_status_disconnect_cancel_and_shutdown() {
     use ycoding_core::platform::{
         process,
@@ -2225,22 +2224,50 @@ async fn test046_pty_input_resize_output_status_disconnect_cancel_and_shutdown()
     fixture.cleanup();
 }
 
+struct OrphanLines(BufReader<compio::process::ChildStdout>);
+
+impl OrphanLines {
+    fn new(stdout: compio::process::ChildStdout) -> Self {
+        Self(BufReader::new(stdout))
+    }
+
+    async fn read_line(&mut self, out: &mut String) -> std::io::Result<usize> {
+        let mut bytes = Vec::new();
+        loop {
+            let buf = self.0.fill_buf().await?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                bytes.extend_from_slice(&buf[..=pos]);
+                self.0.consume(pos + 1);
+                break;
+            }
+            let len = buf.len();
+            bytes.extend_from_slice(buf);
+            self.0.consume(len);
+        }
+        let text = String::from_utf8(bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let len = text.len();
+        out.push_str(&text);
+        Ok(len)
+    }
+}
+
 struct OrphanTree {
-    child: tokio::process::Child,
+    child: Option<compio::process::Child>,
     pid: u32,
-    lines: tokio::io::BufReader<tokio::process::ChildStdout>,
+    lines: OrphanLines,
 }
 
 impl OrphanTree {
     async fn new(script: &str) -> Self {
-        use tokio::io::AsyncBufReadExt;
-        let mut command = tokio::process::Command::new("/bin/sh");
-        command
-            .args(["-c", script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
+        let mut command = compio::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command.stdin(std::process::Stdio::null()).unwrap();
+        command.stdout(std::process::Stdio::piped()).unwrap();
+        command.stderr(std::process::Stdio::null()).unwrap();
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
@@ -2250,12 +2277,20 @@ impl OrphanTree {
             });
         }
         let mut child = command.spawn().unwrap();
-        let pid = child.id().unwrap();
-        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let pid = child.id();
+        let mut lines = OrphanLines::new(child.stdout.take().unwrap());
         let mut ready = String::new();
         within(lines.read_line(&mut ready)).await.unwrap();
         assert_eq!(ready, "READY\n");
-        Self { child, pid, lines }
+        Self {
+            child: Some(child),
+            pid,
+            lines,
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.take().unwrap().wait().await
     }
 }
 
@@ -2267,10 +2302,9 @@ impl Drop for OrphanTree {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test046_restart_reconciles_orphaned_shell_trees_and_retains_the_lost_notice() {
     use std::os::unix::process::ExitStatusExt;
-    use tokio::io::AsyncBufReadExt;
     use ycoding_core::platform::{
         process,
         shell::ledger::{self, Ledger, Process},
@@ -2368,10 +2402,8 @@ async fn test046_restart_reconciles_orphaned_shell_trees_and_retains_the_lost_no
     };
     assert!(process::is_alive(tree.pid).unwrap() && process::is_alive(descendant).unwrap());
     assert!(row(&store, "sh_restart_tree").unwrap().time_lost.is_none());
-    let (report, status) = tokio::join!(
-        ledger.reconcile(Duration::from_millis(100)),
-        tree.child.wait()
-    );
+    let (report, status) =
+        futures_util::join!(ledger.reconcile(Duration::from_millis(100)), tree.wait());
     let report = report.unwrap();
     assert!(!report.process_list_unavailable);
     assert!(
@@ -2382,7 +2414,7 @@ async fn test046_restart_reconciles_orphaned_shell_trees_and_retains_the_lost_no
     assert_eq!(status.unwrap().signal(), Some(libc::SIGTERM));
     within(async {
         while process::is_alive(descendant).unwrap() {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await;
@@ -2426,7 +2458,7 @@ async fn test046_restart_reconciles_orphaned_shell_trees_and_retains_the_lost_no
 // TEST-048 (continued): killed peer, reconnect and skill traversal.
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[compio::test]
 async fn test048_killed_stdio_peer_is_stale_fails_closed_and_reconnects_on_a_fresh_process() {
     use ycoding_core::{
         platform::process,
@@ -2473,7 +2505,7 @@ async fn test048_killed_stdio_peer_is_stale_fails_closed_and_reconnects_on_a_fre
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     within(async {
         while !connection.is_closed() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -2487,7 +2519,7 @@ async fn test048_killed_stdio_peer_is_stale_fails_closed_and_reconnects_on_a_fre
     connection.close().await.unwrap();
     within(async {
         while process::is_alive(pid).unwrap() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
     })
     .await;
@@ -2509,7 +2541,7 @@ async fn test048_killed_stdio_peer_is_stale_fails_closed_and_reconnects_on_a_fre
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test048_service_disconnect_and_killed_peer_fail_the_held_tool_until_reconnect() {
     use ycoding_core::resources::mcp::client::Hooks;
     let fixture = ToolFixture::new();
@@ -2564,7 +2596,7 @@ async fn test048_service_disconnect_and_killed_peer_fail_the_held_tool_until_rec
                 .iter()
                 .any(|definition| definition.name.as_str() == Some("svc_act"))
             {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -2615,13 +2647,13 @@ fn state_pattern(fixture: &ToolFixture, name: &str) -> String {
         .into_owned()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn test048_skill_resource_traversal_and_stale_origin_reject_before_any_peer_fetch() {
     use ycoding_core::resources::mcp::client::{Connection, Error, Hooks};
     use ycoding_schema::mcp_skill::Reason;
     let fixture = ToolFixture::new();
     for sse in [false, true] {
-        let peer = HttpPeer::new(sse).await;
+        let mut peer = HttpPeer::new(sse).await;
         let connection = within(Connection::connect(
             "skills-peer",
             &peer.config(Some("good")),
@@ -2687,7 +2719,7 @@ async fn test048_skill_resource_traversal_and_stale_origin_reject_before_any_pee
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn patch_and_project_prompts_reach_direct_calls_and_code_mode_search() {
     let world = tool_world();
     let _project = world

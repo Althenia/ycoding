@@ -1,13 +1,15 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    task::{JoinHandle, JoinSet},
-};
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::resources::{
     credential,
     mcp::client::{Connection, Hooks},
@@ -18,7 +20,7 @@ use ycoding_store::{Catalog, Metadata, Options, Store, resources};
 struct Server {
     url: String,
     state: Arc<Mutex<State>>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 #[derive(Default)]
 struct State {
@@ -47,53 +49,93 @@ impl Server {
         let base = url.clone();
         let state = Arc::new(Mutex::new(State::default()));
         let observed = state.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
-                tokio::select! {
-                    incoming = listener.accept() => {
-                        let (mut stream, _) = incoming.unwrap();
-                        let state = observed.clone(); let base = base.clone();
-                        connections.spawn(async move {
-                            let mut request = Vec::new(); let mut buffer = [0; 4096];
-                            let end = loop { let len = stream.read(&mut buffer).await.unwrap(); if len == 0 { return; } request.extend_from_slice(&buffer[..len]); if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") { break end + 4; } };
-                            let headers = String::from_utf8(request[..end].to_vec()).unwrap();
-                            let mut parts = headers.split_whitespace(); let method = parts.next().unwrap(); let path = parts.next().unwrap();
-                            let len = headers.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).map(|(_, value)| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
-                            while request.len() < end + len { let len = stream.read(&mut buffer).await.unwrap(); assert_ne!(len, 0); request.extend_from_slice(&buffer[..len]); }
-                            let raw = String::from_utf8(request[end..end+len].to_vec()).unwrap();
-                            let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                            let (status, body) = {
-                                let mut state = state.lock().unwrap(); state.requests.push((method.into(), path.into(), headers.clone(), if body.is_null() { json!(raw) } else { body.clone() }));
-                                match path {
-                                    "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault==Some("server") => (503,json!({})),
-                                    "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault==Some("malformed") => (200,json!({"resource":1})),
-                                    "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" => (200, json!({"resource":format!("{base}/mcp"),"authorization_servers":[format!("{base}/issuer{}",if state.issuer_dialect_path {"/openid-configuration"} else {""})],"scopes_supported":["tools"]})),
-                                    "/.well-known/oauth-authorization-server/issuer" | "/.well-known/oauth-authorization-server/issuer/openid-configuration" | "/.well-known/oauth-authorization-server" => (200, json!({"issuer":if state.opaque_issuer {"opaque-issuer".to_owned()} else {format!("{base}/issuer")},"authorization_endpoint":if state.unsafe_endpoint { "javascript:alert(1)".to_owned() } else { format!("{base}/authorize") },"token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register"),"response_types_supported":if state.malformed_metadata {json!(["code",1])} else {json!(["code"])},"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_post","client_secret_basic"],"scopes_supported":["tools","offline_access"],"authorization_response_iss_parameter_supported":state.iss_supported})),
-                                    "/register" => (201, json!({"client_id":"fixture-client","client_secret":"fixture-client-secret","token_endpoint_auth_method":"client_secret_post","redirect_uris":if state.malformed_registration {json!("invalid")} else {body["redirect_uris"].clone()},"unknown_registration_field":"must-be-discarded"})),
-                                    "/token" => {
-                                        let form: BTreeMap<_,_> = url::form_urlencoded::parse(raw.as_bytes()).into_owned().collect();
-                                        if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
-                                            if state.rejected_refresh { (400, json!({"error":"invalid_grant","error_description":"fixture rejected"})) } else { (200, json!({"access_token":if state.same_token {"fixture-access"} else {"fixture-fresh"},"token_type":"Bearer","expires_in":3600})) }
-                                        } else if form.get("code_verifier").map(|verifier| ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref().to_vec()) != state.verifier.as_ref().map(|value| decode_url_base64(value)) {
-                                            (400, json!({"error":"invalid_grant"}))
-                                        } else { (200, json!({"access_token":"fixture-access","refresh_token":"fixture-refresh","token_type":"Bearer","expires_in":3600,"scope":"tools offline_access"})) }
-                                    },
-                                    "/mcp" if body["method"]=="prompts/get" && !state.scope_challenges.is_empty() => {state.response_scope=Some(state.scope_challenges.remove(0));(403,json!({}))},
-                                    "/mcp" if state.always_reject || state.reject_next || !headers.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-fresh") || line.eq_ignore_ascii_case("authorization: Bearer fixture-access")) => { state.reject_next=false; (401, json!({})) },
-                                    "/mcp" if body.get("id").is_none() => (202, json!({})),
-                                    "/mcp" => (200, json!({"jsonrpc":"2.0","id":body["id"],"result": match body["method"].as_str().unwrap() {"initialize"=>json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"auth-fixture","version":"1"},"capabilities":if state.registered_tools {json!({"tools":{},"prompts":{}})} else {json!({})}}), "tools/list"=>json!({"tools":[]}), "prompts/list"=>json!({"prompts":[]}), "prompts/get"=>json!({"messages":[{"role":"user","content":{"type":"text","text":"ok"}}]}), _=>json!({})}})),
-                                    _ => (404, json!({})),
-                                }
-                            };
-                            let raw = if status == 202 { String::new() } else { body.to_string() };
-                            if matches!(path,"/.well-known/oauth-protected-resource/mcp" | "/challenge-meta") && state.lock().unwrap().resource_fault==Some("network") {return;}
-                            let challenge={let mut state=state.lock().unwrap();if let Some(scope)=state.response_scope.take() {format!("Bearer error=\"insufficient_scope\", resource_metadata=\"{base}/challenge-meta\", scope=\"{scope}\"")} else if state.challenge_override {format!("Bearer resource_metadata=\"{base}/challenge-meta\", scope=\"challenge\"")} else {format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"")}};
-                            stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: {challenge}\r\nConnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
-                        });
-                    },
-                    complete = connections.join_next(), if !connections.is_empty() => { complete.unwrap().unwrap(); },
-                }
+                let incoming = if connections.is_empty() {
+                    listener.accept().await
+                } else {
+                    let next = futures_util::select! {
+                        incoming = listener.accept().fuse() => Some(incoming),
+                        complete = connections.join_next().fuse() => {
+                            complete.unwrap().unwrap();
+                            None
+                        }
+                    };
+                    let Some(incoming) = next else {
+                        continue;
+                    };
+                    incoming
+                };
+                let (mut stream, _) = incoming.unwrap();
+                let state = observed.clone();
+                let base = base.clone();
+                connections.spawn(async move {
+                    let mut request = Vec::new();
+                    let end = loop {
+                        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                        let len = res.unwrap();
+                        if len == 0 {
+                            return;
+                        }
+                        request.extend_from_slice(&buffer[..len]);
+                        if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                            break end + 4;
+                        }
+                    };
+                    let headers = String::from_utf8(request[..end].to_vec()).unwrap();
+                    let mut parts = headers.split_whitespace();
+                    let method = parts.next().unwrap();
+                    let path = parts.next().unwrap();
+                    let len = headers.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("content-length")).map(|(_, value)| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    while request.len() < end + len {
+                        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+                        let len = res.unwrap();
+                        assert_ne!(len, 0);
+                        request.extend_from_slice(&buffer[..len]);
+                    }
+                    let raw = String::from_utf8(request[end..end + len].to_vec()).unwrap();
+                    let body = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                    let (status, body) = {
+                        let mut state = state.lock().unwrap();
+                        state.requests.push((method.into(), path.into(), headers.clone(), if body.is_null() { json!(raw) } else { body.clone() }));
+                        match path {
+                            "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault == Some("server") => (503, json!({})),
+                            "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" if state.resource_fault == Some("malformed") => (200, json!({"resource":1})),
+                            "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta" => (200, json!({"resource":format!("{base}/mcp"),"authorization_servers":[format!("{base}/issuer{}",if state.issuer_dialect_path {"/openid-configuration"} else {""})],"scopes_supported":["tools"]})),
+                            "/.well-known/oauth-authorization-server/issuer" | "/.well-known/oauth-authorization-server/issuer/openid-configuration" | "/.well-known/oauth-authorization-server" => (200, json!({"issuer":if state.opaque_issuer {"opaque-issuer".to_owned()} else {format!("{base}/issuer")},"authorization_endpoint":if state.unsafe_endpoint { "javascript:alert(1)".to_owned() } else { format!("{base}/authorize") },"token_endpoint":format!("{base}/token"),"registration_endpoint":format!("{base}/register"),"response_types_supported":if state.malformed_metadata {json!(["code",1])} else {json!(["code"])},"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_post","client_secret_basic"],"scopes_supported":["tools","offline_access"],"authorization_response_iss_parameter_supported":state.iss_supported})),
+                            "/register" => (201, json!({"client_id":"fixture-client","client_secret":"fixture-client-secret","token_endpoint_auth_method":"client_secret_post","redirect_uris":if state.malformed_registration {json!("invalid")} else {body["redirect_uris"].clone()},"unknown_registration_field":"must-be-discarded"})),
+                            "/token" => {
+                                let form: BTreeMap<_, _> = url::form_urlencoded::parse(raw.as_bytes()).into_owned().collect();
+                                if form.get("grant_type").map(String::as_str) == Some("refresh_token") {
+                                    if state.rejected_refresh { (400, json!({"error":"invalid_grant","error_description":"fixture rejected"})) } else { (200, json!({"access_token":if state.same_token {"fixture-access"} else {"fixture-fresh"},"token_type":"Bearer","expires_in":3600})) }
+                                } else if form.get("code_verifier").map(|verifier| ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref().to_vec()) != state.verifier.as_ref().map(|value| decode_url_base64(value)) {
+                                    (400, json!({"error":"invalid_grant"}))
+                                } else { (200, json!({"access_token":"fixture-access","refresh_token":"fixture-refresh","token_type":"Bearer","expires_in":3600,"scope":"tools offline_access"})) }
+                            },
+                            "/mcp" if body["method"] == "prompts/get" && !state.scope_challenges.is_empty() => { state.response_scope = Some(state.scope_challenges.remove(0)); (403, json!({})) },
+                            "/mcp" if state.always_reject || state.reject_next || !headers.lines().any(|line| line.eq_ignore_ascii_case("authorization: Bearer fixture-fresh") || line.eq_ignore_ascii_case("authorization: Bearer fixture-access")) => { state.reject_next = false; (401, json!({})) },
+                            "/mcp" if body.get("id").is_none() => (202, json!({})),
+                            "/mcp" => (200, json!({"jsonrpc":"2.0","id":body["id"],"result": match body["method"].as_str().unwrap() {"initialize"=>json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"auth-fixture","version":"1"},"capabilities":if state.registered_tools {json!({"tools":{},"prompts":{}})} else {json!({})}}), "tools/list"=>json!({"tools":[]}), "prompts/list"=>json!({"prompts":[]}), "prompts/get"=>json!({"messages":[{"role":"user","content":{"type":"text","text":"ok"}}]}), _=>json!({})}})),
+                            _ => (404, json!({})),
+                        }
+                    };
+                    let raw = if status == 202 { String::new() } else { body.to_string() };
+                    if matches!(path, "/.well-known/oauth-protected-resource/mcp" | "/challenge-meta") && state.lock().unwrap().resource_fault == Some("network") {
+                        return;
+                    }
+                    let challenge = {
+                        let mut state = state.lock().unwrap();
+                        if let Some(scope) = state.response_scope.take() {
+                            format!("Bearer error=\"insufficient_scope\", resource_metadata=\"{base}/challenge-meta\", scope=\"{scope}\"")
+                        } else if state.challenge_override {
+                            format!("Bearer resource_metadata=\"{base}/challenge-meta\", scope=\"challenge\"")
+                        } else {
+                            format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"")
+                        }
+                    };
+                    stream.write_all(format!("HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: {challenge}\r\nConnection: close\r\n\r\n{raw}", raw.len())).await.0.unwrap();
+                });
             }
         });
         Self { url, state, task }
@@ -105,7 +147,7 @@ impl Server {
         )
         .unwrap()
     }
-    async fn close(self) {
+    async fn close(mut self) {
         self.task.abort();
         assert!(self.task.await.unwrap_err().is_cancelled());
     }
@@ -138,7 +180,7 @@ fn decode_url_base64(value: &str) -> Vec<u8> {
     bytes
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dynamic_registration_pkce_callback_and_credential_persistence() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -175,9 +217,13 @@ async fn dynamic_registration_pkce_callback_and_credential_persistence() {
         .query_pairs_mut()
         .append_pair("state", &params["state"])
         .append_pair("code", "fixture-code");
-    let (result, response) = tokio::join!(
+    let (result, response) = futures_util::join!(
         attempt.finish(),
-        reqwest::Client::new().get(callback).send()
+        ycoding_core::exec::http_client()
+            .unwrap()
+            .get(callback)
+            .unwrap()
+            .send()
     );
     assert!(response.unwrap().status().is_success());
     let value = result.unwrap();
@@ -240,7 +286,7 @@ async fn dynamic_registration_pkce_callback_and_credential_persistence() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callback_state_mismatch_never_exchanges_or_persists_tokens() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -255,9 +301,13 @@ async fn callback_state_mismatch_never_exchanges_or_persists_tokens() {
         .query_pairs_mut()
         .append_pair("state", "wrong-state")
         .append_pair("code", "fixture-code");
-    let (result, response) = tokio::join!(
+    let (result, response) = futures_util::join!(
         attempt.finish(),
-        reqwest::Client::new().get(callback).send()
+        ycoding_core::exec::http_client()
+            .unwrap()
+            .get(callback)
+            .unwrap()
+            .send()
     );
     assert_eq!(response.unwrap().status(), 400);
     assert!(matches!(result, Err(oauth::Error::StateMismatch)));
@@ -273,7 +323,7 @@ async fn callback_state_mismatch_never_exchanges_or_persists_tokens() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_rotates_same_credential_preserves_refresh_and_invalidates_rejection() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -311,7 +361,7 @@ async fn refresh_rotates_same_credential_preserves_refresh_and_invalidates_rejec
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_stored_client_information_is_rejected_without_exchange_or_credential_changes() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -421,7 +471,7 @@ fn sdk_expiry_coercion_preserves_fractional_seconds_and_numeric_strings() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsafe_authorization_url_is_rejected_before_registration_or_redirect() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -445,7 +495,7 @@ async fn unsafe_authorization_url_is_rejected_before_registration_or_redirect() 
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn initialization_challenge_refreshes_and_reconnects_once() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -511,7 +561,7 @@ async fn initialization_challenge_refreshes_and_reconnects_once() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn static_client_skips_registration_and_uses_basic_authentication() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -542,9 +592,13 @@ async fn static_client_skips_registration_and_uses_basic_authentication() {
         .query_pairs_mut()
         .append_pair("state", &params["state"])
         .append_pair("code", "fixture-code");
-    let (result, response) = tokio::join!(
+    let (result, response) = futures_util::join!(
         attempt.finish(),
-        reqwest::Client::new().get(callback).send()
+        ycoding_core::exec::http_client()
+            .unwrap()
+            .get(callback)
+            .unwrap()
+            .send()
     );
     assert!(response.unwrap().status().is_success());
     let ycoding_schema::credential::Value::OAuth(value) = result.unwrap().domain().unwrap() else {
@@ -567,7 +621,7 @@ async fn static_client_skips_registration_and_uses_basic_authentication() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unauthenticated_connection_reports_needs_auth_without_browser_or_token_exchange() {
     use ycoding_core::resources::mcp::{client::Error, oauth};
     let server = Server::new().await;
@@ -618,7 +672,7 @@ async fn unauthenticated_connection_reports_needs_auth_without_browser_or_token_
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connect_presents_persisted_oauth_without_opening_a_browser() {
     let server = Server::new().await;
     let store = store();
@@ -670,7 +724,7 @@ async fn connect_presents_persisted_oauth_without_opening_a_browser() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn integration_registration_owns_methods_and_reconnects_on_credential_changes() {
     use ycoding_core::resources::{
         auth::integration::Registry,
@@ -728,7 +782,7 @@ async fn integration_registration_owns_methods_and_reconnects_on_credential_chan
         .unwrap();
     let mut events = service.subscribe();
     registry.activate(info.id().clone(), 2).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(2), async {
         loop {
             if matches!(events.recv().await.unwrap(),Event::StatusChanged(name) if name == "first")
                 && service.servers().unwrap()[0].status == Status::Connected
@@ -797,7 +851,7 @@ async fn integration_registration_owns_methods_and_reconnects_on_credential_chan
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn post_initialization_challenges_refresh_each_request_and_replay_equal_tokens() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -880,7 +934,7 @@ async fn post_initialization_challenges_refresh_each_request_and_replay_equal_to
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callback_server_serves_html_before_finish_and_keeps_ownership_until_settlement() {
     use ycoding_core::resources::{auth::page, mcp::oauth};
     let server = Server::new().await;
@@ -899,9 +953,13 @@ async fn callback_server_serves_html_before_finish_and_keeps_ownership_until_set
         .query_pairs_mut()
         .append_pair("state", &params["state"])
         .append_pair("code", "fixture-code");
-    let response = tokio::time::timeout(
+    let response = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(2),
-        reqwest::Client::new().get(callback.clone()).send(),
+        ycoding_core::exec::http_client()
+            .unwrap()
+            .get(callback.clone())
+            .unwrap()
+            .send(),
     )
     .await;
     assert!(
@@ -917,8 +975,10 @@ async fn callback_server_serves_html_before_finish_and_keeps_ownership_until_set
     let mut wrong_path = callback.clone();
     wrong_path.set_path("/not-the-callback");
     assert_eq!(
-        reqwest::Client::new()
+        ycoding_core::exec::http_client()
+            .unwrap()
             .get(wrong_path)
+            .unwrap()
             .send()
             .await
             .unwrap()
@@ -941,7 +1001,7 @@ async fn callback_server_serves_html_before_finish_and_keeps_ownership_until_set
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sdk_metadata_and_registration_validation_accept_opaque_issuer_and_reject_wrong_fields() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -972,7 +1032,7 @@ async fn sdk_metadata_and_registration_validation_accept_opaque_issuer_and_rejec
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn protected_discovery_failures_use_the_sdk_authorization_server_fallback() {
     use ycoding_core::resources::mcp::oauth;
     for fault in ["server", "malformed", "network"] {
@@ -1000,7 +1060,7 @@ async fn protected_discovery_failures_use_the_sdk_authorization_server_fallback(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oauth_discovery_dialect_is_not_inferred_from_the_issuer_path() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -1017,7 +1077,7 @@ async fn oauth_discovery_dialect_is_not_inferred_from_the_issuer_path() {
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_refresh_reauthorizes_and_different_scope_challenges_each_replay() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -1098,7 +1158,7 @@ async fn rejected_refresh_reauthorizes_and_different_scope_challenges_each_repla
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn refresh_token_recorded_for_a_different_authorization_server_is_not_presented() {
     use ycoding_core::resources::mcp::{client::Error, oauth};
     let server = Server::new().await;
@@ -1177,7 +1237,14 @@ async fn callback(
     server.state.lock().unwrap().verifier = Some(params["code_challenge"].clone());
     let mut target = url::Url::parse(&params["redirect_uri"]).unwrap();
     target.query_pairs_mut().extend_pairs(query(&params));
-    let (result, response) = tokio::join!(attempt.finish(), reqwest::get(target));
+    let (result, response) = futures_util::join!(
+        attempt.finish(),
+        ycoding_core::exec::http_client()
+            .unwrap()
+            .get(target)
+            .unwrap()
+            .send()
+    );
     (result, response.unwrap().text().await.unwrap())
 }
 
@@ -1192,7 +1259,7 @@ fn token_requests(server: &Server) -> usize {
         .count()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_code_is_redeemed_only_when_the_callback_issuer_matches() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;
@@ -1232,7 +1299,7 @@ async fn authorization_code_is_redeemed_only_when_the_callback_issuer_matches() 
     server.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callback_error_is_shown_only_after_state_and_issuer_verification() {
     use ycoding_core::resources::mcp::oauth;
     let server = Server::new().await;

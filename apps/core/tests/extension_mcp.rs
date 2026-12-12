@@ -103,7 +103,7 @@ async fn summary(
     serde_json::from_str(&stringify_json(&settlement.output.unwrap().structured)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn granted_mcp_calls_serve_the_owned_invocation_inside_their_server_scope() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -136,7 +136,7 @@ async fn granted_mcp_calls_serve_the_owned_invocation_inside_their_server_scope(
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_mcp_permission_hides_the_server_and_rejects_every_operation() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -163,7 +163,7 @@ async fn denied_mcp_permission_hides_the_server_and_rejects_every_operation() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_calls_without_a_host_service_are_rejected_without_closing_the_generation() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -183,7 +183,7 @@ async fn mcp_calls_without_a_host_service_are_rejected_without_closing_the_gener
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unowned_duplicate_and_stale_host_calls_close_and_revoke_the_generation() {
     for mode in [
         "mcp_unowned_call",
@@ -207,7 +207,7 @@ async fn unowned_duplicate_and_stale_host_calls_close_and_revoke_the_generation(
                 ),
             }
         }
-        tokio::time::timeout(Duration::from_secs(3), extension.closed())
+        ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
             .await
             .unwrap_or_else(|_| panic!("{mode}: the generation must close"));
         assert!(registry.materialize(&[]).definitions.is_empty(), "{mode}");
@@ -238,7 +238,7 @@ async fn cancelled_on_first_progress(
     settled.is_err() || settled.is_ok_and(|result| result.error.is_some())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_the_parent_cancels_nested_mcp_calls_and_drops_their_replies() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -268,7 +268,7 @@ async fn cancelling_the_parent_cancels_nested_mcp_calls_and_drops_their_replies(
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn host_calls_for_a_cancelling_parent_close_the_generation() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -280,7 +280,7 @@ async fn host_calls_for_a_cancelling_parent_close_the_generation() {
     )
     .await;
     assert!(cancelled_on_first_progress(&fixture, &registry).await);
-    tokio::time::timeout(Duration::from_secs(3), extension.closed())
+    ycoding_core::exec::timeout(Duration::from_secs(3), extension.closed())
         .await
         .unwrap();
     assert_eq!(
@@ -291,7 +291,7 @@ async fn host_calls_for_a_cancelling_parent_close_the_generation() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn at_most_eight_host_calls_run_at_once_and_the_rest_are_rejected() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -315,7 +315,7 @@ async fn at_most_eight_host_calls_run_at_once_and_the_rest_are_rejected() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn results_beyond_the_frame_bound_are_rejected_without_closing_the_generation() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();

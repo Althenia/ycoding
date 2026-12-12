@@ -126,7 +126,7 @@ fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn an_immediately_exiting_shell_exposes_every_captured_byte_once_it_reports_terminal() {
     let world = World::new().await;
     let id = world.create("printf 'fast shell output\\n'").await;
@@ -134,7 +134,7 @@ async fn an_immediately_exiting_shell_exposes_every_captured_byte_once_it_report
         if world.shell.get(&id).await.unwrap().status != Status::Running {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(10)).await;
     }
     let bytes = b"fast shell output\n";
     let page = world.shell.output(&id, 0, 65_536).await.unwrap();
@@ -142,7 +142,7 @@ async fn an_immediately_exiting_shell_exposes_every_captured_byte_once_it_report
     assert_eq!(page.output, lossy(bytes));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn every_page_joins_to_the_standard_decoding_of_the_captured_bytes() {
     let world = World::new().await;
     let bytes = boundary_fixture();
@@ -155,7 +155,7 @@ async fn every_page_joins_to_the_standard_decoding_of_the_captured_bytes() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn bytes_after_a_malformed_sequence_survive_a_page_ending_inside_it() {
     let world = World::new().await;
     let bytes = [b"aaaaaaaaaa".as_slice(), &[0xe2, 0x41, 0xc3, 0xa9], b"z"].concat();
@@ -167,7 +167,7 @@ async fn bytes_after_a_malformed_sequence_survive_a_page_ending_inside_it() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_capture_larger_than_the_default_limit_pages_without_corrupting_either_region() {
     let world = World::new().await;
     let bytes = [
@@ -184,7 +184,7 @@ async fn a_capture_larger_than_the_default_limit_pages_without_corrupting_either
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_character_straddling_the_default_limit_is_completed_inside_the_three_byte_allowance() {
     let world = World::new().await;
     for (width, character) in [(2_usize, "é"), (3, "€"), (4, "😀")] {
@@ -208,7 +208,7 @@ async fn a_character_straddling_the_default_limit_is_completed_inside_the_three_
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn an_incomplete_live_character_is_held_without_advancing_until_it_completes() {
     let world = World::new().await;
     let first = world.fixture("live-first.bin", &[b"live-".as_slice(), &[0xc3]].concat());
@@ -224,7 +224,7 @@ async fn an_incomplete_live_character_is_held_without_advancing_until_it_complet
             break;
         }
         assert_eq!(world.shell.get(&id).await.unwrap().status, Status::Running);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        ycoding_core::exec::sleep(Duration::from_millis(20)).await;
     }
     let held = held.expect("the held page was never served");
     assert_eq!((held.cursor, held.size, held.truncated), (5, 6, false));
@@ -238,7 +238,7 @@ async fn an_incomplete_live_character_is_held_without_advancing_until_it_complet
     assert_eq!(format!("{}{}", held.output, joined(&rest)), "live-é-done\n");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_completable_trailing_prefix_is_never_flushed_as_replacement_while_the_capture_settles() {
     let world = World::new().await;
     for round in 0..8 {
@@ -259,12 +259,12 @@ async fn a_completable_trailing_prefix_is_never_flushed_as_replacement_while_the
             if world.shell.output(&id, 0, 0).await.unwrap().size >= 7 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
-        let release = tokio::spawn({
+        let release = ycoding_core::exec::spawn({
             let gate = gate.clone();
             async move {
-                tokio::time::sleep(Duration::from_millis(round * 3)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(round * 3)).await;
                 fs::write(gate, "").unwrap();
             }
         });
@@ -284,7 +284,7 @@ async fn a_completable_trailing_prefix_is_never_flushed_as_replacement_while_the
             if finished {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(2)).await;
         }
         release.await.unwrap();
         assert_eq!(joined(&pages), "ready-édone\n", "round {round}");
@@ -292,7 +292,7 @@ async fn a_completable_trailing_prefix_is_never_flushed_as_replacement_while_the
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn an_incomplete_trailing_sequence_decodes_once_the_capture_has_settled() {
     let world = World::new().await;
     for (index, bytes) in [
@@ -310,7 +310,7 @@ async fn an_incomplete_trailing_sequence_decodes_once_the_capture_has_settled() 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_budget_that_lands_on_a_boundary_returns_exactly_that_many_bytes() {
     let world = World::new().await;
     let id = world.settled_capture(&[b'x'; 64]).await;
@@ -320,7 +320,7 @@ async fn a_budget_that_lands_on_a_boundary_returns_exactly_that_many_bytes() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_zero_limit_reads_nothing_and_a_cursor_past_the_end_clamps_to_the_captured_size() {
     let world = World::new().await;
     let id = world.create("echo ycoding").await;
@@ -345,7 +345,7 @@ async fn a_zero_limit_reads_nothing_and_a_cursor_past_the_end_clamps_to_the_capt
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn a_mid_character_cursor_advances_with_replacement_characters() {
     let world = World::new().await;
     let bytes = "€x€".as_bytes();

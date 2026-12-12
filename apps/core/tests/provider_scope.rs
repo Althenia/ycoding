@@ -364,7 +364,7 @@ fn bundled_catalog_keeps_every_provider_and_its_source_pricing() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalog_metadata_reads_do_not_execute_or_install_explicit_packages() {
     let root = std::env::temp_dir().join(format!(
         "catalog-metadata-{}-{}",
@@ -455,7 +455,7 @@ async fn catalog_metadata_reads_do_not_execute_or_install_explicit_packages() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn excluded_package_discovery_does_not_contact_the_endpoint_or_hide_metadata() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

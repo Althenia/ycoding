@@ -1,35 +1,78 @@
 use super::library_reservations::Operation;
 use super::{BoxFuture, Failure, LosslessString, Prepared, Value, object, text};
 use crate::cca::value::{JsonObject, parse_json, stringify_json};
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use futures_util::StreamExt;
+use http::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use std::{sync::Arc, time::Duration};
 use url::Url;
 
 pub(super) const RESPONSE_LIMIT: usize = 2 * 1024 * 1024;
 const ORIGIN: &str = "https://chatgpt.com";
 
-pub(super) type Exchange = Arc<
-    dyn Fn(reqwest::Request) -> BoxFuture<'static, Result<reqwest::Response, ()>> + Send + Sync,
->;
+pub(super) enum ExchangeResponse {
+    Live(cyper::Response),
+    #[cfg(test)]
+    Mock {
+        status: http::StatusCode,
+        body: Option<compio::bytes::Bytes>,
+    },
+}
+
+impl ExchangeResponse {
+    pub(super) fn status(&self) -> http::StatusCode {
+        match self {
+            Self::Live(response) => response.status(),
+            #[cfg(test)]
+            Self::Mock { status, .. } => *status,
+        }
+    }
+
+    pub(super) fn content_length(&self) -> Option<u64> {
+        match self {
+            Self::Live(response) => response.content_length(),
+            #[cfg(test)]
+            Self::Mock { body, .. } => body.as_ref().map(|bytes| bytes.len() as u64),
+        }
+    }
+
+    pub(super) async fn next_chunk(&mut self) -> Result<Option<compio::bytes::Bytes>, ()> {
+        match self {
+            Self::Live(response) => match response.next().await {
+                Some(Ok(chunk)) => Ok(Some(chunk)),
+                Some(Err(_)) => Err(()),
+                None => Ok(None),
+            },
+            #[cfg(test)]
+            Self::Mock { body, .. } => Ok(body.take()),
+        }
+    }
+}
+
+pub(super) type Exchange =
+    Arc<dyn Fn(cyper::Request) -> BoxFuture<'static, Result<ExchangeResponse, ()>> + Send + Sync>;
 
 pub(super) struct Transport {
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
     exchange: Exchange,
 }
 
 impl Transport {
     pub(super) fn new() -> Result<Self, Failure> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .https_only(true)
-            .timeout(Duration::from_millis(120_000))
-            .build()
-            .map_err(|_| Failure::Invalid)?;
+        let client = crate::exec::HttpClient::no_redirect();
         let http = client.clone();
         let exchange: Exchange = Arc::new(move |request| {
             let http = http.clone();
-            Box::pin(async move { http.execute(request).await.map_err(|_| ()) })
+            Box::pin(async move {
+                if request.url().scheme() != "https" {
+                    return Err(());
+                }
+                let response =
+                    crate::exec::timeout(Duration::from_millis(120_000), http.execute(request))
+                        .await
+                        .map_err(|_| ())?
+                        .map_err(|_| ())?;
+                Ok(ExchangeResponse::Live(response))
+            })
         });
         Ok(Self { client, exchange })
     }
@@ -44,8 +87,8 @@ impl Transport {
     async fn send(
         &self,
         operation: &Operation<'_>,
-        request: reqwest::Request,
-    ) -> Result<reqwest::Response, Failure> {
+        request: cyper::Request,
+    ) -> Result<ExchangeResponse, Failure> {
         operation.check().await?;
         let response = operation
             .io(async {
@@ -65,7 +108,7 @@ impl Transport {
         route: &str,
         body: Vec<u8>,
         mime: &str,
-    ) -> Result<reqwest::Response, Failure> {
+    ) -> Result<ExchangeResponse, Failure> {
         if !native_route("POST", route) {
             return Err(Failure::Invalid);
         }
@@ -73,10 +116,10 @@ impl Transport {
         let request = self
             .client
             .post(format!("{ORIGIN}/backend-api{route}"))
+            .map_err(|_| Failure::Invalid)?
             .headers(native_headers(&prepared, mime)?)
             .body(body)
-            .build()
-            .map_err(|_| Failure::Invalid)?;
+            .build();
         self.send(operation, request).await
     }
 
@@ -151,10 +194,10 @@ impl Transport {
                 let request = self
                     .client
                     .put(target)
+                    .map_err(|_| Failure::Invalid)?
                     .headers(headers)
                     .body(bytes)
-                    .build()
-                    .map_err(|_| Failure::Invalid)?;
+                    .build();
                 self.send(operation, request).await?
             }
         };
@@ -383,7 +426,7 @@ pub(super) fn finalize_body(
 
 async fn read_body(
     operation: &Operation<'_>,
-    mut response: reqwest::Response,
+    mut response: ExchangeResponse,
 ) -> Result<Vec<u8>, Failure> {
     if response
         .content_length()
@@ -393,9 +436,7 @@ async fn read_body(
     }
     let mut bytes = Vec::new();
     loop {
-        let next = operation
-            .io(async { response.chunk().await.map_err(|_| ()) })
-            .await?;
+        let next = operation.io(response.next_chunk()).await?;
         let Some(chunk) = next else {
             break;
         };

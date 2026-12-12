@@ -1,9 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    sync::mpsc,
 };
+use std::{collections::BTreeMap, sync::Arc};
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -45,8 +44,8 @@ async fn server(
     replies: Vec<String>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     scripted(replies.into_iter().map(|reply| (200, reply)).collect()).await
 }
@@ -55,19 +54,18 @@ async fn scripted(
     replies: Vec<(u16, String)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for (status, reply) in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -92,7 +90,7 @@ async fn scripted(
                 })
                 .unwrap_or_default();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -105,7 +103,7 @@ async fn scripted(
                     JsonValue::String(authorization.as_str().into()),
                 );
             }
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -115,14 +113,14 @@ async fn scripted(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
 }
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), future)
         .await
         .expect("operation did not finish within 30 seconds")
 }
@@ -154,10 +152,10 @@ async fn select_current(service: &Service, name: &str) {
         .unwrap();
 }
 
-struct Busy(tokio::sync::watch::Sender<bool>);
+struct Busy(see::sync::Sender<bool>);
 impl Drain for Busy {
     fn drain(&self, mut request: DrainRequest) -> RunFuture {
-        self.0.send_replace(true);
+        let _ = self.0.send_replace(true);
         Box::pin(async move {
             Err(ycoding_core::session::run_coordinator::Error::Interrupted(
                 request.cancellation.cancelled().await,
@@ -167,7 +165,7 @@ impl Drain for Busy {
 }
 
 async fn busy() -> (Coordinator, session::Id) {
-    let started = tokio::sync::watch::channel(false).0;
+    let started = see::sync::channel(false).0;
     let coordinator = Coordinator::new(Arc::new(Busy(started.clone())));
     let id = session::Id::new("ses_one").unwrap();
     coordinator.wake(&id).unwrap();
@@ -181,7 +179,7 @@ fn selection(model: &str) -> ycoding_schema::model::Ref {
     ycoding_schema::model::Ref::decode(&parse_json(model).unwrap()).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_validates_before_interrupt_and_serializes_successful_selections() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -206,7 +204,7 @@ async fn ingress_switch_validates_before_interrupt_and_serializes_successful_sel
     );
     let first = selection(r#"{"providerID":"openai","id":"gpt-helper"}"#);
     let second = selection(r#"{"providerID":"openai","id":"gpt-reasoning"}"#);
-    let (a, b) = tokio::join!(
+    let (a, b) = futures_util::join!(
         runner.switch_model(&coordinator, &id, &first, None),
         runner.switch_model(&coordinator, &id, &second, None)
     );
@@ -219,7 +217,7 @@ async fn ingress_switch_validates_before_interrupt_and_serializes_successful_sel
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_variant_and_package_failures_do_not_interrupt_or_write() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -277,14 +275,14 @@ async fn ingress_switch_variant_and_package_failures_do_not_interrupt_or_write()
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_compacts_once_then_refits_before_publishing_the_model() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     seed_history(&store, "older answer. ".repeat(3000));
     select_current(&service, "gpt-helper").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2)]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2)]).await;
     let runner = local(&store, &endpoint);
     let coordinator = Coordinator::new(Arc::new(runner.clone()));
     let target = ycoding_schema::model::Ref::decode(
@@ -303,7 +301,7 @@ async fn ingress_switch_compacts_once_then_refits_before_publishing_the_model() 
         Outcome::Switched
     );
     within(server).await.unwrap();
-    assert!(requests.recv().await.is_some());
+    assert!(requests.recv().await.is_ok());
     let events = events(&store);
     let compacted = events
         .iter()
@@ -318,7 +316,7 @@ async fn ingress_switch_compacts_once_then_refits_before_publishing_the_model() 
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_refuses_a_nonpositive_target_budget_without_interrupting_and_cancels_work_for_a_valid_target()
  {
     let store = support::store();
@@ -359,7 +357,7 @@ async fn ingress_switch_refuses_a_nonpositive_target_budget_without_interrupting
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_refuses_a_target_whose_compaction_fails_and_keeps_the_prior_model() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -398,7 +396,7 @@ async fn ingress_switch_refuses_a_target_whose_compaction_fails_and_keeps_the_pr
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_switch_rebinds_a_profile_for_the_same_model_and_clears_it_when_the_profile_is_dropped()
  {
     let store = support::store();
@@ -483,7 +481,7 @@ async fn ingress_switch_rebinds_a_profile_for_the_same_model_and_clears_it_when_
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_the_drain() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -507,7 +505,7 @@ async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_t
         )
         .await
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2)]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2)]).await;
     let runner = local(&store, &endpoint);
     let (coordinator, id) = busy().await;
     let job = within(runner.compact(
@@ -517,7 +515,7 @@ async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_t
     .await
     .unwrap();
     within(server).await.unwrap();
-    assert!(requests.recv().await.is_some());
+    assert!(requests.recv().await.is_ok());
     assert_eq!(job.id, existing.id);
     assert_eq!(job.status.as_str(), Some("ended"));
     assert!(coordinator.active().contains(&id));
@@ -527,7 +525,7 @@ async fn ingress_compact_while_busy_joins_the_pending_job_without_interrupting_t
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_compact_refuses_a_session_without_a_completed_boundary() {
     let store = support::store();
     let refused = local(&store, "http://127.0.0.1:1")
@@ -540,7 +538,7 @@ async fn ingress_compact_refuses_a_session_without_a_completed_boundary() {
     assert_eq!(count(&events(&store), "session.compaction.admitted.2"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_skill_duplicate_load_and_agent_switch_preserve_one_activation_and_reason() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -549,7 +547,7 @@ async fn ingress_skill_duplicate_load_and_agent_switch_preserve_one_activation_a
         local_with_skill_resolver(&store, "http://127.0.0.1:1", Arc::new(SkillFixture(skill)));
     let id = session::Id::new("ses_one").unwrap();
     let skill_id = "audit".into();
-    let (first, second) = tokio::join!(
+    let (first, second) = futures_util::join!(
         runner.load_skill(&id, None, &skill_id),
         runner.load_skill(&id, None, &skill_id)
     );
@@ -566,7 +564,7 @@ async fn ingress_skill_duplicate_load_and_agent_switch_preserve_one_activation_a
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ingress_skill_retry_with_same_message_id_is_idempotent_after_deactivation() {
     let store = support::store();
     let skill = skill::Info::decode(&parse_json(r#"{"id":"audit","name":"Audit","location":"/project/audit/SKILL.md","content":"Audit guidance"}"#).unwrap()).unwrap();
@@ -898,7 +896,7 @@ impl Resolver for SkillFixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn current_input_skill_is_reactivated_after_completed_compaction_before_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -927,7 +925,7 @@ async fn current_input_skill_is_reactivated_after_completed_compaction_before_re
         &parse_json(r#"{"id":"audit","name":"Audit","location":"/skills/audit/SKILL.md","content":"REQUIRED-AUDIT-INSTRUCTIONS"}"#).unwrap(),
     )
     .unwrap();
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local_with_skill_resolver(
         &store,
         &endpoint,
@@ -957,7 +955,7 @@ async fn current_input_skill_is_reactivated_after_completed_compaction_before_re
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_request_over_the_limit_is_compacted_through_a_hidden_helper_before_the_step_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -970,7 +968,7 @@ async fn a_request_over_the_limit_is_compacted_through_a_hidden_helper_before_th
         ),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1063,7 +1061,7 @@ fn activated_manifest(store: &ycoding_store::Store) -> context_manifest::Manifes
     context_manifest::parse_manifest(row.content.value()).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_activated_manifest_protects_the_live_state_and_the_summary_retains_its_text() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1073,7 +1071,7 @@ async fn the_activated_manifest_protects_the_live_state_and_the_summary_retains_
         format!("OLD-MARKER {}", "earlier answer detail. ".repeat(1_200)),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1160,7 +1158,7 @@ async fn compact_with(
         format!("OLD-MARKER {}", "earlier answer detail. ".repeat(1_200)),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(replies).await;
+    let (endpoint, requests, server) = server(replies).await;
     let coordinator = Coordinator::new(Arc::new(local_with(store, &endpoint, helpers)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1174,7 +1172,7 @@ async fn compact_with(
     (received, events(store))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_compaction_request_sends_the_summary_template_with_the_shared_line_once() {
     use ycoding_core::session::compaction_summary::SUMMARY_TEMPLATE;
     let store = support::store();
@@ -1209,7 +1207,7 @@ async fn the_compaction_request_sends_the_summary_template_with_the_shared_line_
     assert_eq!(system.concat().matches("Make no mistakes. :)").count(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pinned_compaction_model_runs_the_helper_on_that_model_and_leaves_the_step_model() {
     let store = support::store();
     let (requests, recorded) = compact_with(
@@ -1235,7 +1233,7 @@ async fn a_pinned_compaction_model_runs_the_helper_on_that_model_and_leaves_the_
     assert!(selected.contains("\"id\":\"gpt-helper\""));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_pinned_compaction_profile_binds_the_helper_session_to_its_own_credential() {
     let store = support::store();
     let credentials = credential::Service::new(store.client());
@@ -1316,7 +1314,7 @@ async fn a_pinned_compaction_profile_binds_the_helper_session_to_its_own_credent
     credentials.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unresolvable_compaction_model_falls_back_to_the_deterministic_summary_without_a_helper()
 {
     let store = support::store();
@@ -1335,13 +1333,13 @@ async fn an_unresolvable_compaction_model_falls_back_to_the_deterministic_summar
     assert_eq!(count(&recorded, "session.compaction.ended.2"), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_request_with_no_reducible_history_fails_the_step_before_any_provider_request() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     admit(&service, &"unreducible current request. ".repeat(1_000)).await;
-    let (endpoint, mut requests, server) = server(vec![]).await;
+    let (endpoint, requests, server) = server(vec![]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
@@ -1352,7 +1350,7 @@ async fn a_request_with_no_reducible_history_fails_the_step_before_any_provider_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_compacts_completed_shell_without_a_prior_context_revision() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1365,7 +1363,7 @@ async fn input_budget_regression_compacts_completed_shell_without_a_prior_contex
         SequenceTable::put(tx, &Sequence { aggregate_id: "ses_one".into(), seq: 1, owner_id: None })
     }).unwrap().wait().unwrap();
     admit(&service, "Continue after the shell").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(1), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(1), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1380,7 +1378,7 @@ async fn input_budget_regression_compacts_completed_shell_without_a_prior_contex
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_compacts_older_history_without_a_completed_boundary() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1418,7 +1416,7 @@ async fn input_budget_regression_compacts_older_history_without_a_completed_boun
         .wait()
         .unwrap();
     admit(&service, "Current request").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(1), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(1), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1432,7 +1430,7 @@ async fn input_budget_regression_compacts_older_history_without_a_completed_boun
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_compacts_earlier_history_with_an_unfinished_step() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1447,7 +1445,7 @@ async fn input_budget_regression_compacts_earlier_history_with_an_unfinished_ste
         SequenceTable::put(tx, &Sequence { aggregate_id: "ses_one".into(), seq: 3, owner_id: None })
     }).unwrap().wait().unwrap();
     admit(&service, "Continue current work").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1462,7 +1460,7 @@ async fn input_budget_regression_compacts_earlier_history_with_an_unfinished_ste
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_continues_compacting_after_two_admissions() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1485,7 +1483,7 @@ async fn input_budget_regression_continues_compacting_after_two_admissions() {
         SequenceTable::put(tx, &Sequence { aggregate_id: "ses_one".into(), seq: 40, owner_id: None })
     }).unwrap().wait().unwrap();
     admit(&service, "Continue the current task").await;
-    let (endpoint, mut requests, server) = server(vec![sse("invalid"); 100]).await;
+    let (endpoint, requests, mut server) = server(vec![sse("invalid"); 100]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     let recorded = events(&store);
@@ -1510,14 +1508,14 @@ async fn input_budget_regression_continues_compacting_after_two_admissions() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_first_request_does_not_reserve_the_full_unspecified_output_limit()
 {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     admit(&service, &"first request text. ".repeat(350)).await;
-    let (endpoint, mut requests, server) = server(vec![sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
     let configured = services(&store, &endpoint, Default::default(), None);
     let mut catalog = (*configured.models.catalog()).clone();
     catalog.configure(&[parse_json(r#"{"providers":{"openai":{"models":{"gpt-reasoning":{"limit":{"context":6000,"output":3000}}}}}}"#).unwrap()]).unwrap();
@@ -1534,7 +1532,7 @@ async fn input_budget_regression_first_request_does_not_reserve_the_full_unspeci
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_previous_output_and_reasoning_do_not_inflate_input_pressure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1547,7 +1545,7 @@ async fn input_budget_regression_previous_output_and_reasoning_do_not_inflate_in
         MessageTable::put(tx, &row)
     }).unwrap().wait().unwrap();
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1559,14 +1557,14 @@ async fn input_budget_regression_previous_output_and_reasoning_do_not_inflate_in
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_cached_prompt_is_counted_once_across_requests() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     admit(&service, "First question").await;
     let first = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":229576,\"completion_tokens\":320377,\"prompt_tokens_details\":{\"cached_tokens\":200194,\"cache_write_tokens\":29102}}}\n\ndata: [DONE]\n\n";
-    let (endpoint, mut requests, server) = server(vec![first.into(), sse("Second answer")]).await;
+    let (endpoint, requests, server) = server(vec![first.into(), sse("Second answer")]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
     configured.compaction.context_safety_margin_tokens = 4_096;
     let mut catalog = (*configured.models.catalog()).clone();
@@ -1603,7 +1601,7 @@ async fn input_budget_regression_cached_prompt_is_counted_once_across_requests()
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_failed_attempt_usage_is_not_next_request_pressure() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1621,7 +1619,7 @@ async fn input_budget_regression_failed_attempt_usage_is_not_next_request_pressu
         SequenceTable::put(tx, &Sequence { aggregate_id: "ses_one".into(), seq: 7, owner_id: None })
     }).unwrap().wait().unwrap();
     admit(&service, "Continue").await;
-    let (endpoint, mut requests, server) = server(vec![sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1632,7 +1630,7 @@ async fn input_budget_regression_failed_attempt_usage_is_not_next_request_pressu
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_compacts_completed_shell_output_after_model_switch() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1653,7 +1651,7 @@ async fn input_budget_regression_compacts_completed_shell_output_after_model_swi
         SequenceTable::put(tx, &Sequence { aggregate_id: "ses_one".into(), seq: 4, owner_id: None })
     }).unwrap().wait().unwrap();
     admit(&service, "Continue after the model switch").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(4), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(4), sse("Answer")]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
     configured.compaction.context_safety_margin_tokens = 4_096;
     let mut catalog = (*configured.models.catalog()).clone();
@@ -1674,7 +1672,7 @@ async fn input_budget_regression_compacts_completed_shell_output_after_model_swi
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn over_cap_history_compacts_even_when_current_input_exceeds_the_advisory_target() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1682,7 +1680,7 @@ async fn over_cap_history_compacts_even_when_current_input_exceeds_the_advisory_
     seed_history(&store, "earlier answer detail. ".repeat(1_200));
     let input = "x".repeat(6_000);
     admit(&service, &input).await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let id = session::Id::new("ses_one").unwrap();
     within(coordinator.run(&id)).await.unwrap();
@@ -1699,7 +1697,7 @@ async fn over_cap_history_compacts_even_when_current_input_exceeds_the_advisory_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_long_single_turn_continues_after_an_earlier_checkpoint() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1734,7 +1732,7 @@ async fn a_long_single_turn_continues_after_an_earlier_checkpoint() {
             .iter()
             .any(|entry| matches!(entry.message, session_message::Info::User(_)))
     );
-    let (endpoint, mut requests, server) = server(vec![helper_reply(seq), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(seq), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&id)).await.unwrap();
     let helper = text_of(within(requests.recv()).await.unwrap());
@@ -1748,7 +1746,7 @@ async fn a_long_single_turn_continues_after_an_earlier_checkpoint() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_completed_step_can_compact_the_current_turns_large_input() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1771,7 +1769,7 @@ async fn a_completed_step_can_compact_the_current_turns_large_input() {
         .unwrap()
         .wait()
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let id = session::Id::new("ses_one").unwrap();
     within(coordinator.run(&id)).await.unwrap();
@@ -1786,7 +1784,7 @@ async fn a_completed_step_can_compact_the_current_turns_large_input() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_usage_from_a_retained_pre_compaction_assistant_does_not_block_a_small_request() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1824,7 +1822,7 @@ async fn stale_usage_from_a_retained_pre_compaction_assistant_does_not_block_a_s
     assert_eq!(job.status.as_str(), Some("ended"));
     within(helper_server).await.unwrap();
     assert!(service.model_history(&id).unwrap().iter().any(|entry| matches!(&entry.message, session_message::Info::Assistant(item) if item.tokens.as_ref().is_some_and(|tokens| tokens.input.get() == 8000.0))));
-    let (endpoint, mut requests, server) = server(vec![sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&id)).await.unwrap();
     let resumed = text_of(within(requests.recv()).await.unwrap());
@@ -1848,12 +1846,12 @@ fn assert_context_limit_failure(store: &ycoding_store::Store) {
     assert!(failed.contains("input budget"), "{failed}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_over_cap_request_without_context_state_fails_the_step_before_any_provider_request() {
     let store = support::store();
     let service = Service::new(store.client());
     admit(&service, &"unreducible current request. ".repeat(1_000)).await;
-    let (endpoint, mut requests, server) = server(vec![]).await;
+    let (endpoint, requests, server) = server(vec![]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
@@ -1863,14 +1861,14 @@ async fn an_over_cap_request_without_context_state_fails_the_step_before_any_pro
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_request_under_the_limit_is_sent_without_compaction() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     seed_history(&store, "short earlier answer".into());
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1882,7 +1880,7 @@ async fn a_request_under_the_limit_is_sent_without_compaction() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_already_pending_job_is_settled_by_the_gate_instead_of_admitting_another() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1909,7 +1907,7 @@ async fn an_already_pending_job_is_settled_by_the_gate_instead_of_admitting_anot
         )
         .await
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -1944,7 +1942,7 @@ fn text_of(value: JsonValue) -> String {
     ycoding_schema::stringify_json(&value)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_overflow_compacts_when_current_input_exceeds_the_advisory_target() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -1952,7 +1950,7 @@ async fn provider_overflow_compacts_when_current_input_exceeds_the_advisory_targ
     seed_history(&store, "earlier answer detail. ".repeat(70));
     let input = "x".repeat(6_000);
     admit(&service, &input).await;
-    let (endpoint, mut requests, server) = scripted(vec![
+    let (endpoint, requests, server) = scripted(vec![
         overflow(),
         (200, helper_reply(2)),
         (200, sse("Answer")),
@@ -1977,7 +1975,7 @@ async fn provider_overflow_compacts_when_current_input_exceeds_the_advisory_targ
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_overflow_after_a_tool_effect_does_not_repeat_the_effect() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_core::tools::registry::{DynamicTool, Options};
@@ -1987,7 +1985,7 @@ async fn provider_overflow_after_a_tool_effect_does_not_repeat_the_effect() {
     seed_context(&store);
     seed_history(&store, "earlier answer detail. ".repeat(200));
     admit(&service, "Run the tool and continue").await;
-    let (endpoint, mut requests, server) = scripted(vec![
+    let (endpoint, requests, server) = scripted(vec![
         (200, "data: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_fixture\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"tool\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".into()),
         overflow(),
         (200, helper_reply(2)),
@@ -2040,7 +2038,7 @@ async fn provider_overflow_after_a_tool_effect_does_not_repeat_the_effect() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_provider_context_overflow_rebuilds_the_same_step_once_after_a_forced_compaction() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2050,7 +2048,7 @@ async fn a_provider_context_overflow_rebuilds_the_same_step_once_after_a_forced_
         format!("OLD-MARKER {}", "earlier answer detail. ".repeat(350)),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = scripted(vec![
+    let (endpoint, requests, server) = scripted(vec![
         overflow(),
         (200, helper_reply(2)),
         (200, sse("Answer")),
@@ -2086,7 +2084,7 @@ async fn a_provider_context_overflow_rebuilds_the_same_step_once_after_a_forced_
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_second_context_overflow_after_the_rebuild_fails_the_step_without_a_third_attempt() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2096,7 +2094,7 @@ async fn a_second_context_overflow_after_the_rebuild_fails_the_step_without_a_th
         format!("OLD-MARKER {}", "earlier answer detail. ".repeat(350)),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         scripted(vec![overflow(), (200, helper_reply(2)), overflow()]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
@@ -2124,14 +2122,14 @@ async fn a_second_context_overflow_after_the_rebuild_fails_the_step_without_a_th
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_forced_compaction_still_allows_exactly_one_more_attempt() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     seed_history(&store, "short earlier answer".into());
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         scripted(vec![overflow(), (200, helper_reply(2)), overflow()]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
@@ -2157,13 +2155,13 @@ async fn a_failed_forced_compaction_still_allows_exactly_one_more_attempt() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_context_overflow_with_nothing_to_reduce_fails_the_step_without_compacting() {
     let store = support::store();
     let service = Service::new(store.client());
     seed_context(&store);
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = scripted(vec![overflow()]).await;
+    let (endpoint, requests, server) = scripted(vec![overflow()]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
@@ -2316,7 +2314,7 @@ async fn complete_compaction(
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_restores_a_revision_with_a_durable_manifest() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2354,7 +2352,7 @@ async fn input_budget_regression_restores_a_revision_with_a_durable_manifest() {
     assert_eq!(service.model_history(&id).unwrap(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_rejects_a_mismatched_restored_manifest() {
     use ycoding_store::session::Document;
     let store = support::store();
@@ -2386,7 +2384,7 @@ async fn input_budget_regression_rejects_a_mismatched_restored_manifest() {
     assert_eq!(service.model_history(&id).unwrap(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn input_budget_regression_does_not_restore_a_revision_without_its_manifest() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2480,7 +2478,7 @@ fn is_marker(row: &Message, status: &str) -> bool {
 
 const REFUSED: &str = "Session has no completed message boundary to compact";
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r1_a_session_whose_only_closed_message_is_a_failed_marker_has_no_compaction_boundary()
 {
     let store = support::store();
@@ -2499,7 +2497,7 @@ async fn w48_r1_a_session_whose_only_closed_message_is_a_failed_marker_has_no_co
     assert_eq!(count(&events(&store), "session.compaction.admitted.2"), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r1_manual_compaction_skips_a_failed_marker_for_the_latest_complete_message() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2526,7 +2524,7 @@ fn tiny_helper() -> helper::Settings {
     pinned(r#"{"providerID":"openai","id":"gpt-tiny"}"#)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r1_an_unchanged_deterministic_failure_is_not_readmitted_and_fails_the_over_cap_step() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2539,7 +2537,7 @@ async fn w48_r1_an_unchanged_deterministic_failure_is_not_readmitted_and_fails_t
         ),
     );
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![]).await;
+    let (endpoint, requests, server) = server(vec![]).await;
     let coordinator = Coordinator::new(Arc::new(local_with(&store, &endpoint, tiny_helper())));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
@@ -2553,7 +2551,7 @@ async fn w48_r1_an_unchanged_deterministic_failure_is_not_readmitted_and_fails_t
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r2_a_new_complete_message_after_a_deterministic_failure_admits_exactly_one_new_job() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2568,7 +2566,7 @@ async fn w48_r2_a_new_complete_message_after_a_deterministic_failure_admits_exac
     fail_deterministically(&service, "msg_old_assistant", 2).await;
     select_current(&service, "gpt-reasoning").await;
     admit(&service, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![]).await;
+    let (endpoint, requests, server) = server(vec![]).await;
     let coordinator = Coordinator::new(Arc::new(local_with(&store, &endpoint, tiny_helper())));
     let outcome = within(coordinator.run(&session::Id::new("ses_one").unwrap())).await;
     assert!(outcome.is_err());
@@ -2588,7 +2586,7 @@ async fn w48_r2_a_new_complete_message_after_a_deterministic_failure_admits_exac
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w48_r3_a_completed_compaction_marker_remains_the_latest_boundary() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -2705,7 +2703,7 @@ async fn w40_over_limit(
         ),
     );
     w40_admit(&service, input, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -2720,7 +2718,7 @@ async fn w40_over_limit(
     (store, bodies, recorded)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_the_compaction_job_and_its_helper_request_inherit_the_prompt_current_at_admission() {
     let (store, bodies, recorded) = w40_over_limit("msg_input").await;
     assert_eq!(bodies.len(), 2);
@@ -2743,7 +2741,7 @@ async fn w40_the_compaction_job_and_its_helper_request_inherit_the_prompt_curren
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_a_job_admitted_without_an_anchor_keeps_its_helper_request_unanchored_while_the_step_is_anchored()
  {
     let store = support::store();
@@ -2854,7 +2852,7 @@ async fn w40_fixed_run(
         .await
         .unwrap();
     w40_admit(&service, next, "Answer the prompt").await;
-    let (endpoint, mut requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
+    let (endpoint, requests, server) = server(vec![helper_reply(2), sse("Answer")]).await;
     let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint)));
     within(coordinator.run(&session::Id::new("ses_one").unwrap()))
         .await
@@ -2869,7 +2867,7 @@ async fn w40_fixed_run(
     (store, bodies, recorded)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_the_helper_keeps_the_job_anchor_when_a_later_prompt_becomes_current_before_it_runs() {
     let (store, bodies, recorded) = w40_fixed_run("msg_p0", "msg_p1").await;
     assert_eq!(bodies.len(), 2);
@@ -2897,7 +2895,7 @@ async fn w40_the_helper_keeps_the_job_anchor_when_a_later_prompt_becomes_current
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn w40_provider_request_bytes_and_cache_identity_do_not_depend_on_the_anchor() {
     let (store_a, bodies_a, recorded_a) = w40_fixed_run("msg_p0_a", "msg_p1_a").await;
     let (store_b, bodies_b, recorded_b) = w40_fixed_run("msg_p0_b", "msg_p1_b").await;
@@ -2964,20 +2962,19 @@ async fn scripted_with_helper(
     replies: Vec<(u16, String)>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         let mut remaining = std::collections::VecDeque::from(replies);
         while !remaining.is_empty() {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -2994,7 +2991,7 @@ async fn scripted_with_helper(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -3012,7 +3009,7 @@ async fn scripted_with_helper(
             } else {
                 remaining.pop_front().unwrap()
             };
-            send.send(body).unwrap();
+            send.try_send(body).unwrap();
             let kind = if status == 200 {
                 "text/event-stream"
             } else {
@@ -3022,13 +3019,13 @@ async fn scripted_with_helper(
                 "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         }
     });
     (address, receive, task)
 }
 
-fn drain_requests(requests: &mut mpsc::UnboundedReceiver<JsonValue>) -> Vec<JsonValue> {
+fn drain_requests(requests: &async_channel::Receiver<JsonValue>) -> Vec<JsonValue> {
     let mut bodies = Vec::new();
     while let Ok(body) = requests.try_recv() {
         bodies.push(body);
@@ -3256,7 +3253,7 @@ fn attach_session_tools(store: &ycoding_store::Store, configured: &mut Services)
     configured.session_tools = Some(tools);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_reported_input_exceeding_cap_triggers_mandatory_compaction_despite_low_char_estimate()
  {
     let store = support::store();
@@ -3269,7 +3266,7 @@ async fn provider_reported_input_exceeding_cap_triggers_mandatory_compaction_des
         Some(r#"{"input":488,"output":120,"reasoning":0,"cache":{"read":651804,"write":368}}"#),
     );
     admit(&service, "Continue").await;
-    let (endpoint, mut requests, server) = scripted_with_helper(vec![(200, sse("Answer"))]).await;
+    let (endpoint, requests, server) = scripted_with_helper(vec![(200, sse("Answer"))]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
     configured.compaction.context_safety_margin_tokens = 4_096;
     configure_model_limit(&mut configured, "gpt-reasoning", 500_000, 128_000);
@@ -3304,14 +3301,14 @@ async fn provider_reported_input_exceeding_cap_triggers_mandatory_compaction_des
         "mandatory compaction must compact a meaningful prefix, got through_sequence={through}"
     );
 
-    let steps = step_bodies(&drain_requests(&mut requests));
+    let steps = step_bodies(&drain_requests(&requests));
     assert_eq!(steps.len(), 1);
     let step = text_of(steps[0].clone());
     assert!(step.contains("<conversation-checkpoint>"));
     assert!(step.contains("Continue"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn advisory_consider_and_advised_compaction_run_end_to_end_with_default_keep_recent_messages()
 {
     for (reported_input, expected_trigger) in [(380_000_i64, "consider"), (460_000_i64, "advised")]
@@ -3328,8 +3325,7 @@ async fn advisory_consider_and_advised_compaction_run_end_to_end_with_default_ke
             )),
         );
         admit(&service, "Continue").await;
-        let (endpoint, mut requests, server) =
-            scripted_with_helper(vec![(200, sse("Answer"))]).await;
+        let (endpoint, requests, server) = scripted_with_helper(vec![(200, sse("Answer"))]).await;
         let mut configured = services(&store, &endpoint, Default::default(), None);
         configured.compaction = resolve(&[]);
         assert_eq!(configured.compaction.keep_recent_messages, 20);
@@ -3356,7 +3352,7 @@ async fn advisory_consider_and_advised_compaction_run_end_to_end_with_default_ke
             "{expected_trigger}"
         );
 
-        let steps = step_bodies(&drain_requests(&mut requests));
+        let steps = step_bodies(&drain_requests(&requests));
         assert_eq!(steps.len(), 1, "{expected_trigger}");
         let step = text_of(steps[0].clone());
         assert!(
@@ -3367,7 +3363,7 @@ async fn advisory_consider_and_advised_compaction_run_end_to_end_with_default_ke
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_single_turn_compacts_completed_steps()
  {
     {
@@ -3376,7 +3372,7 @@ async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_
         seed_context(&store);
         seed_turns(&store, 6, 400, None);
         admit(&service, "Continue multi-turn").await;
-        let (endpoint, mut requests, server) =
+        let (endpoint, requests, server) =
             scripted_with_helper(vec![overflow(), (200, sse("Answer"))]).await;
         let mut configured = services(&store, &endpoint, Default::default(), None);
         configure_model_limit(&mut configured, "gpt-reasoning", 20_000, 2_000);
@@ -3399,7 +3395,7 @@ async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_
             "multi-turn overflow must compact beyond seq 1/2, got through_sequence={through}"
         );
 
-        let steps = step_bodies(&drain_requests(&mut requests));
+        let steps = step_bodies(&drain_requests(&requests));
         assert_eq!(steps.len(), 2);
         let first = text_of(steps[0].clone());
         let retried = text_of(steps[1].clone());
@@ -3460,7 +3456,7 @@ async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_
             .unwrap()
             .wait()
             .unwrap();
-        let (endpoint, mut requests, server) =
+        let (endpoint, requests, server) =
             scripted_with_helper(vec![overflow(), (200, sse("Answer"))]).await;
         let mut configured = services(&store, &endpoint, Default::default(), None);
         configure_model_limit(&mut configured, "gpt-reasoning", 20_000, 2_000);
@@ -3483,7 +3479,7 @@ async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_
             "single-turn overflow must compact completed steps, got through_sequence={through}"
         );
 
-        let steps = step_bodies(&drain_requests(&mut requests));
+        let steps = step_bodies(&drain_requests(&requests));
         assert_eq!(steps.len(), 2);
         let first = text_of(steps[0].clone());
         let retried = text_of(steps[1].clone());
@@ -3492,7 +3488,7 @@ async fn provider_overflow_on_multi_turn_history_compacts_meaningful_prefix_and_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fallback_model_with_prior_history_skips_over_cap_candidate_without_compacting() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -3504,7 +3500,7 @@ async fn fallback_model_with_prior_history_skips_over_cap_candidate_without_comp
         r#"{"error":{"message":"You exceeded your current quota","code":"insufficient_quota"}}"#
             .to_string(),
     );
-    let (endpoint, mut requests, server) =
+    let (endpoint, requests, server) =
         scripted_with_helper(vec![quota, (200, sse("Answer"))]).await;
     let mut configured = services(&store, &endpoint, Default::default(), None);
     configure_model_limit(&mut configured, "gpt-tiny", 2_500, 100);
@@ -3521,7 +3517,7 @@ async fn fallback_model_with_prior_history_skips_over_cap_candidate_without_comp
     assert_eq!(count(&recorded, "session.compaction.admitted.2"), 0);
     assert_eq!(count(&recorded, "session.step.ended.1"), 1);
 
-    let steps = step_bodies(&drain_requests(&mut requests));
+    let steps = step_bodies(&drain_requests(&requests));
     let models = steps
         .iter()
         .map(|body| wire_field(body, "model"))

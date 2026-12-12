@@ -7,6 +7,7 @@ pub mod cca;
 pub mod coordination;
 pub mod dots;
 pub mod event_feed;
+pub mod exec;
 pub mod extension;
 pub mod generation_activity;
 pub mod harness;

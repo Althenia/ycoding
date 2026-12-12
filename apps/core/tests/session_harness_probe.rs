@@ -78,7 +78,7 @@ impl Generate for Fake {
             locked: request.agent.permissions.len() == 1,
         });
         Box::pin(async move {
-            tokio::time::sleep(self.delay).await;
+            ycoding_core::exec::sleep(self.delay).await;
             self.replies.lock().unwrap().pop_front().flatten()
         })
     }
@@ -168,7 +168,7 @@ fn array(value: &JsonValue, key: &str) -> Vec<JsonValue> {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn baseline_replay_is_a_dry_run_with_estimated_cost_and_bounded_summary() {
     let reply = "r".repeat(3000);
     let fake = Fake::new(&[Some(&reply)]);
@@ -192,7 +192,7 @@ async fn baseline_replay_is_a_dry_run_with_estimated_cost_and_bounded_summary() 
     assert!(seen[0].locked);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
     let fake = Fake::new(&[Some("plan"), Some("plan")]);
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -231,7 +231,7 @@ async fn probe_appends_replayed_harness_items_and_quotes_the_task() {
     assert_eq!(text(&field(&message, "task")), INJECTION);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn matched_probe_replaces_the_canonical_instruction_block() {
     const KEY: &str = "canonical:user:AGENTS.md";
     let fake = Fake::new(&[Some("plan"), Some("plan")]);
@@ -272,7 +272,7 @@ async fn matched_probe_replaces_the_canonical_instruction_block() {
     assert!(!seen[1].system.contains(KEY));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn exhausted_budget_refuses_to_start_a_replay() {
     let fake = Fake::new(&[Some("plan")]);
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -297,7 +297,7 @@ async fn exhausted_budget_refuses_to_start_a_replay() {
     assert_eq!(fake.calls(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_replay_that_outlasts_the_latency_budget_is_exhausted() {
     let fake = Fake::slow(&[Some("late")], Duration::from_secs(10));
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -310,7 +310,7 @@ async fn a_replay_that_outlasts_the_latency_budget_is_exhausted() {
     assert!(execution.summary.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn silence_abstains_and_a_missing_session_fails() {
     let fake = Fake::new(&[None, Some("  \n"), Some("plan")]);
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -352,7 +352,7 @@ const PROPOSAL: &str = r#"{"candidates":[
 {"edits":[]}
 ]}"#;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn propose_returns_well_formed_candidates_up_to_the_count() {
     let fake = Fake::new(&[Some(PROPOSAL), Some(PROPOSAL)]);
     let (_fixture, dependencies) = fixture(&fake).await;
@@ -400,7 +400,7 @@ async fn propose_returns_well_formed_candidates_up_to_the_count() {
     assert_eq!(fake.calls(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn propose_quotes_untrusted_text_and_survives_malformed_output() {
     let fake = Fake::new(&[
         Some("not json"),
@@ -465,7 +465,7 @@ fn compose_inputs() -> (Version, Vec<Candidate>, Vec<Execution>) {
     (base, candidates, probes)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn compose_binds_evidence_only_to_an_exact_edit_index() {
     let verdicts = r#"{"verdicts":[
 {"candidate":"cand-a","edit":0.5,"keep":true,"better":["fractional edit"],"observation":"wrong edit"},
@@ -500,7 +500,7 @@ async fn compose_binds_evidence_only_to_an_exact_edit_index() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
     let verdicts = r#"{"verdicts":[
 {"candidate":"cand-a","edit":0,"keep":true,"better":["verified with a test"],"worse":[],"observation":"The probe ran the test; the baseline did not."},
@@ -549,7 +549,7 @@ async fn compose_keeps_only_edits_with_evidence_and_a_completed_probe() {
     assert_eq!(text(&field(&field(&message, "task"), "text")), INJECTION);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() {
     let fake = Fake::new(&[
         Some(r#"{"verdicts":[]}"#),
@@ -630,7 +630,7 @@ async fn compose_drops_unjudged_edits_and_returns_nothing_for_unusable_output() 
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reflect_returns_well_formed_experiences_only() {
     let output = r#"{"experiences":[
 {"strategy":"success","cue":"flaky linker","lesson":"Run the focused test first.","evidence":["probe ran the test"],"confidence":1.7},
@@ -692,7 +692,7 @@ async fn reflect_returns_well_formed_experiences_only() {
     assert!(!seen[0].system.contains(INJECTION));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reflect_gives_the_model_the_settled_evidence_ids_and_asks_for_nothing_else() {
     let fake = Fake::new(&[Some(r#"{"experiences":[]}"#)]);
     let (_fixture, dependencies) = fixture(&fake).await;

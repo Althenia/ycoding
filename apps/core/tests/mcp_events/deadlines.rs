@@ -10,7 +10,7 @@ use ycoding_core::{
 };
 use ycoding_store::mcp_events::OutboxTable;
 
-#[tokio::test]
+#[compio::test]
 async fn oldest_pending_retry_controls_delivery_deadline_and_order() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
@@ -44,14 +44,14 @@ async fn oldest_pending_retry_controls_delivery_deadline_and_order() {
     service
         .start(Feed::attach(&fixture.store.client()))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(200)).await;
     assert!(fixture.callback.deliveries().is_empty());
-    let result = tokio::time::timeout(Duration::from_secs(6), async {
+    let result = ycoding_core::exec::timeout(Duration::from_secs(6), async {
         loop {
             if fixture.callback.deliveries().len() == 2 {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await;

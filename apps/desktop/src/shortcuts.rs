@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(editor.current(true), "⌘+K, Ctrl+P");
         assert_eq!(editor.current(false), "Ctrl+K, Ctrl+P");
         let rows = editor.rows(true);
-        assert_eq!(rows.len(), 65);
+        assert_eq!(rows.len(), 66);
         assert!(rows.iter().any(|row| row.id == "companion"));
         assert_eq!(
             (rows[0].id, rows[0].label, rows[0].selected),

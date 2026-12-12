@@ -5,7 +5,7 @@ use ycoding_store::{Catalog, Metadata, Options, Store, resources};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-#[tokio::test]
+#[compio::test]
 async fn credentials_and_binding_survive_reopen_with_bounded_pages_and_development_roots() {
     let directory = std::env::temp_dir().join(format!(
         "ycoding-auth-{}-{}",

@@ -57,7 +57,7 @@ fn field<'a>(value: &'a JsonValue, path: &[&str]) -> Option<&'a JsonValue> {
     Some(current)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_discovery_advertises_native_events_without_a_relay_context() {
     let method = "server/discover";
     let response = mcp::handle_direct(

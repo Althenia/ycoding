@@ -3,16 +3,19 @@ use std::io;
 use std::process::Stdio;
 use std::time::Duration;
 
+use compio::buf::BufResult;
+use compio::io::AsyncRead as _;
+use compio::process::{ChildStdin, Command};
+use futures_channel::oneshot;
+use futures_util::FutureExt as _;
 use ring::rand::{SecureRandom, SystemRandom};
+use see::sync as watch;
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use url::Url;
 
 use crate::client::{Cancellation, ClientFuture, Endpoint};
 use crate::resources::{Bundle, ResourceError, VerifiedRuntime};
+use crate::runtime::{self, TaskHandle};
 
 const READINESS_BYTES: usize = 1024;
 const GRACE: Duration = Duration::from_secs(3);
@@ -92,35 +95,75 @@ impl Backend for NativeBackend {
         let mut child = private_command(runtime, &password)
             .spawn()
             .map_err(|_| BackendError::Spawn)?;
-        let pid = child.id().unwrap_or(0);
+        let pid = child.id();
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let (exit_tx, exit) = watch::channel(None);
+        let waiter = runtime::spawn(async move {
+            let success = child
+                .wait()
+                .await
+                .ok()
+                .is_some_and(|status| status.success());
+            let _ = exit_tx.send_replace(Some(success));
+        });
         let drained = Cancellation::default();
         let completed = DrainEnded(drained.clone());
         let (reply, readiness) = oneshot::channel();
         let version = runtime.version().to_owned();
-        let drain = tokio::spawn(async move {
+        let drain = runtime::spawn(async move {
             let _completed = completed;
-            if let Some(stdout) = stdout {
-                let mut stdout = BufReader::new(stdout);
+            if let Some(mut stdout) = stdout {
                 let mut line = Vec::new();
-                let result = match (&mut stdout)
-                    .take(READINESS_BYTES as u64 + 1)
-                    .read_until(b'\n', &mut line)
-                    .await
-                {
-                    Ok(_) => parse_readiness(&line, password, pid, version),
-                    Err(_) => Err(BackendError::Readiness),
+                let mut found = false;
+                let mut read_error = false;
+                let mut buf = Vec::with_capacity(READINESS_BYTES + 1);
+                while !found && line.len() <= READINESS_BYTES {
+                    buf.clear();
+                    let BufResult(res, returned) = stdout.read(buf).await;
+                    buf = returned;
+                    match res {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = &buf[..n];
+                            let limit = (READINESS_BYTES + 1).saturating_sub(line.len());
+                            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                                line.extend_from_slice(&chunk[..(pos + 1).min(limit)]);
+                                found = true;
+                            } else {
+                                line.extend_from_slice(&chunk[..n.min(limit)]);
+                            }
+                        }
+                        Err(_) => {
+                            read_error = true;
+                            break;
+                        }
+                    }
+                }
+                let result = if read_error {
+                    Err(BackendError::Readiness)
+                } else {
+                    parse_readiness(&line, password, pid, version)
                 };
                 let _ = reply.send(result);
-                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
+                let mut sink = Vec::with_capacity(8192);
+                loop {
+                    sink.clear();
+                    let BufResult(res, returned) = stdout.read(sink).await;
+                    sink = returned;
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                }
             }
         });
         Ok(Spawned {
             process: Box::new(DirectChild {
-                child,
                 pid,
                 stdin,
+                exit,
+                waiter: Some(waiter),
                 successful_exit: None,
                 drain: Some(drain),
                 drained,
@@ -136,8 +179,9 @@ fn private_command(runtime: &VerifiedRuntime, password: &str) -> Command {
         .args(["serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
         .env("YCODING_PASSWORD", password)
         .stdin(Stdio::piped())
+        .unwrap()
         .stdout(Stdio::piped())
-        .kill_on_drop(true);
+        .unwrap();
     command
 }
 
@@ -182,12 +226,24 @@ impl Drop for DrainEnded {
 }
 
 struct DirectChild {
-    child: Child,
     pid: u32,
     stdin: Option<ChildStdin>,
+    exit: watch::Receiver<Option<bool>>,
+    waiter: Option<TaskHandle<()>>,
     successful_exit: Option<bool>,
-    drain: Option<JoinHandle<()>>,
+    drain: Option<TaskHandle<()>>,
     drained: Cancellation,
+}
+
+impl Drop for DirectChild {
+    fn drop(&mut self) {
+        if self.exit.borrow().is_none() {
+            let _ = self.signal_kill();
+            if let Some(waiter) = self.waiter.take() {
+                waiter.detach();
+            }
+        }
+    }
 }
 
 impl OwnedProcess for DirectChild {
@@ -196,15 +252,22 @@ impl OwnedProcess for DirectChild {
     }
 
     fn is_lost(&mut self) -> bool {
-        self.pid == 0 || self.drained.is_cancelled() || !matches!(self.child.try_wait(), Ok(None))
+        self.pid == 0 || self.drained.is_cancelled() || self.exit.borrow().is_some()
     }
 
     fn lost(&mut self) -> ClientFuture<'_, ()> {
         Box::pin(async {
-            tokio::select! {
-                biased;
-                _ = self.child.wait() => {},
-                _ = self.drained.cancelled() => {},
+            let mut exit = self.exit.clone();
+            let mut exited = std::pin::pin!(
+                async move {
+                    let _ = exit.wait_for(Option::is_some).await;
+                }
+                .fuse()
+            );
+            let mut drained = std::pin::pin!(self.drained.cancelled().fuse());
+            futures_util::select_biased! {
+                _ = exited => {},
+                _ = drained => {},
             }
         })
     }
@@ -212,6 +275,9 @@ impl OwnedProcess for DirectChild {
     fn retire(&mut self) -> ClientFuture<'_, Result<(), BackendError>> {
         Box::pin(async {
             retire_child(self).await?;
+            if let Some(waiter) = self.waiter.take() {
+                let _ = waiter.await;
+            }
             if let Some(drain) = self.drain.take() {
                 drain.abort();
                 let _ = drain.await;
@@ -254,8 +320,13 @@ impl ChildControl for DirectChild {
     }
 
     async fn wait_grace(&mut self) -> bool {
-        if let Ok(Ok(status)) = tokio::time::timeout(GRACE, self.child.wait()).await {
-            self.successful_exit = Some(status.success());
+        let mut exit = self.exit.clone();
+        if let Ok(Ok(Some(success))) = runtime::timeout(GRACE, async move {
+            exit.wait_for(Option::is_some).await.map(|value| *value)
+        })
+        .await
+        {
+            self.successful_exit = Some(success);
             true
         } else {
             false
@@ -267,23 +338,21 @@ impl ChildControl for DirectChild {
     }
 
     fn kill(&mut self) {
-        let _ = self.child.start_kill();
+        let _ = self.signal_kill();
     }
 }
 
 impl DirectChild {
     #[cfg(unix)]
-    fn signal_term(&mut self) -> io::Result<()> {
-        if self.child.try_wait()?.is_some() {
+    fn signal(&mut self, signal: libc::c_int) -> io::Result<()> {
+        if self.exit.borrow().is_some() {
             return Ok(());
         }
-        let pid = self
-            .child
-            .id()
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        let pid = libc::pid_t::try_from(self.pid)
+            .ok()
             .filter(|&pid| pid > 0)
             .ok_or_else(|| io::Error::other("missing owned child"))?;
-        let sent = unsafe { libc::kill(pid, libc::SIGTERM) };
+        let sent = unsafe { libc::kill(pid, signal) };
         if sent == 0 {
             Ok(())
         } else {
@@ -291,11 +360,29 @@ impl DirectChild {
         }
     }
 
+    #[cfg(unix)]
+    fn signal_term(&mut self) -> io::Result<()> {
+        self.signal(libc::SIGTERM)
+    }
+
+    #[cfg(unix)]
+    fn signal_kill(&mut self) -> io::Result<()> {
+        self.signal(libc::SIGKILL)
+    }
+
     #[cfg(not(unix))]
     fn signal_term(&mut self) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "TERM unavailable",
+        ))
+    }
+
+    #[cfg(not(unix))]
+    fn signal_kill(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "KILL unavailable",
         ))
     }
 }
@@ -308,7 +395,6 @@ mod tests {
     fn lifecycle_private_command_and_readiness_use_only_the_owned_lease() {
         let runtime = VerifiedRuntime::fixture("0.14.0", "synthetic");
         let command = private_command(&runtime, "synthetic-auth");
-        let command = command.as_std();
         assert_eq!(command.get_program(), runtime.executable().as_os_str());
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
@@ -398,7 +484,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn lifecycle_private_retirement_has_separate_bounded_signal_and_wait_stages() {
         for (confirmations, actions, result) in [
             (vec![true], vec!["EOF", "wait"], Ok(())),

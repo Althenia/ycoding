@@ -1,11 +1,11 @@
 mod workspace_support;
 
+use maitake_sync::WaitQueue;
 use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::Notify;
 use workspace_support::{Script, get, json_domain, operation, request_data, success};
 use ycoding_desktop::{
     Workspace, WorkspaceError,
@@ -15,7 +15,7 @@ use ycoding_desktop::{
 
 mod session_tools;
 
-#[tokio::test]
+#[compio::test]
 async fn defer_reads_effective_state_before_toggling_only_deferral() {
     use ycoding_desktop::application::SessionChange;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -68,7 +68,7 @@ async fn defer_reads_effective_state_before_toggling_only_deferral() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sandbox_toggles_and_sets_execution_mode_via_autonomy_set() {
     use ycoding_desktop::application::SessionChange;
     use ycoding_desktop::ui::ExecutionMode;
@@ -155,7 +155,7 @@ async fn sandbox_toggles_and_sets_execution_mode_via_autonomy_set() {
     assert_eq!(stale_client.calls().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn approve_for_me_sets_all_three_categories_and_validates_confirmation() {
     use ycoding_desktop::application::SessionChange;
     use ycoding_desktop::ui::Autonomy;
@@ -245,7 +245,7 @@ async fn approve_for_me_sets_all_three_categories_and_validates_confirmation() {
     assert_eq!(defaults_client.calls().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn redo_checks_the_staged_revert_before_clearing_it() {
     use ycoding_desktop::application::SessionChange;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -287,7 +287,7 @@ async fn redo_checks_the_staged_revert_before_clearing_it() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disconnected_workspace_does_not_send() {
     assert!(matches!(
         Workspace::default().stop("ses_example").await,
@@ -295,7 +295,7 @@ async fn disconnected_workspace_does_not_send() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision() {
     use ycoding_desktop::ui::{PendingDelivery, PendingInputAction};
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -388,7 +388,7 @@ async fn pending_messages_keep_user_order_and_actions_recheck_the_live_revision(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_messages_refuse_rows_owned_by_another_session() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     let client = Script::new(|request| {
@@ -408,7 +408,7 @@ async fn pending_messages_refuse_rows_owned_by_another_session() {
     assert!(workspace.pending_inputs(SESSION).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn listed_backend_command_is_admitted_as_a_command_not_a_prompt() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
@@ -454,7 +454,7 @@ async fn listed_backend_command_is_admitted_as_a_command_not_a_prompt() {
     assert_eq!(text_of(get(payload, "arguments")), "changes");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unlisted_slash_text_is_sent_as_a_prompt() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
@@ -496,7 +496,7 @@ async fn unlisted_slash_text_is_sent_as_a_prompt() {
     assert_eq!(text_of(get(get(&body, "payload"), "text")), "/unknown text");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn slash_text_is_not_sent_when_command_catalog_fails() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     let client = Script::new(|request| {
@@ -533,7 +533,7 @@ async fn slash_text_is_not_sent_when_command_catalog_fails() {
     )));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_cursor_stays_bound_and_refresh_keeps_earlier_cursor() {
     let client = Script::new(|request| {
         Box::pin(async move {
@@ -608,32 +608,33 @@ async fn session_cursor_stays_bound_and_refresh_keeps_earlier_cursor() {
     assert_eq!(client.calls().len(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pin_late_result_is_unconfirmed_and_is_not_sent_again() {
-    let entered = Arc::new(Notify::new());
-    let finish = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let finish = Arc::new(WaitQueue::new());
     let client = Script::new({
         let (entered, finish) = (entered.clone(), finish.clone());
         move |request| {
             let (entered, finish) = (entered.clone(), finish.clone());
             Box::pin(async move {
-                entered.notify_one();
-                finish.notified().await;
+                entered.wake();
+                let _ = finish.wait().await;
                 Ok(success(request, json!({"data":{}})))
             })
         }
     });
     let workspace = Workspace::default();
     workspace.connect(1, client.clone()).unwrap();
-    let pending = tokio::spawn({
+    let pending = compio::runtime::spawn({
         let workspace = workspace.clone();
         async move { workspace.pin(1, "ses_example", true).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+    compio::time::timeout(std::time::Duration::from_secs(2), entered.wait())
         .await
+        .unwrap()
         .unwrap();
     workspace.connect(2, client.clone()).unwrap();
-    finish.notify_one();
+    finish.wake();
     assert!(matches!(
         pending.await.unwrap(),
         Err(WorkspaceError::NotConfirmed(_))
@@ -646,7 +647,7 @@ async fn pin_late_result_is_unconfirmed_and_is_not_sent_again() {
     assert_eq!(operation(&client.calls()[0]).diagnostic_name, "session.pin");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_draft_retry_keeps_both_ids_and_rechecks_inventory() {
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
     const MESSAGE: &str = "msg_22345678-1234-4abc-8def-123456789abc";
@@ -717,7 +718,7 @@ async fn explicit_draft_retry_keeps_both_ids_and_rechecks_inventory() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn directory_status_resolves_decisions_to_their_root_and_fences_stale_revisions() {
     let client = Script::new(|request| {
         Box::pin(async move {
@@ -756,7 +757,7 @@ async fn directory_status_resolves_decisions_to_their_root_and_fences_stale_revi
     assert_eq!(client.calls().len(), 4);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn staged_controls_reconcile_uncertain_writes_before_admitting_the_first_prompt() {
     use ycoding_desktop::{
         ui::Autonomy,
@@ -865,7 +866,7 @@ async fn staged_controls_reconcile_uncertain_writes_before_admitting_the_first_p
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn composer_catalog_reads_commands_and_skills_for_the_directory() {
     let client = Script::new(|request| {
         Box::pin(async move {
@@ -924,7 +925,7 @@ async fn composer_catalog_reads_commands_and_skills_for_the_directory() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_search_lists_or_finds_relative_entries_at_the_source_location() {
     let client = Script::new(|request| {
         Box::pin(async move {
@@ -976,7 +977,7 @@ async fn file_search_lists_or_finds_relative_entries_at_the_source_location() {
 
 const MEMBER: &str = "ses_32345678-1234-4abc-8def-123456789abc";
 
-#[tokio::test]
+#[compio::test]
 async fn member_attach_and_detach_use_the_named_operations_and_check_confirmation() {
     use ycoding_desktop::application::ProjectChange;
     let client = Script::new(|request| {
@@ -1060,7 +1061,7 @@ async fn member_attach_and_detach_use_the_named_operations_and_check_confirmatio
     assert_eq!(client.calls().len(), calls.len());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deleting_or_creating_a_member_refuses_an_unread_project() {
     use ycoding_desktop::application::ProjectChange;
     let client = Script::new(|request| {
@@ -1092,7 +1093,7 @@ async fn deleting_or_creating_a_member_refuses_an_unread_project() {
     assert_eq!(client.calls().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sibling_ids_page_through_every_subagent_and_report_an_unreadable_list() {
     const PARENT: &str = "ses_42345678-1234-4abc-8def-123456789abc";
     let client = Script::new(|_| Box::pin(async { Err(ClientError::Unavailable) }));
@@ -1116,7 +1117,7 @@ fn text_of(domain: &ycoding_protocol::domain_json::Domain) -> String {
     String::from_utf16(units).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn picked_files_and_agents_reach_the_prompt_with_utf16_mentions() {
     use ycoding_desktop::slash::MentionPick;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1229,7 +1230,7 @@ async fn picked_files_and_agents_reach_the_prompt_with_utf16_mentions() {
     assert_eq!(client.calls().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
     use ycoding_desktop::{settings, slash::MentionPick, stash};
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1317,7 +1318,7 @@ async fn stashed_mention_picks_restore_into_the_prompt_with_their_offsets() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compact_and_rename_send_their_session_operations() {
     use ycoding_desktop::application::SessionChange;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1395,7 +1396,7 @@ async fn compact_and_rename_send_their_session_operations() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_subagent_answer_sends_only_literal_text_to_the_exact_current_question() {
     use ycoding_desktop::{pending::PendingAnswer, ui::Decision};
     const PARENT: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1514,7 +1515,7 @@ async fn live_subagent_answer_sends_only_literal_text_to_the_exact_current_quest
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn picker_catalog_preserves_reported_context_and_selected_profile() {
     use ycoding_desktop::workspace::Source;
     const SESSION: &str = "ses_12345678-1234-4abc-8def-123456789abc";
@@ -1565,7 +1566,7 @@ async fn picker_catalog_preserves_reported_context_and_selected_profile() {
     assert!(catalog.items[0].profiles[1].active);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sessions_exclude_background_and_parse_session_origin() {
     const PLAIN: &str = "ses_12345678-1234-4abc-8def-123456789001";
     const EXECUTOR: &str = "ses_12345678-1234-4abc-8def-123456789002";

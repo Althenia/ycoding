@@ -65,7 +65,7 @@ fn app_server() -> (&'static str, Value, Value) {
     ("demo", json!({"codemode": false}), table)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_view_uses_the_settled_tool_call() {
     let world = World::new(ToolFixture::new(), vec![app_server()]);
     let tools = world.start(None);
@@ -118,7 +118,7 @@ async fn native_mcp_app_view_uses_the_settled_tool_call() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_requires_a_catalog_declaration_and_successful_result() {
     let (name, config, mut table) = app_server();
     let mut invalid = tool("invalid", "Invalid app declaration");
@@ -155,7 +155,7 @@ async fn native_mcp_app_requires_a_catalog_declaration_and_successful_result() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_validates_the_exact_single_html_item_and_payload_bounds() {
     let world = World::new(ToolFixture::new(), vec![app_server()]);
     let tools = world.start(None);
@@ -206,7 +206,7 @@ async fn native_mcp_app_validates_the_exact_single_html_item_and_payload_bounds(
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_keeps_the_call_catalog_snapshot_and_rejects_a_replacement() {
     let world = World::new(ToolFixture::new(), vec![app_server()]);
     let tools = world.start(None);
@@ -217,7 +217,7 @@ async fn native_mcp_app_keeps_the_call_catalog_snapshot_and_rejects_a_replacemen
     });
     let gate = world.fixture.root.join("release_call");
     world.edit_table("demo", |table| table["calls"]["show"]["gate"] = json!(gate));
-    let (settlement, ()) = tokio::join!(world.invoke("demo_show", json!({})), async {
+    let (settlement, ()) = futures_util::join!(world.invoke("demo_show", json!({})), async {
         world.until_requests("tools/call", 1).await;
         world.edit_table("demo", |table| {
             table["responses"]["tools/list"][""]["tools"][0]["_meta"]["ui"]["resourceUri"] =
@@ -236,7 +236,7 @@ async fn native_mcp_app_keeps_the_call_catalog_snapshot_and_rejects_a_replacemen
 
     let gate = world.fixture.root.join("release_read");
     world.edit_table("demo", |table| table["readGate"] = json!(gate));
-    let (view, ()) = tokio::join!(world.app(&context), async {
+    let (view, ()) = futures_util::join!(world.app(&context), async {
         world.until_requests("resources/read", 2).await;
         world.service.disconnect("demo").await.unwrap();
         world.edit_table("demo", |table| {
@@ -252,7 +252,7 @@ async fn native_mcp_app_keeps_the_call_catalog_snapshot_and_rejects_a_replacemen
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_refuses_duplicate_and_evicted_call_ids() {
     let world = World::new(ToolFixture::new(), vec![app_server()]);
     let tools = world.start(None);
@@ -283,7 +283,7 @@ async fn native_mcp_app_refuses_duplicate_and_evicted_call_ids() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_does_not_attach_nested_calls_to_the_code_mode_call() {
     let (name, _, table) = app_server();
     let world = World::new(ToolFixture::new(), vec![(name, json!({}), table)]);
@@ -359,9 +359,9 @@ impl World {
     }
 
     async fn until(&self, present: bool, name: &str) {
-        tokio::time::timeout(WAIT, async {
+        ycoding_core::exec::timeout(WAIT, async {
             while self.definitions().iter().any(|item| item == name) != present {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -382,7 +382,7 @@ impl World {
         input: Value,
         context: ycoding_core::tools::context::Context,
     ) -> ycoding_core::tools::materialization::Settlement {
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             WAIT,
             self.registry.materialize(&[]).invoke(
                 name,
@@ -424,9 +424,9 @@ impl World {
     }
 
     async fn until_requests(&self, method: &str, count: usize) {
-        tokio::time::timeout(WAIT, async {
+        ycoding_core::exec::timeout(WAIT, async {
             while self.requests("demo", method).len() < count {
-                tokio::task::yield_now().await;
+                ycoding_core::exec::yield_now().await;
             }
         })
         .await
@@ -437,7 +437,7 @@ impl World {
         &self,
         context: &ycoding_core::tools::context::Context,
     ) -> Option<ycoding_core::resources::mcp::AppView> {
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             WAIT,
             self.service.app_view(
                 &context.session_id,
@@ -486,7 +486,7 @@ fn error_message(settlement: &ycoding_core::tools::materialization::Settlement) 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_mode_search_exposes_mcp_output_schemas() {
     let world = World::new(ToolFixture::new(), vec![demo_search()]);
     let tools = world.start(None);
@@ -514,7 +514,7 @@ async fn code_mode_search_exposes_mcp_output_schemas() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_mode_disabled_servers_are_advertised_directly() {
     let world = World::new(
         ToolFixture::new(),
@@ -557,7 +557,7 @@ async fn code_mode_disabled_servers_are_advertised_directly() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn code_mode_returns_text_when_structured_content_is_null_or_absent() {
     for null_structured in [false, true] {
         let mut result = text("synthetic result");
@@ -592,7 +592,7 @@ async fn code_mode_returns_text_when_structured_content_is_null_or_absent() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_ask_holds_the_mcp_call_until_answered() {
     let fixture = ToolFixture::new();
     fixture.authority.rules.lock().unwrap().clear();
@@ -608,12 +608,12 @@ async fn permission_ask_holds_the_mcp_call_until_answered() {
     let events = world.fixture.authority.events.clone();
     let permissions = world.fixture.policy.permissions.clone();
     let driver = async {
-        let request = tokio::time::timeout(WAIT, async {
+        let request = ycoding_core::exec::timeout(WAIT, async {
             loop {
                 if let Some(event) = events.lock().unwrap().first() {
                     return permission::Request::decode(&event.data).unwrap();
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
@@ -637,7 +637,7 @@ async fn permission_ask_holds_the_mcp_call_until_answered() {
             .reply(&request.id, permission::Reply("once".into()), None)
             .unwrap();
     };
-    let (settlement, ()) = tokio::join!(
+    let (settlement, ()) = futures_util::join!(
         async {
             world
                 .registry
@@ -657,7 +657,7 @@ async fn permission_ask_holds_the_mcp_call_until_answered() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_permission_never_calls_the_server() {
     let fixture = ToolFixture::new();
     fixture.deny("demo_search", "*");
@@ -676,7 +676,7 @@ async fn blocked_permission_never_calls_the_server() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn results_map_text_structured_media_and_errors() {
     let audio = json!({"type": "audio", "data": "aGVsbG8=", "mimeType": "audio/wav"});
     let world = World::new(
@@ -737,7 +737,7 @@ async fn results_map_text_structured_media_and_errors() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_removed_server_reports_unavailable_for_a_held_tool() {
     let world = World::new(
         ToolFixture::new(),
@@ -766,7 +766,7 @@ async fn a_removed_server_reports_unavailable_for_a_held_tool() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_changes_replace_the_registered_set() {
     let world = World::new(
         ToolFixture::new(),
@@ -785,7 +785,7 @@ async fn tool_changes_replace_the_registered_set() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unregistrable_server_name_ends_reconciliation_with_a_registration_error() {
     let world = World::new(
         ToolFixture::new(),
@@ -803,9 +803,9 @@ async fn an_unregistrable_server_name_ends_reconciliation_with_a_registration_er
         ],
     );
     let tools = world.start(None);
-    tokio::time::timeout(WAIT, async {
+    ycoding_core::exec::timeout(WAIT, async {
         while !tools.is_finished() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
@@ -833,7 +833,7 @@ fn jobs() -> (&'static str, Value, Value) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execution_style_tools_are_reviewed_by_the_session_guardrail() {
     let fixture = ToolFixture::new().with_guardrail_rule(RuleDecision::Deny, "mcp_execute");
     let world = World::new(fixture, vec![jobs()]);
@@ -848,9 +848,9 @@ async fn execution_style_tools_are_reviewed_by_the_session_guardrail() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn background_calls_return_immediately_and_deliver_the_completion() {
-    let (background, mut received) = background();
+    let (background, received) = background();
     let world = World::new(ToolFixture::new(), vec![jobs()]);
     let tools = world.start(Some(background));
     world.until(true, "jobs_run_job").await;
@@ -882,7 +882,7 @@ async fn background_calls_return_immediately_and_deliver_the_completion() {
         ))
     );
     assert!(received.try_recv().is_err());
-    let notification = tokio::time::timeout(WAIT, received.recv())
+    let notification = ycoding_core::exec::timeout(WAIT, received.recv())
         .await
         .unwrap()
         .unwrap();
@@ -897,7 +897,7 @@ async fn background_calls_return_immediately_and_deliver_the_completion() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn without_a_notifier_background_is_not_advertised_and_the_call_runs_in_the_foreground() {
     let world = World::new(ToolFixture::new(), vec![jobs()]);
     let tools = world.start(None);
@@ -916,13 +916,10 @@ async fn without_a_notifier_background_is_not_advertised_and_the_call_runs_in_th
     world.finish(tools).await;
 }
 
-fn background() -> (
-    Background,
-    tokio::sync::mpsc::UnboundedReceiver<Notification>,
-) {
-    let (sender, received) = tokio::sync::mpsc::unbounded_channel::<Notification>();
+fn background() -> (Background, async_channel::Receiver<Notification>) {
+    let (sender, received) = async_channel::unbounded::<Notification>();
     let notifier: Notifier = Arc::new(move |notification| {
-        sender.send(notification).unwrap();
+        sender.try_send(notification).unwrap();
         Box::pin(async {})
     });
     (
@@ -948,9 +945,9 @@ fn hosted_jobs() -> (&'static str, Value, Value) {
 
 const MOVED: &str = "The MCP tool was moved to the background.";
 
-#[tokio::test]
+#[compio::test]
 async fn hosted_foreground_calls_run_through_a_job_and_return_the_result() {
-    let (background, mut received) = background();
+    let (background, received) = background();
     let jobs = background.jobs.clone();
     let world = World::new(ToolFixture::new(), vec![hosted_jobs()]);
     let tools = world.start(Some(background));
@@ -970,16 +967,16 @@ async fn hosted_foreground_calls_run_through_a_job_and_return_the_result() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_running_foreground_call_moves_to_the_background_and_delivers_the_completion() {
-    let (background, mut received) = background();
+    let (background, received) = background();
     let jobs = background.jobs.clone();
     let world = World::new(ToolFixture::new(), vec![hosted_jobs()]);
     let tools = world.start(Some(background));
     world.until(true, "jobs_run_job").await;
     let session_id = world.fixture.context().session_id;
-    let (settlement, moved) = tokio::join!(world.invoke("jobs_run_job", json!({})), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    let (settlement, moved) = futures_util::join!(world.invoke("jobs_run_job", json!({})), async {
+        ycoding_core::exec::sleep(Duration::from_millis(200)).await;
         jobs.background_all(&session_id, None)
     });
     assert_eq!(moved.len(), 1);
@@ -988,7 +985,7 @@ async fn a_running_foreground_call_moves_to_the_background_and_delivers_the_comp
         settlement.result,
         ToolResultValue::Text(JsonValue::String(MOVED.into()))
     );
-    let notification = tokio::time::timeout(WAIT, received.recv())
+    let notification = ycoding_core::exec::timeout(WAIT, received.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1003,9 +1000,9 @@ async fn a_running_foreground_call_moves_to_the_background_and_delivers_the_comp
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_a_foreground_call_cancels_its_job() {
-    let (background, mut received) = background();
+    let (background, received) = background();
     let jobs = background.jobs.clone();
     let world = World::new(ToolFixture::new(), vec![hosted_jobs()]);
     let tools = world.start(Some(background));
@@ -1013,13 +1010,13 @@ async fn cancelling_a_foreground_call_cancels_its_job() {
     let context = world.fixture.context();
     let cancellation = context.cancellation.clone();
     let materialized = world.registry.materialize(&[]);
-    let (settlement, ()) = tokio::join!(
-        tokio::time::timeout(
+    let (settlement, ()) = futures_util::join!(
+        ycoding_core::exec::timeout(
             WAIT,
             materialized.invoke("jobs_run_job", parse_json("{}").unwrap(), context)
         ),
         async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(200)).await;
             cancellation.cancel();
         }
     );
@@ -1036,9 +1033,9 @@ async fn cancelling_a_foreground_call_cancels_its_job() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_moved_call_that_is_cancelled_delivers_a_cancelled_notification() {
-    let (background, mut received) = background();
+    let (background, received) = background();
     let jobs = background.jobs.clone();
     let world = World::new(ToolFixture::new(), vec![hosted_jobs()]);
     let tools = world.start(Some(background));
@@ -1055,7 +1052,7 @@ async fn a_moved_call_that_is_cancelled_delivers_a_cancelled_notification() {
         jobs.cancel("call_tool").await.unwrap().status,
         Status::Cancelled
     );
-    let notification = tokio::time::timeout(WAIT, received.recv())
+    let notification = ycoding_core::exec::timeout(WAIT, received.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1067,7 +1064,7 @@ async fn a_moved_call_that_is_cancelled_delivers_a_cancelled_notification() {
     world.finish(tools).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hosted_error_results_fail_the_call_with_their_trimmed_text() {
     let (background, _received) = background();
     let jobs = background.jobs.clone();

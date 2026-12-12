@@ -223,7 +223,7 @@ async fn connections(client: &mut Client) -> Vec<v5::ConnectionCredentialInfo> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn credential_refresh_rotates_the_token_and_the_list_reports_connected() {
     let fixture = Fixture::new();
     fixture.profile("work").await;
@@ -245,7 +245,7 @@ async fn credential_refresh_rotates_the_token_and_the_list_reports_connected() {
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn failed_credential_refresh_is_a_failed_result_and_the_list_reports_refresh_failed() {
     let fixture = Fixture::new();
     fixture.profile("work").await;
@@ -266,7 +266,7 @@ async fn failed_credential_refresh_is_a_failed_result_and_the_list_reports_refre
     fixture.close(server).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn connecting_a_key_with_a_credential_id_replaces_that_profile_and_rejects_unknown_targets() {
     let fixture = Fixture::new();
     fixture.profile("work").await;

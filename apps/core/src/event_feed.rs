@@ -1,10 +1,11 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     ops::Bound,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
 };
 use ycoding_schema::{JsonObject, LosslessString, location, session};
 use ycoding_store::{
@@ -114,12 +115,134 @@ impl EventSource {
     }
 }
 
+const USAGE_QUEUE_CAPACITY: usize = 4_096;
+
 struct Shared {
     client: Client,
     retained: usize,
     capacity: usize,
     publication: Mutex<()>,
     state: Mutex<State>,
+    usage: Arc<UsagePublisher>,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.usage.stop();
+    }
+}
+
+struct UsagePublisher {
+    state: Mutex<UsageState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct UsageState {
+    queue: VecDeque<session::Id>,
+    pending: HashSet<session::Id>,
+    started: bool,
+    stopped: bool,
+}
+
+impl UsagePublisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(UsageState::default()),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn enqueue(self: &Arc<Self>, shared: &Arc<Shared>, id: session::Id) {
+        let should_spawn = {
+            let mut state = lock(&self.state);
+            if state.stopped || state.pending.contains(&id) {
+                return;
+            }
+            if state.queue.len() >= USAGE_QUEUE_CAPACITY
+                && let Some(evicted) = state.queue.pop_front()
+            {
+                state.pending.remove(&evicted);
+            }
+            state.pending.insert(id.clone());
+            state.queue.push_back(id);
+            if !state.started {
+                state.started = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let weak = Arc::downgrade(shared);
+            let publisher = Arc::clone(self);
+            if thread::Builder::new()
+                .name("ycoding-usage-feed".into())
+                .spawn(move || publisher.run(weak))
+                .is_err()
+            {
+                let mut state = lock(&self.state);
+                state.started = false;
+                eprintln!("Session usage worker unavailable");
+                return;
+            }
+        }
+        self.wake.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut state = lock(&self.state);
+        state.stopped = true;
+        state.queue.clear();
+        state.pending.clear();
+        self.wake.notify_all();
+    }
+
+    fn run(self: Arc<Self>, shared: Weak<Shared>) {
+        loop {
+            let id = {
+                let mut state = lock(&self.state);
+                loop {
+                    if state.stopped {
+                        return;
+                    }
+                    if let Some(id) = state.queue.pop_front() {
+                        state.pending.remove(&id);
+                        break id;
+                    }
+                    state = self
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            let Some(strong) = shared.upgrade() else {
+                return;
+            };
+            let feed = Feed(strong);
+            let service = crate::session::store::Service::new(feed.0.client.clone());
+            match service.get(&id) {
+                Ok(Some(session)) => {
+                    if feed
+                        .emit(
+                            Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
+                                session_id: id,
+                                cost: session.cost,
+                                tokens: session.tokens,
+                            })),
+                            Some(session.location),
+                        )
+                        .is_err()
+                    {
+                        eprintln!("Session usage publication failed");
+                    }
+                }
+                Ok(None) => {}
+                Err(ycoding_store::Error::Closed) => return,
+                Err(_) => eprintln!("Session usage projection unavailable"),
+            }
+        }
+    }
 }
 
 struct State {
@@ -166,6 +289,7 @@ impl Feed {
                 entries: routing::Registry::default(),
                 next_entry: 0,
             }),
+            usage: UsagePublisher::new(),
         }));
         let shared = Arc::downgrade(&feed.0);
         client.observe_events(move |events| {
@@ -192,30 +316,10 @@ impl Feed {
                         continue;
                     }
                 }
-                let id = match session::Id::new(event.aggregate_id.clone()) {
-                    Ok(id) => id,
-                    Err(_) => continue,
+                let Ok(id) = session::Id::new(event.aggregate_id.clone()) else {
+                    continue;
                 };
-                let service = crate::session::store::Service::new(feed.0.client.clone());
-                match service.get(&id) {
-                    Ok(Some(session)) => {
-                        if feed
-                            .emit(
-                                Data::SessionUsageUpdated(Box::new(ephemeral::Usage {
-                                    session_id: id,
-                                    cost: session.cost,
-                                    tokens: session.tokens,
-                                })),
-                                Some(session.location),
-                            )
-                            .is_err()
-                        {
-                            eprintln!("Session usage publication failed");
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(_) => eprintln!("Session usage projection unavailable"),
-                }
+                feed.0.usage.enqueue(&feed.0, id);
             }
             true
         });
@@ -315,6 +419,7 @@ impl Feed {
         .map(|(subscriber, _)| subscriber)
     }
 
+    #[cfg(test)]
     pub(crate) fn subscribe_types_unbounded(
         &self,
         scope: Scope,

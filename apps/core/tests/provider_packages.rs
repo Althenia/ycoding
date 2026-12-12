@@ -89,7 +89,7 @@ fn every_native_family_identity_is_accepted_at_provider_and_model_level_with_bot
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn google_api_key_and_antigravity_plan_are_separate_provider_integrations() {
     use ycoding_core::ycoding_schema::{credential, integration, provider};
 

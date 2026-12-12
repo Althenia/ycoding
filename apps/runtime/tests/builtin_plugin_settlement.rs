@@ -18,7 +18,7 @@ use ycoding_runtime::{Core, Production};
 fn native_tool_command_and_prompt_hook_follow_ordered_builtin_selectors() {
     production_owner::run(|host| {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(120), settle_builtins(host))
+            ycoding_core::exec::timeout(Duration::from_secs(120), settle_builtins(host))
                 .await
                 .unwrap();
         })

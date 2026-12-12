@@ -152,7 +152,7 @@ async fn bundled(
     (catalog, saved)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bundled_catalog_picker_lists_no_specialty_service_or_duplicate_openai_rows() {
     let key = (
         "openai-key",
@@ -196,7 +196,7 @@ async fn bundled_catalog_picker_lists_no_specialty_service_or_duplicate_openai_r
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unset_default_skips_specialty_entries_and_configured_default_is_kept() {
     let key = ("k", "K", r#"{"type":"key","key":"fixture"}"#);
     let (mut catalog, saved) = bundled(&[key]).await;

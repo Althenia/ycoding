@@ -1,17 +1,21 @@
 use super::{Error, uuid};
-use crate::platform::{browser::cdp, process};
-use std::{path::Path, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
-    task::JoinHandle,
+use crate::{
+    exec::TaskHandle,
+    platform::{browser::cdp, process},
 };
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+};
+use futures_util::FutureExt;
+use see::sync as watch;
+use std::{path::Path, pin::pin, sync::Arc, time::Duration};
 
 pub(super) struct Pipe {
     pub client: Arc<cdp::Client>,
     pub cancel: watch::Sender<bool>,
     settled: watch::Receiver<Option<Result<(), Error>>>,
-    task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    task: maitake_sync::Mutex<Option<TaskHandle<()>>>,
 }
 impl Pipe {
     pub async fn launch(
@@ -55,23 +59,26 @@ impl Pipe {
         let mut child = match child {
             Ok(child) => child,
             Err(_) => {
-                tokio::fs::remove_dir_all(&root)
+                crate::exec::fs::remove_dir_all(&root)
                     .await
                     .map_err(|_| Error("cleanup"))?;
                 return Err(Error("unavailable"));
             }
         };
-        let mut output = child.take_output().ok_or(Error("unavailable"))?;
+        let output = child.take_output().ok_or(Error("unavailable"))?;
         let control = child.control();
-        let (wire, bridge) = tokio::io::duplex(8192);
-        let (read, write) = tokio::io::split(wire);
+        let (wire, bridge) = cdp::duplex(8192);
+        let (read, write) = wire.into_split();
         let client = Arc::new(cdp::Client::connect(read, write, Duration::from_secs(5)));
-        let (mut outgoing, mut incoming) = tokio::io::split(bridge);
+        let (mut outgoing, mut incoming) = bridge.into_split();
         let writer_control = control.clone();
-        let writer = tokio::spawn(async move {
-            let mut buffer = [0; 8192];
+        let writer = crate::exec::spawn(async move {
+            let mut buffer = Vec::with_capacity(8192);
             loop {
-                let count = outgoing.read(&mut buffer).await?;
+                buffer.clear();
+                let BufResult(res, returned) = outgoing.read(buffer).await;
+                buffer = returned;
+                let count = res?;
                 if count == 0 {
                     break;
                 }
@@ -79,10 +86,10 @@ impl Pipe {
             }
             Ok::<(), std::io::Error>(())
         });
-        let reader = tokio::spawn(async move {
-            while let Some(chunk) = output.recv().await {
+        let reader = crate::exec::spawn(async move {
+            while let Ok(chunk) = output.recv().await {
                 if chunk.kind == process::StreamKind::Fd(4) {
-                    incoming.write_all(&chunk.bytes).await?;
+                    incoming.write_all(chunk.bytes).await.0?;
                 }
             }
             incoming.shutdown().await
@@ -91,9 +98,30 @@ impl Pipe {
         let (settle, settled) = watch::channel(None);
         let link = client.clone();
         let ended = cancel.clone();
-        let task = tokio::spawn(async move {
-            tokio::select! {_=async{let _=stop.wait_for(|v|*v).await;}=>{},_=async{let _=outer.wait_for(|v|*v).await;}=>{},_=link.closed()=>{},_=child.wait()=>{}}
-            ended.send_replace(true);
+        let task = crate::exec::spawn(async move {
+            {
+                let mut stop_fut = pin!(
+                    async {
+                        let _ = stop.wait_for(|v| *v).await;
+                    }
+                    .fuse()
+                );
+                let mut outer_fut = pin!(
+                    async {
+                        let _ = outer.wait_for(|v| *v).await;
+                    }
+                    .fuse()
+                );
+                let mut closed_fut = pin!(link.closed().fuse());
+                let mut wait_fut = pin!(child.wait().fuse());
+                futures_util::select! {
+                    () = stop_fut => {}
+                    () = outer_fut => {}
+                    () = closed_fut => {}
+                    _ = wait_fut => {}
+                }
+            }
+            let _ = ended.send_replace(true);
             link.close();
             let mut failure = false;
             if child.is_running()
@@ -113,7 +141,7 @@ impl Pipe {
                 failure = true;
             }
             let _ = control.close_fd(3).await;
-            for pump in [reader, writer] {
+            for mut pump in [reader, writer] {
                 pump.abort();
                 match pump.await {
                     Ok(Ok(())) => {}
@@ -125,10 +153,10 @@ impl Pipe {
             if link.shutdown().await.is_err() {
                 failure = true;
             }
-            if !failure && tokio::fs::remove_dir_all(&root).await.is_err() {
+            if !failure && crate::exec::fs::remove_dir_all(&root).await.is_err() {
                 failure = true;
             }
-            settle.send_replace(Some(if failure {
+            let _ = settle.send_replace(Some(if failure {
                 Err(Error("cleanup"))
             } else {
                 Ok(())
@@ -138,19 +166,21 @@ impl Pipe {
             client,
             cancel,
             settled,
-            task: tokio::sync::Mutex::new(Some(task)),
+            task: maitake_sync::Mutex::new(Some(task)),
         }))
     }
     pub async fn close(&self) -> Result<(), Error> {
-        self.cancel.send_replace(true);
-        let result = self
-            .settled
-            .clone()
+        let _ = self.cancel.send_replace(true);
+        let mut settled = self.settled.clone();
+        let waited = settled
             .wait_for(|r| r.is_some())
             .await
-            .map_err(|_| Error("cleanup"))?
-            .clone()
-            .ok_or(Error("cleanup"))?;
+            .map(|guard| guard.clone());
+        let result = match waited {
+            Ok(value) => value,
+            Err(_) => settled.borrow_and_update().clone(),
+        }
+        .ok_or(Error("cleanup"))?;
         if let Some(task) = self.task.lock().await.take() {
             task.await.map_err(|_| Error("cleanup"))?;
         }
@@ -159,6 +189,9 @@ impl Pipe {
 }
 impl Drop for Pipe {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
+        if let Some(task) = self.task.get_mut().take() {
+            task.detach();
+        }
     }
 }

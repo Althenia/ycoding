@@ -29,6 +29,28 @@ use ycoding_schema::DomainEncode;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
+const OBSERVED_EVENTS: &[&str] = &[
+    "agent.updated",
+    "catalog.updated",
+    "command.updated",
+    "config.updated",
+];
+
+struct EventSubscription {
+    feed: Feed,
+    subscriber: Subscriber,
+}
+
+fn subscribe_events(feed: &Feed, shared: &Arc<Shared>) -> Result<Subscriber, Error> {
+    let shared = Arc::downgrade(shared);
+    feed.subscribe_types(Scope::Global, OBSERVED_EVENTS, move || {
+        if let Some(shared) = shared.upgrade() {
+            shared.send(Command::Wake);
+        }
+    })
+    .map_err(|_| Error::Worker)
+}
+
 pub struct Options {
     pub log_directory: PathBuf,
     pub version: String,
@@ -161,29 +183,21 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
         redactor,
         run: run.clone(),
     });
-    let subscriber = options
+    let events = options
         .events
-        .as_ref()
+        .clone()
         .map(|feed| {
-            let shared = Arc::downgrade(&shared);
-            feed.subscribe(Scope::Global, None, move || {
-                if let Some(shared) = shared.upgrade() {
-                    shared.send(Command::Wake);
-                }
-            })
-            .map_err(|_| Error::Worker)
+            let subscriber = subscribe_events(&feed, &shared)?;
+            Ok(EventSubscription { feed, subscriber })
         })
         .transpose()?;
-    let attached = subscriber.is_some();
+    let attached = events.is_some();
     let worker_shared = shared.clone();
     let worker = thread::Builder::new()
         .name("ycoding-diagnostics".into())
         .spawn(move || {
             tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| Error::Worker)?;
+                let runtime = compio::runtime::Runtime::new().map_err(|_| Error::Worker)?;
                 let mut worker = Worker {
                     file,
                     print: persistent
@@ -198,7 +212,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                         None
                     },
                     shared: worker_shared,
-                    subscriber,
+                    events,
                 };
                 loop {
                     let command = receiver.recv_timeout(Duration::from_secs(1));
@@ -218,7 +232,7 @@ fn start(options: Options, allow_nonpersistent: bool) -> Result<Guard, Error> {
                             return Ok(());
                         }
                         Ok(Command::Wake) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Ok(Command::Attach(subscriber)) => worker.subscriber = Some(subscriber),
+                        Ok(Command::Attach(events)) => worker.events = Some(events),
                     }
                     worker.events()?;
                     if let Some(exporter) = &mut worker.exporter {
@@ -257,17 +271,10 @@ impl Guard {
         if self.attached {
             return Err(Error::AlreadyInstalled);
         }
-        let shared = Arc::downgrade(&self.shared);
-        let subscriber = feed
-            .subscribe(Scope::Global, None, move || {
-                if let Some(shared) = shared.upgrade() {
-                    shared.send(Command::Wake);
-                }
-            })
-            .map_err(|_| Error::Worker)?;
+        let subscriber = subscribe_events(&feed, &self.shared)?;
         let sender = lock(&self.shared.sender).clone().ok_or(Error::Worker)?;
         sender
-            .send(Command::Attach(subscriber))
+            .send(Command::Attach(EventSubscription { feed, subscriber }))
             .map_err(|_| Error::Worker)?;
         self.attached = true;
         Ok(())
@@ -303,7 +310,7 @@ impl Shared {
     }
 }
 enum Command {
-    Attach(Subscriber),
+    Attach(EventSubscription),
     Log(Record),
     Span(Value),
     Wake,
@@ -323,7 +330,7 @@ struct Worker {
     print: bool,
     run: String,
     shared: Arc<Shared>,
-    subscriber: Option<Subscriber>,
+    events: Option<EventSubscription>,
     exporter: Option<otlp::Exporter>,
 }
 impl Worker {
@@ -348,12 +355,35 @@ impl Worker {
     }
     fn events(&mut self) -> Result<(), Error> {
         loop {
-            let Some(subscriber) = &self.subscriber else {
-                return Ok(());
+            let next = {
+                let Some(events) = &mut self.events else {
+                    return Ok(());
+                };
+                match events.subscriber.next() {
+                    Ok(Some(item)) => Ok(Some(item)),
+                    Ok(None) => Ok(None),
+                    Err(overflow) => {
+                        let feed = events.feed.clone();
+                        events.subscriber = subscribe_events(&feed, &self.shared)?;
+                        Err(overflow)
+                    }
+                }
             };
-            let item = subscriber.next().map_err(|_| Error::Worker)?;
-            let Some(item) = item else {
-                return Ok(());
+            let item = match next {
+                Ok(Some(item)) => item,
+                Ok(None) => return Ok(()),
+                Err(overflow) => {
+                    self.log(Record {
+                        level: Level::WARN,
+                        time: SystemTime::now(),
+                        message: json!("diagnostic event subscription overflowed"),
+                        fields: vec![("capacity".into(), json!(overflow.capacity))],
+                        spans: vec![],
+                        annotations: vec![],
+                        trace: None,
+                    })?;
+                    return Ok(());
+                }
             };
             let Payload::Ephemeral(event) = &item.payload else {
                 continue;

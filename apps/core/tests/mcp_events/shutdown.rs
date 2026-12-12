@@ -2,7 +2,7 @@ use crate::support::{Fixture, NOW};
 use std::time::Duration;
 use ycoding_core::event_feed::{Data, Ephemeral, Feed};
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_drains_already_published_feed_items_into_the_outbox() {
     let fixture = Fixture::new();
     fixture.subscribe("session.question.changed").await;
@@ -23,7 +23,7 @@ async fn shutdown_drains_already_published_feed_items_into_the_outbox() {
         )
         .unwrap(),
     });
-    tokio::time::timeout(Duration::from_secs(3), fixture.service.shutdown())
+    ycoding_core::exec::timeout(Duration::from_secs(3), fixture.service.shutdown())
         .await
         .unwrap()
         .unwrap();

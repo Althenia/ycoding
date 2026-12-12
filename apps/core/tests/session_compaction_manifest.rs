@@ -40,7 +40,7 @@ impl Clock for StillClock {
             if milliseconds >= 10_000 {
                 std::future::pending::<()>().await;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         })
     }
 }
@@ -270,7 +270,7 @@ fn long(label: &str, count: usize) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn helper_requests_are_bounded_toon_batches_authored_by_the_template_system_prompt() {
     let texts = long("checkpoint", 6);
     let (_store, service) = prepared(&texts);
@@ -305,7 +305,7 @@ async fn helper_requests_are_bounded_toon_batches_authored_by_the_template_syste
     assert!(summary_text(&manifest).contains("Model-authored checkpoint"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_helper_output_falls_back_to_one_request_and_a_local_canonical_checkpoint() {
     let texts = long("malformed fallback", 1);
     let (_store, service) = prepared(&texts);
@@ -325,7 +325,7 @@ async fn malformed_helper_output_falls_back_to_one_request_and_a_local_canonical
     assert_strict_summary(&manifest, 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_helper_provider_failure_stops_later_batches_and_completes_from_the_local_checkpoint() {
     let texts = long("provider fallback", 6);
     let (_store, service) = prepared(&texts);
@@ -345,7 +345,7 @@ async fn a_helper_provider_failure_stops_later_batches_and_completes_from_the_lo
     assert_strict_summary(&manifest, texts.len() as i64 - 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn without_a_helper_model_no_provider_request_is_made_and_the_checkpoint_still_reduces() {
     let texts = long("local checkpoint", 2);
     let (_store, service) = prepared(&texts);
@@ -364,7 +364,7 @@ async fn without_a_helper_model_no_provider_request_is_made_and_the_checkpoint_s
     assert_strict_summary(&manifest, 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn later_helper_batches_merge_without_erasing_earlier_memory() {
     let texts = (0..10)
         .map(|index| format!("ordinary batch material {index} {}", "detail ".repeat(400)))
@@ -401,7 +401,7 @@ async fn later_helper_batches_merge_without_erasing_earlier_memory() {
     assert!(summary_text(&manifest).contains("BATCH-REQUIREMENT-1"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_exhausted_internal_pass_limit_keeps_the_accumulated_helper_memory() {
     let texts = (0..10)
         .map(|index| format!("pass exhaustion material {index} {}", "detail ".repeat(400)))
@@ -431,7 +431,7 @@ async fn an_exhausted_internal_pass_limit_keeps_the_accumulated_helper_memory() 
     assert!(summary_text(&manifest).contains("PASS-PENDING-1"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_target_too_small_for_any_batch_still_activates_a_reducing_checkpoint() {
     let texts = vec![
         format!("irreducible target source {}", "material ".repeat(600)),
@@ -446,7 +446,7 @@ async fn a_target_too_small_for_any_batch_still_activates_a_reducing_checkpoint(
     assert!(manifest.retained_tokens < manifest.input_tokens);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn live_state_is_loaded_once_after_generation_and_retained_and_protected_in_the_manifest() {
     let texts = long("live state", 2);
     let (_store, service) = prepared(&texts);
@@ -490,7 +490,7 @@ async fn live_state_is_loaded_once_after_generation_and_retained_and_protected_i
     assert_eq!(manifest.protected_state, vec![entry]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_live_state_load_fails_the_manifest_with_its_code() {
     let texts = long("live state failure", 2);
     let (_store, service) = prepared(&texts);
@@ -509,7 +509,7 @@ async fn a_failed_live_state_load_fails_the_manifest_with_its_code() {
     assert_eq!(failure, session_compaction::FailureCode::MigrationFailed);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_boundary_that_is_not_canonical_history_is_unresolved() {
     let texts = long("missing boundary", 2);
     let (_store, service) = prepared(&texts);
@@ -546,7 +546,7 @@ fn job_id(job: &Job) -> session_compaction::Id {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn running_a_job_stores_the_manifest_and_activates_the_checkpoint_in_one_settlement() {
     let texts = long("activation", 3);
     let (store, service) = prepared(&texts);
@@ -602,7 +602,7 @@ async fn running_a_job_stores_the_manifest_and_activates_the_checkpoint_in_one_s
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     let texts = long("timed out helper", 6);
     let (_store, service) = prepared(&texts);
@@ -646,7 +646,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
             .await
         })
     };
-    let ended = tokio::time::timeout(
+    let ended = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(5),
         run_with(&service, &id, &builder),
     )
@@ -665,7 +665,7 @@ async fn a_timed_out_helper_releases_the_running_job_with_a_local_checkpoint() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures_fail_the_job() {
     let texts = long("retry", 3);
     let (_store, service) = prepared(&texts);
@@ -741,7 +741,7 @@ async fn a_protected_state_change_is_retried_once_per_attempt_and_other_failures
     assert_eq!(NonNegativeInt::new(0).unwrap().get(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn advisory_compaction_with_default_keep_recent_messages_compacts_when_fewer_than_20_large_messages_exceed_target()
  {
     let texts = long("oversized", 7);
@@ -792,7 +792,7 @@ async fn advisory_compaction_with_default_keep_recent_messages_compacts_when_few
     assert!(history[1..].iter().any(|entry| entry.seq > history[0].seq));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_summary_stays_within_max_manifest_bytes_across_many_messages() {
     let texts = (0..59)
         .map(|index| {

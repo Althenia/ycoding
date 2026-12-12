@@ -14,7 +14,6 @@ use openssl::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use ycoding_schema::{JsonObject, JsonValue, integration, integration_id::IntegrationMethodId};
 use ycoding_store::resources::Secret;
@@ -30,7 +29,7 @@ pub struct Client {
     id: String,
     secret: String,
     user_agent: String,
-    http: reqwest::Client,
+    http: crate::exec::HttpClient,
 }
 
 pub fn client(environment: &BTreeMap<String, String>) -> Result<Option<Client>, Error> {
@@ -105,13 +104,13 @@ impl Client {
             id: value("YCODING_ANTIGRAVITY_CLIENT_ID")?,
             secret: value("YCODING_ANTIGRAVITY_CLIENT_SECRET")?,
             user_agent: value("YCODING_ANTIGRAVITY_USER_AGENT")?,
-            http: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(TIMEOUT)
-                .build()
-                .map_err(|_| Error::InvalidCredential)?,
+            http: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
         })
     }
 
@@ -127,16 +126,18 @@ impl Client {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(form.iter().copied())
             .finish();
-        let response = self
+        let request = self
             .http
             .post(TOKEN_URL)
-            .header("Accept", "application/json")
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("User-Agent", &self.user_agent)
-            .header("DPoP", proof)
-            .body(body)
-            .send()
+            .and_then(|request| request.header("Accept", "application/json"))
+            .and_then(|request| request.header("Content-Type", "application/x-www-form-urlencoded"))
+            .and_then(|request| request.header("User-Agent", &self.user_agent))
+            .and_then(|request| request.header("DPoP", proof))
+            .map(|request| request.body(body))
+            .map_err(|_| Error::UnknownOutcome)?;
+        let response = crate::exec::timeout(TIMEOUT, request.send())
             .await
+            .map_err(|_| Error::UnknownOutcome)?
             .map_err(|_| Error::UnknownOutcome)?;
         let status = response.status();
         let nonce = response
@@ -149,7 +150,10 @@ impl Client {
             .get("date")
             .and_then(|value| value.to_str().ok())
             .and_then(parse_http_date);
-        let bytes = response.bytes().await.map_err(|_| Error::UnknownOutcome)?;
+        let bytes = crate::exec::timeout(TIMEOUT, response.bytes())
+            .await
+            .map_err(|_| Error::UnknownOutcome)?
+            .map_err(|_| Error::UnknownOutcome)?;
         let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
             if status.is_success() {
                 Error::UnknownOutcome
@@ -305,7 +309,7 @@ fn retry_action(
 
 struct Attempt {
     client: Client,
-    listener: tokio::net::TcpListener,
+    listener: compio::net::TcpListener,
     redirect: String,
     verifier: String,
     state: String,
@@ -316,9 +320,12 @@ struct Attempt {
 
 impl Attempt {
     async fn start(client: Client) -> Result<Self, Error> {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .map_err(|_| Error::Rejected)?;
+        let listener = crate::exec::spawn_local(async move {
+            compio::net::TcpListener::bind(("127.0.0.1", 0)).await
+        })
+        .await
+        .map_err(|_| Error::Rejected)?
+        .map_err(|_| Error::Rejected)?;
         let redirect = format!(
             "http://127.0.0.1:{}{CALLBACK_PATH}",
             listener.local_addr().map_err(|_| Error::Rejected)?.port()
@@ -356,77 +363,118 @@ impl Attempt {
     }
 
     async fn wait(self) -> Result<Secret, Error> {
-        let result = tokio::time::timeout(Duration::from_secs(600), self.callback())
-            .await
-            .map_err(|_| Error::Rejected)??;
-        self.exchange(&result).await
+        let Attempt {
+            client,
+            listener,
+            redirect,
+            verifier,
+            state,
+            oidc_nonce,
+            key,
+            ..
+        } = self;
+        let result = crate::exec::timeout(
+            Duration::from_secs(600),
+            Self::callback(listener, redirect.clone(), state),
+        )
+        .await
+        .map_err(|_| Error::Rejected)??;
+        Self::exchange(&client, &redirect, &verifier, &oidc_nonce, &key, &result).await
     }
 
-    async fn callback(&self) -> Result<String, Error> {
-        let (mut stream, _) = self.listener.accept().await.map_err(|_| Error::Rejected)?;
-        let mut bytes = Vec::new();
-        loop {
-            let mut chunk = [0; 1024];
-            let count = stream.read(&mut chunk).await.map_err(|_| Error::Rejected)?;
-            bytes.extend_from_slice(&chunk[..count]);
-            if bytes.windows(4).any(|value| value == b"\r\n\r\n") {
-                break;
+    async fn callback(
+        listener: compio::net::TcpListener,
+        redirect: String,
+        state: String,
+    ) -> Result<String, Error> {
+        crate::exec::spawn_local(async move {
+            use compio::{
+                BufResult,
+                io::{AsyncRead, AsyncWriteExt},
+            };
+            let (mut stream, _) = listener.accept().await.map_err(|_| Error::Rejected)?;
+            let mut bytes = Vec::new();
+            loop {
+                let BufResult(res, chunk) = stream.read(Vec::with_capacity(1024)).await;
+                let count = res.map_err(|_| Error::Rejected)?;
+                bytes.extend_from_slice(&chunk[..count]);
+                if bytes.windows(4).any(|value| value == b"\r\n\r\n") {
+                    break;
+                }
+                if count == 0 || bytes.len() > 16_384 {
+                    return Err(Error::Rejected);
+                }
             }
-            if count == 0 || bytes.len() > 16_384 {
+            let request = std::str::from_utf8(&bytes).map_err(|_| Error::Rejected)?;
+            let path = request
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .ok_or(Error::Rejected)?;
+            let callback = Url::parse(&redirect)
+                .and_then(|url| url.join(path))
+                .map_err(|_| Error::Rejected)?;
+            let valid = callback.path() == CALLBACK_PATH
+                && callback
+                    .query_pairs()
+                    .any(|(name, value)| name == "state" && value == state)
+                && callback
+                    .query_pairs()
+                    .any(|(name, value)| name == "code" && !value.is_empty())
+                && !callback.query_pairs().any(|(name, _)| name == "error");
+            let (status, html) = if valid {
+                ("200 OK", "Authorization complete. Return to YCoding.")
+            } else {
+                ("400 Bad Request", "Authorization failed.")
+            };
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                        html.len()
+                    )
+                    .into_bytes(),
+                )
+                .await
+                .0
+                .map_err(|_| Error::Rejected)?;
+            if !valid {
                 return Err(Error::Rejected);
             }
-        }
-        let request = std::str::from_utf8(&bytes).map_err(|_| Error::Rejected)?;
-        let path = request
-            .lines()
-            .next()
-            .and_then(|line| line.split_whitespace().nth(1))
-            .ok_or(Error::Rejected)?;
-        let callback = Url::parse(&self.redirect)
-            .and_then(|url| url.join(path))
-            .map_err(|_| Error::Rejected)?;
-        let valid = callback.path() == CALLBACK_PATH
-            && callback
+            callback
                 .query_pairs()
-                .any(|(name, value)| name == "state" && value == self.state)
-            && callback
-                .query_pairs()
-                .any(|(name, value)| name == "code" && !value.is_empty())
-            && !callback.query_pairs().any(|(name, _)| name == "error");
-        let (status, html) = if valid {
-            ("200 OK", "Authorization complete. Return to YCoding.")
-        } else {
-            ("400 Bad Request", "Authorization failed.")
-        };
-        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}", html.len()).as_bytes()).await.map_err(|_| Error::Rejected)?;
-        if !valid {
-            return Err(Error::Rejected);
-        }
-        callback
-            .query_pairs()
-            .find(|(name, _)| name == "code")
-            .map(|(_, value)| value.into_owned())
-            .ok_or(Error::Rejected)
+                .find(|(name, _)| name == "code")
+                .map(|(_, value)| value.into_owned())
+                .ok_or(Error::Rejected)
+        })
+        .await
+        .map_err(|_| Error::Rejected)?
     }
 
-    async fn exchange(&self, code: &str) -> Result<Secret, Error> {
+    async fn exchange(
+        client: &Client,
+        redirect: &str,
+        verifier: &str,
+        oidc_nonce: &str,
+        key: &PKey<Private>,
+        code: &str,
+    ) -> Result<Secret, Error> {
         let jti = base64(
             hash(MessageDigest::sha256(), code.as_bytes())
                 .map_err(|_| Error::Rejected)?
                 .as_ref(),
         );
-        let result = self
-            .client
+        let result = client
             .token(
                 &[
                     ("grant_type", "authorization_code"),
                     ("code", code),
-                    ("code_verifier", &self.verifier),
-                    ("redirect_uri", &self.redirect),
-                    ("client_id", &self.client.id),
-                    ("client_secret", &self.client.secret),
+                    ("code_verifier", verifier),
+                    ("redirect_uri", redirect),
+                    ("client_id", &client.id),
+                    ("client_secret", &client.secret),
                 ],
-                &self.key,
+                key,
                 None,
                 0,
                 &jti,
@@ -458,8 +506,8 @@ impl Attempt {
         }
         validate_id_token(
             result.body.get("id_token").and_then(Value::as_str),
-            &self.client.id,
-            &self.oidc_nonce,
+            &client.id,
+            oidc_nonce,
         )?;
         let expires = now()?.saturating_add(
             result
@@ -470,7 +518,7 @@ impl Attempt {
                 .saturating_mul(1000),
         );
         let mut metadata = JsonObject::new();
-        metadata.insert("dpopJwk".into(), jwk(&self.key)?);
+        metadata.insert("dpopJwk".into(), jwk(key)?);
         if let Some(seconds) = result
             .body
             .get("refresh_token_expires_in")
@@ -486,7 +534,7 @@ impl Attempt {
 }
 
 struct Token {
-    status: reqwest::StatusCode,
+    status: http::StatusCode,
     body: Value,
     nonce: Option<String>,
     server_time: Option<i64>,
@@ -657,13 +705,13 @@ mod tests {
         assert_eq!(super::super::decode_base64(parts[2]).unwrap().len(), 64);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn authorization_requests_offline_access() {
         let attempt = Attempt::start(Client {
             id: "fixture-client".into(),
             secret: "fixture-secret".into(),
             user_agent: "fixture-agent".into(),
-            http: reqwest::Client::new(),
+            http: crate::exec::HttpClient::default_client(),
         })
         .await
         .unwrap();

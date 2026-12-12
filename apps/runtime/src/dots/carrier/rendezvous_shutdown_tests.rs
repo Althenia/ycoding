@@ -19,7 +19,7 @@ enum Close {
 }
 
 struct Wire {
-    incoming: mpsc::UnboundedReceiver<Result<Message, SocketError>>,
+    incoming: Pin<Box<async_channel::Receiver<Result<Message, SocketError>>>>,
     close: Close,
     closes: Arc<AtomicUsize>,
 }
@@ -27,7 +27,7 @@ struct Wire {
 impl Stream for Wire {
     type Item = Result<Message, SocketError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.incoming.poll_recv(cx)
+        self.incoming.as_mut().poll_next(cx)
     }
 }
 
@@ -83,14 +83,14 @@ fn socket(
     close: Close,
 ) -> (
     Socket,
-    mpsc::UnboundedSender<Result<Message, SocketError>>,
+    async_channel::Sender<Result<Message, SocketError>>,
     Arc<AtomicUsize>,
 ) {
-    let (incoming, receiver) = mpsc::unbounded_channel();
+    let (incoming, receiver) = async_channel::unbounded();
     let closes = Arc::new(AtomicUsize::new(0));
     (
         Box::new(Wire {
-            incoming: receiver,
+            incoming: Box::pin(receiver),
             close,
             closes: closes.clone(),
         }),
@@ -99,7 +99,7 @@ fn socket(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn finish_classifies_socket_errors_without_sensitive_text() {
     for (close, expected) in [
         (Close::Success, Ok(())),
@@ -113,7 +113,7 @@ async fn finish_classifies_socket_errors_without_sensitive_text() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dial_failure_and_cancel_before_open_have_no_cleanup_failure() {
     let clock: Arc<dyn Clock> = Arc::new(test_support::clock().0);
     let refused: Connect =
@@ -146,7 +146,7 @@ async fn dial_failure_and_cancel_before_open_have_no_cleanup_failure() {
     assert_eq!(outcome.cleanup, Ok(()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_open_socket_reports_success_or_socket_only_cleanup_failure() {
     for close in [Close::Success, Close::AlreadyClosed, Close::Failed] {
         let clock: Arc<dyn Clock> = Arc::new(test_support::clock().0);
@@ -156,7 +156,7 @@ async fn an_open_socket_reports_success_or_socket_only_cleanup_failure() {
             let socket = held.lock().unwrap().take().unwrap();
             Box::pin(async move { Ok(socket) })
         });
-        incoming.send(Ok(Message::Close(None))).unwrap();
+        incoming.try_send(Ok(Message::Close(None))).unwrap();
         let (_stop, mut cancel) = watch::channel(false);
         let outcome = serve(
             &connect,
@@ -181,7 +181,7 @@ async fn an_open_socket_reports_success_or_socket_only_cleanup_failure() {
     }
 }
 
-struct PanicAccept(mpsc::UnboundedSender<()>);
+struct PanicAccept(async_channel::Sender<()>);
 impl relay::Acceptor for PanicAccept {
     fn accept(
         &self,
@@ -191,13 +191,13 @@ impl relay::Acceptor for PanicAccept {
     ) -> Pin<Box<dyn Future<Output = Result<relay::Accepted, ()>> + Send>> {
         let entered = self.0.clone();
         Box::pin(async move {
-            entered.send(()).unwrap();
+            entered.try_send(()).unwrap();
             panic!("synthetic relay panic")
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn serve_keeps_the_end_reason_and_both_cleanup_failures_and_closes_after_relay_failure() {
     for cancelled in [false, true] {
         let clock: Arc<dyn Clock> = Arc::new(test_support::clock().0);
@@ -207,10 +207,10 @@ async fn serve_keeps_the_end_reason_and_both_cleanup_failures_and_closes_after_r
             let socket = held.lock().unwrap().take().unwrap();
             Box::pin(async move { Ok(socket) })
         });
-        let (entered, mut observed) = mpsc::unbounded_channel();
+        let (entered, observed) = async_channel::unbounded();
         let (stop, mut cancel) = watch::channel(false);
         let (ended, finished) = watch::channel(false);
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn(async move {
             serve(
                 &connect,
                 &clock,
@@ -227,7 +227,7 @@ async fn serve_keeps_the_end_reason_and_both_cleanup_failures_and_closes_after_r
             .await
         });
         incoming
-            .send(Ok(Message::Binary(
+            .try_send(Ok(Message::Binary(
                 super::super::relay_wire::encode(&super::super::relay_wire::Frame::new(
                     "synthetic",
                     super::super::relay_wire::Body::Handshake { payload: vec![1] },
@@ -237,9 +237,9 @@ async fn serve_keeps_the_end_reason_and_both_cleanup_failures_and_closes_after_r
             .unwrap();
         observed.recv().await.unwrap();
         if cancelled {
-            stop.send_replace(true);
+            let _ = stop.send_replace(true);
         } else {
-            incoming.send(Ok(Message::Close(None))).unwrap();
+            incoming.try_send(Ok(Message::Close(None))).unwrap();
         }
         let outcome = task.await.unwrap();
         assert_eq!(

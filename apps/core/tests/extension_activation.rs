@@ -114,7 +114,7 @@ fn reaped(pids: &[u32]) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_plugin_directories_have_no_runtime_presence() {
     use ycoding_core::resources::config::{Configuration, LoadOptions, Roots};
 
@@ -165,7 +165,7 @@ async fn legacy_plugin_directories_have_no_runtime_presence() {
     assert!(registry.materialize(&[]).definitions.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn identical_ordered_configuration_is_a_noop_without_events_or_process_replacement() {
     let fixture = ToolFixture::new();
     let (owner, registry, subscriber, location) = owner(&fixture);
@@ -209,7 +209,7 @@ async fn identical_ordered_configuration_is_a_noop_without_events_or_process_rep
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_configuration_field_participates_in_replacement_and_revokes_held_tools() {
     let fixture = ToolFixture::new();
     let (owner, registry, subscriber, location) = owner(&fixture);
@@ -264,7 +264,7 @@ async fn every_configuration_field_participates_in_replacement_and_revokes_held_
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_replacement_restores_previous_configuration_and_emits_added_for_restore() {
     let fixture = ToolFixture::new();
     let (owner, registry, subscriber, location) = owner(&fixture);
@@ -295,7 +295,7 @@ async fn failed_replacement_restores_previous_configuration_and_emits_added_for_
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn double_failure_deactivates_and_failed_new_definitions_do_not_block_later_entries() {
     let fixture = ToolFixture::new();
     let (owner, registry, subscriber, location) = owner(&fixture);
@@ -326,7 +326,7 @@ async fn double_failure_deactivates_and_failed_new_definitions_do_not_block_late
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_and_eviction_close_in_reverse_registration_order() {
     for evict in [false, true] {
         let fixture = ToolFixture::new();
@@ -374,7 +374,7 @@ async fn removal_and_eviction_close_in_reverse_registration_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_order_reloads_every_definition_then_removes_old_entries() {
     let fixture = ToolFixture::new();
     let (owner, _, subscriber, location) = owner(&fixture);
@@ -410,7 +410,7 @@ async fn changed_order_reloads_every_definition_then_removes_old_entries() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn duplicate_ids_are_rejected_before_active_state_changes() {
     let fixture = ToolFixture::new();
     let (owner, _, subscriber, location) = owner(&fixture);
@@ -435,7 +435,7 @@ async fn duplicate_ids_are_rejected_before_active_state_changes() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configuration_reload_reactivates_and_invalid_reload_preserves_active_generation() {
     let fixture = ToolFixture::new();
     let (owner, _, subscriber, location) = owner(&fixture);
@@ -483,7 +483,7 @@ async fn configuration_reload_reactivates_and_invalid_reload_preserves_active_ge
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn staged_process_registration_keeps_its_startup_deadline_and_nonfatal_diagnostic() {
     let fixture = ToolFixture::new();
     let owner = Activation::new(
@@ -517,7 +517,8 @@ async fn staged_process_registration_keeps_its_startup_deadline_and_nonfatal_dia
     )
     .unwrap();
     owner.prepare_plugins(&configuration).await.unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), owner.reload(&configuration)).await;
+    let result =
+        ycoding_core::exec::timeout(Duration::from_secs(2), owner.reload(&configuration)).await;
     let failures = owner.failures().await;
     let active = owner.list().await;
     owner.close().await;
@@ -532,27 +533,28 @@ async fn staged_process_registration_keeps_its_startup_deadline_and_nonfatal_dia
     assert!(active.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_identical_activations_serialize_to_one_process_generation() {
-    use tokio::{
+    use compio::{
+        BufResult,
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
     };
     let fixture = ToolFixture::new();
     let (owner, _, subscriber, location) = owner(&fixture);
     let socket = fixture.root.join("gate");
-    let listener = UnixListener::bind(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).await.unwrap();
     let mut config = configuration(&fixture, "first", "lifecycle_gate");
     config.args.push(socket.to_str().unwrap().into());
     let gate = async {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut started = [0; 7];
-        socket.read_exact(&mut started).await.unwrap();
+        let BufResult(res, started) = socket.read_exact(vec![0u8; 7]).await;
+        res.unwrap();
         assert_eq!(&started, b"started");
-        socket.write_all(b"x").await.unwrap();
+        socket.write_all(b"x").await.0.unwrap();
     };
-    let (first, second, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
+    let (first, second, ()) = ycoding_core::exec::timeout(Duration::from_secs(10), async {
+        futures_util::join!(
             owner.activate(vec![config.clone()]),
             owner.activate(vec![config]),
             gate
@@ -569,14 +571,15 @@ async fn concurrent_identical_activations_serialize_to_one_process_generation() 
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_changed_activations_finish_each_pass_before_the_next_starts() {
     let fixture = ToolFixture::new();
     let (owner, _, subscriber, location) = owner(&fixture);
     let first = configuration(&fixture, "first", "lifecycle");
     let mut second = first.clone();
     second.args.push("changed".into());
-    let (first, second) = tokio::join!(owner.activate(vec![first]), owner.activate(vec![second]));
+    let (first, second) =
+        futures_util::join!(owner.activate(vec![first]), owner.activate(vec![second]));
     first.unwrap();
     second.unwrap();
     assert_eq!(
@@ -596,7 +599,7 @@ async fn concurrent_changed_activations_finish_each_pass_before_the_next_starts(
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn plugin_list_places_native_pre_capabilities_then_extensions_then_native_post_capabilities()
 {
     let fixture = ToolFixture::new();

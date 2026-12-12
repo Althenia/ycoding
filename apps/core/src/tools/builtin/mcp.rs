@@ -1,3 +1,4 @@
+use crate::exec::TaskHandle;
 use crate::{
     job::{BlockInput, BlockResult, Jobs, StartInput, Status},
     process::guardrails::Reservation,
@@ -14,16 +15,15 @@ use crate::{
         registry::{Failure, Options, Registration, RegistrationError, Registry, Tool, ToolFuture},
     },
 };
+use async_broadcast::RecvError;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
-};
-use tokio::{
-    sync::{broadcast::error::RecvError, watch},
-    task::JoinHandle,
 };
 use ycoding_ai::llm::{ToolDefinition, ToolOutput};
 use ycoding_schema::{
@@ -58,7 +58,7 @@ pub enum Error {
     Registration(RegistrationError),
 }
 
-pub struct McpTools(JoinHandle<Result<(), Error>>, watch::Receiver<bool>);
+pub struct McpTools(TaskHandle<Result<(), Error>>, watch::Receiver<bool>);
 
 impl McpTools {
     pub fn start(
@@ -70,13 +70,13 @@ impl McpTools {
         let mut events = service.subscribe();
         let (ready, readiness) = watch::channel(false);
         Self(
-            tokio::spawn(async move {
+            crate::exec::spawn(async move {
                 let mut current = None;
                 reconcile(&service, &registry, &policy, &background, &mut current).await?;
-                ready.send_replace(true);
+                let _ = ready.send_replace(true);
                 loop {
                     match events.recv().await {
-                        Ok(Event::ToolsChanged(_)) | Err(RecvError::Lagged(_)) => {
+                        Ok(Event::ToolsChanged(_)) | Err(RecvError::Overflowed(_)) => {
                             reconcile(&service, &registry, &policy, &background, &mut current)
                                 .await?
                         }
@@ -102,7 +102,7 @@ impl McpTools {
         match (&mut self.0).await {
             Ok(result) => result,
             Err(error) if error.is_cancelled() => Ok(()),
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
+            Err(_) => panic!("MCP tool watcher panicked"),
         }
     }
 }
@@ -346,10 +346,9 @@ impl Call {
             .transition(&context.session_id)
             .await
             .map_err(|error| Failure::Defect(error.to_string()))?;
-        tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => Err(Failure::Cancelled),
-            result = self.service.call_registered_tool(&self.server, &self.tool, &self.definition, args, current) =>
+        futures_util::select_biased! {
+            () = context.cancellation.cancelled().fuse() => Err(Failure::Cancelled),
+            result = self.service.call_registered_tool(&self.server, &self.tool, &self.definition, args, current).fuse() =>
                 result.map_err(|error| match error { ClientError::Cancelled => Failure::Cancelled, _ => Failure::message(failure_text(&error)) }),
         }
     }
@@ -369,13 +368,12 @@ impl Call {
                 reservation.release();
             }
         };
-        let result = tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => {
+        let result = futures_util::select_biased! {
+            () = context.cancellation.cancelled().fuse() => {
                 release();
                 return Err(Failure::Cancelled);
             },
-            result = self.service.call_tool_for_app(&self.server, &self.tool, Value::Object(args), ticket.is_some()) => result,
+            result = self.service.call_tool_for_app(&self.server, &self.tool, Value::Object(args), ticket.is_some()).fuse() => result,
         };
         release();
         match result {
@@ -456,17 +454,17 @@ impl Call {
             hosted.jobs.background(&id);
             return Ok(self.moved(hosted, context, id));
         }
-        let blocked = tokio::select! {
-            biased;
-            () = context.cancellation.cancelled() => {
-                hosted.jobs.cancel(&id).await;
-                return Err(Failure::Cancelled);
-            },
+        let blocked = futures_util::select_biased! {
+            () = context.cancellation.cancelled().fuse() => None,
             blocked = hosted.jobs.block(BlockInput {
                 id: id.clone(),
                 session_id: context.session_id.clone(),
                 background_after: None,
-            }) => blocked,
+            }).fuse() => Some(blocked),
+        };
+        let Some(blocked) = blocked else {
+            hosted.jobs.cancel(&id).await;
+            return Err(Failure::Cancelled);
         };
         let taken = slot
             .lock()
@@ -510,7 +508,7 @@ impl Call {
             self.tool.clone(),
             self.action.clone(),
         );
-        tokio::spawn(async move {
+        crate::exec::spawn(async move {
             let Some(info) = jobs.wait(&id, None).await.info else {
                 return;
             };
@@ -533,7 +531,8 @@ impl Call {
                 ),
             })
             .await;
-        });
+        })
+        .detach();
         ToolOutput {
             structured: JsonValue::Null,
             content: vec![ToolContent::Text(ToolTextContent {

@@ -42,7 +42,7 @@ fn source(value: Arc<Mutex<Observation>>, reads: Arc<AtomicUsize>) -> Source {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn observes_once_commits_hash_only_facts_and_renders_values_without_rereading() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -91,7 +91,7 @@ async fn observes_once_commits_hash_only_facts_and_renders_values_without_reread
     assert!(assembly.current.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unavailable_initial_sources_block_and_committed_values_survive_unavailability_and_noops() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -188,7 +188,7 @@ fn canonical_hash_is_key_order_independent_and_removed_is_not_json_shaped() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn private_preview_uses_durable_values_without_repairing_a_missing_cache() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -249,7 +249,7 @@ async fn private_preview_uses_durable_values_without_repairing_a_missing_cache()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn completed_compaction_advances_the_epoch_and_movement_clears_it() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -332,7 +332,7 @@ async fn completed_compaction_advances_the_epoch_and_movement_clears_it() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_publication_rolls_back_blobs_and_missing_blobs_fail_assembly() {
     let store = support::store();
     let service = Service::new(store.client());

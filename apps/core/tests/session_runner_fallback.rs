@@ -1,14 +1,14 @@
+use compio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_util::FutureExt;
 use std::{
     ops::Bound,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::mpsc,
 };
 use ycoding_core::{
     resources::{
@@ -88,9 +88,9 @@ struct Setup {
 struct Fixture {
     store: Store,
     service: Service,
-    requests: mpsc::UnboundedReceiver<JsonValue>,
-    streaming: mpsc::UnboundedReceiver<()>,
-    server: tokio::task::JoinHandle<()>,
+    requests: async_channel::Receiver<JsonValue>,
+    streaming: async_channel::Receiver<()>,
+    server: ycoding_core::exec::TaskHandle<()>,
     coordinator: Coordinator,
     slept: Arc<Mutex<Vec<u64>>>,
     _tools: Box<dyn std::any::Any>,
@@ -113,7 +113,7 @@ impl Clock for Steady {
     }
 }
 
-struct Stalled(mpsc::UnboundedSender<u64>);
+struct Stalled(async_channel::Sender<u64>);
 impl Clock for Stalled {
     fn now(&self) -> i64 {
         1_000
@@ -122,16 +122,16 @@ impl Clock for Stalled {
         &self,
         milliseconds: u64,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-        self.0.send(milliseconds).unwrap();
+        self.0.try_send(milliseconds).unwrap();
         Box::pin(std::future::pending())
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retry_exhaustion_reruns_the_same_step_on_the_next_configured_model() {
     let mut replies = vec![Reply::Status(429, "", RATE_LIMITED); 10];
     replies.push(Reply::Stream(TEXT));
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies,
         ..Setup::default()
@@ -142,7 +142,7 @@ async fn retry_exhaustion_reruns_the_same_step_on_the_next_configured_model() {
 
     let mut expected = vec!["fake-model"; 10];
     expected.push("backup");
-    assert_eq!(requested(&mut fixture.requests), expected);
+    assert_eq!(requested(&fixture.requests), expected);
     assert_eq!(
         *fixture.slept.lock().unwrap(),
         vec![
@@ -210,9 +210,9 @@ async fn retry_exhaustion_reruns_the_same_step_on_the_next_configured_model() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exhausted_quota_switches_at_once_and_records_one_incident_in_the_reroute() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         ..Setup::default()
@@ -221,7 +221,7 @@ async fn exhausted_quota_switches_at_once_and_records_one_incident_in_the_rerout
     admit(&fixture.service, "input", "Fall back on quota").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     assert!(fixture.slept.lock().unwrap().is_empty());
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.retry.scheduled"), 0);
@@ -250,9 +250,9 @@ async fn exhausted_quota_switches_at_once_and_records_one_incident_in_the_rerout
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_retry_delay_beyond_the_ceiling_switches_without_waiting() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![
             Reply::Status(429, "retry-after-ms: 130000\r\n", RATE_LIMITED),
@@ -264,7 +264,7 @@ async fn a_retry_delay_beyond_the_ceiling_switches_without_waiting() {
     admit(&fixture.service, "input", "Fall back on a long wait").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     assert!(fixture.slept.lock().unwrap().is_empty());
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.retry.scheduled"), 0);
@@ -276,9 +276,9 @@ async fn a_retry_delay_beyond_the_ceiling_switches_without_waiting() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unresolvable_selected_model_starts_the_step_before_rerouting() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/missing":["fake/backup"]}"#,
         replies: vec![Reply::Stream(TEXT)],
         selected: Some("missing"),
@@ -293,7 +293,7 @@ async fn an_unresolvable_selected_model_starts_the_step_before_rerouting() {
     .await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    assert_eq!(requested(&mut fixture.requests), ["backup"]);
+    assert_eq!(requested(&fixture.requests), ["backup"]);
     let events = events(&fixture.store);
     let started = data(&events, "session.step.started");
     assert_eq!(started.len(), 1);
@@ -319,7 +319,7 @@ async fn an_unresolvable_selected_model_starts_the_step_before_rerouting() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failures_outside_the_fallback_classes_fail_on_the_selected_model() {
     for (name, reply) in [
         (
@@ -355,7 +355,7 @@ async fn failures_outside_the_fallback_classes_fail_on_the_selected_model() {
             ),
         ),
     ] {
-        let mut fixture = fixture(Setup {
+        let fixture = fixture(Setup {
             fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
             replies: vec![reply, Reply::Stream(TEXT)],
             ..Setup::default()
@@ -364,7 +364,7 @@ async fn failures_outside_the_fallback_classes_fail_on_the_selected_model() {
         admit(&fixture.service, "input", "No fallback").await;
         assert!(fixture.coordinator.run(&id()).await.is_err(), "{name}");
 
-        assert_eq!(requested(&mut fixture.requests), ["fake-model"], "{name}");
+        assert_eq!(requested(&fixture.requests), ["fake-model"], "{name}");
         let events = events(&fixture.store);
         assert_eq!(count(&events, "session.step.rerouted"), 0, "{name}");
         assert_eq!(terminals(&events), ["session.step.failed"], "{name}");
@@ -378,7 +378,7 @@ async fn failures_outside_the_fallback_classes_fail_on_the_selected_model() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unclassified_http_failure_fails_as_provider_unknown_without_a_fallback() {
     let mut fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
@@ -404,7 +404,7 @@ async fn an_unclassified_http_failure_fails_as_provider_unknown_without_a_fallba
         ),
         "{result:?}"
     );
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
@@ -430,7 +430,7 @@ async fn an_unclassified_http_failure_fails_as_provider_unknown_without_a_fallba
     assert!(incidents(&fixture.store).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_content_filter_finish_fails_the_step_and_keeps_the_partial_text() {
     let mut fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
@@ -453,7 +453,7 @@ async fn a_content_filter_finish_fails_the_step_and_keeps_the_partial_text() {
         ),
         "{result:?}"
     );
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
@@ -474,7 +474,7 @@ async fn a_content_filter_finish_fails_the_step_and_keeps_the_partial_text() {
     )));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_content_policy_rejection_fails_the_step_as_content_filter_without_a_fallback() {
     let mut fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
@@ -497,7 +497,7 @@ async fn a_content_policy_rejection_fails_the_step_as_content_filter_without_a_f
         ),
         "{result:?}"
     );
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
     assert_eq!(terminals(&events), ["session.step.failed"]);
@@ -511,11 +511,11 @@ async fn a_content_policy_rejection_fails_the_step_as_content_filter_without_a_f
     assert!(incidents(&fixture.store).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failure_after_observable_output_never_switches_models() {
     let mut replies = vec![Reply::Truncated(PARTIAL); 10];
     replies.push(Reply::Stream(TEXT));
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies,
         ..Setup::default()
@@ -524,7 +524,7 @@ async fn a_failure_after_observable_output_never_switches_models() {
     admit(&fixture.service, "input", "Fail after output").await;
     assert!(fixture.coordinator.run(&id()).await.is_err());
 
-    assert_eq!(requested(&mut fixture.requests), vec!["fake-model"; 10]);
+    assert_eq!(requested(&fixture.requests), vec!["fake-model"; 10]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
     assert_eq!(terminals(&events), ["session.step.failed"]);
@@ -547,7 +547,7 @@ fn responses_failing_after_output(code: &str) -> &'static str {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unclassified_responses_stream_error_fails_as_provider_unknown_without_replay() {
     for (name, stream, expected) in [
         (
@@ -586,7 +586,7 @@ async fn an_unclassified_responses_stream_error_fails_as_provider_unknown_withou
             ),
             "{name}: {result:?}"
         );
-        let bodies = bodies(&mut fixture.requests);
+        let bodies = bodies(&fixture.requests);
         assert_eq!(bodies.len(), 1, "{name}");
         assert_eq!(text(field(&bodies[0], "model")), "gpt-5.5", "{name}");
         let events = events(&fixture.store);
@@ -632,9 +632,9 @@ async fn an_unclassified_responses_stream_error_fails_as_provider_unknown_withou
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_exhausted_chain_fails_the_step_once_with_the_last_models_error() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Status(429, "", QUOTA)],
         ..Setup::default()
@@ -646,7 +646,7 @@ async fn an_exhausted_chain_fails_the_step_once_with_the_last_models_error() {
         Err(Error::Runner(error)) if error.r#type.as_str() == Some("provider.quota")
     ));
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 1);
@@ -665,9 +665,9 @@ async fn an_exhausted_chain_fails_the_step_once_with_the_last_models_error() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_drain_tries_at_most_three_fallbacks_in_configured_order() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/third","fake/backup","fake/spare"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA); 4],
         ..Setup::default()
@@ -677,7 +677,7 @@ async fn a_drain_tries_at_most_three_fallbacks_in_configured_order() {
     assert!(fixture.coordinator.run(&id()).await.is_err());
 
     assert_eq!(
-        requested(&mut fixture.requests),
+        requested(&fixture.requests),
         ["fake-model", "third", "backup", "spare"]
     );
     let events = events(&fixture.store);
@@ -700,9 +700,9 @@ async fn a_drain_tries_at_most_three_fallbacks_in_configured_order() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn later_steps_stay_on_the_fallback_and_the_next_drain_starts_on_the_selected_model() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -718,7 +718,7 @@ async fn later_steps_stay_on_the_fallback_and_the_next_drain_starts_on_the_selec
     fixture.coordinator.run(&id()).await.unwrap();
 
     assert_eq!(
-        requested(&mut fixture.requests),
+        requested(&fixture.requests),
         ["fake-model", "backup", "backup"]
     );
     let first = events(&fixture.store);
@@ -731,7 +731,7 @@ async fn later_steps_stay_on_the_fallback_and_the_next_drain_starts_on_the_selec
 
     admit(&fixture.service, "next", "Next drain").await;
     fixture.coordinator.run(&id()).await.unwrap();
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(
         started_models(&events).last(),
@@ -742,9 +742,9 @@ async fn later_steps_stay_on_the_fallback_and_the_next_drain_starts_on_the_selec
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_later_step_failing_on_the_fallback_moves_on_without_returning_to_the_primary() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup","fake/spare"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -760,7 +760,7 @@ async fn a_later_step_failing_on_the_fallback_moves_on_without_returning_to_the_
     fixture.coordinator.run(&id()).await.unwrap();
 
     assert_eq!(
-        requested(&mut fixture.requests),
+        requested(&fixture.requests),
         ["fake-model", "backup", "backup", "spare"]
     );
     let events = events(&fixture.store);
@@ -782,9 +782,9 @@ async fn a_later_step_failing_on_the_fallback_moves_on_without_returning_to_the_
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn selecting_another_model_during_the_drain_clears_the_switch_state() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -799,7 +799,7 @@ async fn selecting_another_model_during_the_drain_clears_the_switch_state() {
     fixture.coordinator.run(&id()).await.unwrap();
 
     assert_eq!(
-        requested(&mut fixture.requests),
+        requested(&fixture.requests),
         ["fake-model", "backup", "spare"]
     );
     let events = events(&fixture.store);
@@ -811,9 +811,9 @@ async fn selecting_another_model_during_the_drain_clears_the_switch_state() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn selecting_another_variant_of_the_primary_model_during_the_drain_clears_the_switch_state() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -828,7 +828,7 @@ async fn selecting_another_variant_of_the_primary_model_during_the_drain_clears_
     fixture.coordinator.run(&id()).await.unwrap();
 
     assert_eq!(
-        requested(&mut fixture.requests),
+        requested(&fixture.requests),
         ["fake-model", "backup", "fake-model"]
     );
     let events = events(&fixture.store);
@@ -840,10 +840,10 @@ async fn selecting_another_variant_of_the_primary_model_during_the_drain_clears_
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fallback_that_cannot_hold_the_request_is_skipped_as_a_context_limit_without_compaction()
 {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/narrow","fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         ..Setup::default()
@@ -852,7 +852,7 @@ async fn a_fallback_that_cannot_hold_the_request_is_skipped_as_a_context_limit_w
     admit(&fixture.service, "input", "Skip the narrow fallback").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     let events = events(&fixture.store);
     assert_eq!(
         reroute_errors(&events),
@@ -893,9 +893,9 @@ async fn a_fallback_that_cannot_hold_the_request_is_skipped_as_a_context_limit_w
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unavailable_fallback_profile_fails_the_step_without_trying_later_entries() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["Work#fake/fake-model","fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         ..Setup::default()
@@ -907,7 +907,7 @@ async fn an_unavailable_fallback_profile_fails_the_step_without_trying_later_ent
         Err(Error::Runner(error)) if error.r#type.as_str() == Some("model.profile")
     ));
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 1);
@@ -915,9 +915,9 @@ async fn an_unavailable_fallback_profile_fails_the_step_without_trying_later_ent
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unresolvable_last_fallback_settles_the_step_once() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/missing"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA)],
         ..Setup::default()
@@ -929,7 +929,7 @@ async fn an_unresolvable_last_fallback_settles_the_step_once() {
         Err(Error::Runner(error)) if error.r#type.as_str() == Some("model.unavailable")
     ));
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 1);
@@ -943,9 +943,9 @@ async fn an_unresolvable_last_fallback_settles_the_step_once() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_chain_with_no_resolvable_model_settles_one_started_step() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/missing":["fake/gone"]}"#,
         selected: Some("missing"),
         ..Setup::default()
@@ -957,7 +957,7 @@ async fn a_chain_with_no_resolvable_model_settles_one_started_step() {
         Err(Error::Runner(error)) if error.r#type.as_str() == Some("model.unavailable")
     ));
 
-    assert!(requested(&mut fixture.requests).is_empty());
+    assert!(requested(&fixture.requests).is_empty());
     let events = events(&fixture.store);
     assert_eq!(started_models(&events), [reference("missing")]);
     assert_eq!(
@@ -971,10 +971,10 @@ async fn a_chain_with_no_resolvable_model_settles_one_started_step() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
-    let (slept, mut backoff) = mpsc::unbounded_channel();
-    let mut fixture = fixture(Setup {
+    let (slept, backoff) = async_channel::unbounded();
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -986,10 +986,10 @@ async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
     .await;
     admit(&fixture.service, "input", "Interrupt the fallback backoff").await;
     let running = fixture.coordinator.clone();
-    let mut task = tokio::spawn(async move { running.run(&id()).await });
-    tokio::select! {
-        delay = backoff.recv() => assert_eq!(delay, Some(2000)),
-        settled = &mut task => panic!("the run settled before the fallback retried: {settled:?}"),
+    let mut task = ycoding_core::exec::spawn(async move { running.run(&id()).await });
+    futures_util::select! {
+        delay = backoff.recv().fuse() => assert_eq!(delay, Ok(2000)),
+        settled = (&mut task).fuse() => panic!("the run settled before the fallback retried: {settled:?}"),
     }
     fixture
         .coordinator
@@ -998,7 +998,7 @@ async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
         .unwrap();
     assert!(matches!(task.await.unwrap(), Err(Error::Interrupted(_))));
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 1);
@@ -1018,7 +1018,7 @@ async fn interrupting_a_fallback_retry_backoff_closes_the_step_once() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_waits_release_history_snapshots_on_primary_fallback_and_tool_steps() {
     let mut retained = Vec::new();
     for (name, replies, tool) in [
@@ -1034,7 +1034,7 @@ async fn provider_waits_release_history_snapshots_on_primary_fallback_and_tool_s
             Tool::Echo,
         ),
     ] {
-        let mut fixture = fixture(Setup {
+        let fixture = fixture(Setup {
             fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
             replies,
             tool,
@@ -1048,10 +1048,10 @@ async fn provider_waits_release_history_snapshots_on_primary_fallback_and_tool_s
         )
         .await;
         let running = fixture.coordinator.clone();
-        let mut task = tokio::spawn(async move { running.run(&id()).await });
-        tokio::select! {
-            streamed = fixture.streaming.recv() => assert_eq!(streamed, Some(())),
-            settled = &mut task => panic!("the run settled before streaming: {settled:?}"),
+        let mut task = ycoding_core::exec::spawn(async move { running.run(&id()).await });
+        futures_util::select! {
+            streamed = fixture.streaming.recv().fuse() => assert_eq!(streamed, Ok(())),
+            settled = (&mut task).fuse() => panic!("the run settled before streaming: {settled:?}"),
         }
         let mut snapshots = Vec::new();
         for _ in 0..ycoding_store::Options::core().max_snapshots {
@@ -1083,9 +1083,9 @@ async fn provider_waits_release_history_snapshots_on_primary_fallback_and_tool_s
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interrupting_a_streaming_fallback_closes_the_step_once_without_another_fallback() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup","fake/spare"]}"#,
         replies: vec![
             Reply::Status(429, "", QUOTA),
@@ -1102,10 +1102,10 @@ async fn interrupting_a_streaming_fallback_closes_the_step_once_without_another_
     )
     .await;
     let running = fixture.coordinator.clone();
-    let mut task = tokio::spawn(async move { running.run(&id()).await });
-    tokio::select! {
-        streamed = fixture.streaming.recv() => assert_eq!(streamed, Some(())),
-        settled = &mut task => panic!("the run settled before the fallback streamed: {settled:?}"),
+    let mut task = ycoding_core::exec::spawn(async move { running.run(&id()).await });
+    futures_util::select! {
+        streamed = fixture.streaming.recv().fuse() => assert_eq!(streamed, Ok(())),
+        settled = (&mut task).fuse() => panic!("the run settled before the fallback streamed: {settled:?}"),
     }
     fixture
         .coordinator
@@ -1114,7 +1114,7 @@ async fn interrupting_a_streaming_fallback_closes_the_step_once_without_another_
         .unwrap();
     assert!(matches!(task.await.unwrap(), Err(Error::Interrupted(_))));
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.started"), 1);
     assert_eq!(count(&events, "session.step.rerouted"), 1);
@@ -1129,7 +1129,7 @@ async fn interrupting_a_streaming_fallback_closes_the_step_once_without_another_
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_nearest_document_supplies_the_whole_fallback_map() {
     for (name, global, nearest) in [
         (
@@ -1143,7 +1143,7 @@ async fn the_nearest_document_supplies_the_whole_fallback_map() {
             r#"{"fake/fake-model":[]}"#,
         ),
     ] {
-        let mut fixture = fixture(Setup {
+        let fixture = fixture(Setup {
             fallbacks: nearest,
             global: Some(global),
             replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
@@ -1159,7 +1159,7 @@ async fn the_nearest_document_supplies_the_whole_fallback_map() {
             "{name}"
         );
 
-        assert_eq!(requested(&mut fixture.requests), ["fake-model"], "{name}");
+        assert_eq!(requested(&fixture.requests), ["fake-model"], "{name}");
         let events = events(&fixture.store);
         assert_eq!(count(&events, "session.step.rerouted"), 0, "{name}");
         assert_eq!(terminals(&events), ["session.step.failed"], "{name}");
@@ -1168,9 +1168,9 @@ async fn the_nearest_document_supplies_the_whole_fallback_map() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fallback_never_replays_the_primary_responses_continuation() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"openai/gpt-5.5":["openai/gpt-5.4"]}"#,
         responses: true,
         replies: vec![
@@ -1240,9 +1240,9 @@ async fn a_fallback_never_replays_the_primary_responses_continuation() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_child_reroute_is_attributed_to_the_child_and_its_selected_agent() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         agent: Some("reviewer"),
@@ -1253,7 +1253,7 @@ async fn a_child_reroute_is_attributed_to_the_child_and_its_selected_agent() {
     admit(&fixture.service, "input", "Child fallback").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model", "backup"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model", "backup"]);
     assert_eq!(
         incidents(&fixture.store)
             .iter()
@@ -1272,9 +1272,9 @@ async fn a_child_reroute_is_attributed_to_the_child_and_its_selected_agent() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_incident_write_rolls_back_the_reroute() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         without_incidents: true,
@@ -1284,7 +1284,7 @@ async fn a_failed_incident_write_rolls_back_the_reroute() {
     admit(&fixture.service, "input", "Fail the incident write").await;
     assert!(fixture.coordinator.run(&id()).await.is_err());
 
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     let events = events(&fixture.store);
     assert_eq!(count(&events, "session.step.rerouted"), 0);
     assert_eq!(count(&events, "session.step.started"), 1);
@@ -1308,9 +1308,9 @@ fn guidance_incidents() -> Vec<(&'static str, &'static str, &'static str)> {
     ]
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_selected_models_guidance_reaches_the_initial_instructions() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{}"#,
         replies: vec![Reply::Stream(TEXT)],
         guidance: guidance_incidents(),
@@ -1320,7 +1320,7 @@ async fn the_selected_models_guidance_reaches_the_initial_instructions() {
     admit(&fixture.service, "input", "First").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    let bodies = bodies(&mut fixture.requests);
+    let bodies = bodies(&fixture.requests);
     assert_eq!(bodies.len(), 1);
     let system = system(&bodies[0]);
     assert!(system.contains("<model-guidance>"), "{system}");
@@ -1329,9 +1329,9 @@ async fn the_selected_models_guidance_reaches_the_initial_instructions() {
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_denied_guidance_capability_omits_the_notes() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{}"#,
         replies: vec![Reply::Stream(TEXT)],
         guidance: guidance_incidents(),
@@ -1342,15 +1342,15 @@ async fn a_denied_guidance_capability_omits_the_notes() {
     admit(&fixture.service, "input", "First").await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    let bodies = bodies(&mut fixture.requests);
+    let bodies = bodies(&fixture.requests);
     assert_eq!(bodies.len(), 1);
     assert!(!ycoding_schema::stringify_json(&bodies[0]).contains("<model-guidance>"));
     finish(fixture).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_fallback_keeps_the_selected_models_guidance_without_an_update() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: r#"{"fake/fake-model":["fake/backup"]}"#,
         replies: vec![Reply::Status(429, "", QUOTA), Reply::Stream(TEXT)],
         guidance: guidance_incidents(),
@@ -1365,7 +1365,7 @@ async fn a_fallback_keeps_the_selected_models_guidance_without_an_update() {
     .await;
     fixture.coordinator.run(&id()).await.unwrap();
 
-    let bodies = bodies(&mut fixture.requests);
+    let bodies = bodies(&fixture.requests);
     assert_eq!(
         bodies
             .iter()
@@ -1383,7 +1383,7 @@ async fn a_fallback_keeps_the_selected_models_guidance_without_an_update() {
     finish(fixture).await;
 }
 
-fn bodies(requests: &mut mpsc::UnboundedReceiver<JsonValue>) -> Vec<JsonValue> {
+fn bodies(requests: &async_channel::Receiver<JsonValue>) -> Vec<JsonValue> {
     std::iter::from_fn(|| requests.try_recv().ok()).collect()
 }
 
@@ -1470,7 +1470,7 @@ async fn fixture(setup: Setup) -> Fixture {
     }
 }
 
-async fn finish(fixture: Fixture) {
+async fn finish(mut fixture: Fixture) {
     fixture.server.abort();
     fixture.coordinator.shutdown().await.unwrap();
 }
@@ -1746,21 +1746,20 @@ async fn server(
     replies: Vec<Reply>,
 ) -> (
     String,
-    mpsc::UnboundedReceiver<JsonValue>,
-    mpsc::UnboundedReceiver<()>,
-    tokio::task::JoinHandle<()>,
+    async_channel::Receiver<JsonValue>,
+    async_channel::Receiver<()>,
+    ycoding_core::exec::TaskHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
-    let (send, receive) = mpsc::unbounded_channel();
-    let (streamed, streaming) = mpsc::unbounded_channel();
-    let task = tokio::spawn(async move {
+    let (send, receive) = async_channel::unbounded();
+    let (streamed, streaming) = async_channel::unbounded();
+    let task = ycoding_core::exec::spawn_local(async move {
         for reply in replies {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0u8; 4096];
             let boundary = loop {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -1777,11 +1776,11 @@ async fn server(
                 })
                 .unwrap();
             while request.len() - boundary < length {
-                let read = stream.read(&mut buffer).await.unwrap();
+                let (read, buffer) = stream.read(Vec::with_capacity(4096)).await.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
-            send.send(
+            send.try_send(
                 parse_json(std::str::from_utf8(&request[boundary..boundary + length]).unwrap())
                     .unwrap(),
             )
@@ -1799,10 +1798,10 @@ async fn server(
                     "application/json"
                 }
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
             if let Reply::Hang(_) = reply {
                 stream.flush().await.unwrap();
-                streamed.send(()).unwrap();
+                streamed.try_send(()).unwrap();
                 std::future::pending::<()>().await;
             }
         }
@@ -1854,7 +1853,7 @@ fn reference_of(value: &JsonValue) -> ycoding_schema::model::Ref {
     ycoding_schema::model::Ref::decode(value).unwrap()
 }
 
-fn requested(requests: &mut mpsc::UnboundedReceiver<JsonValue>) -> Vec<String> {
+fn requested(requests: &async_channel::Receiver<JsonValue>) -> Vec<String> {
     std::iter::from_fn(|| requests.try_recv().ok())
         .map(|body| text(field(&body, "model")))
         .collect()
@@ -1994,9 +1993,9 @@ fn incidents(store: &Store) -> Vec<Incident> {
     rows
 }
 
-#[tokio::test]
+#[compio::test]
 async fn should_retry_false_header_stops_retry_immediately_and_preserves_diagnostic_message() {
-    let mut fixture = fixture(Setup {
+    let fixture = fixture(Setup {
         fallbacks: "{}",
         replies: vec![Reply::Status(
             429,
@@ -2008,7 +2007,7 @@ async fn should_retry_false_header_stops_retry_immediately_and_preserves_diagnos
     .await;
     admit(&fixture.service, "input", "Honor x-should-retry false").await;
     let outcome = fixture.coordinator.run(&id()).await;
-    assert_eq!(requested(&mut fixture.requests), ["fake-model"]);
+    assert_eq!(requested(&fixture.requests), ["fake-model"]);
     assert!(fixture.slept.lock().unwrap().is_empty());
     let Err(Error::Runner(failure)) = outcome else {
         panic!("expected provider.rate-limit runner error, got {outcome:?}");

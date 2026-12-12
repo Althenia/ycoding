@@ -18,10 +18,12 @@ pub(super) async fn start(
     let request = input(id, payload.id, payload.text)?;
     let turn = convert::wire(request.id.as_lossless());
     let execution = invocation.core()?.execution;
-    tokio::spawn(async move { execution.admit_app_turn(request, directory, None).await })
-        .await
-        .map_err(unavailable)?
-        .map_err(failure)?;
+    ycoding_core::exec::spawn(
+        async move { execution.admit_app_turn(request, directory, None).await },
+    )
+    .await
+    .map_err(unavailable)?
+    .map_err(failure)?;
     Ok(v5::SessionTurnStartResult {
         data: v5::NativeTurnStartReceipt {
             turn_id: turn,
@@ -40,7 +42,7 @@ pub(super) async fn steer(
     let directory = directory(&payload.directory)?;
     let request = input(id, payload.id, payload.text)?;
     let execution = invocation.core()?.execution;
-    tokio::spawn(async move {
+    ycoding_core::exec::spawn(async move {
         execution
             .admit_app_turn(request, directory, Some(expected))
             .await

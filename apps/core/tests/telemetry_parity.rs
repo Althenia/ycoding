@@ -99,7 +99,7 @@ async fn consent(service: &Service, enabled: bool) {
 }
 
 async fn hold_writer(store: &Store) -> (Receipt<()>, mpsc::Sender<()>) {
-    let (held, started) = tokio::sync::oneshot::channel();
+    let (held, started) = futures_channel::oneshot::channel();
     let (release, barrier) = mpsc::channel();
     let writer = store
         .client()
@@ -109,7 +109,7 @@ async fn hold_writer(store: &Store) -> (Receipt<()>, mpsc::Sender<()>) {
             Ok(())
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started)
+    ycoding_core::exec::timeout(Duration::from_secs(5), started)
         .await
         .unwrap()
         .unwrap();
@@ -124,7 +124,7 @@ fn assert_pending(future: Pin<&mut impl Future>) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn held_writer_append_settles_with_unchanged_consent_and_exact_samples() {
     let (store, service, time) = world();
     time.store(17, Ordering::SeqCst);
@@ -147,12 +147,12 @@ async fn held_writer_append_settles_with_unchanged_consent_and_exact_samples() {
             .is_empty()
     );
     release.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), writer)
+    ycoding_core::exec::timeout(Duration::from_secs(5), writer)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), append)
+        ycoding_core::exec::timeout(Duration::from_secs(5), append)
             .await
             .unwrap(),
         Ok(2)
@@ -174,7 +174,7 @@ async fn held_writer_append_settles_with_unchanged_consent_and_exact_samples() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn held_writer_preserves_append_and_revocation_order() {
     for revoke_first in [false, true] {
         let (store, service, time) = world();
@@ -207,12 +207,12 @@ async fn held_writer_preserves_append_and_revocation_order() {
             1
         );
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), writer)
+        ycoding_core::exec::timeout(Duration::from_secs(5), writer)
             .await
             .unwrap()
             .unwrap();
-        let (appended, revoked) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(append, revoke)
+        let (appended, revoked) = ycoding_core::exec::timeout(Duration::from_secs(5), async {
+            futures_util::join!(append, revoke)
         })
         .await
         .unwrap();
@@ -246,7 +246,7 @@ async fn held_writer_preserves_append_and_revocation_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn defaults_version_fences_opt_out_purge_and_no_disabled_writes() {
     let (store, service, _) = world();
     assert!(service.consent().unwrap().consent.is_none());
@@ -311,7 +311,7 @@ async fn defaults_version_fences_opt_out_purge_and_no_disabled_writes() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn validates_batch_sample_bounds_calendar_reason_arithmetic_and_privacy() {
     let (store, service, _) = world();
     consent(&service, true).await;
@@ -382,7 +382,7 @@ async fn validates_batch_sample_bounds_calendar_reason_arithmetic_and_privacy() 
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn receipt_clock_newest_pages_all_sample_kinds_and_canonical_cursors() {
     let (store, service, time) = world();
     consent(&service, true).await;
@@ -438,7 +438,7 @@ async fn receipt_clock_newest_pages_all_sample_kinds_and_canonical_cursors() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retired_operation_rows_do_not_use_page_slots_or_hide_current_samples() {
     let (store, service, _) = world();
     consent(&service, true).await;
@@ -470,7 +470,7 @@ async fn retired_operation_rows_do_not_use_page_slots_or_hide_current_samples() 
     assert!(last.cursor.next.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
     let (store, service, time) = world();
     consent(&service, true).await;
@@ -508,7 +508,7 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
     service.append(vec![sample()]).await.unwrap();
     assert_eq!(service.list(None, None).await.unwrap().data.len(), 1);
     time.store(3 * RETENTION_MS + 3, Ordering::SeqCst);
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let (stop, shutdown) = see::sync::channel(false);
     let task = service
         .housekeeping(shutdown, |_| panic!("unexpected housekeeping failure"))
         .await
@@ -523,14 +523,14 @@ async fn retention_boundary_read_write_housekeeping_and_ten_thousand_cap() {
             .is_empty()
     );
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn append_acknowledges_committed_samples_while_the_mirror_is_offline() {
     let store = Store::disposable(Options::core(), CATALOG, Metadata::new([1; 16], 1)).unwrap();
     let client = store.client();
@@ -571,7 +571,7 @@ async fn append_acknowledges_committed_samples_while_the_mirror_is_offline() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn consent_samples_and_sequence_survive_reopen() {
     let path = std::env::temp_dir().join(format!(
         "ycoding-telemetry-parity-{}.redb",
@@ -615,11 +615,11 @@ async fn consent_samples_and_sequence_survive_reopen() {
     std::fs::remove_file(path).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_revocation_never_leaves_old_or_post_opt_out_rows() {
     let (store, service, _) = world();
     consent(&service, true).await;
-    let (appended, revoked) = tokio::join!(
+    let (appended, revoked) = futures_util::join!(
         service.append(vec![sample()]),
         service.set_consent(telemetry::ConsentInput {
             enabled: false,
@@ -656,7 +656,7 @@ fn world_with_days(days: Arc<AtomicI64>) -> (ReportStore, Service, Arc<AtomicI64
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn latency_days_is_read_at_every_operation_with_a_strict_receipt_boundary() {
     let days = Arc::new(AtomicI64::new(2));
     let (store, service, time) = world_with_days(days.clone());
@@ -682,7 +682,7 @@ async fn latency_days_is_read_at_every_operation_with_a_strict_receipt_boundary(
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_append_prunes_rows_older_than_the_current_latency_days() {
     let days = Arc::new(AtomicI64::new(5));
     let (store, service, time) = world_with_days(days.clone());
@@ -706,7 +706,7 @@ fn count_rows(store: &Store) -> usize {
         .len()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn housekeeping_prunes_exactly_once_before_returning_a_task_that_joins_on_shutdown() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -727,7 +727,7 @@ async fn housekeeping_prunes_exactly_once_before_returning_a_task_that_joins_on_
     calls.store(0, Ordering::SeqCst);
     time.store(RETENTION_MS + 1, Ordering::SeqCst);
 
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let (stop, shutdown) = see::sync::channel(false);
     let task = service
         .housekeeping(shutdown, |_| panic!("unexpected housekeeping failure"))
         .await
@@ -743,12 +743,12 @@ async fn housekeeping_prunes_exactly_once_before_returning_a_task_that_joins_on_
             .is_empty()
     );
     for _ in 0..10 {
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!task.is_finished());
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
@@ -757,7 +757,7 @@ async fn housekeeping_prunes_exactly_once_before_returning_a_task_that_joins_on_
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_worker_retries() {
     static PAGES: AtomicUsize = AtomicUsize::new(0);
     const SOURCES: &[analytics::Source] = &[analytics::Source {
@@ -790,7 +790,7 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
         .await
         .unwrap();
     let reports = report_support::start_sources(client.clone(), SOURCES, false);
-    let (purged, settled) = tokio::sync::oneshot::channel();
+    let (purged, settled) = futures_channel::oneshot::channel();
     let purged = std::sync::Mutex::new(Some(purged));
     let snapshot_client = client.clone();
     client.observe_commits(move |tables| {
@@ -810,7 +810,7 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
     let logged = Arc::new(AtomicUsize::new(0));
     let count = logged.clone();
     let handle = client.analytics().unwrap();
-    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let (stop, shutdown) = see::sync::channel(false);
     let task = service
         .housekeeping(shutdown, move |error| {
             assert_eq!(error.category(), "analytics maintenance deadline exceeded");
@@ -828,13 +828,13 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
         .unwrap();
     assert_eq!(logged.load(Ordering::SeqCst), 1);
     assert_eq!(count_rows(&store), 0);
-    tokio::time::timeout(Duration::from_secs(15), settled)
+    ycoding_core::exec::timeout(Duration::from_secs(15), settled)
         .await
         .unwrap()
         .unwrap();
     assert!(PAGES.load(Ordering::SeqCst) >= 2);
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
@@ -842,13 +842,13 @@ async fn housekeeping_keeps_reports_fenced_after_a_purge_deadline_until_the_work
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn housekeeping_keeps_a_source_store_failure_fatal() {
     let store = Store::disposable(Options::core(), CATALOG, Metadata::new([1; 16], 1)).unwrap();
     let service = Service::new(store.client(), Arc::new(Settings::default));
     store.shutdown().unwrap();
 
-    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let (_stop, shutdown) = see::sync::channel(false);
     let error = service
         .housekeeping(shutdown, |_| panic!("source failure was deferred"))
         .await
@@ -856,7 +856,7 @@ async fn housekeeping_keeps_a_source_store_failure_fatal() {
     assert_eq!(error.category(), "storage closed");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn housekeeping_that_is_already_stopped_returns_a_finished_task_without_pruning() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();
@@ -869,12 +869,12 @@ async fn housekeeping_that_is_already_stopped_returns_a_finished_task_without_pr
             Settings::default()
         }),
     );
-    let (_stop, shutdown) = tokio::sync::watch::channel(true);
+    let (_stop, shutdown) = see::sync::channel(true);
     let task = service
         .housekeeping(shutdown, |_| panic!("unexpected housekeeping failure"))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), task)
+    ycoding_core::exec::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();

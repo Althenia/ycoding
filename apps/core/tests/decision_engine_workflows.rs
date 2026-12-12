@@ -1,3 +1,9 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -7,12 +13,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    task::{JoinHandle, JoinSet},
-};
 use ycoding_ai::route::Executor;
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::{
     resources::{
         agent,
@@ -85,9 +87,9 @@ fn frames(text: &str) -> String {
 
 async fn read_request(socket: &mut TcpStream) -> Value {
     let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
     let boundary = loop {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(boundary) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -104,7 +106,8 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         })
         .unwrap();
     while bytes.len() < boundary + length {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -117,10 +120,9 @@ struct Provider {
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancellation) {
-    let body = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        body = read_request(&mut socket) => body,
+    let body = futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => return,
+        body = read_request(&mut socket).fuse() => body,
     };
     provider.seen.lock().unwrap().push(body);
     let reply = provider
@@ -137,7 +139,7 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.write_all(response).await;
 }
 
 struct World {
@@ -145,13 +147,13 @@ struct World {
     provider: Arc<Provider>,
     engine: DecisionEngine,
     shutdown: Cancellation,
-    server: Option<JoinHandle<()>>,
+    server: Option<TaskHandle<()>>,
 }
 
 impl Drop for World {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(server) = self.server.take() {
+        if let Some(mut server) = self.server.take() {
             server.abort();
         }
     }
@@ -169,20 +171,30 @@ impl World {
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        result = peers.join_next(), if !peers.is_empty() => {
-                            let _ = result;
+                    let accepted = if peers.is_empty() {
+                        futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            accepted = listener.accept().fuse() => accepted,
                         }
-                        accepted = listener.accept() => {
-                            let (socket, _) = accepted.unwrap();
-                            peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
-                        }
-                    }
+                    } else {
+                        let next = futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            result = peers.join_next().fuse() => {
+                                let _ = result;
+                                None
+                            }
+                            accepted = listener.accept().fuse() => Some(accepted),
+                        };
+                        let Some(accepted) = next else {
+                            continue;
+                        };
+                        accepted
+                    };
+                    let (socket, _) = accepted.unwrap();
+                    peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
         };
@@ -366,7 +378,7 @@ impl Drain for BlockingDrain {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn event_runtime_triage_is_strictly_deterministic() {
     let archived = triage_event(&EventTriageInput {
         archived: true,
@@ -432,7 +444,7 @@ async fn event_runtime_triage_is_strictly_deterministic() {
     let coordinator = Coordinator::new(Arc::new(BlockingDrain));
     let session = SessionId::new("ses_coord").unwrap();
     coordinator.wake(&session).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(20)).await;
     let live_steer = coordinator.triage_event(
         &session,
         EventTriageInput {
@@ -449,7 +461,7 @@ async fn event_runtime_triage_is_strictly_deterministic() {
     coordinator.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn harness_selection_strips_authority_bypasses_clear_sets_and_uses_batched_model_on_ambiguity()
  {
     let world = World::new(vec![
@@ -615,7 +627,7 @@ async fn harness_selection_strips_authority_bypasses_clear_sets_and_uses_batched
     assert_eq!(world.calls(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recall_respects_permissions_2048_budget_and_borderline_filtering() {
     let world = World::new(vec![
         doc(json!([
@@ -776,7 +788,7 @@ async fn recall_respects_permissions_2048_budget_and_borderline_filtering() {
     assert_eq!(failed.selected_ids, vec!["clear_hit"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_retention_preserves_protected_messages_and_compacts_optional_candidates() {
     let world = World::new(vec![
         doc(json!([
@@ -978,7 +990,7 @@ impl EngineBackend for RecursiveRoutingBackend {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_routing_respects_explicit_selection_eligible_set_and_recursion_guard() {
     let world = World::new(vec![
         doc(json!([
@@ -1137,7 +1149,7 @@ async fn model_routing_respects_explicit_selection_eligible_set_and_recursion_gu
     assert_eq!(nested.selected, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn orchestration_delegation_respects_ceilings_depth_and_eligible_roles() {
     let world = World::new(vec![
         doc(json!([
@@ -1278,7 +1290,7 @@ async fn orchestration_delegation_respects_ceilings_depth_and_eligible_roles() {
     assert!(!abstained.should_delegate);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_autonomy_never_overrides_verification_invariants_and_uses_model_only_when_verified() {
     let world = World::new(vec![
         doc(json!([
@@ -1416,7 +1428,7 @@ async fn goal_autonomy_never_overrides_verification_invariants_and_uses_model_on
     assert!(abstained.abstained);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn tool_selection_never_adds_denied_tools_and_filters_large_sets() {
     let world = World::new(vec![
         doc(json!([

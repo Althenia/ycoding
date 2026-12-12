@@ -1,9 +1,11 @@
 use super::*;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use crate::exec::TaskHandle;
+use compio::{
+    buf::BufResult,
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    task::JoinHandle,
 };
+use futures_util::FutureExt;
 
 fn request(phase: Phase) -> Request {
     Request {
@@ -21,15 +23,15 @@ fn request(phase: Phase) -> Request {
     }
 }
 
-async fn stand_in(response: Vec<u8>) -> (String, JoinHandle<String>) {
+async fn stand_in(response: Vec<u8>) -> (String, TaskHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
+    let task = crate::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut received = vec![];
         loop {
-            let mut chunk = [0; 4096];
-            let count = stream.read(&mut chunk).await.unwrap();
+            let BufResult(count, chunk) = stream.read(vec![0u8; 4096]).await;
+            let count = count.unwrap();
             if count == 0 {
                 break;
             }
@@ -49,7 +51,7 @@ async fn stand_in(response: Vec<u8>) -> (String, JoinHandle<String>) {
                 }
             }
         }
-        let _ = stream.write_all(&response).await;
+        let _ = stream.write_all(response).await.0;
         String::from_utf8(received).unwrap()
     });
     (format!("http://{address}/synthetic"), task)
@@ -72,7 +74,7 @@ fn response(bytes: usize, chunked: bool) -> Vec<u8> {
     response
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_response_cap_accepts_and_one_byte_over_rejects_with_or_without_content_length() {
     for chunked in [false, true] {
         for bytes in [RESPONSE_BYTES, RESPONSE_BYTES + 1] {
@@ -89,7 +91,7 @@ async fn exact_response_cap_accepts_and_one_byte_over_rejects_with_or_without_co
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oversized_content_length_does_not_bypass_the_streamed_response_cap() {
     let mut bytes = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -102,7 +104,7 @@ async fn oversized_content_length_does_not_bypass_the_streamed_response_cap() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_headers_and_body_are_built_from_the_typed_selected_credential() {
     for phase in [Phase::Enroll, Phase::Refresh] {
         let (url, server) = stand_in(
@@ -128,7 +130,7 @@ async fn request_headers_and_body_are_built_from_the_typed_selected_credential()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn redirects_are_returned_without_following_or_forwarding_credentials() {
     let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = other.local_addr().unwrap();
@@ -137,10 +139,10 @@ async fn redirects_are_returned_without_following_or_forwarding_credentials() {
     assert_eq!(response.status, 302);
     assert_eq!(response.retry_after.as_deref(), Some("7"));
     server.await.unwrap();
-    tokio::select! { biased; result = other.accept() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()) => {} }
+    futures_util::select_biased! { result = other.accept().fuse() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()).fuse() => {} }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_header_and_body_errors_do_not_expose_credential_or_response_text() {
     let mut invalid = request(Phase::Enroll);
     Arc::get_mut(&mut invalid.credential).unwrap().access_token =
@@ -165,18 +167,21 @@ async fn invalid_header_and_body_errors_do_not_expose_credential_or_response_tex
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deadline_covers_response_body_after_headers_arrive() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (release, held) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let (release, held) = futures_channel::oneshot::channel::<()>();
+    let server = crate::exec::spawn_local(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let _ = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, _) = stream.read(vec![0u8; 4096]).await;
+        let _ = res.unwrap();
         stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nx".to_vec(),
+            )
             .await
+            .0
             .unwrap();
         let _ = held.await;
     });
@@ -209,7 +214,7 @@ fn the_executor_endpoint_is_the_flora_cca_executor_route() {
     assert_eq!(EXECUTOR_DEADLINE_MS, 15_000);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_requests_carry_the_cca_identity_and_the_caller_body_verbatim() {
     let (url, server) =
         stand_in(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_vec())
@@ -237,7 +242,7 @@ async fn executor_requests_carry_the_cca_identity_and_the_caller_body_verbatim()
     assert_eq!(body, r#"{"displayName":"x"}"#);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_redirects_are_transport_errors_and_never_followed() {
     let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = other.local_addr().unwrap();
@@ -255,10 +260,10 @@ async fn executor_redirects_are_transport_errors_and_never_followed() {
         assert_eq!(error.to_string(), access::Error::Unavailable.to_string());
         server.await.unwrap();
     }
-    tokio::select! { biased; result = other.accept() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()) => {} }
+    futures_util::select_biased! { result = other.accept().fuse() => panic!("redirect target was contacted: {}", result.is_ok()), _ = std::future::ready(()).fuse() => {} }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_responses_report_cloudflare_challenges_and_non_success_statuses() {
     for (header, challenged) in [
         ("cf-mitigated: challenge", true),
@@ -279,7 +284,7 @@ async fn executor_responses_report_cloudflare_challenges_and_non_success_statuse
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_responses_obey_the_same_streamed_size_cap() {
     for chunked in [false, true] {
         for bytes in [RESPONSE_BYTES, RESPONSE_BYTES + 1] {
@@ -291,7 +296,7 @@ async fn executor_responses_obey_the_same_streamed_size_cap() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_header_injection_and_invalid_utf8_are_rejected_without_leaking() {
     let mut invalid = executor_request("{}");
     Arc::get_mut(&mut invalid.credential).unwrap().access_token =

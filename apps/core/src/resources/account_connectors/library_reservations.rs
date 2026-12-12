@@ -8,18 +8,18 @@ use crate::cca::{
     signal::Signal,
     value::{JsonObject, parse_json, stringify_json},
 };
+use crate::exec::{TaskHandle, sleep_until, spawn, spawn_blocking};
+use async_lock::OnceCell;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use maitake_sync::Mutex;
 use std::{
     future::Future,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
-};
-use tokio::{
-    sync::{Mutex, OnceCell, mpsc, oneshot},
-    task::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use ycoding_schema::prompt::ManagedAttachmentContent;
 
@@ -69,12 +69,17 @@ impl Operation<'_> {
         work: impl Future<Output = Result<T, ()>>,
     ) -> Result<T, Failure> {
         self.check().await?;
-        let outcome = tokio::select! {
-            biased;
-            _ = self.stop.cancelled() => Err(Failure::Retired),
-            _ = self.cancelled.cancelled() => Err(Failure::Retired),
-            _ = deadline(self.expires) => Err(Failure::Expired),
-            outcome = work => outcome.map_err(|_| Failure::Uncertain),
+        let outcome = {
+            let mut stop = std::pin::pin!(self.stop.cancelled().fuse());
+            let mut cancelled = std::pin::pin!(self.cancelled.cancelled().fuse());
+            let mut expires = std::pin::pin!(deadline(self.expires).fuse());
+            let mut work = std::pin::pin!(work.fuse());
+            futures_util::select_biased! {
+                _ = stop => Err(Failure::Retired),
+                _ = cancelled => Err(Failure::Retired),
+                _ = expires => Err(Failure::Expired),
+                outcome = work => outcome.map_err(|_| Failure::Uncertain),
+            }
         };
         self.check().await?;
         outcome
@@ -83,7 +88,7 @@ impl Operation<'_> {
 
 async fn deadline(expires: Option<Instant>) {
     match expires {
-        Some(expires) => tokio::time::sleep_until(expires).await,
+        Some(expires) => sleep_until(expires).await,
         None => std::future::pending::<()>().await,
     }
 }
@@ -371,12 +376,12 @@ struct Process {
     stop: Signal,
     closed: Arc<AtomicBool>,
     busy: Arc<AtomicBool>,
-    calls: mpsc::Sender<Call>,
+    calls: async_channel::Sender<Call>,
     closing: Arc<Closing>,
     tools: Vec<LibraryTool>,
 }
 
-type WorkerHandle = JoinHandle<Result<(), ExecutorError>>;
+type WorkerHandle = TaskHandle<Result<(), ExecutorError>>;
 
 struct Closing {
     worker: OnceLock<Mutex<Option<WorkerHandle>>>,
@@ -539,10 +544,9 @@ impl Worker {
         let (canonical, bytes) = self.read(&operation, &item.path, item.bytes).await?;
         operation.check().await?;
         let attachments = context.input.attachments.clone();
-        let imported = tokio::task::spawn_blocking(move || {
-            attachments.import(&bytes).map(|content| (content, bytes))
-        })
-        .await;
+        let imported =
+            spawn_blocking(move || attachments.import(&bytes).map(|content| (content, bytes)))
+                .await;
         operation.check().await?;
         let (content, bytes) = imported
             .map_err(|_| Failure::Invalid)?
@@ -694,7 +698,7 @@ impl Worker {
             context.input.attachments.clone(),
             reservation.content.clone(),
         );
-        let stored = tokio::task::spawn_blocking(move || attachments.read(&content)).await;
+        let stored = spawn_blocking(move || attachments.read(&content)).await;
         operation.check().await?;
         let stored = stored
             .map_err(|_| Failure::Uncertain)?
@@ -801,17 +805,21 @@ impl Worker {
         Err(error)
     }
 
-    async fn run(mut self, mut calls: mpsc::Receiver<Call>) -> Result<(), ExecutorError> {
+    async fn run(mut self, calls: async_channel::Receiver<Call>) -> Result<(), ExecutorError> {
         let _exit = WorkerExit {
             closed: self.closed.clone(),
             busy: self.busy.clone(),
         };
         loop {
-            let call = tokio::select! {
-                biased;
-                _ = self.stop.cancelled() => break,
-                _ = deadline(self.state.expires) => break,
-                call = calls.recv() => match call { Some(call) => call, None => break },
+            let call = {
+                let mut stop = std::pin::pin!(self.stop.cancelled().fuse());
+                let mut expires = std::pin::pin!(deadline(self.state.expires).fuse());
+                let mut recv = std::pin::pin!(calls.recv().fuse());
+                futures_util::select_biased! {
+                    _ = stop => break,
+                    _ = expires => break,
+                    call = recv => match call { Ok(call) => call, Err(_) => break },
+                }
             };
             let outcome = self.call(&call.name, &call.value, &call.cancelled).await;
             let outcome = match outcome {
@@ -857,7 +865,7 @@ pub(super) fn open(
     let stop = Signal::default();
     let closed = Arc::new(AtomicBool::new(false));
     let busy = Arc::new(AtomicBool::new(false));
-    let (sender, receiver) = mpsc::channel(1);
+    let (sender, receiver) = async_channel::bounded(1);
     let worker = Worker {
         context: context.clone(),
         owner,
@@ -873,7 +881,7 @@ pub(super) fn open(
         outcome: OnceCell::new(),
     });
     let retained = closing.clone();
-    let handle = tokio::spawn(async move {
+    let handle = spawn(async move {
         let outcome = worker.run(receiver).await;
         drop(retained);
         outcome

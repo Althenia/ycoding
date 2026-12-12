@@ -1,12 +1,11 @@
 use crate::Location;
-use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
-use std::{io, time::Duration};
-use tokio::net::TcpStream;
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream,
+use compio::net::TcpStream;
+use compio_ws::{
+    WebSocketStream,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
+use serde_json::{Value, json};
+use std::{io, time::Duration};
 use url::Url;
 
 const LIMIT: usize = 64 * 1024;
@@ -189,36 +188,37 @@ impl Target<'_> {
             }
             query.append_pair("ticket", ticket);
         }
+        let _ = compio::rustls::crypto::ring::default_provider().install_default();
         let limits = WebSocketConfig::default()
             .max_message_size(Some(LIMIT + 1))
             .max_frame_size(Some(LIMIT + 1));
-        tokio::time::timeout(
+        compio::time::timeout(
             TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(url.as_str(), Some(limits), false),
+            Box::pin(compio_ws::connect_async_with_config(url.as_str(), limits)),
         )
         .await
         .map_err(|_| io::Error::other("Terminal attachment timed out"))?
-        .map(|(socket, _)| Socket { socket, binding })
+        .map(|(socket, _)| Socket {
+            socket: Box::new(socket),
+            binding,
+        })
         .map_err(|_| io::Error::other("Terminal attachment unavailable"))
     }
 }
 
 pub struct Socket {
-    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    socket: Box<WebSocketStream<TcpStream>>,
     binding: Binding,
 }
 
 impl Socket {
     pub async fn next(&mut self) -> io::Result<Vec<u8>> {
         loop {
-            let message = self.socket.next().await;
-            match message {
-                Some(Ok(Message::Binary(bytes))) => return Ok(bytes.to_vec()),
-                Some(Ok(Message::Text(text))) => return Ok(text.as_bytes().to_vec()),
-                Some(Ok(Message::Ping(_))) => {
-                    self.socket.flush().await.map_err(|_| disconnected())?
-                }
-                Some(Ok(Message::Pong(_))) => {}
+            match self.socket.read().await {
+                Ok(Message::Binary(bytes)) => return Ok(bytes.to_vec()),
+                Ok(Message::Text(text)) => return Ok(text.as_bytes().to_vec()),
+                Ok(Message::Ping(_)) => self.socket.flush().await.map_err(|_| disconnected())?,
+                Ok(Message::Pong(_)) => {}
                 _ => return Err(disconnected()),
             }
         }
@@ -242,7 +242,7 @@ impl Socket {
                 "Terminal input is not available for this writer",
             ));
         }
-        tokio::time::timeout(TIMEOUT, self.socket.send(Message::Binary(data.into())))
+        compio::time::timeout(TIMEOUT, self.socket.send(Message::Binary(data.into())))
             .await
             .map_err(|_| disconnected())?
             .map_err(|_| disconnected())

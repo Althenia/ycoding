@@ -9,10 +9,10 @@ use crate::{
     terminal::{self, Editor, Frame, Key},
     wire::{self, field},
 };
+use compio::time::timeout;
 use crossterm::style::{Color, ContentStyle};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-use tokio::time::timeout;
 use ycoding_client::{Client, Location, Scope};
 
 const DESCRIPTION: Color = Color::Rgb {

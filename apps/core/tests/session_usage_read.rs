@@ -1952,7 +1952,7 @@ async fn settle_purge(store: &ReportStore) {
     store.publish();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn backend_reads_keep_recorded_requests_after_session_removal_while_session_reads_use_the_ledger()
  {
     let (store, service) = setup();
@@ -2080,7 +2080,7 @@ async fn backend_reads_keep_recorded_requests_after_session_removal_while_sessio
     assert_eq!(number(&by_model, "total.logical"), 2.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_repeated_request_id_never_rewrites_the_retained_request() {
     let (store, service) = setup();
     let first = service

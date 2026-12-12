@@ -7,6 +7,7 @@ mod connector_support {
     pub const WAIT: std::time::Duration = super::support::WAIT;
 }
 
+use compio::net::TcpListener;
 use prost::{Message, Name};
 use remote_derived_support::{Fixture, expired_peer, now, world};
 use std::{
@@ -14,7 +15,6 @@ use std::{
     sync::Arc,
 };
 use support::{machine, operation, session_scope, text, units, wire::location_scope};
-use tokio::net::TcpListener;
 use ycoding_core::{
     resources::model::{account_identity, quota},
     ycoding_schema::{location, parse_json, provider, provider_usage, schema::NonNegativeInt},
@@ -31,7 +31,7 @@ const MINUTE: i64 = 60_000;
 const BACKEND: i32 = 1;
 const LOCATION: i32 = 2;
 const GENERATION: u64 = 1;
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 
 fn peer() -> Peer {
     Peer::authenticate(
@@ -436,7 +436,7 @@ fn forecast_is_a_private_location_read_with_remote_machine_and_session_scopes() 
     assert_eq!(descriptor.paging, v5::Paging::Unpaged as i32);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn native_forecast_preserves_whole_window_pace_and_its_bounded_exhaustion_time() {
     let _serial = SERIAL.lock().await;
     let fixture = Fixture::new().await;
@@ -499,7 +499,7 @@ async fn native_forecast_preserves_whole_window_pace_and_its_bounded_exhaustion_
     seeded.quota.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_forecast_reads_backend_or_location_rates_and_bound_quotas_without_account_identity()
 {
     let _serial = SERIAL.lock().await;
@@ -614,7 +614,7 @@ async fn local_forecast_reads_backend_or_location_rates_and_bound_quotas_without
     fixture.close().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_forecast_takes_location_from_backend_scope_and_rejects_caller_location_scope_mismatch_and_expired_peers()
  {
     let _serial = SERIAL.lock().await;

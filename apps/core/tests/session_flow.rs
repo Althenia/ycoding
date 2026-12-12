@@ -80,7 +80,7 @@ async fn hold_writer(
             Ok(())
         })
         .unwrap();
-    tokio::task::spawn_blocking(move || inside.recv().unwrap())
+    ycoding_core::exec::spawn_blocking(move || inside.recv().unwrap())
         .await
         .unwrap();
     (release, held)
@@ -97,7 +97,7 @@ async fn run_one(store: &ycoding_store::Store, endpoint: &str, session: &str) {
 }
 
 // TEST-007: changed attachments/selection/delivery retry matrix, admit-only then resumed.
-#[tokio::test]
+#[compio::test]
 async fn test007_retry_matrix_admit_only_then_resumed_single_consumer_message() {
     let root = Root::new();
     let store = file_store(&root);
@@ -128,7 +128,7 @@ async fn test007_retry_matrix_admit_only_then_resumed_single_consumer_message() 
             .unwrap();
         assert_eq!(retry, first, "first admission wins for {text}");
     }
-    let (concurrent, _) = tokio::join!(
+    let (concurrent, _) = futures_util::join!(
         service.admit(request(
             "ses_one",
             "msg_input",
@@ -164,7 +164,7 @@ async fn test007_retry_matrix_admit_only_then_resumed_single_consumer_message() 
         .unwrap();
     assert_eq!(retried, first);
     // Resumed wake: real runner promotes and calls the provider exactly once.
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local_skills(
         &store,
         &endpoint,
@@ -199,17 +199,17 @@ async fn test007_retry_matrix_admit_only_then_resumed_single_consumer_message() 
 }
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(std::time::Duration::from_secs(60), future)
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(60), future)
         .await
         .expect("harness deadline")
 }
 
 // TEST-007: the process-global Execution honours admit-only and default wake semantics.
-#[tokio::test]
+#[compio::test]
 async fn test007_execution_admit_only_then_default_retry_wakes_one_consumer() {
     let world = world();
     let id = world.seed("ses_w007", "/world/t007");
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     world.place("/world/t007", &endpoint, registry());
     let first = world
         .execution
@@ -288,7 +288,7 @@ async fn test007_execution_admit_only_then_default_retry_wakes_one_consumer() {
 }
 
 // TEST-007: a barrier before the admission commit exposes nothing and admits once.
-#[tokio::test]
+#[compio::test]
 async fn test007_admission_barrier_before_commit_exposes_nothing_and_admits_once() {
     let root = Root::new();
     let store = file_store(&root);
@@ -296,7 +296,7 @@ async fn test007_admission_barrier_before_commit_exposes_nothing_and_admits_once
     let (release, held) = hold_writer(&store).await;
     let admissions = ["first", "second"].map(|text| {
         let service = service.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             service
                 .admit(request(
                     "ses_one",
@@ -313,7 +313,7 @@ async fn test007_admission_barrier_before_commit_exposes_nothing_and_admits_once
             count(&event_types(&store, "ses_one"), "session.input.admitted"),
             0
         );
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     assert!(admissions.iter().all(|admission| !admission.is_finished()));
     release.send(()).unwrap();
@@ -332,7 +332,7 @@ async fn test007_admission_barrier_before_commit_exposes_nothing_and_admits_once
 }
 
 // TEST-011: Execution resolves each Session's Location from the store when its drain starts.
-#[tokio::test]
+#[compio::test]
 async fn test011_execution_places_each_session_by_its_stored_location() {
     let world = world();
     let one = world.seed("ses_w011a", "/world/t011a");
@@ -353,11 +353,11 @@ async fn test011_execution_places_each_session_by_its_stored_location() {
         "steer",
     )
     .await;
-    let (alpha, mut alpha_requests, alpha_server) = server(vec![TEXT]).await;
-    let (beta, mut beta_requests, beta_server) = server(vec![TEXT]).await;
+    let (alpha, alpha_requests, alpha_server) = server(vec![TEXT]).await;
+    let (beta, beta_requests, beta_server) = server(vec![TEXT]).await;
     world.place("/world/t011a", &alpha, registry());
     world.place("/world/t011b", &beta, registry());
-    let (a, b, c) = tokio::join!(
+    let (a, b, c) = futures_util::join!(
         world.execution.resume(&one),
         world.execution.resume(&one),
         world.execution.resume(&two)
@@ -385,7 +385,7 @@ async fn test011_execution_places_each_session_by_its_stored_location() {
 }
 
 // TEST-015: a real drain continues an active goal only without child or shell blockers.
-#[tokio::test]
+#[compio::test]
 async fn test015_goal_continuation_respects_child_and_shell_blockers() {
     use ycoding_core::session::{
         autonomy::{Goal, GoalStatus, Service as Autonomy},
@@ -413,7 +413,7 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
         .lock()
         .unwrap()
         .insert(progress.clone(), ["Keep going".to_string()].into());
-    let (endpoint, mut requests, progress_server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, progress_server) = server(vec![TEXT, TEXT]).await;
     world.place("/world/t015p", &endpoint, registry());
     world.execution.resume(&progress).await.unwrap();
     let first = ycoding_schema::stringify_json(&within(requests.recv()).await.unwrap());
@@ -465,7 +465,7 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
             .lock()
             .unwrap()
             .insert(id.clone(), ["Never used".to_string()].into());
-        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let (release, held) = futures_channel::oneshot::channel::<()>();
         let job = format!("job_w015{blocker}");
         if blocker == "child" {
             world.running_child(&id, "call_w015").await;
@@ -487,7 +487,7 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
                 })
                 .unwrap();
         }
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         world.place(&directory, &endpoint, registry());
         world.execution.resume(&id).await.unwrap();
         within(world.execution.await_idle(&id)).await;
@@ -515,7 +515,7 @@ async fn test015_goal_continuation_respects_child_and_shell_blockers() {
 
 // TEST-015: a work-completion receipt needs the completed goal, the declaration and the
 // final text; an open goal keeps the declaration from becoming a receipt.
-#[tokio::test]
+#[compio::test]
 async fn test015_work_completion_receipt_requires_completed_goal_declaration_and_final_text() {
     use ycoding_core::session::{
         autonomy::{Goal, GoalStatus, Service as Autonomy},
@@ -541,7 +541,7 @@ async fn test015_work_completion_receipt_requires_completed_goal_declaration_and
         script.push(Reply::Status(200, tool_reply("task_complete", "{}")));
         script.push(Reply::Status(200, TEXT));
         let calls = script.len();
-        let (endpoint, mut requests, server) = server_replies(script).await;
+        let (endpoint, requests, server) = server_replies(script).await;
         world.place(&directory, &endpoint, session_tools_registry(&world.client));
         within(world.execution.resume(&id)).await.unwrap();
         within(world.execution.await_idle(&id)).await;
@@ -605,7 +605,7 @@ async fn worker(mode: &str, root: &Root, endpoint: &str, marker: &std::path::Pat
         endpoint.to_string(),
         marker.to_path_buf(),
     );
-    tokio::task::spawn_blocking(move || {
+    ycoding_core::exec::spawn_blocking(move || {
         std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "flow_worker", "--ignored"])
             .env("YCODING_FLOW_MODE", mode)
@@ -627,10 +627,7 @@ fn flow_worker() {
     let directory = std::path::PathBuf::from(std::env::var("YCODING_FLOW_ROOT").unwrap());
     let endpoint = std::env::var("YCODING_FLOW_ENDPOINT").unwrap();
     let marker = std::path::PathBuf::from(std::env::var("YCODING_FLOW_MARKER").unwrap());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     let code = runtime.block_on(async move {
         let world = flow::build_world(flow::reopen_at(&directory));
         match mode.as_str() {
@@ -783,11 +780,11 @@ async fn blocker_restart(world: &flow::World, endpoint: &str) -> i32 {
         !["starting", "running", "waiting", "cancelling"].contains(&state.as_str()),
         "the restart settles the child as {state}"
     );
-    let (ended, mut steps) = tokio::sync::mpsc::unbounded_channel();
+    let (ended, steps) = async_channel::unbounded();
     world.client.observe_events(move |events| {
         for event in events {
             if event.type_.as_str() == Some("session.step.ended.1") {
-                let _ = ended.send(());
+                let _ = ended.try_send(());
             }
         }
         true
@@ -821,12 +818,12 @@ async fn blocker_restart(world: &flow::World, endpoint: &str) -> i32 {
 
 // TEST-015: the active goal stays blocked by a child and a shell across a process crash
 // and continues once the restart settles the child.
-#[tokio::test]
+#[compio::test]
 async fn test015_blocker_restart_in_a_subprocess_worker() {
     use ycoding_core::session::autonomy::{GoalStatus, Service as Autonomy};
     let root = Root::new();
     file_store(&root).shutdown().unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, mut server) = server(vec![TEXT, TEXT, TEXT]).await;
     let marker = root.0.join("unused");
     assert_eq!(
         worker("blocker_arm", &root, &endpoint, &marker).await,
@@ -880,11 +877,11 @@ async fn test015_blocker_restart_in_a_subprocess_worker() {
 
 // TEST-014: a mutating tool whose result committed before the process died is not run
 // again by the restart reconciliation or an explicit resume.
-#[tokio::test]
+#[compio::test]
 async fn test014_committed_mutation_is_not_replayed_after_restart() {
     let root = Root::new();
     file_store(&root).shutdown().unwrap();
-    let (endpoint, mut requests, server) = server(vec![TOOL, TEXT]).await;
+    let (endpoint, requests, mut server) = server(vec![TOOL, TEXT]).await;
     let marker = root.0.join("mutations.log");
     let mutations = || {
         std::fs::read_to_string(&marker)
@@ -933,7 +930,7 @@ async fn test014_committed_mutation_is_not_replayed_after_restart() {
 }
 
 // TEST-008: malformed table admits nothing; command retry after promotion has no duplicate effect.
-#[tokio::test]
+#[compio::test]
 async fn test008_malformed_table_and_retry_after_promotion() {
     let root = Root::new();
     let store = file_store(&root);
@@ -976,7 +973,7 @@ async fn test008_malformed_table_and_retry_after_promotion() {
     );
     // Promote through the real runner (command-style input), then retry: no second
     // provider request and no second visible message.
-    let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT]).await;
     run_one(&store, &endpoint, "ses_one").await;
     requests.recv().await.unwrap();
     let retry = service
@@ -995,7 +992,7 @@ async fn test008_malformed_table_and_retry_after_promotion() {
 }
 
 // TEST-009: held promotion/read race never exposes an intermediate state; failure retains input.
-#[tokio::test]
+#[compio::test]
 async fn test009_promotion_race_and_failed_transaction_retry() {
     let root = Root::new();
     let store = file_store(&root);
@@ -1027,7 +1024,8 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
     let before = event_seqs(&store, "ses_one");
     let (release, held) = hold_writer(&store).await;
     let failing = service.clone();
-    let attempt = tokio::spawn(async move { failing.promote_steers(&sid("ses_one"), 20).await });
+    let attempt =
+        ycoding_core::exec::spawn(async move { failing.promote_steers(&sid("ses_one"), 20).await });
     for _ in 0..20 {
         let snapshot = store.snapshot().unwrap();
         assert!(
@@ -1037,7 +1035,7 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
                 .is_some()
         );
         assert_eq!(event_seqs(&store, "ses_one"), before);
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     assert!(!attempt.is_finished());
     release.send(()).unwrap();
@@ -1068,7 +1066,10 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
     // snapshot read meanwhile shows the pending row and no message.
     let (release, held) = hold_writer(&store).await;
     let promoting = service.clone();
-    let task = tokio::spawn(async move { promoting.promote_steers(&sid("ses_one"), 20).await });
+    let task =
+        ycoding_core::exec::spawn(
+            async move { promoting.promote_steers(&sid("ses_one"), 20).await },
+        );
     for _ in 0..20 {
         let snapshot = store.snapshot().unwrap();
         assert!(
@@ -1087,7 +1088,7 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
                 .unwrap()
                 .is_none()
         );
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     assert!(!task.is_finished());
     release.send(()).unwrap();
@@ -1113,7 +1114,7 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
         if task.is_finished() {
             break;
         }
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     assert_eq!(task.await.unwrap().unwrap(), 1);
     assert_eq!(user_texts(&service, "ses_one"), ["Race input"]);
@@ -1130,7 +1131,7 @@ async fn test009_promotion_race_and_failed_transaction_retry() {
 }
 
 // TEST-010: two steers and two queues, held would-idle boundaries, batch allowance reset once.
-#[tokio::test]
+#[compio::test]
 async fn test010_two_steers_two_queues_batch_reset_once() {
     let root = Root::new();
     let store = file_store(&root);
@@ -1149,7 +1150,7 @@ async fn test010_two_steers_two_queues_batch_reset_once() {
     // Step allowance of 2: without a reset the second step would be tool-less.
     let mut build = ycoding_core::resources::agent::empty("build".into());
     build.steps = Some(ycoding_schema::schema::PositiveInt::new(2).unwrap());
-    let (endpoint, mut requests, server) = server(vec![TOOL, TEXT, TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TOOL, TEXT, TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local_agents(
         &store,
         &endpoint,
@@ -1185,7 +1186,7 @@ async fn test010_two_steers_two_queues_batch_reset_once() {
 }
 
 // TEST-011: same/different Session interleaving with real Location runners.
-#[tokio::test]
+#[compio::test]
 async fn test011_same_and_different_session_interleaving_real_runners() {
     let root = Root::new();
     let store = file_store(&root);
@@ -1206,7 +1207,7 @@ async fn test011_same_and_different_session_interleaving_real_runners() {
         .unwrap()
         .wait()
         .unwrap();
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let one = Coordinator::new(Arc::new(local_at(
         &store,
         &endpoint,
@@ -1217,7 +1218,7 @@ async fn test011_same_and_different_session_interleaving_real_runners() {
     // Same-Session concurrent resumes join one drain; different Sessions progress together.
     let one_id = sid("ses_one");
     let two_id = sid("ses_two");
-    let (a, b, c) = tokio::join!(one.run(&one_id), one.run(&one_id), two.run(&two_id));
+    let (a, b, c) = futures_util::join!(one.run(&one_id), one.run(&one_id), two.run(&two_id));
     a.unwrap();
     b.unwrap();
     c.unwrap();
@@ -1242,7 +1243,7 @@ async fn test011_same_and_different_session_interleaving_real_runners() {
 }
 
 // TEST-012: settlement table — read failure, non-LLM failure, backoff cancellation.
-#[tokio::test]
+#[compio::test]
 async fn test012_settlement_table_exactly_one_terminal_per_step() {
     // Malformed / read failure: the provider stream cannot be read as events.
     for replies in [
@@ -1253,7 +1254,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (endpoint, mut requests, server) = server_replies(replies).await;
+        let (endpoint, requests, server) = server_replies(replies).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         assert!(coordinator.run(&sid("ses_one")).await.is_err());
         requests.recv().await.unwrap();
@@ -1291,7 +1292,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
     }
     // Interruption during retry backoff closes the step with one aborted failure.
     {
-        struct Stalled(tokio::sync::mpsc::UnboundedSender<u64>);
+        struct Stalled(async_channel::Sender<u64>);
         impl ycoding_core::session::runner::Clock for Stalled {
             fn now(&self) -> i64 {
                 10
@@ -1300,7 +1301,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
                 &self,
                 milliseconds: u64,
             ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
-                self.0.send(milliseconds).unwrap();
+                self.0.try_send(milliseconds).unwrap();
                 Box::pin(std::future::pending())
             }
         }
@@ -1309,7 +1310,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
         let (endpoint, _requests, server) = server_status(vec![(429, RATE_LIMITED)]).await;
-        let (slept, mut backoff) = tokio::sync::mpsc::unbounded_channel();
+        let (slept, backoff) = async_channel::unbounded();
         let coordinator = Coordinator::new(Arc::new(local_clock(
             &store,
             &endpoint,
@@ -1317,7 +1318,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
             Arc::new(Stalled(slept)),
         )));
         let running = coordinator.clone();
-        let task = tokio::spawn(async move { running.run(&sid("ses_one")).await });
+        let task = ycoding_core::exec::spawn(async move { running.run(&sid("ses_one")).await });
         assert_eq!(backoff.recv().await.unwrap(), 2000);
         coordinator
             .interrupt(&sid("ses_one"), InterruptReason::User)
@@ -1334,7 +1335,7 @@ async fn test012_settlement_table_exactly_one_terminal_per_step() {
 }
 
 // TEST-013: whitespace recovery, recovery failure, no-recovery contrasts.
-#[tokio::test]
+#[compio::test]
 async fn test013_whitespace_recovery_and_no_recovery_contrasts() {
     // Whitespace-only terminal text gets exactly one text-only recovery step.
     {
@@ -1342,7 +1343,7 @@ async fn test013_whitespace_recovery_and_no_recovery_contrasts() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (endpoint, mut requests, server) = server(vec![WHITESPACE, TEXT]).await;
+        let (endpoint, requests, server) = server(vec![WHITESPACE, TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         coordinator.run(&sid("ses_one")).await.unwrap();
         requests.recv().await.unwrap();
@@ -1384,7 +1385,7 @@ async fn test013_whitespace_recovery_and_no_recovery_contrasts() {
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
         let (registry, _registration) = admitting_echo(&store, "ses_one", Vec::new());
-        let (endpoint, mut requests, server) = server(vec![TOOL, TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TOOL, TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
         coordinator.run(&sid("ses_one")).await.unwrap();
         requests.recv().await.unwrap();
@@ -1414,7 +1415,7 @@ async fn test013_whitespace_recovery_and_no_recovery_contrasts() {
 }
 
 // TEST-014: cancellation points and late-attempt fencing.
-#[tokio::test]
+#[compio::test]
 async fn test014_cancellation_points_and_location_close() {
     // Cancel before send: interrupt the idle session, then a later explicit run is the
     // only provider attempt (the interruption itself sends nothing).
@@ -1423,7 +1424,7 @@ async fn test014_cancellation_points_and_location_close() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, server) = server(vec![TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         coordinator
             .interrupt(&sid("ses_one"), InterruptReason::User)
@@ -1448,7 +1449,7 @@ async fn test014_cancellation_points_and_location_close() {
             service.promote_steers(&sid("ses_one"), 20).await.unwrap(),
             1
         );
-        let (endpoint, mut requests, server) = server(vec![TEXT]).await;
+        let (endpoint, requests, mut server) = server(vec![TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         coordinator.shutdown().await.unwrap();
         assert!(requests.try_recv().is_err());
@@ -1463,11 +1464,11 @@ async fn test014_cancellation_points_and_location_close() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (release, held) = tokio::sync::oneshot::channel();
-        let (endpoint, mut requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
+        let (release, held) = futures_channel::oneshot::channel();
+        let (endpoint, requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         let running = coordinator.clone();
-        let task = tokio::spawn(async move { running.run(&sid("ses_one")).await });
+        let task = ycoding_core::exec::spawn(async move { running.run(&sid("ses_one")).await });
         requests.recv().await.unwrap();
         coordinator
             .interrupt(&sid("ses_one"), InterruptReason::User)
@@ -1498,13 +1499,13 @@ async fn test014_cancellation_points_and_location_close() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (started, mut begin) = tokio::sync::mpsc::unbounded_channel();
-        let (finished, mut late) = tokio::sync::mpsc::unbounded_channel();
+        let (started, begin) = async_channel::unbounded();
+        let (finished, late) = async_channel::unbounded();
         let (registry, _registration) = held_echo(started, finished);
-        let (endpoint, mut requests, server) = server(vec![TOOL, TEXT]).await;
+        let (endpoint, requests, mut server) = server(vec![TOOL, TEXT]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry)));
         let running = coordinator.clone();
-        let task = tokio::spawn(async move { running.run(&sid("ses_one")).await });
+        let task = ycoding_core::exec::spawn(async move { running.run(&sid("ses_one")).await });
         begin.recv().await.unwrap();
         coordinator
             .interrupt(&sid("ses_one"), InterruptReason::User)
@@ -1541,11 +1542,11 @@ async fn test014_cancellation_points_and_location_close() {
         let store = file_store(&root);
         let service = Service::new(store.client());
         admit(&service, "ses_one", "input", "Answer", "steer").await;
-        let (release, held) = tokio::sync::oneshot::channel();
-        let (endpoint, mut requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
+        let (release, held) = futures_channel::oneshot::channel();
+        let (endpoint, requests, server) = server_replies(vec![Reply::Held(held, TEXT)]).await;
         let coordinator = Coordinator::new(Arc::new(local(&store, &endpoint, registry())));
         let running = coordinator.clone();
-        let task = tokio::spawn(async move { running.run(&sid("ses_one")).await });
+        let task = ycoding_core::exec::spawn(async move { running.run(&sid("ses_one")).await });
         requests.recv().await.unwrap();
         coordinator.shutdown().await.unwrap();
         assert!(matches!(
@@ -1566,7 +1567,7 @@ async fn test014_cancellation_points_and_location_close() {
 }
 
 // TEST-015: file-backed restart of terminal goals.
-#[tokio::test]
+#[compio::test]
 async fn test015_terminal_goals_survive_file_restart() {
     use ycoding_core::session::autonomy::{Goal, GoalStatus, Service as Autonomy};
     // Completed on its own root, with the report/advance budget rules.
@@ -1637,7 +1638,7 @@ async fn test015_terminal_goals_survive_file_restart() {
 }
 
 // TEST-016: orchestration restart, pin/question/answer, nesting/ceiling, BTW identity.
-#[tokio::test]
+#[compio::test]
 async fn test016_orchestration_restart_pin_question_btw_limits() {
     use ycoding_core::{
         process::guardrails::{Limits, Settings},
@@ -1804,7 +1805,7 @@ async fn test016_orchestration_restart_pin_question_btw_limits() {
 }
 
 // TEST-017: reference/tool/MCP skill loads produce the compiled request; instruction epochs.
-#[tokio::test]
+#[compio::test]
 async fn test017_skill_loads_compiled_request_and_instruction_epochs() {
     let root = Root::new();
     let store = file_store(&root);
@@ -1814,7 +1815,7 @@ async fn test017_skill_loads_compiled_request_and_instruction_epochs() {
         fixture_skill("audit", "Audit", "AUDIT-INSTRUCTIONS"),
         fixture_skill("selected", "Selected", "SELECTED-INSTRUCTIONS"),
     ]));
-    let (endpoint, mut requests, server) = server(vec![TEXT, TEXT]).await;
+    let (endpoint, requests, server) = server(vec![TEXT, TEXT]).await;
     let coordinator = Coordinator::new(Arc::new(local_skills(
         &store,
         &endpoint,
@@ -2079,7 +2080,7 @@ async fn test017_skill_loads_compiled_request_and_instruction_epochs() {
 }
 
 // TEST-018: durable restart/rollback for compaction.
-#[tokio::test]
+#[compio::test]
 async fn test018_compaction_restart() {
     // Compaction job survives a file restart; a stale admission conflicts without writes.
     let root = Root::new();

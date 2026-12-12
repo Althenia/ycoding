@@ -1,10 +1,12 @@
+use crate::exec::JoinSet;
+use futures_util::FutureExt;
+use see::sync as watch;
 use std::{
     collections::BTreeMap,
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
 };
-use tokio::{sync::watch, task::JoinSet};
 use ycoding_schema::{session, session_error, session_message};
 
 pub use crate::resources::decision::workflows::{
@@ -73,7 +75,7 @@ impl Cancellation {
                 return reason;
             }
             if self.0.changed().await.is_err() {
-                return InterruptReason::Shutdown;
+                return (*self.0.borrow_and_update()).unwrap_or(InterruptReason::Shutdown);
             }
         }
     }
@@ -113,14 +115,14 @@ struct Entry {
 }
 struct Turn {
     id: session_message::Id,
-    admission: Arc<tokio::sync::Mutex<()>>,
+    admission: Arc<maitake_sync::Mutex<()>>,
     wake: bool,
 }
 struct Transition {
     users: usize,
     doorbell: bool,
     done: watch::Sender<bool>,
-    lock: Arc<tokio::sync::Mutex<()>>,
+    lock: Arc<maitake_sync::Mutex<()>>,
 }
 #[derive(Default)]
 struct State {
@@ -140,7 +142,7 @@ struct Inner {
 pub struct Coordinator(Arc<Inner>);
 
 pub struct TransitionGuard {
-    _lock: tokio::sync::OwnedMutexGuard<()>,
+    _lock: maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex>,
     _reservation: Reservation,
 }
 
@@ -216,7 +218,7 @@ impl Coordinator {
         };
         drop(state);
         if let Some(task) = task {
-            spawn(&self.0, task);
+            spawn(&self.0, id, task);
         }
         Ok(())
     }
@@ -246,6 +248,9 @@ impl Coordinator {
             if let Some(mut transition) = transition {
                 while !*transition.borrow_and_update() {
                     if transition.changed().await.is_err() {
+                        if *transition.borrow_and_update() {
+                            break;
+                        }
                         return Err(Error::Closed);
                     }
                 }
@@ -269,7 +274,7 @@ impl Coordinator {
                 (entry.done.subscribe(), entry.stopping, task)
             };
             if let Some(task) = task {
-                spawn(&self.0, task);
+                spawn(&self.0, id, task);
             }
             if !stopping {
                 return Ok(receiver);
@@ -330,7 +335,7 @@ impl Coordinator {
             }
             start(&self.0, &mut state, id.clone(), false, Some(turn.clone()))
         };
-        spawn(&self.0, task);
+        spawn(&self.0, id, task);
         drop(transition);
         Ok(())
     }
@@ -405,7 +410,8 @@ impl Coordinator {
         &self,
         id: &session::Id,
         turn: &session_message::Id,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, Error> {
+    ) -> Result<maitake_sync::OwnedMutexGuard<(), maitake_sync::blocking::DefaultMutex>, Error>
+    {
         let lock = {
             let state = self
                 .0
@@ -465,16 +471,15 @@ impl Coordinator {
             for entry in state.entries.values_mut() {
                 entry.stopping = true;
                 entry.pending_wake = false;
-                entry.cancel.send_replace(Some(InterruptReason::Shutdown));
+                let _ = entry.cancel.send_replace(Some(InterruptReason::Shutdown));
             }
         }
-        let mut tasks = std::mem::replace(
+        let mut tasks = std::mem::take(
             &mut *self
                 .0
                 .tasks
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()),
-            JoinSet::new(),
         );
         let mut outcome = if self
             .0
@@ -544,7 +549,7 @@ impl Coordinator {
                     users: 0,
                     doorbell: false,
                     done: watch::channel(false).0,
-                    lock: Arc::new(tokio::sync::Mutex::new(())),
+                    lock: Arc::new(maitake_sync::Mutex::new(())),
                 });
             transition.users += 1;
             transition.lock.clone()
@@ -576,7 +581,7 @@ fn stop<'a>(state: &'a mut State, id: &session::Id, reason: InterruptReason) -> 
         transition.doorbell = true;
     }
     entry.pending_wake = false;
-    entry.cancel.send_replace(Some(reason));
+    let _ = entry.cancel.send_replace(Some(reason));
     Some(entry)
 }
 
@@ -605,7 +610,9 @@ fn start(
     let generation = state.generation;
     let (done, _) = watch::channel(None);
     let (cancel, cancellation) = watch::channel(None);
-    let admission = turn.as_ref().map(|_| Arc::new(tokio::sync::Mutex::new(())));
+    let admission = turn
+        .as_ref()
+        .map(|_| Arc::new(maitake_sync::Mutex::new(())));
     state.entries.insert(
         id.clone(),
         Entry {
@@ -644,10 +651,9 @@ fn start(
                         force,
                         cancellation: cancellation.clone(),
                     };
-                    let outcome = tokio::select! {
-                        biased;
-                        reason = cancellation.cancelled() => Err(Error::Interrupted(reason)),
-                        outcome = protect(async { drain.drain(request).await }) => outcome,
+                    let outcome = futures_util::select_biased! {
+                        reason = cancellation.cancelled().fuse() => Err(Error::Interrupted(reason)),
+                        outcome = protect(async { drain.drain(request).await }).fuse() => outcome,
                     };
                     let guard = match &admission {
                         Some(admission) => Some(admission.lock().await),
@@ -679,7 +685,7 @@ fn start(
                         break outcome;
                     }
                     force = false;
-                    tokio::task::yield_now().await;
+                    crate::exec::yield_now().await;
                 }
             }
         };
@@ -710,7 +716,7 @@ fn start(
     }
 }
 
-fn spawn(inner: &Arc<Inner>, task: impl Future<Output = ()> + Send + 'static) {
+fn spawn(inner: &Arc<Inner>, id: &session::Id, task: impl Future<Output = ()> + Send + 'static) {
     let mut tasks = inner
         .tasks
         .lock()
@@ -725,7 +731,16 @@ fn spawn(inner: &Arc<Inner>, task: impl Future<Output = ()> + Send + 'static) {
         drop(task);
         return;
     }
-    tasks.spawn(task);
+    let key = id
+        .as_lossless()
+        .as_str()
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| {
+            std::borrow::Cow::Owned(String::from_utf16_lossy(
+                &id.as_lossless().code_units().collect::<Vec<_>>(),
+            ))
+        });
+    tasks.spawn_pinned(&key, task);
 }
 
 struct Owner {
@@ -766,10 +781,10 @@ impl Owner {
             };
             drop(state);
             if let Some(task) = task {
-                spawn(&inner, task);
+                spawn(&inner, &self.id, task);
             }
         }
-        self.done.send_replace(Some(outcome));
+        let _ = self.done.send_replace(Some(outcome));
         self.finished = true;
     }
 }
@@ -796,7 +811,7 @@ impl Drop for Reservation {
                 .transitions
                 .remove(&self.id)
                 .expect("last transition exists");
-            transition.done.send_replace(true);
+            let _ = transition.done.send_replace(true);
             let task = if transition.doorbell && !state.closed {
                 if let Some(entry) = state.entries.get_mut(&self.id) {
                     entry.pending_wake = true;
@@ -809,7 +824,7 @@ impl Drop for Reservation {
             };
             drop(state);
             if let Some(task) = task {
-                spawn(&inner, task);
+                spawn(&inner, &self.id, task);
             }
         }
     }
@@ -828,7 +843,10 @@ async fn wait(mut receiver: watch::Receiver<Option<Outcome>>) -> Outcome {
             return outcome;
         }
         if receiver.changed().await.is_err() {
-            return Err(Error::Closed);
+            return receiver
+                .borrow_and_update()
+                .clone()
+                .unwrap_or(Err(Error::Closed));
         }
     }
 }

@@ -27,7 +27,7 @@ struct Policy {
     seen: Mutex<Vec<String>>,
 }
 
-#[tokio::test]
+#[compio::test]
 async fn grant_release_failure_is_canonical_once_and_preserves_the_action_error() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use ycoding_core::cca::error::run_with_grant;
@@ -208,7 +208,7 @@ async fn executor(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_config_uses_explicit_requirements_and_managed_paths() {
     let root = workspace();
     let requirements = root.join("requirements.toml");
@@ -320,7 +320,7 @@ async fn environment_config_uses_explicit_requirements_and_managed_paths() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_round_trip_stays_inside_roots_and_authorizes_each_use() {
     let root = workspace();
     let (executor, ctx, policy, _) = executor(|_| true, &root).await;
@@ -375,7 +375,7 @@ async fn file_round_trip_stays_inside_roots_and_authorizes_each_use() {
     executor.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn denied_authorization_blocks_filesystem_access() {
     let root = workspace();
     let (executor, ctx, _, _) = executor(|_| false, &root).await;
@@ -407,7 +407,7 @@ async fn denied_authorization_blocks_filesystem_access() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn sandboxed_start_reports_the_refusing_check_without_running_the_command() {
     let root = workspace();
     let outside = workspace();
@@ -487,7 +487,7 @@ async fn sandboxed_start_reports_the_refusing_check_without_running_the_command(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn create_directory_reports_created_then_existing() {
     let root = workspace();
     let (executor, ctx, _, _) = executor(|_| true, &root).await;
@@ -503,7 +503,7 @@ async fn create_directory_reports_created_then_existing() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn process_output_exit_code_and_environment_order_are_preserved() {
     let root = workspace();
     let (executor, ctx, _, events) = executor(|_| true, &root).await;
@@ -574,7 +574,7 @@ async fn process_output_exit_code_and_environment_order_are_preserved() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn terminate_stops_a_running_process_and_close_releases_everything() {
     let root = workspace();
     let (executor, ctx, _, _) = executor(|_| true, &root).await;
@@ -640,7 +640,7 @@ async fn terminate_stops_a_running_process_and_close_releases_everything() {
     assert_eq!(error.message, "Executor session closed".into());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn environment_info_advertises_the_fixed_capability_set_as_lossless_json() {
     let root = workspace();
     let (executor, _, _, _) = executor(|_| true, &root).await;
@@ -662,17 +662,17 @@ fn opaque_values_keep_unpaired_surrogates_and_key_order() {
     assert_eq!(stringify_json(&parsed), source);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn signal_cancellation_wakes_waiters_and_linked_signals_release_their_forwarders() {
     let first = Signal::default();
     let second = Signal::default();
     let linked = Signal::any(&[first.clone(), second.clone()]);
-    let waiting = tokio::spawn({
+    let waiting = ycoding_core::exec::spawn({
         let signal = linked.signal();
         async move { signal.cancelled().await }
     });
     first.cancel();
-    tokio::time::timeout(Duration::from_secs(1), waiting)
+    ycoding_core::exec::timeout(Duration::from_secs(1), waiting)
         .await
         .unwrap()
         .unwrap();
@@ -680,8 +680,8 @@ async fn signal_cancellation_wakes_waiters_and_linked_signals_release_their_forw
     drop(linked);
 }
 
+use maitake_sync::WaitQueue;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tokio::sync::Notify;
 use ycoding_core::cca::executor::ReadResult;
 use ycoding_core::cca::value::object_get;
 
@@ -705,7 +705,7 @@ struct Observed {
     ctx: HandlerContext,
     policy: Arc<Policy>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
-    arrived: Arc<Notify>,
+    arrived: Arc<WaitQueue>,
     opened: Arc<AtomicUsize>,
 }
 
@@ -741,12 +741,12 @@ async fn observed_executor(root: &std::path::Path) -> Observed {
         managed_config_path: None,
     });
     let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(vec![]));
-    let arrived = Arc::new(Notify::new());
+    let arrived = Arc::new(WaitQueue::new());
     let sink = events.clone();
     let wake = arrived.clone();
     let notify: Notifier = Arc::new(move |method, params| {
         sink.lock().unwrap().push((method, params));
-        wake.notify_one();
+        wake.wake();
         Box::pin(async {})
     });
     let signal = Signal::default();
@@ -802,9 +802,10 @@ async fn closed_event_arrived(observed: &Observed, id: &LosslessString) {
         if events.iter().any(|(method, _)| method == "process/closed") {
             return;
         }
-        tokio::time::timeout(Duration::from_secs(10), observed.arrived.notified())
+        ycoding_core::exec::timeout(Duration::from_secs(10), observed.arrived.wait())
             .await
-            .expect("process/closed was not published within the bound");
+            .expect("process/closed was not published within the bound")
+            .unwrap();
     }
 }
 
@@ -857,7 +858,7 @@ fn shell_params(id: &LosslessString, root: &std::path::Path, script: &str) -> Ex
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn dots_request_metadata_cannot_bypass_working_directory_scope() {
     let root = workspace();
     let scope = root.join("scope");
@@ -879,7 +880,7 @@ async fn dots_request_metadata_cannot_bypass_working_directory_scope() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn stdout_and_stderr_drain_completely_before_exited_and_closed_publish() {
     let root = workspace();
     let observed = observed_executor(&root).await;
@@ -943,7 +944,7 @@ async fn stdout_and_stderr_drain_completely_before_exited_and_closed_publish() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn tty_is_rejected_before_scope_authorization_spawn_or_notifications() {
     let root = workspace();
     let observed = observed_executor(&root).await;

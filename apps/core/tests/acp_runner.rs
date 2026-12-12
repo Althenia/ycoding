@@ -6,7 +6,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::Path,
-    sync::{Arc, LazyLock},
+    sync::Arc,
     time::Duration,
 };
 use ycoding_core::{
@@ -43,13 +43,7 @@ mod support;
 
 #[test]
 fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    RUNTIME.block_on(async {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
         let fixture = filesystem_fixture::Fixture::new();
         let executable = fixture.write(
             "agent",
@@ -84,10 +78,10 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             store: store.client(),
             agents: Arc::new(move |_| Some(("build".into(), rules.clone()))),
         };
-        let (requests, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, asked) = async_channel::unbounded();
         let publish: ycoding_core::tools::policy::Publisher = Arc::new(move |event| {
             if event.type_ == "permission.asked" {
-                requests.send(()).map_err(|error| error.to_string())?;
+                requests.try_send(()).map_err(|error| error.to_string())?;
             }
             Ok(())
         });
@@ -168,8 +162,8 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             .switch_model(&coordinator, &id, &model, None)
             .await
             .unwrap();
-        let mut review = async |reply: &str| {
-            tokio::time::timeout(Duration::from_secs(10), asked.recv())
+        let review = async |reply: &str| {
+            ycoding_core::exec::timeout(Duration::from_secs(10), asked.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -186,7 +180,7 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
         };
 
         checkpoint::admit(&service, "ses_sandboxed_ag", "msg_ag_1", "hello", 4).await;
-        let run = tokio::spawn({
+        let run = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
@@ -210,7 +204,7 @@ fn sandboxed_antigravity_launch_asks_sandbox_escalation() {
             5,
         )
         .await;
-        let run = tokio::spawn({
+        let run = ycoding_core::exec::spawn({
             let coordinator = coordinator.clone();
             let id = id.clone();
             async move { coordinator.run(&id).await }
@@ -250,17 +244,13 @@ enum ParkedInput {
 }
 
 fn parked_acp_prompt(input: ParkedInput) {
-    static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-    });
-    RUNTIME.block_on(exercise_parked_acp_prompt(input));
+    compio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(exercise_parked_acp_prompt(input));
 }
 
 async fn exercise_parked_acp_prompt(input: ParkedInput) {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    ycoding_core::exec::timeout(Duration::from_secs(15), async {
         let fixture = filesystem_fixture::Fixture::new();
         let executable = fixture.write("agent", format!("#!/bin/sh\nif [ \"$3\" = models ]; then\n  printf '%s\\n' 'gemini-4-neon-low    Gemini 4 Neon Low' 'gemini-4-neon    Gemini 4 Neon (High)'\n  exit 0\nfi\nexec 3>&1\nexec '{}' --ignored --exact acp_wire_agent --nocapture 1>&2\n", std::env::current_exe().unwrap().display()));
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -288,15 +278,15 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
             limits: Limits::default(),
         }, publish);
         let tools = Arc::new(Registry::new(Arc::new(tool_output_store::Store::new(&ycoding_core::resources::config::Roots::development(&fixture.0).unwrap())), None, Default::default(), Arc::new(|left, right| left.cmp(right))));
-        let (started, mut entered) = tokio::sync::mpsc::unbounded_channel();
-        let release = Arc::new(tokio::sync::Notify::new());
+        let (started, entered) = async_channel::unbounded();
+        let release = Arc::new(maitake_sync::WaitQueue::new());
         let finish = release.clone();
         let _tool = tools.register(vec![("fixture_wait".into(), Arc::new(DynamicTool::new("Wait for the fixture", parse_json(r#"{"type":"object","properties":{}}"#).unwrap(), None, None, move |_, context| {
             let finish = finish.clone();
             let id = context.session_id.clone();
-            started.send(id).unwrap();
+            started.try_send(id).unwrap();
             Box::pin(async move {
-                finish.notified().await;
+                let _ = finish.wait().await;
                 Ok(ycoding_ai::llm::ToolOutput { structured: ycoding_schema::JsonValue::Object(JsonObject::new()), content: vec![] })
             })
         })))], ycoding_core::tools::registry::Options::direct()).unwrap();
@@ -315,10 +305,10 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
             configuration: None, image_analyzer: None, extensions: vec![], session_tools: None, claude: None, auth: None,
         };
         let two = session::Id::new("ses_two").unwrap();
-        let updated = Arc::new(tokio::sync::Notify::new());
+        let updated = Arc::new(maitake_sync::WaitQueue::new());
         let diagnostics = services.events.subscribe_types(Scope::Session(two.clone()), &["session.diagnostics.updated"], {
             let updated = updated.clone();
-            move || updated.notify_one()
+            move || updated.wake()
         }).unwrap();
         let autonomy = AutonomyService::new(store.client());
         let host = AntigravityHost::new(CatalogSource::new(Some(executable.clone()), Some(fixture.0.clone())), Some(executable), LeafPolicy { permissions, guardrails }, autonomy.clone());
@@ -341,8 +331,8 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
                 created: 4,
             }).await.unwrap();
         }
-        let first = tokio::spawn({ let coordinator = coordinator.clone(); let one = one.clone(); async move { coordinator.run(&one).await } });
-        let second = tokio::spawn({ let coordinator = coordinator.clone(); let two = two.clone(); async move { coordinator.run(&two).await } });
+        let first = ycoding_core::exec::spawn({ let coordinator = coordinator.clone(); let one = one.clone(); async move { coordinator.run(&one).await } });
+        let second = ycoding_core::exec::spawn({ let coordinator = coordinator.clone(); let two = two.clone(); async move { coordinator.run(&two).await } });
         let mut waiting = [entered.recv().await.unwrap(), entered.recv().await.unwrap()];
         waiting.sort();
         assert_eq!(waiting, [one.clone(), two.clone()]);
@@ -354,7 +344,7 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
                     assert_eq!(sample.diagnostics.context.total.get(), 41);
                     break;
                 }
-                updated.notified().await;
+                let _ = updated.wait().await;
             }
         }
         coordinator.interrupt(&one, InterruptReason::User).await.unwrap();
@@ -366,7 +356,7 @@ async fn exercise_parked_acp_prompt(input: ParkedInput) {
             ParkedInput::Steer => checkpoint::admit(&service, "ses_two", "msg_steer", "Stop and replace the previous directive", 5).await,
             ParkedInput::Observation(source) => checkpoint::publish(&service, "ses_two", "session.context.observed.1", 5, &format!(r#", "source": "{source}", "text": "Synthetic parked context""#)).await,
         }
-        release.notify_one();
+        release.wake();
         let result = second.await.unwrap();
         if matches!(input, ParkedInput::Steer) {
             result.unwrap();

@@ -5,7 +5,7 @@ use ycoding_store::session::{NewEvent, Sequence, SequenceTable};
 #[path = "session_support/mod.rs"]
 mod support;
 
-#[tokio::test]
+#[compio::test]
 async fn reconciles_open_runs_across_more_sequences_than_fit_in_one_transaction() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -46,7 +46,7 @@ async fn reconciles_open_runs_across_more_sequences_than_fit_in_one_transaction(
     assert_eq!(service.reconcile_interrupted(3).await.unwrap(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reconciles_missing_step_and_execution_terminals_without_resuming_or_repeating_them() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -100,7 +100,7 @@ async fn reconciles_missing_step_and_execution_terminals_without_resuming_or_rep
     assert!(service.consume_suspended(&id).await.unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closed_steps_and_idle_lifecycle_history_never_manufacture_restart_continuation() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -130,7 +130,7 @@ async fn closed_steps_and_idle_lifecycle_history_never_manufacture_restart_conti
     assert!(service.pending_list(&id).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_closes_only_the_latest_open_step_and_leaves_closed_steps_untouched() {
     let store = support::store();
     let service = Service::new(store.client());

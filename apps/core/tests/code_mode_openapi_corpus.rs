@@ -24,7 +24,7 @@ fn committed_openapi_generation_and_signatures() {
             namespace: None,
             headers: JsonObject::new(),
             auth: None,
-            client: reqwest::Client::new(),
+            client: ycoding_core::exec::HttpClient::default_client(),
         };
         let generated = openapi::Host::from_spec(field(case, "spec").unwrap(), options);
         let Some(JsonValue::Array(expected)) = field(case, "tools") else {

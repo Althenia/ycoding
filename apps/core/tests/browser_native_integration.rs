@@ -38,8 +38,8 @@ const PAGE: &str = r#"<!doctype html><title>Native fixture</title>
 struct Requests {
     popups: AtomicUsize,
     effects: AtomicUsize,
-    effect_received: tokio::sync::Notify,
-    effect_release: tokio::sync::Notify,
+    effect_received: maitake_sync::WaitQueue,
+    effect_release: maitake_sync::WaitQueue,
 }
 
 struct Harness {
@@ -383,17 +383,18 @@ async fn scenarios(harness: Arc<Harness>) {
     let status = harness.start(&service).await;
     let observation = observe(&service, &status).await;
     let input = click(&observation, "uncertain", "Send effect");
-    let pending = tokio::spawn({
+    let pending = ycoding_core::exec::spawn({
         let service = service.clone();
         let input = input.clone();
         async move { service.action(input).await }
     });
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         Duration::from_secs(2),
-        harness.requests.effect_received.notified(),
+        harness.requests.effect_received.wait(),
     )
     .await
-    .expect("the real website must acknowledge the dispatched mutation");
+    .expect("the real website must acknowledge the dispatched mutation")
+    .unwrap();
     let groups = harness.groups.lock().unwrap().clone();
     let browser = processes()
         .into_iter()
@@ -408,7 +409,7 @@ async fn scenarios(harness: Arc<Harness>) {
             .unwrap()
             .success()
     );
-    harness.requests.effect_release.notify_one();
+    harness.requests.effect_release.wake();
     let result = pending.await.unwrap().unwrap();
     assert_eq!(
         harness.requests.effects.load(Ordering::SeqCst),
@@ -426,7 +427,7 @@ async fn scenarios(harness: Arc<Harness>) {
     harness.assert_clean();
 }
 
-#[tokio::test]
+#[compio::test]
 #[ignore = "requires YCODING_TEST_ISOLATED_BROWSER_CHROME and installed Google Chrome >= 152"]
 async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() {
     let selected = std::env::var_os("YCODING_TEST_ISOLATED_BROWSER_CHROME")
@@ -444,7 +445,7 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
         availability.reason
     );
     let requests = Arc::new(Requests::default());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let harness = Arc::new(Harness {
         url: format!("http://{}", listener.local_addr().unwrap()),
         requests: requests.clone(),
@@ -453,9 +454,9 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
         owned: Mutex::new(BTreeSet::new()),
         groups: Mutex::new(BTreeSet::new()),
     });
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(
+    let (stop, stopped) = futures_channel::oneshot::channel::<()>();
+    let server = ycoding_core::exec::spawn(async move {
+        cyper_axum::serve(
             listener,
             Router::new()
                 .route("/", get(|| async { Html(PAGE) }))
@@ -471,8 +472,8 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
                     "/effect",
                     get(|State(state): State<Arc<Requests>>| async move {
                         state.effects.fetch_add(1, Ordering::SeqCst);
-                        state.effect_received.notify_one();
-                        state.effect_release.notified().await;
+                        state.effect_received.wake();
+                        let _ = state.effect_release.wait().await;
                         "acknowledged"
                     }),
                 )
@@ -484,8 +485,11 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
         .await
         .unwrap();
     });
-    let outcome = tokio::spawn(scenarios(harness.clone())).await;
-    harness.requests.effect_release.notify_one();
+    let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(scenarios(
+        harness.clone(),
+    )))
+    .await;
+    harness.requests.effect_release.wake();
     let services = harness.services.lock().unwrap().clone();
     for service in services {
         service.shutdown().await.unwrap();
@@ -493,7 +497,7 @@ async fn real_chrome_lifetime_semantics_restrictions_and_uncertain_settlement() 
     stop.send(()).unwrap();
     server.await.unwrap();
     harness.assert_clean();
-    if let Err(failure) = outcome {
-        std::panic::resume_unwind(failure.into_panic());
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
     }
 }

@@ -7,18 +7,25 @@ use crate::{
     provider_error::{Failure, HttpContext, classify, rate_limit_details, retry_after_ms},
     websocket,
 };
-use reqwest::{
-    Client, Url,
+use cyper::Client;
+use futures_util::StreamExt;
+use http::{
+    Method,
     header::{HeaderMap, HeaderName, HeaderValue},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    cell::RefCell,
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use url::Url;
 use ycoding_schema::{JsonValue, LosslessString, parse_json, provider, stringify_json};
 
 mod textual_tools;
@@ -49,7 +56,7 @@ pub trait Protocol: Send + Sync {
         &'a self,
         executor: &'a Executor,
         prepared: &'a mut Prepared,
-    ) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<cyper::Response, Error>> + Send + 'a>> {
         Box::pin(async move { executor.execute(prepared).await })
     }
     fn id(&self) -> &'static str;
@@ -110,7 +117,36 @@ pub type AttemptFuture<'a> =
 pub trait ProcessAttempt: Send + Sync {
     fn attempt(&self, input: ProcessInput) -> AttemptFuture<'_>;
 }
-pub type LanguageParts = tokio::sync::mpsc::Receiver<Result<JsonValue, Error>>;
+pub struct LanguageParts {
+    rx: async_channel::Receiver<Result<JsonValue, Error>>,
+    credits: Option<Arc<maitake_sync::Semaphore>>,
+}
+impl LanguageParts {
+    pub fn new(rx: async_channel::Receiver<Result<JsonValue, Error>>) -> Self {
+        Self { rx, credits: None }
+    }
+    pub fn with_credits(
+        rx: async_channel::Receiver<Result<JsonValue, Error>>,
+        credits: Arc<maitake_sync::Semaphore>,
+    ) -> Self {
+        Self {
+            rx,
+            credits: Some(credits),
+        }
+    }
+    pub async fn recv(&self) -> Option<Result<JsonValue, Error>> {
+        let item = self.rx.recv().await.ok()?;
+        if let Some(credits) = &self.credits {
+            credits.add_permits(1);
+        }
+        Some(item)
+    }
+}
+impl From<async_channel::Receiver<Result<JsonValue, Error>>> for LanguageParts {
+    fn from(rx: async_channel::Receiver<Result<JsonValue, Error>>) -> Self {
+        Self::new(rx)
+    }
+}
 pub type LanguageFuture<'a> =
     Pin<Box<dyn Future<Output = Result<LanguageParts, Error>> + Send + 'a>>;
 pub trait LanguageAttempt: Send + Sync {
@@ -516,72 +552,131 @@ impl Drop for Tracker {
         self.settle(false, false, None);
     }
 }
+thread_local! {
+    static AI_CLIENTS: RefCell<HashMap<u64, Client>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_AI_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+type ClientFactory = Arc<dyn Fn() -> Result<Client, Error> + Send + Sync>;
+
 pub struct Executor {
-    client: Client,
+    client: ClientFactory,
     pub observer: Option<Observer>,
+    pub request_timeout: Option<Duration>,
+    pub read_timeout: Option<Duration>,
+}
+async fn timeout_send<F: Future>(duration: Duration, future: F) -> Result<F::Output, ()> {
+    let mut timer = compio::runtime::spawn(compio::time::sleep(duration));
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Ok(output));
+        }
+        if Pin::new(&mut timer).poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err(()));
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 impl Executor {
     pub fn new(client: Client) -> Self {
         Self {
-            client,
+            client: Arc::new(move || Ok(client.clone())),
             observer: None,
+            request_timeout: None,
+            read_timeout: Some(Duration::from_secs(600)),
         }
     }
+    pub fn default_http() -> Self {
+        Self::from_factory(Self::http_client)
+    }
+    pub fn from_factory<F>(factory: F) -> Self
+    where
+        F: Fn() -> Result<Client, Error> + Send + Sync + 'static,
+    {
+        let id = NEXT_AI_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            client: Arc::new(move || {
+                if let Some(client) = AI_CLIENTS.with(|clients| clients.borrow().get(&id).cloned())
+                {
+                    return Ok(client);
+                }
+                let client = factory()?;
+                AI_CLIENTS.with(|clients| {
+                    clients.borrow_mut().insert(id, client.clone());
+                });
+                Ok(client)
+            }),
+            observer: None,
+            request_timeout: None,
+            read_timeout: Some(Duration::from_secs(600)),
+        }
+    }
+    pub fn client(&self) -> Result<Client, Error> {
+        (self.client)()
+    }
     pub fn http_client() -> Result<Client, Error> {
+        let _ = compio::rustls::crypto::ring::default_provider().install_default();
         Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+            .use_rustls_default()
+            .redirect(cyper::redirect::Policy::none())
             .no_proxy()
-            .connect_timeout(Duration::from_secs(30))
-            .read_timeout(Duration::from_secs(600))
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .http2_keep_alive_timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| Error::transport("Failed to construct HTTP client", "client"))
     }
-    pub async fn execute(&self, prepared: &Prepared) -> Result<reqwest::Response, Error> {
-        self.execute_http_inner(
+    pub async fn execute(&self, prepared: &Prepared) -> Result<cyper::Response, Error> {
+        Box::pin(self.execute_http_inner(
             &prepared.url,
             &prepared.headers,
-            reqwest::Method::POST,
+            Method::POST,
             prepared.encoded_body.as_bytes().to_vec(),
             Some(prepared),
-        )
+        ))
         .await
     }
     pub(crate) async fn execute_http(
         &self,
         url: &Url,
         request_headers: &HeaderMap,
-        method: reqwest::Method,
+        method: Method,
         body: Vec<u8>,
-    ) -> Result<reqwest::Response, Error> {
-        self.execute_http_inner(url, request_headers, method, body, None)
-            .await
+    ) -> Result<cyper::Response, Error> {
+        Box::pin(self.execute_http_inner(url, request_headers, method, body, None)).await
     }
     async fn execute_http_inner(
         &self,
         url: &Url,
         request_headers: &HeaderMap,
-        method: reqwest::Method,
+        method: Method,
         body: Vec<u8>,
         prepared: Option<&Prepared>,
-    ) -> Result<reqwest::Response, Error> {
+    ) -> Result<cyper::Response, Error> {
         let mut headers = request_headers.clone();
         headers.insert("connection", HeaderValue::from_static("close"));
-        let request = self
-            .client
+        let client = self.client()?;
+        let request = client
             .request(method.clone(), url.clone())
+            .map_err(|_| Error::invalid("Invalid provider HTTP request"))?
             .headers(headers)
             .body(body)
-            .build()
-            .map_err(|_| Error::invalid("Invalid provider HTTP request"))?;
+            .build();
         let started = std::time::Instant::now();
         let diagnostic_method = match method.as_str() {
             "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => method.as_str(),
             _ => "REDACTED",
         };
-        let response = self.client.execute(request).await.map_err(|error| {
-            let mut error = reqwest_error(&error, false);
+        let send = Box::pin(client.execute(request));
+        let response = match self.request_timeout.or(self.read_timeout) {
+            Some(limit) => match timeout_send(limit, send).await {
+                Ok(result) => result,
+                Err(()) => Err(cyper::Error::Timeout),
+            },
+            None => send.await,
+        }
+        .map_err(|error| {
+            let mut error = cyper_error(&error, false);
             error.http = Some(Box::new(http_context(&method, url, request_headers, None)));
             tracing::debug!(
                 method = diagnostic_method,
@@ -612,8 +707,15 @@ impl Executor {
         }
         let status = response.status().as_u16();
         let response_headers = response.headers().clone();
-        let raw = response.text().await;
-        let read_failure = raw.as_ref().err().map(|error| reqwest_error(error, true));
+        let text = Box::pin(response.text());
+        let raw = match self.read_timeout {
+            Some(limit) => match timeout_send(limit, text).await {
+                Ok(result) => result,
+                Err(()) => Err(cyper::Error::Timeout),
+            },
+            None => text.await,
+        };
+        let read_failure = raw.as_ref().err().map(|error| cyper_error(error, true));
         Err(classify_http_error(
             &method,
             url,
@@ -711,10 +813,11 @@ impl Executor {
                 let status = response.status().as_u16();
                 Ok(EventStream {
                     transport: StreamTransport::Http {
-                        response,
+                        response: Box::new(response),
                         decoder: Sse::new(prepared.protocol == "openai-chat"),
                         tracker,
                         status,
+                        read_timeout: self.read_timeout,
                     },
                     parser,
                     frames: VecDeque::new(),
@@ -790,10 +893,11 @@ enum StreamTransport {
     Done,
     Buffered,
     Http {
-        response: reqwest::Response,
+        response: Box<cyper::Response>,
         decoder: Sse,
         tracker: Tracker,
         status: u16,
+        read_timeout: Option<Duration>,
     },
     WebSocket(websocket::Connection),
     Language(LanguageParts),
@@ -833,7 +937,7 @@ impl EventStream {
                     .map(|id| redact_with(id, &secrets));
                 error.http.get_or_insert_with(|| {
                     let mut context = http_context(
-                        &reqwest::Method::POST,
+                        &Method::POST,
                         &self.redaction.url,
                         &self.redaction.headers,
                         Some(response),
@@ -909,15 +1013,23 @@ impl EventStream {
                     decoder,
                     tracker,
                     status,
+                    read_timeout,
                 } => {
                     let bytes = if decoder.done() {
                         None
                     } else {
-                        match response.chunk().await {
+                        let next = match *read_timeout {
+                            Some(limit) => match timeout_send(limit, response.next()).await {
+                                Ok(item) => item.transpose(),
+                                Err(()) => Err(cyper::Error::Timeout),
+                            },
+                            None => response.next().await.transpose(),
+                        };
+                        match next {
                             Ok(bytes) => bytes,
                             Err(error) => {
                                 tracker.settle(false, true, Some(*status));
-                                return Err(reqwest_error(&error, true));
+                                return Err(cyper_error(&error, true));
                             }
                         }
                     };
@@ -1039,21 +1151,26 @@ fn source_transport_kind(
     Ok(transient)
 }
 
-fn reqwest_error(error: &reqwest::Error, read: bool) -> Error {
-    if error.is_builder() || error.is_redirect() {
+fn cyper_error(error: &cyper::Error, read: bool) -> Error {
+    if matches!(
+        error,
+        cyper::Error::InvalidUrl(_)
+            | cyper::Error::BadScheme(_)
+            | cyper::Error::Http(_)
+            | cyper::Error::UrlParse(_)
+            | cyper::Error::UrlEncoded(_)
+            | cyper::Error::Redirect(_)
+    ) {
         return Error::invalid("Invalid provider HTTP request");
     }
-    if let Some(status) = error.status() {
-        return crate::provider_error::classify(crate::provider_error::Failure {
-            status: Some(status.as_u16()),
-            ..Default::default()
-        });
-    }
-    if error.is_timeout() {
+    let is_connect = matches!(error, cyper::Error::HyperClient(err) if err.is_connect());
+    let is_timeout = matches!(error, cyper::Error::Timeout)
+        || matches!(error, cyper::Error::Hyper(err) if err.is_timeout());
+    if is_timeout {
         return Error::transport(
             if read {
                 "Provider HTTP response body read timed out"
-            } else if error.is_connect() {
+            } else if is_connect {
                 "Provider HTTP connection timed out"
             } else {
                 "Provider HTTP request timed out waiting for response headers"
@@ -1062,14 +1179,22 @@ fn reqwest_error(error: &reqwest::Error, read: bool) -> Error {
         );
     }
     let stage = if read { "response body" } else { "request" };
-    let kind = match source_transport_kind(error) {
+    let mut kind = match source_transport_kind(error) {
         Err(crate::provider_error::Reason::InvalidRequest) if read => {
             return Error::output("Provider HTTP response body is malformed");
         }
         Err(reason) => return Error::new(reason, format!("Provider HTTP {stage} failed")),
         Ok(kind) => kind,
     };
-    if kind.is_none() && error.is_decode() {
+    if kind.is_none()
+        && matches!(
+            error,
+            cyper::Error::Hyper(err) if err.is_incomplete_message() || err.is_closed()
+        )
+    {
+        kind = Some("ConnectionClosed");
+    }
+    if kind.is_none() && matches!(error, cyper::Error::Json(_)) {
         return Error::output(format!("Provider HTTP {stage} could not be decoded"));
     }
     Error::transport(
@@ -1079,7 +1204,7 @@ fn reqwest_error(error: &reqwest::Error, read: bool) -> Error {
             }
             Some(kind) => format!("Provider HTTP {stage} failed ({kind})"),
             None if read => "Provider HTTP response body read failed".into(),
-            None if error.is_connect() => "Provider HTTP connection failed".into(),
+            None if is_connect => "Provider HTTP connection failed".into(),
             None => "Provider HTTP request failed before receiving response headers".into(),
         },
         kind.unwrap_or(if read { "read" } else { "TransportError" }),
@@ -1258,7 +1383,7 @@ fn rate_limit_header(name: &str) -> bool {
 }
 
 pub(crate) fn classify_http_error(
-    method: &reqwest::Method,
+    method: &Method,
     url: &Url,
     request_headers: &HeaderMap,
     status: u16,
@@ -1310,10 +1435,10 @@ pub(crate) fn classify_http_error(
 }
 
 fn http_context(
-    method: &reqwest::Method,
+    method: &Method,
     url: &Url,
     request_headers: &HeaderMap,
-    response: Option<&reqwest::Response>,
+    response: Option<&cyper::Response>,
 ) -> HttpContext {
     http_context_parts(
         method,
@@ -1324,7 +1449,7 @@ fn http_context(
 }
 
 fn http_context_parts(
-    method: &reqwest::Method,
+    method: &Method,
     url: &Url,
     request_headers: &HeaderMap,
     response: Option<(u16, &HeaderMap)>,

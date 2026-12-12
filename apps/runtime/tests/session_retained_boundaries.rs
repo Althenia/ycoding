@@ -7,7 +7,7 @@ use support::{wire::*, *};
 use ycoding_core::session::store::Service;
 use ycoding_protocol::v5;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn v5_fork_and_revert_roundtrip_history_pruned_error() {
     let store = world().store.clone();
     let sessions = Service::new(store.clone());

@@ -23,7 +23,7 @@ fn request(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn account_skills_preserves_provenance_error_kinds_over_the_real_v5_dispatcher() {
     let (server, mut client) = open().await;
     for (integration, session, agent, directory, workspace, supplied_agent, kind) in [

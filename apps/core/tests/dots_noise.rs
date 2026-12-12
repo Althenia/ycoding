@@ -404,7 +404,7 @@ fn errors_render_canonical_messages_without_secret_material() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handshake_rejects_wrong_request_lengths_before_authorization() {
     let identity = identity();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -424,7 +424,7 @@ async fn handshake_rejects_wrong_request_lengths_before_authorization() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handshake_checks_request_length_before_prologue_ids() {
     let identity = identity();
     let result = accept(&identity, ("", "", ""), &[0u8; 10]).await;
@@ -434,7 +434,7 @@ async fn handshake_checks_request_length_before_prologue_ids() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handshake_rejects_blank_ids_before_authorization() {
     let identity = identity();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -450,7 +450,7 @@ async fn handshake_rejects_blank_ids_before_authorization() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handshake_rejects_unauthenticated_garbage_of_valid_length_before_authorization() {
     let identity = identity();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -471,7 +471,7 @@ async fn handshake_rejects_unauthenticated_garbage_of_valid_length_before_author
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runs_bidirectional_exchange_with_the_clatter_reference_peer() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -541,7 +541,7 @@ async fn runs_bidirectional_exchange_with_the_clatter_reference_peer() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_denial_propagates_and_produces_no_response_or_transport() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -566,7 +566,7 @@ async fn authorization_denial_propagates_and_produces_no_response_or_transport()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_runs_exactly_once_on_success() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -578,7 +578,7 @@ async fn authorization_runs_exactly_once_on_success() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_future_is_awaited_before_the_handshake_is_accepted() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -594,7 +594,7 @@ async fn authorization_future_is_awaited_before_the_handshake_is_accepted() {
             request: &request,
         },
         move |_key, _authorization| async move {
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
             recorder.lock().unwrap().push("authorized");
             Ok::<(), &'static str>(())
         },
@@ -605,7 +605,7 @@ async fn authorization_future_is_awaited_before_the_handshake_is_accepted() {
     assert_eq!(*order.lock().unwrap(), vec!["authorized", "accepted"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn wrong_prologue_identity_fails_handshake_before_authorization() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -628,7 +628,7 @@ async fn wrong_prologue_identity_fails_handshake_before_authorization() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prologue_ids_are_javascript_trimmed_on_both_sides_of_the_handshake() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -648,7 +648,7 @@ async fn prologue_ids_are_javascript_trimmed_on_both_sides_of_the_handshake() {
     assert!(accepted.is_ok(), "{accepted:?}");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn handshake_for_a_different_identity_fails_before_authorization() {
     let mut peer = Peer::spawn();
     let intended = identity();
@@ -660,7 +660,7 @@ async fn handshake_for_a_different_identity_fails_before_authorization() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn one_byte_tampering_in_each_message_one_region_fails_before_authorization() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -684,7 +684,7 @@ async fn one_byte_tampering_in_each_message_one_region_fails_before_authorizatio
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn invalid_authorization_payloads_fail_before_authorization_and_the_maximum_is_accepted() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -724,7 +724,7 @@ async fn invalid_authorization_payloads_fail_before_authorization_and_the_maximu
     assert_eq!(seen.lock().unwrap().as_bytes(), maximum.as_slice());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn empty_authorization_payload_is_accepted_as_an_empty_string() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -749,7 +749,7 @@ async fn empty_authorization_payload_is_accepted_as_an_empty_string() {
     assert_eq!(seen.lock().unwrap().as_deref(), Some(""));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_payload_drops_one_leading_utf8_bom_like_the_canonical_decoder() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -780,7 +780,7 @@ async fn authorization_payload_drops_one_leading_utf8_bom_like_the_canonical_dec
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transport_exchanges_empty_and_maximum_records_in_both_directions() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -801,7 +801,7 @@ async fn transport_exchanges_empty_and_maximum_records_in_both_directions() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn oversized_plaintext_is_rejected_without_breaking_or_advancing_the_transport() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -814,7 +814,7 @@ async fn oversized_plaintext_is_rejected_without_breaking_or_advancing_the_trans
     assert_eq!(peer.decrypt_ok(&ciphertext), b"first record");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn send_nonces_advance_per_record_and_follow_encrypt_order() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -831,7 +831,7 @@ async fn send_nonces_advance_per_record_and_follow_encrypt_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn concurrent_encrypts_never_reuse_a_nonce() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -856,7 +856,7 @@ async fn concurrent_encrypts_never_reuse_a_nonce() {
     assert_eq!(ciphertexts.len(), 200);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn receive_nonces_require_record_order() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -872,7 +872,7 @@ async fn receive_nonces_require_record_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn out_of_order_record_fails_and_breaks_the_transport() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -883,7 +883,7 @@ async fn out_of_order_record_fails_and_breaks_the_transport() {
     assert_eq!(transport.decrypt(&first), Err(Error::TransportBroken));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replayed_record_fails_and_breaks_the_transport() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -894,7 +894,7 @@ async fn replayed_record_fails_and_breaks_the_transport() {
     assert_eq!(transport.encrypt(b"after"), Err(Error::TransportBroken));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn corrupted_record_fails_and_breaks_both_directions_permanently() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -910,7 +910,7 @@ async fn corrupted_record_fails_and_breaks_both_directions_permanently() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn corrupted_tag_fails_decryption() {
     let mut peer = Peer::spawn();
     let identity = identity();
@@ -921,7 +921,7 @@ async fn corrupted_tag_fails_decryption() {
     assert_eq!(transport.decrypt(&record), Err(Error::DecryptionFailed));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn short_and_oversized_ciphertexts_fail_with_length_error_and_break_the_transport() {
     for ciphertext in [
         vec![],
@@ -941,7 +941,7 @@ async fn short_and_oversized_ciphertexts_fail_with_length_error_and_break_the_tr
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn second_handshake_with_the_same_identity_yields_an_independent_transport() {
     let identity = identity();
     let mut first_peer = Peer::spawn();
@@ -959,7 +959,7 @@ async fn second_handshake_with_the_same_identity_yields_an_independent_transport
     assert!(first_peer.decrypt(&ciphertext)["status"] != "ok");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn responses_for_one_handshake_do_not_complete_another_peers_handshake() {
     let identity = identity();
     let mut first_peer = Peer::spawn();

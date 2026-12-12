@@ -11,14 +11,15 @@ mod dispatch {
     pub use ycoding_runtime::Failure;
 }
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use maitake_sync::Mutex;
 use prost::{Message, Name};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use support::{Client, session_scope, start, success, text, units, world};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::Mutex,
-};
 use ycoding_core::{
     resources::{
         agent, attachment_store,
@@ -49,7 +50,7 @@ use ycoding_protocol::{
 };
 use ycoding_runtime::{LocalAuth, standard};
 
-static SERIAL: Mutex<()> = Mutex::const_new(());
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn global() -> v5::Scope {
     v5::Scope {
@@ -314,7 +315,7 @@ fn unknown_future_variants_versions_and_inconsistent_positions_are_rejected() {
 }
 
 async fn until(client: &mut Client, done: impl Fn(&Client) -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
+    ycoding_core::exec::timeout(Duration::from_secs(20), async {
         while !done(client) {
             assert!(client.close.is_none(), "stream closed: {:?}", client.close);
             client.step().await;
@@ -418,10 +419,10 @@ async fn append(event: NewEvent) {
         .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_internal_history() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         seed(SESSION).await;
         let server = start(support::services(LocalAuth::disabled(), true), standard().unwrap()).await;
         let mut client = Client::open(server.address(), &[]).await.unwrap();
@@ -460,11 +461,11 @@ async fn both_wire_operations_deliver_every_ts_case_in_order_and_filter_only_int
     }).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn unknown_durable_events_end_only_their_streams_without_advancing_or_closing_the_connection()
 {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(30), async {
+    ycoding_core::exec::timeout(Duration::from_secs(30), async {
         let id = "ses_wire_future";
         let sibling = "ses_wire_future_sibling";
         seed(id).await;
@@ -521,7 +522,7 @@ async fn unknown_durable_events_end_only_their_streams_without_advancing_or_clos
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn reviewed_child_provenance_keeps_root_identity_and_independent_replay_cursors() {
     let _serial = SERIAL.lock().await;
     let root = "ses_provenance_root";
@@ -660,28 +661,34 @@ async fn reviewed_child_provenance_keeps_root_identity_and_independent_replay_cu
     server.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_values_on_both_operations()
  {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let id = "ses_wire_runner";
         seed(id).await;
         let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", provider.local_addr().unwrap());
-        let provider_task = tokio::spawn(async move {
+        let provider_task = ycoding_core::exec::spawn(async move {
             let (mut socket, _) = provider.accept().await.unwrap();
             let mut request = Vec::new();
-            let mut buffer = [0; 4096];
+            let mut buffer = Vec::with_capacity(4096);
             let boundary = loop {
-                let read = socket.read(&mut buffer).await.unwrap();
+                buffer.clear();
+                let BufResult(read, next) = socket.read(buffer).await;
+                buffer = next;
+                let read = read.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
                 if let Some(boundary) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") { break boundary + 4; }
             };
             let length = std::str::from_utf8(&request[..boundary]).unwrap().lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap())).unwrap();
             while request.len() - boundary < length {
-                let read = socket.read(&mut buffer).await.unwrap();
+                buffer.clear();
+                let BufResult(read, next) = socket.read(buffer).await;
+                buffer = next;
+                let read = read.unwrap();
                 assert!(read > 0);
                 request.extend_from_slice(&buffer[..read]);
             }
@@ -689,10 +696,10 @@ async fn real_runner_flow_preserves_order_follow_watermark_cursor_and_full_value
             assert!(ycoding_core::ycoding_schema::stringify_json(&request).contains("Answer the prompt"));
             let first = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Think\"},\"finish_reason\":null}]}\n\n";
             let rest = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + rest.len()).as_bytes()).await.unwrap();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len() + rest.len())).await.0.unwrap();
             socket.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(1200)).await;
-            socket.write_all(rest.as_bytes()).await.unwrap();
+            ycoding_core::exec::sleep(Duration::from_millis(1200)).await;
+            socket.write_all(rest).await.0.unwrap();
         });
         let mut catalog = Catalog::new(models_dev::normalize(&parse_json(include_str!("../../core/tests/fixtures/model-catalog/models-dev-reasoning.json")).unwrap()).unwrap());
         catalog.configure(&[parse_json(&format!(r#"{{"model":{{"providerID":"openai","model":"gpt-reasoning"}},"providers":{{"openai":{{"package":"@ycoding-ai/ai/providers/openai-compatible","settings":{{"apiKey":"fixture","baseURL":"{endpoint}"}}}}}}}}"#)).unwrap()]).unwrap();
@@ -1161,10 +1168,10 @@ fn dots_and_invocation_events_reject_unmodeled_fields_and_values_instead_of_filt
     });
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn dots_and_invocation_events_reach_both_wire_operations_instead_of_closing_the_stream() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let id = "ses_wire_dots";
         seed(id).await;
         let entries = dots_cases(id)
@@ -1449,10 +1456,10 @@ fn guardrail_and_permission_sources_encode_tool_legacy_and_external_forms() {
     assert!(log::record(&invalid, &id, &epoch).is_err());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn subagent_and_btw_session_logs_hydrate_to_synced_without_closing_the_connection() {
     let _serial = SERIAL.lock().await;
-    tokio::time::timeout(Duration::from_secs(60), async {
+    ycoding_core::exec::timeout(Duration::from_secs(60), async {
         let subagent = "ses_subagent_reconnect";
         let btw = "ses_btw_reconnect";
         seed(subagent).await;

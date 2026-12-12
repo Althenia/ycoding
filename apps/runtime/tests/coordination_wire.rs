@@ -16,7 +16,7 @@ use ycoding_protocol::{
 };
 use ycoding_runtime::{Environment, LocalAuth, Settled, Staging, Subscriptions, standard};
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static SERIAL: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 static REQUEST: AtomicU64 = AtomicU64::new(0);
 
 fn object<const N: usize>(fields: [(&str, Domain); N]) -> Domain {
@@ -80,7 +80,7 @@ async fn settle(name: &str, payload: Vec<u8>, scope: v5::Scope) -> v5::Result {
         subscriptions: Subscriptions::default(),
         uploads: Staging::default(),
     });
-    let settled = tokio::time::timeout(
+    let settled = ycoding_core::exec::timeout(
         Duration::from_secs(30),
         standard().unwrap().invoke(
             environment,
@@ -158,7 +158,7 @@ fn group_request(id: &Domain) -> Domain {
     object([("params", object([("groupID", id.clone())]))])
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_board_reuses_the_existing_root_and_excludes_unowned_children() {
     let _serial = SERIAL.lock().await;
     let master = "ses_swarm_board_root";
@@ -259,7 +259,7 @@ fn events(id: &Domain) -> Vec<session::Event> {
         .collect()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_attach_and_detach_preserve_member_contracts() {
     let _serial = SERIAL.lock().await;
     let master = "ses_coord_attach_master";
@@ -463,7 +463,7 @@ async fn coordination_attach_and_detach_preserve_member_contracts() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_list_dispatches_current_empty_request() {
     let _serial = SERIAL.lock().await;
     let bytes = v5::CoordinationListRequest {}.encode_to_vec();
@@ -476,7 +476,7 @@ async fn coordination_list_dispatches_current_empty_request() {
     assert!(result.data.items.is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_settings_dispatches_current_empty_request() {
     let _serial = SERIAL.lock().await;
     let bytes = v5::CoordinationSettingsRequest {}.encode_to_vec();
@@ -493,7 +493,7 @@ async fn coordination_settings_dispatches_current_empty_request() {
     assert!(result.data.expires_at.is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_crud_preserves_defaults_settings_replacement_and_event_order() {
     let _serial = SERIAL.lock().await;
     seed(&[
@@ -630,7 +630,7 @@ async fn coordination_crud_preserves_defaults_settings_replacement_and_event_ord
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_concurrent_revision_updates_have_one_winner_and_one_event() {
     let _serial = SERIAL.lock().await;
     seed(&[("ses_coord_cas_master", None, None)]);
@@ -653,8 +653,8 @@ async fn coordination_concurrent_revision_updates_have_one_winner_and_one_event(
         65_536,
     )
     .unwrap();
-    let start = tokio::sync::Barrier::new(2);
-    let (first, second) = tokio::join!(
+    let start = async_lock::Barrier::new(2);
+    let (first, second) = futures_util::join!(
         async {
             start.wait().await;
             settle("coordination.update", first, machine()).await
@@ -697,7 +697,7 @@ async fn coordination_concurrent_revision_updates_have_one_winner_and_one_event(
     call("coordination.delete", group_request(&id)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_rejects_ineligible_roots_and_cross_group_participation() {
     let _serial = SERIAL.lock().await;
     seed(&[
@@ -771,7 +771,7 @@ async fn coordination_rejects_ineligible_roots_and_cross_group_participation() {
     call("coordination.delete", group_request(&id)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_master_family_removal_preserves_unrelated_group_and_history() {
     let _serial = SERIAL.lock().await;
     seed(&[
@@ -856,7 +856,7 @@ async fn coordination_master_family_removal_preserves_unrelated_group_and_histor
     call("coordination.delete", group_request(&unrelated_id)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn coordination_retains_archived_rows_but_revalidates_update_admission() {
     let _serial = SERIAL.lock().await;
     seed(&[

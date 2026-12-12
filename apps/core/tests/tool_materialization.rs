@@ -27,7 +27,7 @@ fn context() -> Context {
     Context::new("ses_registry", "build", "msg_registry", "call-context").unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_results_are_not_retained_or_truncated_before_program_reads() {
     let registry = registry();
     let _scope = registry
@@ -68,7 +68,7 @@ async fn nested_results_are_not_retained_or_truncated_before_program_reads() {
     assert!(output.output_paths.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hooks_transform_input_and_settlement_in_order_and_dispose() {
     let registry = registry();
     let events = Arc::new(Mutex::new(vec![]));
@@ -162,7 +162,7 @@ async fn hooks_transform_input_and_settlement_in_order_and_dispose() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn transformed_codecs_decode_before_execution_and_encode_before_projection() {
     let registry = registry();
     let calls = Arc::new(Mutex::new(vec![]));
@@ -244,7 +244,7 @@ async fn transformed_codecs_decode_before_execution_and_encode_before_projection
     assert_eq!(*calls.lock().unwrap(), [JsonValue::String("yes".into())]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn image_progress_and_settlement_omit_undecodable_files_but_keep_remote_files() {
     let registry = registry();
     let content = vec![
@@ -318,7 +318,7 @@ async fn image_progress_and_settlement_omit_undecodable_files_but_keep_remote_fi
     assert_eq!(updates.lock().unwrap()[0].content, output.content);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retention_failures_and_defects_propagate_without_after_hooks() {
     let root = std::env::temp_dir().join(format!(
         "tool_retention_{}_{}",
@@ -406,7 +406,7 @@ async fn retention_failures_and_defects_propagate_without_after_hooks() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disposing_a_duplicate_hook_removes_all_equal_callback_registrations() {
     let hooks = ycoding_core::tools::materialization::Hooks::default();
     let calls = Arc::new(Mutex::new(0));

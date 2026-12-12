@@ -13,6 +13,7 @@
 | --- | --- |
 | `src/main.rs` | macOS entry point; requires the `Contents/MacOS/ycoding-desktop` bundle layout and picks the preference directory |
 | `src/application.rs`, `src/ui.rs`, `src/live_overlay.rs` | `DesktopApplication`, the `Application` trait (`submit(Intent)`, `snapshot()` returning `Arc<State>`, `shutdown()`), and in-memory streaming delta overlay over `ycoding_client::live_deltas::LiveOverlay` |
+| `src/runtime.rs` | `CompioHandle` bridging the `compio` controller runtime to GPUI, plus `TaskHandle`, `JoinSet`, `spawn_blocking` and timers |
 | `src/backend.rs`, `src/resources.rs`, `src/connection.rs`, `src/client.rs` | Own and shared backend lifecycle, bundle and runtime verification, connection generations, the `ycoding-client` adapter |
 | `src/workspace.rs`, `src/pending.rs`, `src/management.rs`, `src/usage.rs`, `src/folders.rs` | Revision-fenced reads and mutations for Sessions, requests, settings panels, usage and folders |
 | `src/view.rs`, `src/presentation.rs`, `src/preferences.rs`, `src/settings.rs` | Pure view state, theme and display preferences, persisted choices |
@@ -26,7 +27,7 @@
 
 ## Rules
 
-- Dependencies are `ycoding-client`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. Never add `ycoding-core` or `ycoding-runtime`. GPUI, `gpui_platform`, `gpui_macos`, `objc2` and `block2` are macOS-only; the controller modules compile and test on other targets, the window does not.
+- Dependencies are `ycoding-client`, `ycoding-crash`, `ycoding-jsonc`, `ycoding-protocol` and `ycoding-schema`. Never add `ycoding-core` or `ycoding-runtime`. Async controller work runs on `compio` via `CompioHandle` (`src/runtime.rs`) with runtime-neutral sync primitives (`async-channel`, `futures-channel`, `maitake-sync`) and no direct `tokio` dependency. GPUI, `gpui_platform`, `gpui_macos`, `objc2` and `block2` are macOS-only; the controller modules compile and test on other targets, the window does not.
 - The window renders `State` and submits `Intent`. It builds no network request, holds no credential and decides nothing from transcript or event content, which is data ([backend ownership](../../specs/desktop.md#backend-ownership)).
 - Every read and non-idempotent mutation carries the connection revision: stale read results never trigger mutations, and uncertain non-idempotent mutations are never retried automatically. Prompt and Cloud Dot thread sends enter a per-session outbox with stable idempotent input IDs, rebind across reconnect, reconcile against reloaded state and retry automatically until admitted ([chat workspace](../../specs/desktop.md#chat-workspace)).
 - During reconnect and background refresh, retain last-confirmed read-only Session, rail, Dot thread, companion and page state while keeping mutating controls disabled until the active revision revalidates.

@@ -3,6 +3,7 @@ mod production_owner;
 
 mod support;
 
+use futures_channel::oneshot;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -11,7 +12,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, oneshot};
 use ycoding_core::{
     resources::{catalog::models_dev, config},
     session::pending,
@@ -32,7 +32,7 @@ const TEXT: &str = "data: {\"id\":\"reply\",\"choices\":[{\"index\":0,\"delta\":
 fn subagents_share_location_capabilities_without_escalation() {
     production_owner::run(|host| {
         Box::pin(async move {
-            tokio::time::timeout(Duration::from_secs(60), flow(host))
+            ycoding_core::exec::timeout(Duration::from_secs(60), flow(host))
                 .await
                 .unwrap();
         })
@@ -40,9 +40,9 @@ fn subagents_share_location_capabilities_without_escalation() {
 }
 
 async fn flow(host: &production_owner::Host) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let (send, mut requests) = mpsc::unbounded_channel();
+    let (send, requests) = async_channel::unbounded();
     let (stop, stopped) = oneshot::channel();
     let primary = Arc::new(AtomicUsize::new(0));
     let router = axum::Router::new().route("/chat/completions", axum::routing::post(move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
@@ -50,15 +50,15 @@ async fn flow(host: &production_owner::Host) {
         let role = headers.get("x-role").unwrap().to_str().unwrap().to_owned();
         let launch = role == "parent" && primary.fetch_add(1, Ordering::SeqCst) == 0;
         async move {
-            send.send((role, parse_json(std::str::from_utf8(&body).unwrap()).unwrap())).unwrap();
+            send.try_send((role, parse_json(std::str::from_utf8(&body).unwrap()).unwrap())).unwrap();
             let reply = if launch {
                 "data: {\"id\":\"launch\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"child\",\"type\":\"function\",\"function\":{\"name\":\"subagent\",\"arguments\":\"{\\\"agent\\\":\\\"occam\\\",\\\"description\\\":\\\"Capability verification\\\",\\\"prompt\\\":\\\"Child verification\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
             } else { TEXT };
             axum::http::Response::builder().header("content-type", "text/event-stream").body(axum::body::Body::from(reply)).unwrap()
         }
     }));
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
+    let server = ycoding_core::exec::spawn_local(async move {
+        cyper_axum::serve(listener, router)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
             })
@@ -137,7 +137,7 @@ async fn flow(host: &production_owner::Host) {
         .unwrap();
     let mut child_request = None;
     while child_request.is_none() {
-        let (role, request) = tokio::time::timeout(Duration::from_secs(10), requests.recv())
+        let (role, request) = ycoding_core::exec::timeout(Duration::from_secs(10), requests.recv())
             .await
             .unwrap()
             .unwrap();

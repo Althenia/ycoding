@@ -1,15 +1,15 @@
 use super::*;
 use crate::dots::carrier::{Clock, SystemClock};
+use maitake_sync::{Semaphore, WaitQueue};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Instant,
 };
-use tokio::sync::{Notify, Semaphore};
 use ycoding_core::ycoding_schema::LosslessString;
 
 struct Resource {
     id: &'static str,
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     release: Arc<Semaphore>,
     closes: Arc<AtomicUsize>,
     fail: bool,
@@ -28,8 +28,8 @@ impl Resources for Resource {
     fn close(&self) -> Borrowed<'_, Result<(), ()>> {
         Box::pin(async move {
             self.closes.fetch_add(1, Ordering::SeqCst);
-            self.entered.notify_one();
-            self.release.acquire().await.unwrap().forget();
+            self.entered.wake();
+            self.release.acquire(1).await.unwrap().forget();
             assert!(!self.panic, "synthetic resource panic");
             if self.fail { Err(()) } else { Ok(()) }
         })
@@ -49,7 +49,7 @@ async fn attach(
 ) -> (Connection, Arc<Resource>) {
     let resource = Arc::new(Resource {
         id,
-        entered: Arc::new(Notify::new()),
+        entered: Arc::new(WaitQueue::new()),
         release: Arc::new(Semaphore::new(0)),
         closes: Arc::new(AtomicUsize::new(0)),
         fail,
@@ -68,21 +68,24 @@ async fn attach(
     (connection, resource)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_and_concurrent_shutdowns_await_one_close_and_retain_its_failure() {
     let registry = registry();
     let (_connection, resource) = attach(&registry, "first", true, false).await;
     let mut first = Box::pin(registry.shutdown());
-    tokio::select! {
-        biased;
-        result = &mut first => panic!("shutdown escaped resource close: {result:?}"),
-        _ = resource.entered.notified() => {},
+    {
+        let mut first_fut = std::pin::pin!((&mut first).fuse());
+        let mut wait = std::pin::pin!(resource.entered.wait().fuse());
+        futures_util::select_biased! {
+            result = first_fut => panic!("shutdown escaped resource close: {result:?}"),
+            _ = wait => {},
+        }
     }
     drop(first);
     let mut second = Box::pin(registry.shutdown());
     assert!(futures_util::poll!(&mut second).is_pending());
     resource.release.add_permits(1);
-    let (second, third) = tokio::join!(second, registry.shutdown());
+    let (second, third) = futures_util::join!(second, registry.shutdown());
     assert_eq!(second, third);
     assert_eq!(
         second.unwrap_err().failures,
@@ -95,15 +98,18 @@ async fn cancelled_and_concurrent_shutdowns_await_one_close_and_retain_its_failu
     assert_eq!(resource.closes.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn successful_shutdown_waits_for_resource_close_before_settling() {
     let registry = registry();
     let (_connection, resource) = attach(&registry, "first", false, false).await;
     let mut shutdown = Box::pin(registry.shutdown());
-    tokio::select! {
-        biased;
-        result = &mut shutdown => panic!("shutdown escaped resource close: {result:?}"),
-        _ = resource.entered.notified() => {},
+    {
+        let mut shutdown_fut = std::pin::pin!((&mut shutdown).fuse());
+        let mut wait = std::pin::pin!(resource.entered.wait().fuse());
+        futures_util::select_biased! {
+            result = shutdown_fut => panic!("shutdown escaped resource close: {result:?}"),
+            _ = wait => {},
+        }
     }
     resource.release.add_permits(1);
     shutdown.await.unwrap();
@@ -111,7 +117,7 @@ async fn successful_shutdown_waits_for_resource_close_before_settling() {
     assert_eq!(resource.closes.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_panicking_close_reaches_shutdown_and_does_not_skip_another_close() {
     let registry = registry();
     let (_connection, resource) = attach(&registry, "first", false, true).await;
@@ -125,14 +131,14 @@ async fn a_panicking_close_reaches_shutdown_and_does_not_skip_another_close() {
     assert_eq!(other.closes.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_run_join_failure_still_drains_its_sessions() {
     let sessions = registry();
     let (_connection, resource) = attach(&sessions, "first", true, false).await;
     resource.release.add_permits(1);
     let (cancel, _) = watch::channel(false);
-    let task: JoinHandle<Result<(), CleanupError>> =
-        tokio::spawn(async { panic!("synthetic run panic") });
+    let task: TaskHandle<Result<(), CleanupError>> =
+        exec::spawn(async { panic!("synthetic run panic") });
     let mut control = Control {
         selected: None,
         run: Some(Run {
@@ -150,16 +156,16 @@ async fn a_run_join_failure_still_drains_its_sessions() {
     assert!(control.run.is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn supervisor_shutdown_awaits_its_follower_and_retains_a_join_failure() {
     let (stop, mut stopped) = watch::channel(false);
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let release = Arc::new(Semaphore::new(0));
     let (started, gate) = (entered.clone(), release.clone());
-    let follower: JoinHandle<()> = tokio::spawn(async move {
+    let follower: TaskHandle<()> = exec::spawn(async move {
         crate::dots::carrier::cancelled(&mut stopped).await;
-        started.notify_one();
-        gate.acquire().await.unwrap().forget();
+        started.wake();
+        gate.acquire(1).await.unwrap().forget();
         panic!("synthetic follower panic");
     });
     let completion: Boxed<Result<(), CleanupError>> = Box::pin(async move {
@@ -177,26 +183,29 @@ async fn supervisor_shutdown_awaits_its_follower_and_retains_a_join_failure() {
         configuration: Arc::new(|| Ok(ycoding_core::dots::native::Configuration::Disabled)),
     };
     let mut first = Box::pin(supervisor.shutdown());
-    tokio::select! {
-        biased;
-        result = &mut first => panic!("shutdown escaped follower: {result:?}"),
-        _ = entered.notified() => {},
+    {
+        let mut first_fut = std::pin::pin!((&mut first).fuse());
+        let mut wait = std::pin::pin!(entered.wait().fuse());
+        futures_util::select_biased! {
+            result = first_fut => panic!("shutdown escaped follower: {result:?}"),
+            _ = wait => {},
+        }
     }
     drop(first);
     release.add_permits(1);
-    let (first, second) = tokio::join!(supervisor.shutdown(), supervisor.shutdown());
+    let (first, second) = futures_util::join!(supervisor.shutdown(), supervisor.shutdown());
     assert_eq!(first, second);
     assert_eq!(first.unwrap_err().failures, [CleanupFailure::FollowerJoin]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelling_initialization_does_not_lose_resources_returned_by_an_opening_owner() {
     let registry = registry();
-    let opened = Arc::new(Notify::new());
+    let opened = Arc::new(WaitQueue::new());
     let release_open = Arc::new(Semaphore::new(0));
     let resource = Arc::new(Resource {
         id: "opening",
-        entered: Arc::new(Notify::new()),
+        entered: Arc::new(WaitQueue::new()),
         release: Arc::new(Semaphore::new(1)),
         closes: Arc::new(AtomicUsize::new(0)),
         fail: true,
@@ -206,18 +215,21 @@ async fn cancelling_initialization_does_not_lose_resources_returned_by_an_openin
     let open: Opener = Arc::new(move || {
         let (held, started, gate) = (held.clone(), started.clone(), gate.clone());
         Box::pin(async move {
-            started.notify_one();
-            gate.acquire().await.unwrap().forget();
+            started.wake();
+            gate.acquire(1).await.unwrap().forget();
             Ok(held as Arc<dyn Resources>)
         })
     });
     let connection = registry.connect(open);
     let name = LosslessString::from("synthetic");
     let mut initializing = Box::pin(connection.initialize(&name, Arc::new(())));
-    tokio::select! {
-        biased;
-        result = &mut initializing => panic!("open escaped its gate: {result:?}"),
-        _ = opened.notified() => {},
+    {
+        let mut init_fut = std::pin::pin!((&mut initializing).fuse());
+        let mut wait = std::pin::pin!(opened.wait().fuse());
+        futures_util::select_biased! {
+            result = init_fut => panic!("open escaped its gate: {result:?}"),
+            _ = wait => {},
+        }
     }
     drop(initializing);
     let mut shutting_down = Box::pin(registry.shutdown());

@@ -1,5 +1,10 @@
 mod support;
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+};
 use prost::Message;
 use std::{
     collections::BTreeMap,
@@ -13,10 +18,6 @@ use std::{
 use support::{
     wire::{ask, location_scope, query, refuse},
     *,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_core::{
     resources::{
@@ -123,7 +124,7 @@ fn fixture(catalog: Catalog, refresh: CatalogTask) -> CatalogServices {
             )
             .unwrap(),
         ),
-        skills: Arc::new(tokio::sync::Mutex::new(skills)),
+        skills: Arc::new(maitake_sync::Mutex::new(skills)),
         roots,
         diagnostics: ycoding_core::resources::config::decode_document(
             r#"{"permissions":[{"action":"shell","resource":42,"effect":"allow"}]}"#,
@@ -173,12 +174,12 @@ fn settings(first: CatalogServices, second: Option<CatalogServices>) -> ycoding_
 }
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(30), future)
+    ycoding_core::exec::timeout(Duration::from_secs(30), future)
         .await
         .expect("catalog test exceeded its time bound")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn location_catalogs_preserve_provider_model_fields_and_private_values_stay_local() {
     bounded(async {
         let mut second = base_catalog();
@@ -384,7 +385,7 @@ fn openai_picker_catalog() -> Catalog {
     catalog
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_only() {
     bounded(async {
         let server = start(
@@ -447,7 +448,7 @@ async fn local_model_list_offers_standard_openai_bases_with_supported_speeds_onl
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn model_default_preserves_configured_specialty_selection() {
     bounded(async {
         let mut catalog = openai_picker_catalog();
@@ -483,7 +484,7 @@ async fn model_default_preserves_configured_specialty_selection() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_refresh_reloads_once()
 {
     bounded(async {
@@ -514,7 +515,7 @@ async fn integrations_include_unconnected_but_exclude_disabled_and_denied_and_re
     }).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_services() {
     bounded(async {
         let server = start(
@@ -703,7 +704,7 @@ async fn agents_commands_references_skills_diagnostics_and_plugins_use_location_
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn model_profiles_defaults_and_unavailable_preferences_preserve_canonical_identity() {
     bounded(async {
         let work = world()
@@ -853,7 +854,7 @@ async fn model_profiles_defaults_and_unavailable_preferences_preserve_canonical_
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn missing_catalogs_and_failed_initialization_answer_declared_failures() {
     bounded(async {
         let server = start(services(LocalAuth::disabled(), true), standard().unwrap()).await;
@@ -911,12 +912,12 @@ async fn missing_catalogs_and_failed_initialization_answer_declared_failures() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
     bounded(async {
         let state = Arc::new(Mutex::new(fixture(base_catalog(), task(Ok(())))));
-        let entered = Arc::new(tokio::sync::Notify::new());
-        let release = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(maitake_sync::WaitQueue::new());
+        let release = Arc::new(maitake_sync::WaitQueue::new());
         let changed = Arc::downgrade(&state);
         let started = entered.clone();
         let released = release.clone();
@@ -925,8 +926,8 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
             let started = started.clone();
             let released = released.clone();
             Box::pin(async move {
-                started.notify_one();
-                released.notified().await;
+                started.wake();
+                let _ = released.wait().await;
                 let changed = changed.upgrade().ok_or("Location closed".to_owned())?;
                 let mut current = changed.lock().unwrap();
                 let mut catalog = base_catalog();
@@ -962,7 +963,7 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
             drop(refresh_client);
         };
         let read = async {
-            entered.notified().await;
+            let _ = entered.wait().await;
             let old: v5::ModelListResult = ask(
                 &mut reader,
                 "model.list",
@@ -973,9 +974,9 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
             )
             .await;
             assert_eq!(units(&old.data.items[0].name), "Code");
-            release.notify_one();
+            release.wake();
         };
-        tokio::join!(refresh, read);
+        futures_util::join!(refresh, read);
         let fresh: v5::ModelListResult = ask(
             &mut reader,
             "model.list",
@@ -1010,7 +1011,7 @@ async fn refresh_publishes_a_shared_catalog_snapshot_without_blocking_reads() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn initialization_has_a_bounded_typed_timeout_and_catalog_identity_is_enforced() {
     bounded(async {
         let mut catalogs = fixture(base_catalog(), task(Ok(())));
@@ -1064,16 +1065,19 @@ async fn initialization_has_a_bounded_typed_timeout_and_catalog_identity_is_enfo
     .await;
 }
 
-async fn http(response: &str) -> (String, tokio::task::JoinHandle<String>) {
+async fn http(response: &str) -> (String, ycoding_core::exec::TaskHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let response = response.to_owned();
-    let task = tokio::spawn(async move {
+    let task = ycoding_core::exec::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut data = Vec::new();
-        let mut buffer = [0; 4096];
+        let mut buffer = Vec::with_capacity(4096);
         let body = loop {
-            let count = socket.read(&mut buffer).await.unwrap();
+            buffer.clear();
+            let BufResult(count, next) = socket.read(buffer).await;
+            buffer = next;
+            let count = count.unwrap();
             assert!(count > 0 && data.len() < 1024 * 1024);
             data.extend_from_slice(&buffer[..count]);
             let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") else {
@@ -1093,14 +1097,14 @@ async fn http(response: &str) -> (String, tokio::task::JoinHandle<String>) {
             }
             break String::from_utf8(data[end + 4..end + 4 + length].to_vec()).unwrap();
         };
-        socket.write_all(response.as_bytes()).await.unwrap();
+        socket.write_all(response).await.0.unwrap();
         socket.shutdown().await.unwrap();
         body
     });
     (url, task)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn stateless_generation_reaches_real_provider_adapter_and_returns_typed_text_or_safe_errors()
 {
     bounded(async {

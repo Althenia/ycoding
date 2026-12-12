@@ -110,7 +110,7 @@ fn emit(feed: &Feed, session: &str, index: i64, length: usize) {
     .unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn snapshots_share_one_observer_order_bounded_events_and_release_only_the_last_owner() {
     let directory = std::env::temp_dir().join(format!("connector-events-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -246,7 +246,7 @@ async fn snapshots_share_one_observer_order_bounded_events_and_release_only_the_
     relay.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn an_oversized_event_resyncs_its_session_after_earlier_event_credits_without_disconnecting()
 {
     let session = "ses_connector_oversized";

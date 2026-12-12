@@ -22,7 +22,7 @@ impl Launcher for FakeLauncher {
         response: Option<&'a Path>,
     ) -> computer::Future<'a, Result<(), NativeError>> {
         Box::pin(async move {
-            let bytes = tokio::fs::read(request).await.unwrap();
+            let bytes = ycoding_core::exec::fs::read(request).await.unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -43,7 +43,7 @@ impl Launcher for FakeLauncher {
                 .lock()
                 .unwrap()
                 .push(serde_json::from_slice(&bytes).unwrap());
-            tokio::fs::write(
+            ycoding_core::exec::fs::write(
                 response.expect("display response file"),
                 self.response.to_string(),
             )
@@ -67,7 +67,7 @@ fn target() -> Target {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn private_display_handoff_preserves_typed_request_and_removes_settled_files() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let launcher = Arc::new(FakeLauncher {
@@ -97,7 +97,7 @@ async fn private_display_handoff_preserves_typed_request_and_removes_settled_fil
     client.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 #[cfg(unix)]
 async fn malformed_mutation_is_unknown_and_invalid_read_response_is_not_started() {
     let launcher = Arc::new(ServiceLauncher::new(Behavior::InvalidResult));
@@ -159,7 +159,7 @@ struct ServiceLauncher {
     launches: Mutex<Vec<PathBuf>>,
     requests: Mutex<Vec<serde_json::Value>>,
     messages: Mutex<Vec<serde_json::Value>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<Vec<ycoding_core::exec::TaskHandle<()>>>,
     behavior: Behavior,
 }
 
@@ -196,7 +196,8 @@ impl Launcher for ServiceLaunch {
             assert!(response.is_none());
             assert_eq!(request.file_name().unwrap(), "service.json");
             let launch: serde_json::Value =
-                serde_json::from_slice(&tokio::fs::read(request).await.unwrap()).unwrap();
+                serde_json::from_slice(&ycoding_core::exec::fs::read(request).await.unwrap())
+                    .unwrap();
             assert_eq!(
                 launch,
                 json!({"action":"service","controlDirectory":request.parent().unwrap(),"ownerPID":std::process::id()})
@@ -216,11 +217,12 @@ impl Launcher for ServiceLaunch {
             let directory = request.parent().unwrap().to_path_buf();
             let first = self.0.launches.lock().unwrap().is_empty();
             self.0.launches.lock().unwrap().push(directory.clone());
-            let listener =
-                tokio::net::UnixListener::bind(directory.join("computer-use.sock")).unwrap();
+            let listener = compio::net::UnixListener::bind(directory.join("computer-use.sock"))
+                .await
+                .unwrap();
             let fixture = self.0.clone();
-            self.0.tasks.lock().unwrap().push(tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            self.0.tasks.lock().unwrap().push(ycoding_core::exec::spawn(async move {
+                use compio::{BufResult, io::{AsyncReadExt, AsyncWriteExt}};
                 let behavior = if first || fixture.behavior == Behavior::InvalidResult { fixture.behavior } else { Behavior::Normal };
                 let mut disconnected = false;
                 let mut rpc_failed = false;
@@ -229,8 +231,8 @@ impl Launcher for ServiceLaunch {
                     loop {
                         let Ok(length) = socket.read_u32_le().await else { return };
                         assert!(length > 0 && length <= 8 * 1024 * 1024);
-                        let mut bytes = vec![0; length as usize];
-                        socket.read_exact(&mut bytes).await.unwrap();
+                        let BufResult(res, bytes) = socket.read_exact(vec![0u8; length as usize]).await;
+                        res.unwrap();
                         let message: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                         assert_eq!(message["jsonrpc"], "2.0");
                         fixture.messages.lock().unwrap().push(message.clone());
@@ -254,7 +256,7 @@ impl Launcher for ServiceLaunch {
                                     return;
                                 }
                                 if behavior == Behavior::InvalidJson {
-                                    socket.write_all(&[1,0,0,0,b'{']).await.unwrap();
+                                    socket.write_all(vec![1u8, 0, 0, 0, b'{']).await.0.unwrap();
                                     return;
                                 }
                                 match behavior {
@@ -274,12 +276,12 @@ impl Launcher for ServiceLaunch {
                         } else { json!({"jsonrpc":version,"id":id,"result":result}) };
                         let bytes = response.to_string().into_bytes();
                         let header = (bytes.len() as u32).to_le_bytes();
-                        socket.write_all(&header[..2]).await.unwrap();
-                        tokio::task::yield_now().await;
-                        socket.write_all(&header[2..]).await.unwrap();
-                        socket.write_all(&bytes[..2]).await.unwrap();
-                        tokio::task::yield_now().await;
-                        socket.write_all(&bytes[2..]).await.unwrap();
+                        socket.write_all(header[..2].to_vec()).await.0.unwrap();
+                        ycoding_core::exec::yield_now().await;
+                        socket.write_all(header[2..].to_vec()).await.0.unwrap();
+                        socket.write_all(bytes[..2].to_vec()).await.0.unwrap();
+                        ycoding_core::exec::yield_now().await;
+                        socket.write_all(bytes[2..].to_vec()).await.0.unwrap();
                         if method == "shutdown" || behavior == Behavior::Version { return; }
                         if method == "request" && matches!(behavior, Behavior::WrongId | Behavior::WrongVersion) { return; }
                     }
@@ -323,11 +325,11 @@ fn mutation() -> Request {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn persistent_service_splits_frames_serializes_callers_and_cleans_up_on_shutdown() {
     let launcher = Arc::new(ServiceLauncher::new(Behavior::Normal));
     let client = service_client(launcher.clone(), Duration::from_secs(1));
-    let (a, b, c) = tokio::join!(
+    let (a, b, c) = futures_util::join!(
         client.invoke(Request::inspect(owner(), target()).unwrap()),
         client.invoke(Request::list(owner())),
         client.invoke(mutation())
@@ -363,7 +365,7 @@ async fn persistent_service_splits_frames_serializes_callers_and_cleans_up_on_sh
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn service_failures_never_replay_and_next_inspection_relaunches_lazily() {
     for behavior in [
         Behavior::Version,
@@ -404,7 +406,7 @@ async fn service_failures_never_replay_and_next_inspection_relaunches_lazily() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn disconnected_socket_reconnects_to_the_existing_service_without_mutation_replay() {
     let launcher = Arc::new(ServiceLauncher::new(Behavior::Reconnect));
     let client = service_client(launcher.clone(), Duration::from_secs(1));
@@ -437,7 +439,7 @@ async fn disconnected_socket_reconnects_to_the_existing_service_without_mutation
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn service_native_errors_and_mismatched_actions_preserve_their_categories() {
     for (behavior, code, outcome) in [
         (
@@ -461,7 +463,7 @@ async fn service_native_errors_and_mismatched_actions_preserve_their_categories(
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn display_handoff_failures_keep_the_separate_display_error_contract() {
     for (response, code, outcome) in [
         (

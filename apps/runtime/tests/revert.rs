@@ -13,7 +13,7 @@ use ycoding_core::session::{revert::Snapshots, snapshot::GitSnapshots};
 use ycoding_protocol::v5;
 
 async fn bounded<F: std::future::Future>(future: F) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(120), future)
+    ycoding_core::exec::timeout(Duration::from_secs(120), future)
         .await
         .expect("test exceeded its time bound")
 }
@@ -60,7 +60,7 @@ fn stage(session: &str, message: &str, files: Option<bool>) -> v5::SessionRevert
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn staging_restores_the_project_files_and_clearing_puts_them_back() {
     bounded(async {
         let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))

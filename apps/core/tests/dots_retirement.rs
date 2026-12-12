@@ -5,7 +5,7 @@ use ycoding_schema::{
     session_pending,
 };
 
-#[tokio::test]
+#[compio::test]
 async fn retired_routine_and_delegated_inputs_are_rejected_once_at_both_promotion_boundaries() {
     for delivery in ["steer", "queue"] {
         for kind in ["routine", "delegated"] {

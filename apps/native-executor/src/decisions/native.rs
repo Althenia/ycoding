@@ -215,7 +215,7 @@ pub(super) async fn pending(
     }
     let params = || json!({"params":{"sessionID":session}});
     let scope = || Scope::Session(session.into());
-    let (permission, guardrail, question, form, review, children) = tokio::try_join!(
+    let (permission, guardrail, question, form, review, children) = futures_util::try_join!(
         runtime.call("session.permission.list", scope(), params()),
         runtime.call("session.guardrail.request.list", scope(), params()),
         runtime.call("session.question.list", scope(), params()),

@@ -131,7 +131,7 @@ fn resolved(id: &Value) -> Value {
     json!({"method":"serverRequest/resolved","params":{"threadId": THREAD, "requestId":id}})
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_terminal_event_resolves_each_stream_once_despite_a_stale_inventory() {
     let native = Native::default();
     let request = "per_fixture";
@@ -197,7 +197,7 @@ async fn exact_terminal_event_resolves_each_stream_once_despite_a_stale_inventor
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn confirmed_absences_do_not_fill_the_live_fence_or_evict_a_stale_request() {
     let native = Native::default();
     let projection = Projection::default();
@@ -247,7 +247,7 @@ async fn confirmed_absences_do_not_fill_the_live_fence_or_evict_a_stale_request(
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn retained_history_resolves_open_cards_without_fencing_unseen_items() {
     let native = Native::default();
     let projection = Projection::default();
@@ -283,7 +283,7 @@ async fn retained_history_resolves_open_cards_without_fencing_unseen_items() {
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn terminal_form_and_child_events_resolve_only_their_exact_native_ids() {
     let native = Native::default();
     native.read(FORM, json!([{"id":"form_fixture","sessionID":SESSION,"title":"Data","fields":[{"key":"enable","type":"boolean"}]}]));
@@ -339,7 +339,7 @@ async fn terminal_form_and_child_events_resolve_only_their_exact_native_ids() {
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_stop_resolves_the_review_but_continue_settles_the_same_id_recovery() {
     let native = Native::default();
     let projection = Projection::default();
@@ -425,7 +425,7 @@ fn start_question(projection: &mut Projection) -> Value {
         .clone()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_replies_are_bound_to_the_emitted_id_and_cannot_widen_scope() {
     let native = Native::default();
     let projection = Projection::default();
@@ -522,7 +522,7 @@ async fn permission_replies_are_bound_to_the_emitted_id_and_cannot_widen_scope()
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_display() {
     let native = Native::default();
     let projection = Projection::default();
@@ -571,7 +571,7 @@ async fn changed_or_archived_native_request_cannot_be_settled_with_an_old_displa
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_question_cards_offer_exact_typed_question_and_child_answers() {
     let native = Native::default();
     native.read(QUESTION, json!([{"id":"que_fixture","sessionID":SESSION,"tool":{"messageID":"msg_step","callID":"tool_call"},"questions":[{"header":"Setup","question":"Choose one","options":[{"label":"A","description":"First"}],"custom":false},{"header":"Notes","question":"What else?","options":[]}]}]));
@@ -680,7 +680,7 @@ async fn native_question_cards_offer_exact_typed_question_and_child_answers() {
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_representable_questions_are_offered_and_expired_turn_replies_do_not_dispatch() {
     let native = Native::default();
     let row = |id: &str, call: &str, multiple: bool, custom: bool| {
@@ -792,7 +792,7 @@ async fn only_representable_questions_are_offered_and_expired_turn_replies_do_no
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn form_and_recovery_dispatch_only_their_native_operations() {
     let native = Native::default();
     let projection = Projection::default();
@@ -845,7 +845,7 @@ async fn form_and_recovery_dispatch_only_their_native_operations() {
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn artifact_reads_only_a_native_managed_digest_and_never_spoofs_resource_routes() {
     let native = Native::default();
     for (method, params) in [
@@ -902,7 +902,7 @@ async fn artifact_reads_only_a_native_managed_digest_and_never_spoofs_resource_r
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn validation_can_be_corrected_but_an_uncertain_dispatch_is_never_replayed() {
     let native = Native::default();
     let projection = Projection::default();
@@ -976,7 +976,7 @@ async fn validation_can_be_corrected_but_an_uncertain_dispatch_is_never_replayed
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn uncertain_dispatch_survives_incomplete_inventory_until_confirmed_absent() {
     let native = Native::default();
     let projection = Projection::default();
@@ -1040,7 +1040,7 @@ async fn uncertain_dispatch_survives_incomplete_inventory_until_confirmed_absent
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn uncertain_dispatch_survives_hidden_inventory_until_terminal_settlement() {
     let native = Native::default();
     let projection = Projection::default();
@@ -1095,7 +1095,7 @@ async fn uncertain_dispatch_survives_hidden_inventory_until_terminal_settlement(
     native.checked();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_client_cancel_and_error_never_reject_the_native_request() {
     let native = Native::default();
     let projection = Projection::default();

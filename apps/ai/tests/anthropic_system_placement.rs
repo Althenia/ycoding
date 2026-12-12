@@ -663,3 +663,62 @@ fn subscription_pair_repair_keeps_updates_it_strands_valid() {
         "<system-update>\nSession state\n</system-update>"
     );
 }
+
+#[test]
+fn auto_cache_places_rolling_breakpoints_on_moved_system_updates() {
+    let prepare = |messages: Vec<Message>| {
+        let route = Route::anthropic();
+        let mut req = Request::new(route.model(MODEL));
+        req.cache = Policy::Auto;
+        req.messages = messages;
+        let body: Value =
+            serde_json::from_str(&req.model.route.prepare(&req).unwrap().encoded_body).unwrap();
+        body["messages"].as_array().unwrap().clone()
+    };
+    let marked = |messages: &[Value]| -> Vec<usize> {
+        messages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                message["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|block| block.get("cache_control").is_some())
+                    .then_some(index)
+            })
+            .collect()
+    };
+    let mut recall = Message::user("Recall hit");
+    recall.volatile = true;
+    let mut turn1 = vec![
+        Message::user("Prompt"),
+        Message::system("Session state"),
+        recall,
+    ];
+    let w1 = prepare(turn1.clone());
+    assert_valid(&w1);
+    assert_eq!(shape(&w1), ["user[text]", "user[text]", "system[text]"]);
+    assert_eq!(marked(&w1), vec![0, 2]);
+
+    turn1.extend(tool_round("call_1"));
+    turn1.push(Message::system("Updated guidance"));
+    turn1.push(Message::user("Subagent notice"));
+    turn1.push(Message::system("Todo update"));
+    turn1.push(Message::user("TeamView"));
+    let w2 = prepare(turn1);
+    assert_valid(&w2);
+    assert_eq!(
+        shape(&w2),
+        [
+            "user[text]",
+            "user[text]",
+            "system[text]",
+            "assistant[thinking,tool_use]",
+            "user[tool_result,text,text]",
+            "system[text]",
+            "system[text]"
+        ]
+    );
+    assert_eq!(marked(&w2), vec![2, 6]);
+}

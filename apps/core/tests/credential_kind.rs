@@ -47,7 +47,7 @@ fn kind_of(
     })?
 }
 
-#[tokio::test]
+#[compio::test]
 async fn connections_emit_verified_kind_from_the_stored_credential() {
     let store = store();
     let service = Service::new(store.client());
@@ -104,7 +104,7 @@ async fn connections_emit_verified_kind_from_the_stored_credential() {
     store.shutdown().unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn snapshot_overrides_caller_kind_and_omits_kind_for_a_missing_credential() {
     let store = store();
     let service = Service::new(store.client());

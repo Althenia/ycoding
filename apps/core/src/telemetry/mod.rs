@@ -1,5 +1,6 @@
 use crate::session::retention::Settings;
 use chrono::{DateTime, SecondsFormat};
+use futures_util::FutureExt;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -30,7 +31,7 @@ impl From<ycoding_store::Error> for Error {
 pub enum PruningError {
     Store(ycoding_store::Error),
     Analytics(AnalyticsError),
-    Worker(tokio::task::JoinError),
+    Worker(crate::exec::TaskError),
 }
 
 impl PruningError {
@@ -252,17 +253,43 @@ impl Service {
         }
         let before = before.map(parse_cursor).transpose()?;
         let cutoff = self.cutoff((self.clock)());
-        self.prune_before(cutoff).await?;
-        let snapshot = self.store.snapshot()?;
-        if !resources::telemetry_allowed(&snapshot, &[])? {
-            return Ok(telemetry::Page {
-                data: Vec::new(),
-                cursor: telemetry::Cursor { next: None },
-            });
+        let needs_prune = {
+            let snapshot = self.store.snapshot()?;
+            if !resources::telemetry_allowed(&snapshot, &[])? {
+                return Ok(telemetry::Page {
+                    data: Vec::new(),
+                    cursor: telemetry::Cursor { next: None },
+                });
+            }
+            !snapshot
+                .index_range::<resources::LatencyTable>(
+                    "web_latency_received_at_idx",
+                    ycoding_store::IndexQuery {
+                        lower: Bound::Unbounded,
+                        upper: Bound::Excluded(&tuple_key(&[KeyPart::I64(cutoff)])),
+                        prefix: None,
+                        order: ycoding_store::IndexOrder::Ascending,
+                        after: None,
+                        limit: 1,
+                    },
+                )?
+                .is_empty()
+                || snapshot
+                    .get::<ycoding_store::analytics::DeliveryTable>(&[])?
+                    .is_some_and(|state| state.purge_all || !state.purges.is_empty())
+        };
+        if needs_prune {
+            self.prune_before(cutoff).await?;
+            let snapshot = self.store.snapshot()?;
+            if !resources::telemetry_allowed(&snapshot, &[])? {
+                return Ok(telemetry::Page {
+                    data: Vec::new(),
+                    cursor: telemetry::Cursor { next: None },
+                });
+            }
         }
-        drop(snapshot);
         let handle = self.store.analytics().map_err(|_| Error::Storage)?;
-        let mut selected = tokio::task::spawn_blocking(move || handle.report(vec![Query {
+        let mut selected = crate::exec::spawn_blocking(move || handle.report(vec![Query {
             sql: "SELECT id, received_at, kind, sampled_at, operation, outcome, reason, queue_ms, settlement_ms, total_ms, surface, metric, duration_ms FROM web_latency WHERE received_at >= $1 AND ($2 IS NULL OR id < $2) AND (kind <> 'request' OR list_contains(string_split($4, ','), operation)) ORDER BY id DESC LIMIT $3",
             parameters: vec![Value::BigInt(cutoff), before.map(Value::BigInt).unwrap_or(Value::Null), Value::BigInt(limit as i64 + 1), Value::Text(telemetry::Operation::LABELS.join(","))],
             max_rows: limit + 1,
@@ -301,11 +328,11 @@ impl Service {
     }
     pub async fn housekeeping(
         &self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut shutdown: see::sync::Receiver<bool>,
         on_error: impl Fn(PruningError) + Send + 'static,
-    ) -> Result<tokio::task::JoinHandle<()>, PruningError> {
+    ) -> Result<crate::exec::TaskHandle<()>, PruningError> {
         if *shutdown.borrow() {
-            return Ok(tokio::spawn(async {}));
+            return Ok(crate::exec::spawn(async {}));
         }
         let run_now = match self.prune().await {
             Ok(()) => false,
@@ -321,20 +348,37 @@ impl Service {
             Err(error) => return Err(error),
         };
         let service = self.clone();
-        Ok(tokio::spawn(async move {
+        Ok(crate::exec::spawn(async move {
             let period = Duration::from_secs(3600);
-            let mut interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + if run_now { Duration::ZERO } else { period },
+            let mut interval = crate::exec::interval_at(
+                std::time::Instant::now() + if run_now { Duration::ZERO } else { period },
                 period,
             );
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval.set_missed_tick_behavior(crate::exec::MissedTickBehavior::Delay);
             loop {
-                if *shutdown.borrow() {
+                if *shutdown.borrow_and_update() {
                     return;
                 }
-                tokio::select! {
-                    _ = interval.tick() => if let Err(error) = service.prune().await { on_error(error); },
-                    changed = shutdown.changed() => if changed.is_err() || *shutdown.borrow() { return; },
+                let ticked = {
+                    let tick = interval.tick().fuse();
+                    let changed = shutdown.changed().fuse();
+                    futures_util::pin_mut!(tick, changed);
+                    futures_util::select! {
+                        _ = tick => true,
+                        changed = changed => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            false
+                        }
+                    }
+                };
+                if ticked {
+                    if let Err(error) = service.prune().await {
+                        on_error(error);
+                    }
+                } else if *shutdown.borrow_and_update() {
+                    return;
                 }
             }
         }))
@@ -391,7 +435,7 @@ async fn purge_pending(store: &Client) -> Result<(), PruningError> {
         return Ok(());
     }
     let handle = store.analytics().map_err(PruningError::Analytics)?;
-    tokio::task::spawn_blocking(move || {
+    crate::exec::spawn_blocking(move || {
         while handle.maintain()? == ycoding_store::analytics::Maintenance::Pending {}
         Ok(())
     })

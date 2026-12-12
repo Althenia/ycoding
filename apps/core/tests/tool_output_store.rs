@@ -36,7 +36,7 @@ fn text(text: impl Into<LosslessString>) -> ToolContent {
     ToolContent::Text(ToolTextContent { text: text.into() })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bounds_aggregate_preserving_exact_file_media_and_structured_data() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0).unwrap();
@@ -76,7 +76,7 @@ async fn bounds_aggregate_preserving_exact_file_media_and_structured_data() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn configured_limits_structured_only_utf16_and_retention_integrity() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0).unwrap();
@@ -141,7 +141,7 @@ async fn configured_limits_structured_only_utf16_and_retention_integrity() {
     assert!(result.output_paths[0].exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn write_failure_is_reported_without_fabricated_output_path() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0).unwrap();

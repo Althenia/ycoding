@@ -33,7 +33,7 @@ fn register_patch(
     (registry, registration)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sequentially_applies_add_update_and_delete_and_returns_diffs() {
     let fixture = ToolFixture::new();
     std::fs::write(fixture.root.join("update.txt"), "before\n").unwrap();
@@ -106,7 +106,7 @@ async fn sequentially_applies_add_update_and_delete_and_returns_diffs() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn moves_updates_and_overwrites_the_destination() {
     let fixture = ToolFixture::new();
     std::fs::write(fixture.root.join("old.txt"), "before\n").unwrap();
@@ -130,7 +130,7 @@ async fn moves_updates_and_overwrites_the_destination() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prevalidates_all_hunks_and_rejects_invalid_input_without_mutation() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_patch(&fixture);
@@ -165,7 +165,7 @@ async fn prevalidates_all_hunks_and_rejects_invalid_input_without_mutation() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn edit_permission_denial_has_no_side_effects() {
     let fixture = ToolFixture::new();
     std::fs::write(fixture.root.join("file.txt"), "before\n").unwrap();
@@ -188,7 +188,7 @@ async fn edit_permission_denial_has_no_side_effects() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn updates_empty_files_insert_only_and_multiple_chunks() {
     let fixture = ToolFixture::new();
     std::fs::write(fixture.root.join("empty.txt"), "").unwrap();
@@ -230,7 +230,7 @@ async fn updates_empty_files_insert_only_and_multiple_chunks() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn preserves_bom_and_avoids_diffing_the_bom_as_file_content() {
     let fixture = ToolFixture::new();
     let target = fixture.root.join("example.cs");
@@ -268,7 +268,7 @@ async fn preserves_bom_and_avoids_diffing_the_bom_as_file_content() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn external_paths_require_permission_before_they_can_be_patched() {
     let fixture = ToolFixture::new();
     let outside = fixture.root.with_file_name(format!(
@@ -300,7 +300,7 @@ async fn external_paths_require_permission_before_they_can_be_patched() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parses_heredoc_wrappers_before_applying_files() {
     let fixture = ToolFixture::new();
     let (registry, _registration) = register_patch(&fixture);
@@ -341,7 +341,7 @@ async fn parses_heredoc_wrappers_before_applying_files() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn moves_a_symlink_without_modifying_its_target() {
     let fixture = ToolFixture::new();
     let target = fixture.root.join("target.txt");

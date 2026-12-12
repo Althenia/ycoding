@@ -17,6 +17,7 @@ use crate::{
         registry::{Failure, Tool, ToolFuture},
     },
 };
+use futures_util::FutureExt;
 use std::{sync::Arc, time::Duration};
 use ycoding_ai::llm::ToolDefinition;
 use ycoding_schema::coordination::SubagentRequestBlockedReason;
@@ -349,14 +350,14 @@ impl Tool for Subagent {
                 let run = async {
                     let progress = async {
                         loop {
-                            tokio::time::sleep(Duration::from_secs(600)).await;
+                            crate::exec::sleep(Duration::from_secs(600)).await;
                             let message = session_message::Id::new(crate::platform::identifier("msg_").map_err(|error| error.to_string())?).map_err(|error| error.to_string())?;
                             orchestration.send_attributed(&parent, &id, &message, PROGRESS_PROMPT, "steer", &attribution).await.map_err(|error| error.to_string())?;
                         }
                     };
-                    tokio::select! {
-                        result = execution.resume(id.clone()) => result.map_err(|error| {if matches!(error, crate::session::run_coordinator::Error::Interrupted(_)) {interrupted.store(true, std::sync::atomic::Ordering::Relaxed);} error.to_string()}),
-                        result = progress => result,
+                    futures_util::select! {
+                        result = execution.resume(id.clone()).fuse() => result.map_err(|error| {if matches!(error, crate::session::run_coordinator::Error::Interrupted(_)) {interrupted.store(true, std::sync::atomic::Ordering::Relaxed);} error.to_string()}),
+                        result = progress.fuse() => result,
                     }?;
                     let recent = store.recent(&id, 20).map_err(|error| error.to_string())?;
                     let errored = recent.iter().rev().find_map(|message| match message { session_message::Info::Assistant(assistant) => Some(assistant), _ => None }).and_then(|assistant| assistant.error.as_ref());
@@ -367,7 +368,7 @@ impl Tool for Subagent {
                     orchestration.settle(&id, orchestration::Settlement::Completed {excerpt: Some(latest.chars().take(16384).collect())}).await.map_err(|error| error.to_string())?;
                     Ok::<_, String>(latest)
                 };
-                let outcome = tokio::time::timeout(Duration::from_millis(timeout), run).await.unwrap_or_else(|_| Err(format!("Subagent timed out after {timeout} ms.")));
+                let outcome = crate::exec::timeout(Duration::from_millis(timeout), run).await.unwrap_or_else(|_| Err(format!("Subagent timed out after {timeout} ms.")));
                 if interrupted.load(std::sync::atomic::Ordering::Relaxed) {
                     guard.armed = false;
                     jobs.mark_cancelled(id.as_lossless().as_str().unwrap_or_default());

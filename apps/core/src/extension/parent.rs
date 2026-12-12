@@ -1,5 +1,11 @@
 use super::{Error, Extension, SessionServices, supervisor::ParentPreparation, v6, wire};
+use crate::exec::TaskHandle;
+use async_channel as mpsc;
+#[cfg(unix)]
+use compio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use futures_util::FutureExt;
 use prost::Message;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -7,11 +13,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, watch},
-    task::JoinHandle,
 };
 
 #[derive(Clone, Debug)]
@@ -44,7 +45,7 @@ struct Inner {
     generations: Mutex<BTreeMap<String, Slot>>,
     owners: Mutex<Vec<Arc<Extension>>>,
     services: Mutex<Vec<(ycoding_schema::location::Ref, SessionServices)>>,
-    tasks: tokio::sync::Mutex<Vec<JoinHandle<()>>>,
+    tasks: maitake_sync::Mutex<Vec<TaskHandle<()>>>,
     started: AtomicBool,
     retired: AtomicBool,
     closing: AtomicBool,
@@ -86,7 +87,7 @@ impl ParentOwner {
             }
         };
         let inherited = inherit(data, cleanup)?;
-        let (outgoing, receiver) = mpsc::channel(64);
+        let (outgoing, receiver) = mpsc::bounded(64);
         Ok(Some(Self {
             inner: Arc::new(Inner {
                 inherited: Mutex::new(Some(inherited)),
@@ -115,8 +116,8 @@ impl ParentOwner {
             && let Err(error) = start(&self.inner, &mut tasks)
         {
             self.inner.failure(error.to_string());
-            self.inner.ready.send_replace(Some(Err(error.clone())));
-            self.inner.lease.send_replace(Some(Err(error)));
+            let _ = self.inner.ready.send_replace(Some(Err(error.clone())));
+            let _ = self.inner.lease.send_replace(Some(Err(error)));
         }
         drop(tasks);
         wait(self.inner.ready.subscribe()).await
@@ -136,7 +137,7 @@ impl ParentOwner {
         let mut tasks = self.inner.tasks.lock().await;
         if !self.inner.closing.swap(true, Ordering::AcqRel) {
             let inner = self.inner.clone();
-            tasks.push(tokio::spawn(async move {
+            tasks.push(crate::exec::spawn(async move {
                 inner.retire();
                 let owners = inner
                     .owners
@@ -168,8 +169,8 @@ impl ParentOwner {
                         .unwrap_or_else(|error| error.into_inner())
                         .take();
                 }
-                inner.stop.send_replace(true);
-                inner.closed.send_replace(Some(inner.result()));
+                let _ = inner.stop.send_replace(true);
+                let _ = inner.closed.send_replace(Some(inner.result()));
             }));
         }
         drop(tasks);
@@ -219,7 +220,7 @@ impl Inner {
             return;
         }
         if self.ready.borrow().is_none() {
-            self.ready.send_replace(Some(Err(ParentError::message(
+            let _ = self.ready.send_replace(Some(Err(ParentError::message(
                 "Parent attachment retired before readiness",
             ))));
         }
@@ -245,7 +246,7 @@ impl Inner {
     fn fail_channel(&self, failure: ParentError) {
         self.failure(failure.to_string());
         if self.ready.borrow().is_none() {
-            self.ready.send_replace(Some(Err(failure.clone())));
+            let _ = self.ready.send_replace(Some(Err(failure.clone())));
         }
         for slot in self
             .generations
@@ -255,7 +256,7 @@ impl Inner {
         {
             slot.sender.take();
             if slot.closed.borrow().is_none() {
-                slot.closed.send_replace(Some(Err(failure.clone())));
+                let _ = slot.closed.send_replace(Some(Err(failure.clone())));
             }
         }
         self.retire();
@@ -322,7 +323,7 @@ impl ParentHandle {
         let inner = self.inner.clone();
         let result = watch::channel(None).0;
         let receive = result.subscribe();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::exec::spawn(async move {
             let prepared = Extension::prepare_parent(
                 ParentHandle {
                     inner: inner.clone(),
@@ -340,7 +341,7 @@ impl ParentHandle {
                     extension.shutdown().await;
                 }
             }
-            result.send_replace(Some(prepared));
+            let _ = result.send_replace(Some(prepared));
         }));
         drop(tasks);
         let mut receive = receive;
@@ -348,7 +349,12 @@ impl ParentHandle {
             if let Some(result) = receive.borrow_and_update().clone() {
                 return result;
             }
-            receive.changed().await.map_err(|_| Error::Stopped)?;
+            if receive.changed().await.is_err() {
+                if let Some(result) = receive.borrow_and_update().clone() {
+                    return result;
+                }
+                return Err(Error::Stopped);
+            }
         }
     }
     pub(super) async fn channel(
@@ -360,7 +366,7 @@ impl ParentHandle {
         if !entries.contains(entry) {
             return Err(Error::Unauthorized);
         }
-        let (sender, incoming) = mpsc::channel(64);
+        let (sender, incoming) = mpsc::bounded(64);
         let closed = watch::channel(None).0;
         let receive = closed.subscribe();
         {
@@ -408,7 +414,10 @@ impl Channel {
             .map_err(|_| Error::UnknownOutcome)
     }
     pub(super) async fn next(&mut self) -> Result<v6::ChildFrame, Error> {
-        self.incoming.recv().await.ok_or(Error::UnknownOutcome)
+        self.incoming
+            .recv()
+            .await
+            .map_err(|_| Error::UnknownOutcome)
     }
     pub(super) async fn close(&mut self) -> bool {
         if self.closed.borrow().is_none() {
@@ -430,10 +439,12 @@ async fn wait(
         if let Some(result) = receive.borrow_and_update().clone() {
             return result;
         }
-        receive
-            .changed()
-            .await
-            .map_err(|_| ParentError::message("Parent owner completion signal ended"))?;
+        if receive.changed().await.is_err() {
+            if let Some(result) = receive.borrow_and_update().clone() {
+                return result;
+            }
+            return Err(ParentError::message("Parent owner completion signal ended"));
+        }
     }
 }
 
@@ -528,32 +539,41 @@ fn inherit(_data: u32, _cleanup: u32) -> Result<Inherited, ParentError> {
 }
 
 #[cfg(unix)]
-fn start(inner: &Arc<Inner>, tasks: &mut Vec<JoinHandle<()>>) -> Result<(), ParentError> {
+fn start(inner: &Arc<Inner>, tasks: &mut Vec<TaskHandle<()>>) -> Result<(), ParentError> {
     let inherited = inner
         .inherited
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take()
         .ok_or_else(|| ParentError::message("Parent descriptors were already adopted"))?;
-    let data = tokio::net::UnixStream::from_std(inherited.data)
+    let data = compio::net::UnixStream::from_std(inherited.data)
         .map_err(|error| ParentError::message(error.to_string()))?;
-    let mut cleanup = tokio::net::UnixStream::from_std(inherited.cleanup)
+    let mut cleanup = compio::net::UnixStream::from_std(inherited.cleanup)
         .map_err(|error| ParentError::message(error.to_string()))?;
-    let (mut reader, mut writer) = data.into_split();
-    let mut outgoing = inner
+    let mut reader = data.clone();
+    let mut writer = data;
+    let outgoing = inner
         .receiver
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .take()
         .ok_or_else(|| ParentError::message("Parent data writer already started"))?;
     let writer_inner = inner.clone();
-    let mut stop = inner.stop.subscribe();
-    tasks.push(tokio::spawn(async move {
+    let stop = inner.stop.subscribe();
+    tasks.push(crate::exec::spawn_local(async move {
         let outcome: Result<(), ParentError> = async {
             loop {
-                let frame = tokio::select! {
-                    changed = stop.changed() => { let _ = changed; break; }
-                    frame = outgoing.recv() => match frame { Some(frame) => frame, None => break },
+                let frame = {
+                    let changed = stop.changed().fuse();
+                    let next = outgoing.recv().fuse();
+                    futures_util::pin_mut!(changed, next);
+                    futures_util::select! {
+                        changed = changed => { let _ = changed; None }
+                        frame = next => frame.ok(),
+                    }
+                };
+                let Some(frame) = frame else {
+                    break;
                 };
                 let payload = frame.encode_to_vec();
                 if payload.len() > wire::FRAME_BYTES {
@@ -566,8 +586,9 @@ fn start(inner: &Arc<Inner>, tasks: &mut Vec<JoinHandle<()>>) -> Result<(), Pare
                     .await
                     .map_err(|error| ParentError::message(error.to_string()))?;
                 writer
-                    .write_all(&payload)
+                    .write_all(payload)
                     .await
+                    .0
                     .map_err(|error| ParentError::message(error.to_string()))?;
             }
             writer
@@ -581,29 +602,44 @@ fn start(inner: &Arc<Inner>, tasks: &mut Vec<JoinHandle<()>>) -> Result<(), Pare
         }
     }));
     let reader_inner = inner.clone();
-    let mut stop = inner.stop.subscribe();
-    tasks.push(tokio::spawn(async move {
+    let stop = inner.stop.subscribe();
+    tasks.push(crate::exec::spawn_local(async move {
         let result: Result<(), ParentError> = async {
             loop {
-                let frame = tokio::select! {
-                    changed = stop.changed() => { let _ = changed; return Ok(()); }
-                    frame = async {
-                        let size = reader.read_u32_le().await.map_err(|error| ParentError::message(format!("Parent data read failed: {error}")))? as usize;
-                        if size == 0 || size > wire::FRAME_BYTES { return Err(ParentError::message("Invalid parent frame size")); }
-                        let mut bytes = vec![0; size];
-                        reader.read_exact(&mut bytes).await.map_err(|error| ParentError::message(error.to_string()))?;
-                        v6::ParentFrame::decode(bytes.as_slice()).map_err(|_| ParentError::message("Invalid parent frame"))
-                    } => frame?,
+                let frame = {
+                    let changed = stop.changed().fuse();
+                    let read_frame = async {
+                        let size = reader.read_u32_le().await.map_err(|error| {
+                            ParentError::message(format!("Parent data read failed: {error}"))
+                        })? as usize;
+                        if size == 0 || size > wire::FRAME_BYTES {
+                            return Err(ParentError::message("Invalid parent frame size"));
+                        }
+                        let compio::BufResult(res, bytes) =
+                            reader.read_exact(vec![0_u8; size].into_boxed_slice()).await;
+                        res.map_err(|error| ParentError::message(error.to_string()))?;
+                        v6::ParentFrame::decode(bytes.as_ref())
+                            .map_err(|_| ParentError::message("Invalid parent frame"))
+                    }
+                    .fuse();
+                    futures_util::pin_mut!(changed, read_frame);
+                    futures_util::select! {
+                        changed = changed => { let _ = changed; return Ok(()); }
+                        frame = read_frame => frame?,
+                    }
                 };
                 dispatch(&reader_inner, frame)?;
             }
-        }.await;
-        if let Err(error) = result { reader_inner.fail_channel(error); }
+        }
+        .await;
+        if let Err(error) = result {
+            reader_inner.fail_channel(error);
+        }
     }));
     let lease_inner = inner.clone();
-    tasks.push(tokio::spawn(async move {
-        let mut byte = [0_u8; 1];
-        let result = match cleanup.read(&mut byte).await {
+    tasks.push(crate::exec::spawn_local(async move {
+        let compio::BufResult(res, _) = cleanup.read(vec![0_u8; 1].into_boxed_slice()).await;
+        let result = match res {
             Ok(0) => Ok(()),
             Ok(_) => Err(ParentError::message(
                 "Parent cleanup lease carried unexpected data",
@@ -612,13 +648,13 @@ fn start(inner: &Arc<Inner>, tasks: &mut Vec<JoinHandle<()>>) -> Result<(), Pare
                 "Parent cleanup lease failed: {error}"
             ))),
         };
-        lease_inner.lease.send_replace(Some(result));
+        let _ = lease_inner.lease.send_replace(Some(result));
     }));
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn start(_inner: &Arc<Inner>, _tasks: &mut Vec<JoinHandle<()>>) -> Result<(), ParentError> {
+fn start(_inner: &Arc<Inner>, _tasks: &mut Vec<TaskHandle<()>>) -> Result<(), ParentError> {
     Err(ParentError::message(
         "Parent IO is unavailable on this platform",
     ))
@@ -652,7 +688,7 @@ fn dispatch(inner: &Arc<Inner>, frame: v6::ParentFrame) -> Result<(), ParentErro
                 .manifest
                 .lock()
                 .unwrap_or_else(|error| error.into_inner()) = manifest.plugins;
-            inner.ready.send_replace(Some(Ok(())));
+            let _ = inner.ready.send_replace(Some(Ok(())));
         }
         v6::parent_frame::Body::Data(data) => {
             let frame = v6::ChildFrame::decode(data.payload.as_slice())
@@ -699,7 +735,7 @@ fn dispatch(inner: &Arc<Inner>, frame: v6::ParentFrame) -> Result<(), ParentErro
                 inner.failure(error.to_string());
             }
             slot.sender.take();
-            slot.closed.send_replace(Some(result.map_or(Ok(()), Err)));
+            let _ = slot.closed.send_replace(Some(result.map_or(Ok(()), Err)));
         }
         v6::parent_frame::Body::Retire(_) => inner.retire(),
         _ => return Err(ParentError::message("Unexpected parent control frame")),

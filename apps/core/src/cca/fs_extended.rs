@@ -9,6 +9,7 @@ use super::{
     signal::HandlerContext,
     value::{LosslessString, Value, concat, utf8_len},
 };
+use see::sync as watch;
 use std::{
     collections::{BTreeSet, HashMap},
     io,
@@ -17,7 +18,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::watch;
 
 pub const FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
 pub const FILE_WRITE_CHUNK_SIZE: usize = 1024 * 1024;
@@ -198,12 +198,16 @@ fn file_mode(_metadata: &std::fs::Metadata) -> u32 {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-    tokio::task::spawn_blocking(work)
+    crate::exec::spawn_blocking(work)
         .await
         .unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 async fn lstat(path: &str) -> io::Result<std::fs::Metadata> {
-    tokio::fs::symlink_metadata(path).await
+    crate::exec::fs::symlink_metadata(path).await
+}
+async fn read_link(path: &str) -> io::Result<std::path::PathBuf> {
+    let path = path.to_owned();
+    blocking(move || std::fs::read_link(path)).await
 }
 async fn lstat_if_present(path: &str) -> Result<Option<std::fs::Metadata>, ExecutorError> {
     match lstat(path).await {
@@ -573,9 +577,7 @@ impl FsExtended {
                     return Err(other_error("Too many levels of symbolic links"));
                 }
                 hops += 1;
-                let target = tokio::fs::read_link(&child)
-                    .await
-                    .map_err(|error| os_error(&error))?;
+                let target = read_link(&child).await.map_err(|error| os_error(&error))?;
                 let mut parts = vec![join_unnormalized(&existing, &target.to_string_lossy())];
                 parts.extend(rest[1..].iter().cloned());
                 pending = parts.join(&SEP.to_string());
@@ -636,7 +638,7 @@ impl FsExtended {
     }
     async fn wait_done(entry: &Arc<FileEntry>) {
         let mut receiver = entry.done.subscribe();
-        while !*receiver.borrow() {
+        while !*receiver.borrow_and_update() {
             if receiver.changed().await.is_err() {
                 break;
             }
@@ -696,7 +698,7 @@ impl FsExtended {
         if finalize {
             let this = self.clone();
             let entry = entry.clone();
-            tokio::spawn(async move { this.finalize(&entry).await });
+            crate::exec::spawn(async move { this.finalize(&entry).await }).detach();
         }
     }
 
@@ -895,7 +897,7 @@ impl FsExtended {
                 if self.detach(&params.handle_id, &entry) {
                     let this = self.clone();
                     let entry = entry.clone();
-                    tokio::spawn(async move { this.finalize(&entry).await });
+                    crate::exec::spawn(async move { this.finalize(&entry).await }).detach();
                 }
                 Err(os_error(&error))
             }
@@ -929,7 +931,7 @@ impl FsExtended {
         Self::begin(&entry);
         let file = entry.file.clone();
         let (offset, chunk) = (params.offset, params.chunk);
-        let outcome = tokio::task::spawn_blocking(move || write_all_at(&file, &chunk, offset))
+        let outcome = crate::exec::spawn_blocking(move || write_all_at(&file, &chunk, offset))
             .await
             .unwrap_or_else(|error| Err(other_error(error.to_string())));
         self.finish(&entry);
@@ -984,7 +986,7 @@ impl FsExtended {
             let leaf = index == components.len() - 1;
             if !recursive && leaf {
                 recheck(&current).await?;
-                tokio::fs::create_dir(&next)
+                crate::exec::fs::create_dir(&next)
                     .await
                     .map_err(|error| os_error(&error))?;
                 return Ok(());
@@ -995,7 +997,7 @@ impl FsExtended {
                     return Err(os_raw(enoent()));
                 }
                 recheck(&current).await?;
-                if let Err(error) = tokio::fs::create_dir(&next).await
+                if let Err(error) = crate::exec::fs::create_dir(&next).await
                     && error.kind() != io::ErrorKind::AlreadyExists
                 {
                     return Err(os_error(&error));
@@ -1080,22 +1082,17 @@ impl FsExtended {
         if ctx.signal.is_cancelled() {
             return Err(walk_cancelled());
         }
-        let mut reader = tokio::fs::read_dir(directory)
+        let entries = crate::exec::fs::read_dir_entries(directory)
             .await
             .map_err(|error| os_error(&error))?;
         let mut names = vec![];
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| os_error(&error))?
-        {
+        for entry in entries {
             if ctx.signal.is_cancelled() {
                 return Err(walk_cancelled());
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let is_link = entry
                 .file_type()
-                .await
                 .map(|kind| kind.is_symlink())
                 .unwrap_or(false);
             if is_link {
@@ -1242,7 +1239,7 @@ impl FsExtended {
                             return Ok::<_, ExecutorError>(None);
                         }
                         resolved = self.contained(&real, false).await?;
-                        stats = tokio::fs::metadata(&resolved)
+                        stats = crate::exec::fs::metadata(&resolved)
                             .await
                             .map_err(|error| os_error(&error))?;
                     }
@@ -1319,20 +1316,12 @@ impl FsExtended {
     }
 
     async fn assert_tree_writable(scope: &Scope, directory: &str) -> Result<(), ExecutorError> {
-        let mut reader = tokio::fs::read_dir(directory)
+        let entries = crate::exec::fs::read_dir_entries(directory)
             .await
             .map_err(|error| os_error(&error))?;
         let mut children = vec![];
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| os_error(&error))?
-        {
-            let is_dir = entry
-                .file_type()
-                .await
-                .map(|kind| kind.is_dir())
-                .unwrap_or(false);
+        for entry in entries {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
             children.push((
                 join(directory, &[&entry.file_name().to_string_lossy()]),
                 is_dir,
@@ -1353,20 +1342,12 @@ impl FsExtended {
         if !own.directory {
             return Err(outside_roots());
         }
-        let mut reader = tokio::fs::read_dir(&directory)
+        let entries = crate::exec::fs::read_dir_entries(&directory)
             .await
             .map_err(|error| os_error(&error))?;
         let mut children = vec![];
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| os_error(&error))?
-        {
-            let is_dir = entry
-                .file_type()
-                .await
-                .map(|kind| kind.is_dir())
-                .unwrap_or(false);
+        for entry in entries {
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
             children.push((
                 join(&directory, &[&entry.file_name().to_string_lossy()]),
                 is_dir,
@@ -1377,13 +1358,13 @@ impl FsExtended {
             if is_dir {
                 Box::pin(Self::remove_tree(child, own.clone())).await?;
             } else {
-                tokio::fs::remove_file(&child)
+                crate::exec::fs::remove_file(&child)
                     .await
                     .map_err(|error| os_error(&error))?;
             }
         }
         recheck(&parent).await?;
-        tokio::fs::remove_dir(&directory)
+        crate::exec::fs::remove_dir(&directory)
             .await
             .map_err(|error| os_error(&error))
     }
@@ -1432,11 +1413,11 @@ impl FsExtended {
         }
         recheck(&current).await?;
         if stats.is_dir() {
-            tokio::fs::remove_dir(&leaf)
+            crate::exec::fs::remove_dir(&leaf)
                 .await
                 .map_err(|error| os_error(&error))
         } else {
-            tokio::fs::remove_file(&leaf)
+            crate::exec::fs::remove_file(&leaf)
                 .await
                 .map_err(|error| os_error(&error))
         }
@@ -1484,11 +1465,11 @@ impl FsExtended {
             }
             recheck(&parent).await?;
             if stats.is_dir() {
-                tokio::fs::remove_dir(&target)
+                crate::exec::fs::remove_dir(&target)
                     .await
                     .map_err(|error| os_error(&error))
             } else {
-                tokio::fs::remove_file(&target)
+                crate::exec::fs::remove_file(&target)
                     .await
                     .map_err(|error| os_error(&error))
             }
@@ -1520,7 +1501,7 @@ impl FsExtended {
             return Ok(());
         }
         let (input, output) = (Arc::new(input), Arc::new(output));
-        tokio::task::spawn_blocking(move || -> Result<(), ExecutorError> {
+        crate::exec::spawn_blocking(move || -> Result<(), ExecutorError> {
             output.set_len(0).map_err(|error| os_error(&error))?;
             let mut buffer = vec![0u8; FILE_READ_CHUNK_SIZE];
             let mut position = 0u64;
@@ -1584,18 +1565,14 @@ impl FsExtended {
         if !source_pin.directory {
             return Err(outside_roots());
         }
-        let mut reader = tokio::fs::read_dir(&source)
+        let entries = crate::exec::fs::read_dir_entries(&source)
             .await
             .map_err(|error| os_error(&error))?;
         let mut children = vec![];
-        while let Some(entry) = reader
-            .next_entry()
-            .await
-            .map_err(|error| os_error(&error))?
-        {
+        for entry in entries {
             children.push((
                 entry.file_name().to_string_lossy().into_owned(),
-                entry.file_type().await.map_err(|error| os_error(&error))?,
+                entry.file_type().map_err(|error| os_error(&error))?,
             ));
         }
         recheck(&source_pin).await?;
@@ -1609,9 +1586,7 @@ impl FsExtended {
                 self.copy_file(scope, &from, &to).await?;
             } else if kind.is_symlink() {
                 recheck(&source_pin).await?;
-                let link = tokio::fs::read_link(&from)
-                    .await
-                    .map_err(|error| os_error(&error))?;
+                let link = read_link(&from).await.map_err(|error| os_error(&error))?;
                 self.copy_link(scope, &link.to_string_lossy(), &to).await?;
             }
         }
@@ -1665,9 +1640,7 @@ impl FsExtended {
                     this.copy_tree(&scope, source.clone(), destination.clone())
                         .await
                 } else if stats.file_type().is_symlink() {
-                    let link = tokio::fs::read_link(&source)
-                        .await
-                        .map_err(|error| os_error(&error))?;
+                    let link = read_link(&source).await.map_err(|error| os_error(&error))?;
                     recheck(&source_parent).await?;
                     this.copy_link(&scope, &link.to_string_lossy(), &destination)
                         .await

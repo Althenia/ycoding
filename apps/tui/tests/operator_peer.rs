@@ -1,13 +1,14 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+    process::Command,
+    time::timeout,
+};
+use futures_channel::oneshot;
 use prost::Message;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    process::Command,
-    sync::oneshot,
-    time::timeout,
-};
 use ycoding_moq::{Incoming, Listener};
 use ycoding_protocol::{
     OPERATIONS,
@@ -45,17 +46,17 @@ async fn run(
     let health = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = health.local_addr().unwrap();
     let document = json!({"healthy":true,"version":"fixture","pid":1,"sourceEpoch":SOURCE,"moq":{"port":listener.port(),"certificateSha256":listener.certificate_sha256()}}).to_string();
-    let health_task = tokio::spawn(async move {
+    let health_task = compio::runtime::spawn(async move {
         let (mut stream, _) = health.accept().await.unwrap();
-        let mut buffer = [0; 4096];
-        let count = stream.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = stream.read(Vec::with_capacity(4096)).await;
+        let count = res.unwrap();
         assert!(String::from_utf8_lossy(&buffer[..count]).starts_with("GET /api/health "));
         let reply = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             document.len(),
             document
         );
-        stream.write_all(reply.as_bytes()).await.unwrap();
+        stream.write_all(reply).await.0.unwrap();
     });
     let descriptor = OPERATIONS
         .iter()
@@ -172,6 +173,11 @@ async fn run(
                 .arg("--server")
                 .arg(format!("http://{address}"));
         }
+        command
+            .stdout(std::process::Stdio::piped())
+            .unwrap()
+            .stderr(std::process::Stdio::piped())
+            .unwrap();
         let output = timeout(Duration::from_secs(20), command.args(args).output())
             .await
             .unwrap()
@@ -179,12 +185,12 @@ async fn run(
         let _ = done.send(());
         output
     };
-    let ((), output) = tokio::join!(peer, command);
+    let ((), output) = futures_util::join!(peer, command);
     health_task.await.unwrap();
     output
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executable_named_calls_use_moq_and_preserve_goal_refusal() {
     let list = run(
         &[

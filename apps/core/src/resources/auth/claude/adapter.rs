@@ -258,7 +258,7 @@ impl Adapter {
             }
             _ => FAILED,
         })?;
-        let setup = tokio::time::timeout(Duration::from_secs(30), async {
+        let setup = crate::exec::timeout(Duration::from_secs(30), async {
             let initialized = connection
                 .client
                 .initialize(
@@ -506,23 +506,43 @@ impl Session {
             }
         }
         if let Ok(message) = UntypedMessage::new("session/close", json!({"sessionId": &id})) {
-            let close_request = connection
-                .client
-                .connection
-                .send_request(message)
-                .block_task();
-            tokio::pin!(close_request);
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            use futures_util::FutureExt;
+            let mut close_request = std::pin::pin!(
+                connection
+                    .client
+                    .connection
+                    .send_request(message)
+                    .block_task()
+                    .fuse()
+            );
+            let _ = crate::exec::timeout(Duration::from_secs(2), async {
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = &mut close_request => break,
-                        event = connection.client.incoming.recv(), if interrupt => match event {
-                            Some(incoming) => cancel_incoming_request(incoming),
-                            None => {
-                                let _ = close_request.await;
-                                break;
+                    enum Event {
+                        Closed,
+                        Incoming(Option<Incoming>),
+                    }
+                    let event = {
+                        let mut incoming = std::pin::pin!(
+                            async {
+                                if interrupt {
+                                    connection.client.incoming.recv().await
+                                } else {
+                                    std::future::pending().await
+                                }
                             }
+                            .fuse()
+                        );
+                        futures_util::select_biased! {
+                            _ = close_request.as_mut() => Event::Closed,
+                            event = incoming => Event::Incoming(event),
+                        }
+                    };
+                    match event {
+                        Event::Closed => break,
+                        Event::Incoming(Some(incoming)) => cancel_incoming_request(incoming),
+                        Event::Incoming(None) => {
+                            let _ = close_request.as_mut().await;
+                            break;
                         }
                     }
                 }
@@ -918,22 +938,96 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn cancel_incoming_request_answers_pending_permission_with_cancelled() {
         use crate::resources::acp::client::Client;
         use agent_client_protocol::ByteStreams;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+        use futures_channel::mpsc;
+        use futures_util::{
+            AsyncBufReadExt, Stream,
+            io::{AsyncRead, AsyncWrite, BufReader},
+        };
+        use std::{
+            io,
+            pin::Pin,
+            task::{Context, Poll},
+        };
 
-        let (client_io, peer_io) = tokio::io::duplex(16 * 1024);
-        let (c_in, c_out) = tokio::io::split(client_io);
-        let mut client = Client::open(ByteStreams::new(c_out.compat_write(), c_in.compat()))
-            .await
-            .unwrap();
-        let (p_in, mut p_out) = tokio::io::split(peer_io);
-        let mut p_in = BufReader::new(p_in);
-        p_out
-            .write_all(
+        struct ChanReader {
+            rx: mpsc::UnboundedReceiver<Vec<u8>>,
+            buf: Vec<u8>,
+            pos: usize,
+        }
+        impl AsyncRead for ChanReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                out: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                loop {
+                    if self.pos < self.buf.len() {
+                        let available = &self.buf[self.pos..];
+                        let n = available.len().min(out.len());
+                        out[..n].copy_from_slice(&available[..n]);
+                        self.pos += n;
+                        if self.pos == self.buf.len() {
+                            self.buf.clear();
+                            self.pos = 0;
+                        }
+                        return Poll::Ready(Ok(n));
+                    }
+                    match Pin::new(&mut self.rx).poll_next(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(None) => return Poll::Ready(Ok(0)),
+                        Poll::Ready(Some(chunk)) => {
+                            self.buf = chunk;
+                            self.pos = 0;
+                        }
+                    }
+                }
+            }
+        }
+        struct ChanWriter(mpsc::UnboundedSender<Vec<u8>>);
+        impl AsyncWrite for ChanWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.0
+                    .unbounded_send(buf.to_vec())
+                    .map(|()| buf.len())
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+                    .into()
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.0.close_channel();
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (to_client, from_peer) = mpsc::unbounded();
+        let (to_peer, from_client) = mpsc::unbounded();
+        let mut client = Client::open(ByteStreams::new(
+            ChanWriter(to_peer),
+            ChanReader {
+                rx: from_peer,
+                buf: Vec::new(),
+                pos: 0,
+            },
+        ))
+        .await
+        .unwrap();
+        let mut p_in = BufReader::new(ChanReader {
+            rx: from_client,
+            buf: Vec::new(),
+            pos: 0,
+        });
+        to_client
+            .unbounded_send(
                 format!(
                     "{}\n",
                     json!({
@@ -947,9 +1041,8 @@ mod tests {
                         }
                     })
                 )
-                .as_bytes(),
+                .into_bytes(),
             )
-            .await
             .unwrap();
         let incoming = client.incoming.recv().await.unwrap();
         super::cancel_incoming_request(incoming);

@@ -1,6 +1,6 @@
 use super::value::{JsonObject, LosslessString, concat, join, os_text};
+use maitake_sync::Mutex;
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
-use tokio::sync::Mutex;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 

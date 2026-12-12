@@ -1,5 +1,6 @@
 include!("policy_fixture.rs");
 
+use maitake_sync::WaitQueue;
 use std::{
     future::Future,
     pin::Pin,
@@ -9,7 +10,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Notify;
 use ycoding_core::{
     coordination::{
         decision_context,
@@ -46,8 +46,8 @@ const PLAIN: &str = r#"[{"label":"Fast","description":"Use the fast path"},{"lab
 struct Observe {
     coordinator: Arc<OnceLock<Coordinator>>,
     seen: Arc<Mutex<Vec<bool>>>,
-    entered: Arc<Notify>,
-    release: Arc<Notify>,
+    entered: Arc<WaitQueue>,
+    release: Arc<WaitQueue>,
     runs: AtomicUsize,
     wake_after_first: bool,
     block_second: bool,
@@ -61,8 +61,8 @@ impl Observe {
         Self {
             coordinator: Arc::new(OnceLock::new()),
             seen: Arc::default(),
-            entered: Arc::new(Notify::new()),
-            release: Arc::new(Notify::new()),
+            entered: Arc::new(WaitQueue::new()),
+            release: Arc::new(WaitQueue::new()),
             runs: AtomicUsize::new(0),
             wake_after_first: false,
             block_second: false,
@@ -81,7 +81,7 @@ impl Drain for Observe {
         let release = self.release.clone();
         Box::pin(async move {
             if block {
-                release.notified().await;
+                let _ = release.wait().await;
             }
             if fail {
                 return Err(run_coordinator::Error::Closed);
@@ -114,9 +114,9 @@ impl Drain for Observe {
             }
             let active = coordinator.get().unwrap().active().contains(&id);
             seen.lock().unwrap().push(active);
-            entered.notify_one();
+            entered.wake();
             if block {
-                release.notified().await;
+                let _ = release.wait().await;
             }
             Ok(())
         })
@@ -134,24 +134,25 @@ fn execution_id() -> session::Id {
     session::Id::new("ses_status").unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn post_settlement_observation_runs_after_cleanup_without_delaying_the_result() {
     let (coordinator, drain) = observed(Observe::new());
     let id = execution_id();
-    tokio::time::timeout(Duration::from_secs(2), coordinator.run(&id))
+    ycoding_core::exec::timeout(Duration::from_secs(2), coordinator.run(&id))
         .await
         .expect("the original result is not delayed by the observation")
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), drain.entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(2), drain.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(*drain.seen.lock().unwrap(), vec![false]);
-    drain.release.notify_one();
+    drain.release.wake();
     coordinator.await_idle(&id).await;
     assert!(coordinator.active().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn post_settlement_observation_sees_a_late_wake_successor_as_active() {
     let mut observe = Observe::new();
     observe.wake_after_first = true;
@@ -159,16 +160,17 @@ async fn post_settlement_observation_sees_a_late_wake_successor_as_active() {
     let (coordinator, drain) = observed(observe);
     let id = execution_id();
     coordinator.run(&id).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), drain.entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(2), drain.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(*drain.seen.lock().unwrap(), vec![true]);
-    drain.release.notify_one();
-    drain.release.notify_one();
+    drain.release.wake();
+    drain.release.wake();
     coordinator.await_idle(&id).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn post_settlement_observation_runs_once_for_failure_and_interruption() {
     let mut failing = Observe::new();
     failing.fail = true;
@@ -177,8 +179,9 @@ async fn post_settlement_observation_runs_once_for_failure_and_interruption() {
     let id = execution_id();
     assert!(coordinator.run(&id).await.is_err());
     coordinator.await_idle(&id).await;
-    tokio::time::timeout(Duration::from_secs(2), drain.entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(2), drain.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(*drain.seen.lock().unwrap(), vec![false]);
 
@@ -190,10 +193,10 @@ async fn post_settlement_observation_runs_once_for_failure_and_interruption() {
     let waiting = {
         let coordinator = coordinator.clone();
         let id = id.clone();
-        tokio::spawn(async move { coordinator.run(&id).await })
+        ycoding_core::exec::spawn(async move { coordinator.run(&id).await })
     };
     while coordinator.active().is_empty() {
-        tokio::task::yield_now().await;
+        ycoding_core::exec::yield_now().await;
     }
     coordinator
         .interrupt(&id, InterruptReason::User)
@@ -201,13 +204,14 @@ async fn post_settlement_observation_runs_once_for_failure_and_interruption() {
         .unwrap();
     assert!(waiting.await.unwrap().is_err());
     coordinator.await_idle(&id).await;
-    tokio::time::timeout(Duration::from_secs(2), drain.entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(2), drain.entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(*drain.seen.lock().unwrap(), vec![false]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn post_settlement_observation_defect_cannot_change_the_execution_result() {
     let mut observe = Observe::new();
     observe.panic = true;
@@ -555,7 +559,7 @@ fn replied(session: &session::Id, id: &str, rejected: bool) -> Payload {
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authority_proof_failure_fails_closed_and_never_settles() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -572,7 +576,7 @@ async fn authority_proof_failure_fails_closed_and_never_settles() {
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_answers_settle_a_unique_recommended_question_without_waking_the_owner() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -580,7 +584,7 @@ async fn auto_answers_settle_a_unique_recommended_question_without_waking_the_ow
     harness.answers(&owner, DecisionMode::Auto).await;
     let goals = harness.goals(true);
     goals.inspect(&owner).await;
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    ycoding_core::exec::timeout(Duration::from_secs(2), wait)
         .await
         .unwrap();
     assert!(harness.questions.list().is_empty());
@@ -588,7 +592,7 @@ async fn auto_answers_settle_a_unique_recommended_question_without_waking_the_ow
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_answers_wait_once_for_an_explicit_decision_question() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -603,7 +607,7 @@ async fn manual_answers_wait_once_for_an_explicit_decision_question() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_decision_questions_and_missing_recommendations_stay_with_the_human() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -625,7 +629,7 @@ async fn explicit_decision_questions_and_missing_recommendations_stay_with_the_h
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revoked_delegation_policy_waits_for_a_human() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -637,7 +641,7 @@ async fn a_revoked_delegation_policy_waits_for_a_human() {
     assert_eq!(harness.outcomes(&owner), vec!["waiting:delegation-revoked"]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sessions_without_an_active_goal_are_never_inspected() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -650,7 +654,7 @@ async fn sessions_without_an_active_goal_are_never_inspected() {
     assert!(harness.outcomes(&owner).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_request_belongs_only_to_its_nearest_goal_owner() {
     let harness = Harness::new();
     let parent = harness.owner("ses_parent", true, "manual");
@@ -670,14 +674,14 @@ async fn a_request_belongs_only_to_its_nearest_goal_owner() {
     assert!(harness.outcomes(&parent).is_empty());
     assert!(harness.outcomes(&child).is_empty());
     goals.inspect(&child).await;
-    tokio::time::timeout(Duration::from_secs(2), wait)
+    ycoding_core::exec::timeout(Duration::from_secs(2), wait)
         .await
         .unwrap();
     assert_eq!(harness.outcomes(&child), vec!["settled:allowed"]);
     assert!(harness.outcomes(&parent).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_waiting_receipt_survives_a_new_loop_instance_without_a_duplicate() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -690,7 +694,7 @@ async fn a_waiting_receipt_survives_a_new_loop_instance_without_a_duplicate() {
     assert_eq!(harness.synth.0.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_native_answer_resumes_the_owner_exactly_once() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -716,7 +720,7 @@ async fn a_native_answer_resumes_the_owner_exactly_once() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_question_rejection_never_resumes_the_owner() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -741,7 +745,7 @@ async fn a_question_rejection_never_resumes_the_owner() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_running_owner_records_the_resume_without_a_second_wake() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -759,7 +763,7 @@ async fn a_running_owner_records_the_resume_without_a_second_wake() {
     assert_eq!(harness.outcomes(&owner).len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_stopped_goal_does_not_resume_the_owner() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -822,7 +826,7 @@ fn reason(result: &ycoding_core::coordination::decisions::Reconsidered) -> Optio
         .map(|reason| reason.as_str().unwrap().to_owned())
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_reconsider_settles_a_unique_recommendation_only_under_auto() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -851,7 +855,7 @@ async fn question_reconsider_settles_a_unique_recommendation_only_under_auto() {
     assert!(harness.questions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_reconsider_answers_free_text_and_unmarked_options_under_auto() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -874,7 +878,7 @@ async fn question_reconsider_answers_free_text_and_unmarked_options_under_auto()
     assert!(harness.questions.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_reconsider_rejects_stale_fingerprints_and_invalid_delegation() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -902,7 +906,7 @@ async fn question_reconsider_rejects_stale_fingerprints_and_invalid_delegation()
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_reconsider_fences_an_autonomy_change_before_the_commit() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -939,14 +943,14 @@ async fn question_reconsider_fences_an_autonomy_change_before_the_commit() {
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn question_reconsider_serializes_concurrent_attempts() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
     let _wait = harness.ask(&owner, "que_plan", FAST);
     harness.answers(&owner, DecisionMode::Auto).await;
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
+    let release = Arc::new(WaitQueue::new());
     let blocked = {
         let entered = entered.clone();
         let release = release.clone();
@@ -954,8 +958,8 @@ async fn question_reconsider_serializes_concurrent_attempts() {
             let entered = entered.clone();
             let release = release.clone();
             Box::pin(async move {
-                entered.notify_one();
-                release.notified().await;
+                entered.wake();
+                let _ = release.wait().await;
                 true
             })
         })
@@ -965,9 +969,9 @@ async fn question_reconsider_serializes_concurrent_attempts() {
         let questions = harness.questions.clone();
         let id = id.clone();
         let request = input(&harness.questions, &owner, blocked);
-        tokio::spawn(async move { questions.reconsider(&id, request).await.unwrap() })
+        ycoding_core::exec::spawn(async move { questions.reconsider(&id, request).await.unwrap() })
     };
-    entered.notified().await;
+    let _ = entered.wait().await;
     let second = harness
         .questions
         .reconsider(&id, input(&harness.questions, &owner, open_gate()))
@@ -977,8 +981,8 @@ async fn question_reconsider_serializes_concurrent_attempts() {
         reason(&second).as_deref(),
         Some("native-assessment-in-progress")
     );
-    release.notify_one();
-    release.notify_one();
+    release.wake();
+    release.wake();
     assert!(first.await.unwrap().settled);
 }
 
@@ -988,7 +992,7 @@ impl Harness {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn autonomy_changes_are_published_once_per_committed_write() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -997,7 +1001,7 @@ async fn autonomy_changes_are_published_once_per_committed_write() {
     assert_eq!(changes.next().await, Some(owner.clone()));
     harness.answers(&owner, DecisionMode::Auto).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), changes.next())
+        ycoding_core::exec::timeout(Duration::from_millis(100), changes.next())
             .await
             .is_err(),
         "an unchanged write publishes nothing"
@@ -1027,7 +1031,7 @@ fn locate_with(
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_reconsider_reports_no_fabricated_confidence() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -1045,7 +1049,7 @@ async fn auto_reconsider_reports_no_fabricated_confidence() {
     assert_eq!(result.confidence, None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_duplicate_label_question_does_not_skip_the_independent_candidate() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", false, "manual");
@@ -1065,7 +1069,7 @@ async fn a_duplicate_label_question_does_not_skip_the_independent_candidate() {
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_blocked_attempt_never_reinvokes_the_goal_agent_after_a_restart() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1144,7 +1148,7 @@ fn running_child(harness: &Harness, child: &session::Id, parent: &session::Id) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_question_revocation_between_assessment_and_commit_writes_nothing() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1232,7 +1236,7 @@ impl Drop for Held {
 }
 
 struct BlockingProof {
-    entered: Arc<Notify>,
+    entered: Arc<WaitQueue>,
     dropped: Arc<AtomicBool>,
 }
 
@@ -1242,7 +1246,7 @@ impl AuthorityProof for BlockingProof {
         let entered = self.entered.clone();
         Box::pin(async move {
             let _held = held;
-            entered.notify_one();
+            entered.wake();
             std::future::pending::<()>().await;
             Ok("proof".to_owned())
         })
@@ -1263,9 +1267,9 @@ fn flood(feed: &Feed, count: usize) {
 }
 
 async fn until(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while !done() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -1285,7 +1289,7 @@ fn emit_asked_after_a_flood(feed: &Feed, session: &session::Id) {
     feed.emit(asked(session), None).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_flood_past_the_subscriber_capacity_still_settles_the_pending_question_once() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1295,7 +1299,7 @@ async fn a_flood_past_the_subscriber_capacity_still_settles_the_pending_question
     let goals = harness.goals(true);
     let _started = goals.start(&feed, harness.autonomy.clone()).unwrap();
     emit_asked_after_a_flood(&feed, &owner);
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    ycoding_core::exec::timeout(Duration::from_secs(5), wait)
         .await
         .unwrap();
     until(|| harness.outcomes(&owner) == vec!["settled:allowed"]).await;
@@ -1303,7 +1307,7 @@ async fn a_flood_past_the_subscriber_capacity_still_settles_the_pending_question
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_flood_before_the_native_answer_still_resumes_the_owner_exactly_once() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1336,7 +1340,7 @@ async fn a_flood_before_the_native_answer_still_resumes_the_owner_exactly_once()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn starting_the_loop_never_scans_or_assesses_existing_state() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1347,7 +1351,7 @@ async fn starting_the_loop_never_scans_or_assesses_existing_state() {
     let _started = goals.start(&feed, harness.autonomy.clone()).unwrap();
     let mut wait = Box::pin(wait);
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut wait)
+        ycoding_core::exec::timeout(Duration::from_millis(200), &mut wait)
             .await
             .is_err()
     );
@@ -1355,7 +1359,7 @@ async fn starting_the_loop_never_scans_or_assesses_existing_state() {
     assert!(harness.outcomes(&owner).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_gates_prevent_settlement_after_a_flood() {
     for (case, expected) in [
         ("proof", "waiting:authority-unavailable"),
@@ -1389,7 +1393,7 @@ async fn blocked_gates_prevent_settlement_after_a_flood() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn repeated_floods_never_reinvoke_a_blocked_attempt() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1416,13 +1420,13 @@ async fn repeated_floods_never_reinvoke_a_blocked_attempt() {
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_aborts_the_subscription_and_an_in_flight_handler() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
     let _wait = harness.ask(&owner, "que_plan", FAST);
     harness.answers(&owner, DecisionMode::Auto).await;
-    let entered = Arc::new(Notify::new());
+    let entered = Arc::new(WaitQueue::new());
     let dropped = Arc::new(AtomicBool::new(false));
     let mut options = harness.goals_options_with(true);
     options.proof = Arc::new(BlockingProof {
@@ -1433,8 +1437,9 @@ async fn shutdown_aborts_the_subscription_and_an_in_flight_handler() {
     let feed = small_feed(&harness);
     let started = goals.start(&feed, harness.autonomy.clone()).unwrap();
     emit_asked_after_a_flood(&feed, &owner);
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), entered.wait())
         .await
+        .unwrap()
         .unwrap();
     assert!(!dropped.load(Ordering::SeqCst));
     drop(started);
@@ -1442,7 +1447,7 @@ async fn shutdown_aborts_the_subscription_and_an_in_flight_handler() {
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn autonomy_changes_are_delivered_without_loss_to_a_stalled_subscriber() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1458,14 +1463,14 @@ async fn autonomy_changes_are_delivered_without_loss_to_a_stalled_subscriber() {
     }
     for _ in 0..writes {
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(2), changes.next())
+            ycoding_core::exec::timeout(Duration::from_secs(2), changes.next())
                 .await
                 .unwrap(),
             Some(owner.clone())
         );
     }
     assert!(
-        tokio::time::timeout(Duration::from_millis(100), changes.next())
+        ycoding_core::exec::timeout(Duration::from_millis(100), changes.next())
             .await
             .is_err()
     );
@@ -1535,7 +1540,7 @@ fn restart_stage(name: &str) -> Option<(std::path::PathBuf, String, Harness)> {
     ))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn only_the_current_owner_decision_can_run_its_bound_payment_once() {
     use ycoding_core::tools::policy::questions::Error;
     let h = Harness::new();
@@ -1624,7 +1629,7 @@ async fn only_the_current_owner_decision_can_run_its_bound_payment_once() {
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn informational_answers_in_any_language_never_authorize_a_spending_effect() {
     for text in [
         "Approve purchase of a license?",
@@ -1667,7 +1672,7 @@ async fn informational_answers_in_any_language_never_authorize_a_spending_effect
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revoked_payment_ceiling_wins_even_after_the_owner_reply() {
     let h = Harness::new();
     let owner = h.owner("ses_revoked_spending", true, "auto");
@@ -1692,7 +1697,7 @@ async fn a_revoked_payment_ceiling_wins_even_after_the_owner_reply() {
     assert!(wait.await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stopping_a_spending_invocation_before_dispatch_never_replays_its_effect() {
     use ycoding_core::tools::code_mode::Cancellation;
     for after_reply in [false, true] {
@@ -1721,7 +1726,7 @@ async fn stopping_a_spending_invocation_before_dispatch_never_replays_its_effect
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispatch() {
     use ycoding_core::tools::policy::questions::Error;
     let Some((root, stage, h)) =
@@ -1777,7 +1782,7 @@ async fn a_committed_spending_decision_recovers_the_goal_without_replaying_dispa
     assert_eq!(std::fs::read_to_string(evidence).unwrap(), "effect\n");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn moving_a_session_invalidates_its_pending_payment_at_settlement_and_dispatch() {
     for after_reply in [false, true] {
         let h = Harness::new();
@@ -1896,7 +1901,7 @@ fn restart_inputs(harness: &Harness, owner: &session::Id) -> Vec<(String, String
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_recovery_inspects_every_active_goal_owner_once() {
     let harness = Harness::new();
     let first = harness.owner("ses_first", true, "manual");
@@ -1910,10 +1915,10 @@ async fn startup_recovery_inspects_every_active_goal_owner_once() {
     }
     let steer = RestartSteer(AtomicUsize::new(0), Some("Resume the work."));
     harness.goals(true).recover_restart(&steer).await;
-    tokio::time::timeout(Duration::from_secs(2), first_wait)
+    ycoding_core::exec::timeout(Duration::from_secs(2), first_wait)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(2), second_wait)
+    ycoding_core::exec::timeout(Duration::from_secs(2), second_wait)
         .await
         .unwrap();
     assert_eq!(harness.questions.list().len(), 1);
@@ -1926,7 +1931,7 @@ async fn startup_recovery_inspects_every_active_goal_owner_once() {
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_shutdown_interrupted_root_goal_resumes_once_per_interruption() {
     let harness = Harness::new();
     let owner = harness.owner("ses_owner", true, "manual");
@@ -1964,7 +1969,7 @@ async fn a_shutdown_interrupted_root_goal_resumes_once_per_interruption() {
     assert_eq!(restart_inputs(&harness, &owner).len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn crash_settled_roots_and_unprocessed_inputs_resume_with_a_fallback_steer() {
     let harness = Harness::new();
     let crashed = harness.owner("ses_crashed", true, "manual");
@@ -2015,7 +2020,7 @@ async fn crash_settled_roots_and_unprocessed_inputs_resume_with_a_fallback_steer
     assert_eq!(wakes, vec![crashed, queued]);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_continuation_respects_the_owner_resume_gates() {
     let harness = Harness::new();
     let succeeded = harness.owner("ses_succeeded", true, "manual");
@@ -2096,4 +2101,81 @@ async fn restart_continuation_respects_the_owner_resume_gates() {
     }
     assert_eq!(steer.0.load(Ordering::SeqCst), 0);
     assert!(harness.execution.wakes.lock().unwrap().is_empty());
+}
+
+#[compio::test]
+async fn durable_goal_triggers_committed_while_stopped_catch_up_from_cursor() {
+    use ycoding_core::session::goal_decisions::CONSUMER;
+    use ycoding_store::{
+        analytics::facts,
+        session::{NewEvent, append},
+    };
+
+    let harness = Harness::new();
+    let owner = harness.owner("ses_crash_goal", true, "manual");
+    let first_feed = Feed::attach(&harness.fixture.store.client());
+    let started = harness
+        .goals(true)
+        .start(&first_feed, harness.autonomy.clone())
+        .unwrap();
+    until(|| {
+        let pos = facts::position(&harness.fixture.store.snapshot().unwrap(), CONSUMER).unwrap();
+        pos.high_water > 0 && pos.cursor == pos.high_water
+    })
+    .await;
+    started.shutdown().await.unwrap();
+
+    let before = facts::position(&harness.fixture.store.snapshot().unwrap(), CONSUMER).unwrap();
+    assert_eq!(before.cursor, before.high_water);
+
+    let wait = harness.ask(&owner, "que_crash_goal", FAST);
+    harness.answers(&owner, DecisionMode::Auto).await;
+    harness
+        .fixture
+        .store
+        .submit(|tx| {
+            append(
+                tx,
+                &NewEvent {
+                    id: "evt_goal_crash_trigger".into(),
+                    aggregate_id: "ses_crash_goal".into(),
+                    created: 9,
+                    type_: "session.context.observed.1".into(),
+                    data: parse_json(
+                        r#"{"sessionID":"ses_crash_goal","source":"session-state","text":"resumed"}"#,
+                    )
+                    .unwrap(),
+                },
+                None,
+            )?;
+            Ok(())
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let during = facts::position(&harness.fixture.store.snapshot().unwrap(), CONSUMER).unwrap();
+    assert_eq!(during.cursor, before.cursor);
+    assert!(during.high_water > during.cursor);
+    assert!(harness.outcomes(&owner).is_empty());
+
+    let second_feed = Feed::attach(&harness.fixture.store.client());
+    let restarted = harness
+        .goals(true)
+        .start(&second_feed, harness.autonomy.clone())
+        .unwrap();
+    ycoding_core::exec::timeout(Duration::from_secs(5), wait)
+        .await
+        .unwrap();
+    until(|| {
+        let pos = facts::position(&harness.fixture.store.snapshot().unwrap(), CONSUMER).unwrap();
+        harness.outcomes(&owner) == vec!["settled:allowed"] && pos.cursor == pos.high_water
+    })
+    .await;
+
+    let after = facts::position(&harness.fixture.store.snapshot().unwrap(), CONSUMER).unwrap();
+    assert_eq!(after.cursor, after.high_water);
+    assert!(after.cursor >= during.high_water);
+    assert!(harness.questions.list().is_empty());
+    restarted.shutdown().await.unwrap();
 }

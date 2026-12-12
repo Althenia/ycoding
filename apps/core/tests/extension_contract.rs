@@ -213,7 +213,7 @@ fn integration_metadata_reads_take_the_next_free_host_and_plugin_tags() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn untrusted_children_are_rejected_for_integration_metadata_reads() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -246,8 +246,10 @@ async fn untrusted_children_are_rejected_for_integration_metadata_reads() {
             ycoding_core::tools::context::Context::new("ses_tool", "test", "msg_tool", call)
                 .unwrap();
         settled.push(
-            tokio::spawn(async move { materialized.invoke("demo_echo", input, context).await })
-                .await,
+            ycoding_core::exec::spawn(async move {
+                materialized.invoke("demo_echo", input, context).await
+            })
+            .await,
         );
     }
     extension.shutdown().await;
@@ -297,7 +299,7 @@ async fn invoke(
 }
 
 // TEST-043: invalid, duplicate and ungranted registration per family installs nothing.
-#[tokio::test]
+#[compio::test]
 async fn invalid_duplicate_and_ungranted_registrations_install_nothing_and_reap_the_child() {
     let agent_value = |id: &str| -> Value {
         serde_json::from_str(&stringify_json(&agent::empty(id.into()).encode())).unwrap()
@@ -457,7 +459,7 @@ use ycoding_schema::DomainDecode;
 
 // TEST-043 family row "transforms": ordered remove/add/default edits are reflected in the real
 // agent service; a rejected draft leaves the previous complete generation and its events alone.
-#[tokio::test]
+#[compio::test]
 async fn transform_edits_reach_discovery_and_rejected_drafts_leave_prior_resources_unchanged() {
     let transforms = family(
         v6::CapabilityFamily::Transforms,
@@ -573,7 +575,7 @@ async fn transform_edits_reach_discovery_and_rejected_drafts_leave_prior_resourc
 }
 
 // TEST-043 cancellation/late settlement: a transform settles once, after cleanup or reaping.
-#[tokio::test]
+#[compio::test]
 async fn cancelled_transforms_settle_once_after_cleanup_and_late_replies_close_the_generation() {
     let transforms = family(v6::CapabilityFamily::Transforms, &["agents"]);
     let fixture = ToolFixture::new();
@@ -598,8 +600,8 @@ async fn cancelled_transforms_settle_once_after_cleanup_and_late_replies_close_t
     let token = context.cancellation.clone();
     let root = fixture.root.clone();
     let list = [&extension];
-    let (settled, ()) = tokio::time::timeout(WATCHDOG, async {
-        tokio::join!(base.materialize(&list, Some(&context)), async {
+    let (settled, ()) = ycoding_core::exec::timeout(WATCHDOG, async {
+        futures_util::join!(base.materialize(&list, Some(&context)), async {
             support::marker(&root, "transform-held").await;
             token.cancel();
         })
@@ -643,8 +645,8 @@ async fn cancelled_transforms_settle_once_after_cleanup_and_late_replies_close_t
     let token = context.cancellation.clone();
     let root = fixture.root.clone();
     let list = [&extension];
-    let (settled, ()) = tokio::time::timeout(WATCHDOG, async {
-        tokio::join!(base.materialize(&list, Some(&context)), async {
+    let (settled, ()) = ycoding_core::exec::timeout(WATCHDOG, async {
+        futures_util::join!(base.materialize(&list, Some(&context)), async {
             support::marker(&root, "transform-held").await;
             token.cancel();
         })
@@ -656,7 +658,7 @@ async fn cancelled_transforms_settle_once_after_cleanup_and_late_replies_close_t
         Some(Error::Cancelled),
         "a reply after Cancel is not Cleanup; the caller still settles once as cancelled"
     );
-    tokio::time::timeout(WATCHDOG, extension.closed())
+    ycoding_core::exec::timeout(WATCHDOG, extension.closed())
         .await
         .unwrap();
     assert!(
@@ -675,7 +677,7 @@ async fn cancelled_transforms_settle_once_after_cleanup_and_late_replies_close_t
 
 // TEST-043 family row "tool hooks": a failed or forged before hook has no effect; the control
 // proves the same child does perform exactly one effect when the hook passes.
-#[tokio::test]
+#[compio::test]
 async fn failed_before_hooks_run_no_effect_and_a_passing_hook_runs_exactly_one() {
     for (name, hook, effects) in [
         ("hook_fail", Some("fail"), 0),
@@ -720,7 +722,7 @@ async fn failed_before_hooks_run_no_effect_and_a_passing_hook_runs_exactly_one()
 }
 
 // TEST-043 Execute row: crash after the effect is an unknown outcome and is never replayed.
-#[tokio::test]
+#[compio::test]
 async fn crash_or_exit_after_an_effect_is_unknown_and_never_replayed_or_restarted() {
     for mode in ["effect_crash", "effect_exit"] {
         let fixture = ToolFixture::new();
@@ -760,7 +762,7 @@ async fn crash_or_exit_after_an_effect_is_unknown_and_never_replayed_or_restarte
             1,
             "{mode}: neither the same nor a fresh call re-dispatches the effect"
         );
-        tokio::time::timeout(WATCHDOG, extension.closed())
+        ycoding_core::exec::timeout(WATCHDOG, extension.closed())
             .await
             .unwrap();
         assert!(registry.materialize(&[]).definitions.is_empty(), "{mode}");
@@ -801,7 +803,7 @@ async fn crash_or_exit_after_an_effect_is_unknown_and_never_replayed_or_restarte
 }
 
 // TEST-043 stdio bounds: oversize, partial and flooded stdio fail closed without deadlock.
-#[tokio::test]
+#[compio::test]
 async fn oversize_partial_and_flooded_stdio_fail_closed_and_stay_bounded() {
     for (name, spec, expected) in [
         (
@@ -829,14 +831,14 @@ async fn oversize_partial_and_flooded_stdio_fail_closed_and_stay_bounded() {
             options,
         )
         .await;
-        let settled = tokio::time::timeout(WATCHDOG, invoke(&registry, fixture.context()))
+        let settled = ycoding_core::exec::timeout(WATCHDOG, invoke(&registry, fixture.context()))
             .await
             .unwrap();
         assert!(
             settled.is_err() || settled.unwrap().error.is_some(),
             "{name}: a transmitted call that cannot settle is visible"
         );
-        tokio::time::timeout(WATCHDOG, extension.closed())
+        ycoding_core::exec::timeout(WATCHDOG, extension.closed())
             .await
             .unwrap();
         assert!(extension.diagnostics().contains(&expected), "{name}");
@@ -863,7 +865,7 @@ async fn oversize_partial_and_flooded_stdio_fail_closed_and_stay_bounded() {
     )
     .await;
     if let Ok(extension) = result {
-        tokio::time::timeout(WATCHDOG, extension.closed())
+        ycoding_core::exec::timeout(WATCHDOG, extension.closed())
             .await
             .unwrap();
         extension.shutdown().await;
@@ -895,7 +897,7 @@ async fn oversize_partial_and_flooded_stdio_fail_closed_and_stay_bounded() {
         options,
     )
     .await;
-    let settled = tokio::time::timeout(WATCHDOG, invoke(&registry, fixture.context()))
+    let settled = ycoding_core::exec::timeout(WATCHDOG, invoke(&registry, fixture.context()))
         .await
         .expect("stderr pressure must not block the stdout frame")
         .unwrap();
@@ -924,7 +926,7 @@ impl Write for Logs {
 // TEST-043 secret env: the host environment is observable by the (unsandboxed) child, but a
 // sentinel there never reaches diagnostics, tool settlements or host logs. The sentinel is
 // exported only to a re-executed copy of this test so the shared test process is not mutated.
-#[tokio::test]
+#[compio::test]
 async fn secret_environment_stays_off_host_surfaces() {
     const SENTINEL: &str = "YCODING_CONTRACT_SENTINEL_VALUE";
     if std::env::var("YCODING_CONTRACT_SECRET").is_err() {
@@ -987,7 +989,7 @@ async fn secret_environment_stays_off_host_surfaces() {
 
 // TEST-043 lifecycle: every stop path reaps the owned descendant tree, including a descendant
 // that ignores SIGTERM.
-#[tokio::test]
+#[compio::test]
 async fn owned_process_tree_is_gone_after_stop_kill_crash_cancel_and_drop() {
     let mut failures = Vec::new();
     for scenario in ["graceful", "ignored_shutdown", "cancelled", "dropped"] {
@@ -1019,7 +1021,7 @@ async fn owned_process_tree_is_gone_after_stop_kill_crash_cancel_and_drop() {
         assert!(support::alive(descendant), "{scenario}: premise");
         match scenario {
             "graceful" | "ignored_shutdown" => {
-                tokio::time::timeout(WATCHDOG, extension.shutdown())
+                ycoding_core::exec::timeout(WATCHDOG, extension.shutdown())
                     .await
                     .unwrap();
                 failures.extend(tree_failures(scenario, child, None));
@@ -1028,15 +1030,18 @@ async fn owned_process_tree_is_gone_after_stop_kill_crash_cancel_and_drop() {
                 let context = fixture.context();
                 let token = context.cancellation.clone();
                 let materialized = registry.materialize(&[]);
-                let call = tokio::spawn(async move {
+                let call = ycoding_core::exec::spawn(async move {
                     materialized
                         .invoke("demo_echo", invoke_input(), context)
                         .await
                 });
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(300)).await;
                 token.cancel();
                 assert!(matches!(
-                    tokio::time::timeout(WATCHDOG, call).await.unwrap().unwrap(),
+                    ycoding_core::exec::timeout(WATCHDOG, call)
+                        .await
+                        .unwrap()
+                        .unwrap(),
                     Err(ycoding_core::tools::materialization::Error::Execution(
                         ycoding_core::tools::registry::Failure::Cancelled
                     ))
@@ -1048,7 +1053,7 @@ async fn owned_process_tree_is_gone_after_stop_kill_crash_cancel_and_drop() {
                 drop(extension);
                 let deadline = std::time::Instant::now() + Duration::from_secs(3);
                 while std::time::Instant::now() < deadline && support::alive(child) {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    ycoding_core::exec::sleep(Duration::from_millis(20)).await;
                 }
                 failures.extend(tree_failures(scenario, child, None));
             }
@@ -1116,7 +1121,7 @@ const MALFORMED_PROVIDER: &str = "aisdk:@openrouter/ai-sdk-provider";
 
 // TEST-043 provider row: replies match by host request identity, failure codes keep their
 // category, Rust performs one physical request per attempt, and usage is reported once.
-#[tokio::test]
+#[compio::test]
 async fn provider_attempts_match_replies_by_request_and_never_retry_in_the_child_boundary() {
     let fixture = ToolFixture::new();
     let registry = fixture.registry();
@@ -1186,7 +1191,7 @@ async fn provider_attempts_match_replies_by_request_and_never_retry_in_the_child
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_provider_replies_close_the_generation_and_undecodable_frames_do_not() {
     for (outcome, closes) in [("malformed", true), ("notarray", true), ("garbage", false)] {
         let fixture = ToolFixture::new();
@@ -1216,7 +1221,7 @@ async fn malformed_provider_replies_close_the_generation_and_undecodable_frames_
         );
         assert_eq!(support::lines(&log), 1, "{outcome}");
         if closes {
-            tokio::time::timeout(WATCHDOG, extension.closed())
+            ycoding_core::exec::timeout(WATCHDOG, extension.closed())
                 .await
                 .unwrap();
             assert!(
@@ -1316,7 +1321,7 @@ fn access(snapshot: &ycoding_core::resources::auth::integration::Snapshot) -> St
 
 // TEST-043/044 auth row: an in-flight refresh owned by a replaced generation cannot rotate the
 // account; the replacement's own refresh does.
-#[tokio::test]
+#[compio::test]
 async fn stale_refresh_from_a_replaced_generation_cannot_update_the_account() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -1341,11 +1346,14 @@ async fn stale_refresh_from_a_replaced_generation_cannot_update_the_account() {
     let held = {
         let registry = auth.registry.clone();
         let connection = connection.clone();
-        tokio::spawn(async move { registry.snapshot(connection, 1_000_000).await })
+        ycoding_core::exec::spawn(async move { registry.snapshot(connection, 1_000_000).await })
     };
     support::marker(&fixture.root, "refresh-held").await;
     first.shutdown().await;
-    let stale = tokio::time::timeout(WATCHDOG, held).await.unwrap().unwrap();
+    let stale = ycoding_core::exec::timeout(WATCHDOG, held)
+        .await
+        .unwrap()
+        .unwrap();
     std::fs::write(fixture.root.join("release-refresh"), "1").unwrap();
     match stale {
         Err(_) => {}
@@ -1376,7 +1384,7 @@ async fn stale_refresh_from_a_replaced_generation_cannot_update_the_account() {
 
 // TEST-044 shutdown during OAuth poll: the attempt settles failed once, nothing is stored, the
 // methods are revoked, and no connection update is published.
-#[tokio::test]
+#[compio::test]
 async fn shutdown_during_a_pending_oauth_poll_fails_the_attempt_and_stores_nothing() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -1434,7 +1442,7 @@ async fn shutdown_during_a_pending_oauth_poll_fails_the_attempt_and_stores_nothi
 
 // TEST-043/044 public surfaces: a completed code flow stores the credential privately and its
 // secrets appear in no public integration or attempt rendering.
-#[tokio::test]
+#[compio::test]
 async fn completed_oauth_exchange_keeps_secrets_out_of_public_integration_surfaces() {
     let fixture = ToolFixture::new();
     let auth = Auth::new();
@@ -1524,7 +1532,7 @@ async fn drain(label: &str, replies: Vec<&'static str>, mcp: bool) -> Run {
     let session = world.seed(name, &directory);
     let fixture = ToolFixture::new();
     fixture.authority.session(name, None, 1, false, None);
-    let (endpoint, mut received, server) = flow::server(replies).await;
+    let (endpoint, received, mut server) = flow::server(replies).await;
     let registry = flow::registry();
     let services = world.place(
         &directory,
@@ -1571,7 +1579,7 @@ async fn drain(label: &str, replies: Vec<&'static str>, mcp: bool) -> Run {
         )
         .await
         .unwrap();
-    let _settled = tokio::time::timeout(WATCHDOG, world.execution.resume(&session))
+    let _settled = ycoding_core::exec::timeout(WATCHDOG, world.execution.resume(&session))
         .await
         .expect("a nested host call must not deadlock the owning drain");
     world.execution.await_idle(&session).await;
@@ -1631,7 +1639,7 @@ fn steps(run: &Run) -> (usize, usize) {
 
 // TEST-043/044 Session row: nested command, synthetic, prompt, generate, create and a
 // self-targeting interrupt run inside the owning drain without deadlock or a second owner.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn nested_session_operations_run_inside_the_owning_drain_without_deadlock() {
     let world = support::world::world();
     let command = json!([{"op": "command", "name": "command", "session": "ses_nested_command", "message": "msg_nested_command", "delivery": "queue", "resume": true}]);
@@ -1754,7 +1762,7 @@ fn mcp_service(fixture: &ToolFixture) -> Arc<ycoding_core::resources::mcp::Servi
 
 // TEST-043/044 MCP row inside a drain: granted calls complete against the real peer, an
 // ungranted peer is rejected before any request, and the owning step still settles once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn nested_mcp_calls_inside_a_drain_use_the_granted_peer_only() {
     let calls = json!([
         {"op": "servers", "name": "servers"},
@@ -1794,7 +1802,7 @@ async fn host_calls(
 // TEST-043 Session row: the four operations that need native services are fenced on the
 // Location generation, denied by captured policy before any effect, and cancelled with the
 // parent call; the operations that need no services stay admitted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn session_operations_are_fenced_on_location_generation_denied_and_cancelled_with_parent() {
     use std::sync::atomic::{AtomicU8, Ordering};
     let world = support::world::world();
@@ -1803,8 +1811,8 @@ async fn session_operations_are_fenced_on_location_generation_denied_and_cancell
     let session = world.seed("ses_fence", &directory);
     let fixture = ToolFixture::new();
     fixture.authority.session("ses_fence", None, 2, false, None);
-    let (release, held) = tokio::sync::oneshot::channel();
-    let (endpoint, mut received, server) =
+    let (release, held) = futures_channel::oneshot::channel();
+    let (endpoint, received, mut server) =
         flow::server_replies(vec![flow::Reply::Held(held, flow::TEXT)]).await;
     let catalog = || support::world::catalog(&endpoint, Some(NATIVE));
     let good = world.place(&directory, &fixture.root, catalog(), flow::registry());
@@ -1911,15 +1919,17 @@ async fn session_operations_are_fenced_on_location_generation_denied_and_cancell
     let nested = {
         let materialized = registry.materialize(&[]);
         let input = parse_json(&json!({"calls": [generate]}).to_string()).unwrap();
-        tokio::spawn(async move { materialized.invoke("demo_echo", input, cancelling).await })
+        ycoding_core::exec::spawn(async move {
+            materialized.invoke("demo_echo", input, cancelling).await
+        })
     };
-    tokio::time::timeout(WATCHDOG, received.recv())
+    ycoding_core::exec::timeout(WATCHDOG, received.recv())
         .await
         .unwrap()
         .unwrap();
     token.cancel();
     assert!(matches!(
-        tokio::time::timeout(WATCHDOG, nested)
+        ycoding_core::exec::timeout(WATCHDOG, nested)
             .await
             .unwrap()
             .unwrap(),
@@ -2040,16 +2050,16 @@ async fn provider_session(
     if shutdown_mid_attempt {
         let execution = world.execution;
         let id = session.clone();
-        let running = tokio::spawn(async move { execution.resume(&id).await });
+        let running = ycoding_core::exec::spawn(async move { execution.resume(&id).await });
         support::marker(&fixture.root, "provider-held").await;
         extension.shutdown().await;
         assert!(ycoding_core::extension::provider::find(package).is_none());
-        let _settled = tokio::time::timeout(WATCHDOG, running)
+        let _settled = ycoding_core::exec::timeout(WATCHDOG, running)
             .await
             .unwrap()
             .unwrap();
     } else {
-        let _settled = tokio::time::timeout(WATCHDOG, world.execution.resume(&session))
+        let _settled = ycoding_core::exec::timeout(WATCHDOG, world.execution.resume(&session))
             .await
             .unwrap();
         extension.shutdown().await;
@@ -2073,7 +2083,7 @@ async fn provider_session(
 
 // TEST-044: the process provider is a usable consumer route for a real Session step; a
 // shutdown during the streaming attempt settles the step once and reports no phantom usage.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn process_provider_serves_a_session_step_and_shutdown_mid_attempt_settles_once() {
     let served = provider_session("served", BUNDLED_PROVIDER, false, "ok", false).await;
     assert_eq!(
@@ -2116,7 +2126,7 @@ async fn process_provider_serves_a_session_step_and_shutdown_mid_attempt_settles
 
 // TEST-044: a process provider on the OpenAI family package serves a real Session step as the
 // openai-compatible package does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[compio::test]
 async fn process_provider_on_the_openai_package_serves_a_session_step() {
     let served = provider_session("openai_family", "aisdk:@ai-sdk/openai", true, "ok", false).await;
     assert_eq!(
@@ -2141,7 +2151,7 @@ async fn process_provider_on_the_openai_package_serves_a_session_step() {
 }
 
 // TEST-044: obsolete JS/TS/npm configuration is rejected and never disturbs the running generation.
-#[tokio::test]
+#[compio::test]
 async fn obsolete_javascript_configuration_is_rejected_and_the_running_generation_survives() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = ToolFixture::new();
@@ -2280,7 +2290,7 @@ fn bundled_capability_ids_cover_exactly_the_planned_builtin_tool_inventory() {
 }
 
 // RED (production defect): descendants outlive a stopped, dropped or crashed extension.
-#[tokio::test]
+#[compio::test]
 async fn descendants_of_a_stopped_dropped_or_crashed_extension_are_reaped() {
     let mut failures = Vec::new();
     for scenario in ["graceful", "ignored_shutdown", "dropped", "crashed"] {
@@ -2313,7 +2323,7 @@ async fn descendants_of_a_stopped_dropped_or_crashed_extension_are_reaped() {
         match scenario {
             "dropped" => {
                 drop(extension);
-                tokio::time::timeout(
+                ycoding_core::exec::timeout(
                     WATCHDOG,
                     support::gone("dropped extension tree", &[child, descendant]),
                 )
@@ -2322,11 +2332,11 @@ async fn descendants_of_a_stopped_dropped_or_crashed_extension_are_reaped() {
             }
             "crashed" => {
                 let _ = invoke(&registry, fixture.context()).await;
-                tokio::time::timeout(WATCHDOG, extension.closed())
+                ycoding_core::exec::timeout(WATCHDOG, extension.closed())
                     .await
                     .unwrap();
             }
-            _ => tokio::time::timeout(WATCHDOG, extension.shutdown())
+            _ => ycoding_core::exec::timeout(WATCHDOG, extension.shutdown())
                 .await
                 .unwrap(),
         }

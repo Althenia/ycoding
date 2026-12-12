@@ -118,7 +118,7 @@ fn names(status: &Info) -> Vec<(String, String)> {
         .collect()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reference_activation_derives_active_status_with_inbound_outbound_and_instruction_conflicts()
  {
     let store = support::store();
@@ -169,7 +169,7 @@ async fn reference_activation_derives_active_status_with_inbound_outbound_and_in
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn explicit_deactivation_marks_the_skill_and_assistant_activation_holders_inactive() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -211,7 +211,7 @@ async fn explicit_deactivation_marks_the_skill_and_assistant_activation_holders_
     assert!(after.iter().all(|status| status.conflicts.is_empty()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deactivation_naming_a_missing_or_foreign_activation_changes_nothing() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -227,7 +227,7 @@ async fn deactivation_naming_a_missing_or_foreign_activation_changes_nothing() {
     assert_eq!(reason(find(&statuses(&service, &[]), "alpha")), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn already_active_tool_loads_never_register_as_a_new_activation() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -265,7 +265,7 @@ async fn already_active_tool_loads_never_register_as_a_new_activation() {
     assert_eq!(alpha.content.as_str(), Some("first body"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn agent_switch_and_completed_compaction_deactivate_with_distinct_reasons_and_reactivation_wins()
  {
     let store = support::store();
@@ -320,7 +320,7 @@ async fn agent_switch_and_completed_compaction_deactivate_with_distinct_reasons_
     assert!(compacted.iter().all(|status| status.conflicts.is_empty()));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mcp_activation_returns_the_held_entry_only_for_an_active_tool_activation() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -474,7 +474,7 @@ fn local_activation_holds_directories_across_direct_nested_duplicate_and_explici
     assert_eq!(held_directory(&[deactivated]), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_v2_does_not_mark_uncovered_skills_between_covered_through_and_admitted_seq_as_compacted()
  {
     use ycoding_core::{
@@ -689,7 +689,7 @@ async fn compaction_v2_does_not_mark_uncovered_skills_between_covered_through_an
     assert_eq!(find(&skills, "uncovered-skill").state, State::Active);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn compaction_v2_tail_retention_keeps_retained_tail_skills_active() {
     use ycoding_core::{
         instructions,

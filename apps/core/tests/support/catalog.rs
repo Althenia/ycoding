@@ -1,14 +1,14 @@
-use std::sync::{Arc, Mutex};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+use compio::{
+    io::{AsyncRead, AsyncWriteExt},
     net::TcpListener,
-    task::JoinHandle,
 };
+use std::sync::{Arc, Mutex};
+use ycoding_core::exec::TaskHandle;
 
 pub struct Fixture {
     pub base: String,
     pub requests: Arc<Mutex<Vec<String>>>,
-    task: JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 impl Fixture {
     pub async fn new(responses: Vec<(u16, String)>) -> Self {
@@ -17,17 +17,18 @@ impl Fixture {
         let origin = base.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
-        let task = tokio::spawn(async move {
+        let task = ycoding_core::exec::spawn_local(async move {
             for (status, body) in responses {
-                let (mut socket, _) =
-                    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let (mut socket, _) = ycoding_core::exec::timeout(
+                    std::time::Duration::from_secs(5),
+                    listener.accept(),
+                )
+                .await
+                .unwrap()
+                .unwrap();
                 let mut bytes = vec![];
                 loop {
-                    let mut chunk = [0; 4096];
-                    let count = socket.read(&mut chunk).await.unwrap();
+                    let (count, chunk) = socket.read(Vec::with_capacity(4096)).await.unwrap();
                     assert!(count > 0);
                     bytes.extend_from_slice(&chunk[..count]);
                     if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -55,9 +56,9 @@ impl Fixture {
                 } else {
                     "application/json"
                 };
-                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes()).await.0.unwrap();
                 for chunk in body.as_bytes().chunks(13) {
-                    socket.write_all(chunk).await.unwrap();
+                    socket.write_all(chunk.to_vec()).await.0.unwrap();
                 }
             }
         });
@@ -68,7 +69,7 @@ impl Fixture {
         }
     }
     pub async fn finish(self) -> Vec<String> {
-        tokio::time::timeout(std::time::Duration::from_secs(10), self.task)
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(10), self.task)
             .await
             .unwrap()
             .unwrap();

@@ -1,5 +1,15 @@
 #![allow(dead_code)]
 
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use compio_ws::tungstenite::{
+    client::IntoClientRequest,
+    http::{HeaderName, HeaderValue},
+};
+use futures_util::FutureExt;
 use prost::{Message, Name};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -8,15 +18,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest,
-    http::{HeaderName, HeaderValue},
-};
+use ycoding_core::exec::timeout;
 use ycoding_core::platform::git;
 use ycoding_core::process::guardrails::{Limits, Settings};
 use ycoding_core::resources::{agent, memory};
@@ -108,9 +110,7 @@ impl Locations for TestLocations {
     }
 }
 
-pub struct ActiveChildren(
-    tokio::sync::watch::Sender<BTreeSet<ycoding_core::ycoding_schema::session::Id>>,
-);
+pub struct ActiveChildren(see::sync::Sender<BTreeSet<ycoding_core::ycoding_schema::session::Id>>);
 
 impl Runner for ActiveChildren {
     fn drain(&self, mut request: run_coordinator::DrainRequest) -> run_coordinator::RunFuture {
@@ -241,7 +241,7 @@ pub fn world() -> &'static World {
         let client = store.client();
         let reports = report_support::start(client.clone());
         std::mem::forget(store);
-        let active_children = Arc::new(ActiveChildren(tokio::sync::watch::channel(BTreeSet::new()).0));
+        let active_children = Arc::new(ActiveChildren(see::sync::channel(BTreeSet::new()).0));
         let execution = Execution::install(
             SessionStore::new(client.clone()),
             Arc::new(TestLocations(active_children.clone())),
@@ -522,17 +522,16 @@ impl RawSocket {
             request.push_str(&format!("{name}: {value}\r\n"));
         }
         request.push_str("\r\n");
-        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.write_all(request).await.0.unwrap();
         let mut buffer = Vec::new();
         let end = loop {
             if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
                 break position + 4;
             }
-            let mut chunk = [0u8; 4096];
-            let read = timeout(WAIT, stream.read(&mut chunk))
+            let BufResult(read, chunk) = timeout(WAIT, stream.read(Vec::with_capacity(4096)))
                 .await
-                .unwrap()
                 .unwrap();
+            let read = read.unwrap();
             assert!(read > 0, "upgrade response closed early");
             buffer.extend_from_slice(&chunk[..read]);
         };
@@ -578,7 +577,7 @@ impl RawSocket {
                 .enumerate()
                 .map(|(index, byte)| byte ^ mask[index % 4]),
         );
-        let _ = self.stream.write_all(&out).await;
+        let _ = self.stream.write_all(out).await.0;
     }
 
     pub async fn receive(&mut self) -> Received {
@@ -603,9 +602,10 @@ impl RawSocket {
                     _ => continue,
                 }
             }
-            let mut chunk = [0u8; 8192];
-            match timeout(wait, self.stream.read(&mut chunk)).await {
-                Ok(Ok(read)) if read > 0 => self.buffer.extend_from_slice(&chunk[..read]),
+            match timeout(wait, self.stream.read(Vec::with_capacity(8192))).await {
+                Ok(BufResult(Ok(read), chunk)) if read > 0 => {
+                    self.buffer.extend_from_slice(&chunk[..read])
+                }
                 Ok(_) => return Some(Received::Eof),
                 Err(_) => return None,
             }
@@ -1181,8 +1181,8 @@ pub const UNWIRED: &str = "/unwired";
 
 pub struct Script {
     reply: Mutex<Option<String>>,
-    gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    started: tokio::sync::Notify,
+    gate: Mutex<Option<Arc<maitake_sync::WaitQueue>>>,
+    started: maitake_sync::WaitQueue,
     requests: Mutex<Vec<(String, String)>>,
     interrupted: std::sync::atomic::AtomicUsize,
 }
@@ -1192,16 +1192,17 @@ impl Script {
         *self.reply.lock().unwrap() = text.map(str::to_owned);
     }
 
-    pub fn hold(&self) -> Arc<tokio::sync::Notify> {
-        let gate = Arc::new(tokio::sync::Notify::new());
+    pub fn hold(&self) -> Arc<maitake_sync::WaitQueue> {
+        let gate = Arc::new(maitake_sync::WaitQueue::new());
         *self.gate.lock().unwrap() = Some(gate.clone());
         gate
     }
 
     pub async fn started(&self) {
-        timeout(WAIT, self.started.notified())
+        timeout(WAIT, self.started.wait())
             .await
-            .expect("the helper received no request");
+            .expect("the helper received no request")
+            .unwrap();
     }
 
     pub fn requests(&self) -> Vec<(String, String)> {
@@ -1223,7 +1224,7 @@ pub fn script(session: &str) -> Arc<Script> {
             Arc::new(Script {
                 reply: Mutex::new(None),
                 gate: Mutex::new(None),
-                started: tokio::sync::Notify::new(),
+                started: maitake_sync::WaitQueue::new(),
                 requests: Mutex::new(Vec::new()),
                 interrupted: std::sync::atomic::AtomicUsize::new(0),
             })
@@ -1262,12 +1263,12 @@ impl Generate for Scripted {
                 .lock()
                 .unwrap()
                 .push((request.source.to_owned(), request.user.clone()));
-            script.started.notify_one();
+            script.started.wake();
             let gate = script.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
-                tokio::select! {
-                    _ = gate.notified() => {}
-                    _ = request.cancellation.cancelled() => {
+                futures_util::select! {
+                    _ = gate.wait().fuse() => {}
+                    _ = request.cancellation.cancelled().fuse() => {
                         script.interrupted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         return None;
                     }
@@ -1412,15 +1413,15 @@ pub async fn insert_session_of(project: &str, id: &str, directory: &str, workspa
 
 pub struct RuntimeLog {
     lines: Arc<Mutex<Vec<u8>>>,
-    written: Arc<tokio::sync::Notify>,
+    written: Arc<maitake_sync::WaitQueue>,
 }
 
-struct RuntimeLogWriter(Arc<Mutex<Vec<u8>>>, Arc<tokio::sync::Notify>);
+struct RuntimeLogWriter(Arc<Mutex<Vec<u8>>>, Arc<maitake_sync::WaitQueue>);
 
 impl std::io::Write for RuntimeLogWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
-        self.1.notify_waiters();
+        self.1.wake_all();
         Ok(bytes.len())
     }
 
@@ -1433,7 +1434,7 @@ pub fn runtime_log() -> &'static RuntimeLog {
     static LOG: OnceLock<RuntimeLog> = OnceLock::new();
     LOG.get_or_init(|| {
         let lines = Arc::new(Mutex::new(Vec::new()));
-        let written = Arc::new(tokio::sync::Notify::new());
+        let written = Arc::new(maitake_sync::WaitQueue::new());
         let (output, signal) = (lines.clone(), written.clone());
         tracing::subscriber::set_global_default(
             tracing_subscriber::fmt()
@@ -1467,13 +1468,12 @@ impl RuntimeLog {
     pub async fn wait_for(&self, expected: &[&str]) -> String {
         timeout(Duration::from_secs(10), async {
             loop {
-                let written = self.written.notified();
-                tokio::pin!(written);
-                written.as_mut().enable();
+                let mut written = std::pin::pin!(self.written.wait());
+                let _ = written.as_mut().subscribe();
                 if let Some(line) = self.line(expected) {
                     return line;
                 }
-                written.await;
+                let _ = written.await;
             }
         })
         .await

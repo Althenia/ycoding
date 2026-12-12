@@ -57,7 +57,7 @@ impl Locations for UnusedLocations {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sent_deletion_projects_and_replays_once_with_only_trusted_direct_ownership() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -153,7 +153,7 @@ async fn sent_deletion_projects_and_replays_once_with_only_trusted_direct_owners
     assert_eq!(replay.message(&plugin.id).unwrap(), plugin_message);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sent_deletion_refusals_leave_the_transcript_inbox_and_log_unchanged() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -233,7 +233,7 @@ async fn sent_deletion_refusals_leave_the_transcript_inbox_and_log_unchanged() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_and_steering_change_only_unconsumed_user_inputs() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -316,7 +316,7 @@ async fn removal_and_steering_change_only_unconsumed_user_inputs() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn withdrawal_and_promotion_share_one_inbox_lock() {
     let store = support::store();
     let service = Service::new(store.client());
@@ -327,7 +327,7 @@ async fn withdrawal_and_promotion_share_one_inbox_lock() {
         r#"{"type":"user","data":{"text":"race"},"delivery":"queue"}"#,
     )
     .await;
-    let (removed, promoted) = tokio::join!(
+    let (removed, promoted) = futures_util::join!(
         service.control_pending(&one, &id, Control::Remove, 20),
         service.promote_next_queued(&one, 21)
     );

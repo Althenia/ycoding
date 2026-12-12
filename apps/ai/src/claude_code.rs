@@ -8,7 +8,7 @@ use crate::{
     provider_error::{AuthenticationKind, Reason},
     route::{Executor, Prepared, Protocol, Route, StreamParser},
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
@@ -780,7 +780,7 @@ impl Protocol for ClaudeCode {
         &'a self,
         executor: &'a Executor,
         prepared: &'a mut Prepared,
-    ) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, Error>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<cyper::Response, Error>> + Send + 'a>> {
         Box::pin(async move {
             if prepared.url.path() == "/v1/messages"
                 && !prepared.url.query_pairs().any(|(name, _)| name == "beta")

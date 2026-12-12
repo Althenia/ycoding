@@ -280,22 +280,22 @@ async fn assertions(source: &str) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn promise_test262_direct_assertions() {
     assertions(include_str!("code-mode-corpora/promise-test262.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callback_direct_assertions() {
     assertions(include_str!("code-mode-corpora/callbacks.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn parity_direct_assertions() {
     assertions(include_str!("code-mode-corpora/parity.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn string_core_complete_test262_vectors() {
     let JsonValue::Array(cases) =
         ycoding_schema::parse_json(include_str!("string-core-corpus.json")).unwrap()
@@ -335,7 +335,7 @@ async fn string_core_complete_test262_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn regexp_math_test262_assertions() {
     assertions(include_str!(
         "code-mode-corpora/regexp-math-test262.test.ts"
@@ -343,22 +343,22 @@ async fn regexp_math_test262_assertions() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lexical_test262_assertions() {
     assertions(include_str!("code-mode-corpora/lexical-test262.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn groupby_test262_assertions() {
     assertions(include_str!("code-mode-corpora/groupby-test262.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn date_test262_assertions() {
     assertions(include_str!("code-mode-corpora/date-test262.test.ts")).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn set_methods_test262_assertions() {
     assertions(include_str!(
         "code-mode-corpora/set-methods-test262.test.ts"
@@ -366,7 +366,7 @@ async fn set_methods_test262_assertions() {
     .await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn string_regexp_test262_vectors() {
     let runtime = Runtime::new(
         Arc::new(Host),
@@ -392,7 +392,7 @@ async fn string_regexp_test262_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn string_search_test262_vectors() {
     let runtime = Runtime::new(
         Arc::new(Host),
@@ -418,7 +418,7 @@ async fn string_search_test262_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn array_core_test262_vectors() {
     let cases = literals(include_str!("code-mode-corpora/array-core-test262.test.ts"));
     assert!(!cases.is_empty());
@@ -438,7 +438,7 @@ async fn array_core_test262_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn array_callbacks_test262_vectors() {
     let cases = literals(include_str!(
         "code-mode-corpora/array-callbacks-test262.test.ts"
@@ -460,7 +460,7 @@ async fn array_callbacks_test262_vectors() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn array_callbacks_test262_additional_cases() {
     let runtime = runtime();
     for (name, code, expected) in [

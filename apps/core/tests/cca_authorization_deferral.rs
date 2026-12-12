@@ -297,7 +297,7 @@ fn set_modes(h: &Harness, permissions: &str, guardrails: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_explicit_deferral_reuses_filtered_fingerprint_without_a_human_waiter() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(1);
@@ -353,7 +353,7 @@ async fn permission_explicit_deferral_reuses_filtered_fingerprint_without_a_huma
     h.assert_no_delivery();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_fingerprint_keeps_execution_metadata_and_session_scope() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -389,16 +389,16 @@ async fn permission_fingerprint_keeps_execution_metadata_and_session_scope() {
     assert_eq!(h.items().len(), 3);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn simultaneous_executor_deferrals_reuse_one_family_capped_item() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(1);
-    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let barrier = Arc::new(async_lock::Barrier::new(2));
     let spawn = |id: &str| {
         let service = service.clone();
         let barrier = barrier.clone();
         let request = request(&h.root, id, "one");
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             barrier.wait().await;
             service.assert_deferred(request, None).await
         })
@@ -421,7 +421,7 @@ async fn simultaneous_executor_deferrals_reuse_one_family_capped_item() {
     assert!(service.list().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_rules_and_auto_settle_before_explicit_deferral() {
     for (mode, effect) in [("manual", "allow"), ("manual", "deny"), ("auto", "ask")] {
         let h = Harness::new(mode, "manual");
@@ -440,7 +440,7 @@ async fn permission_rules_and_auto_settle_before_explicit_deferral() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_executor_decisions_are_one_shot_and_do_not_prompt_wake_or_reconcile() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -484,7 +484,7 @@ async fn permission_executor_decisions_are_one_shot_and_do_not_prompt_wake_or_re
     h.assert_no_delivery();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_explicit_full_and_unavailable_remain_typed() {
     let h = Harness::new("manual", "manual");
     assert_eq!(
@@ -506,7 +506,7 @@ async fn permission_explicit_full_and_unavailable_remain_typed() {
     assert!(h.items().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_permission_assert_keeps_pending_wait_and_cancellation() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -521,7 +521,7 @@ async fn ordinary_permission_assert_keeps_pending_wait_and_cancellation() {
     assert!(h.items().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_auto_admits_deferred_ordinary_and_explicit_requests() {
     let h = Harness::new("auto", "manual");
     let service = h.permissions(16);
@@ -541,7 +541,7 @@ async fn permission_auto_admits_deferred_ordinary_and_explicit_requests() {
     assert_eq!(h.emitted("permission.asked"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_explicit_manual_and_custom_reviews_never_wait_for_clients() {
     for (command, custom) in [
         ("touch /outside/file", None),
@@ -569,7 +569,7 @@ async fn guardrail_explicit_manual_and_custom_reviews_never_wait_for_clients() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_auto_approves_configured_ask_reviews_but_never_a_deny() {
     for (custom, command) in [
         (None, "touch /outside/file"),
@@ -596,7 +596,7 @@ async fn guardrail_auto_approves_configured_ask_reviews_but_never_a_deny() {
     assert!(h.items().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_executor_grant_and_rejection_do_not_enqueue_or_replay_actions() {
     let h = Harness::new("manual", "manual");
     let service = h.guardrails(16, None);
@@ -636,7 +636,7 @@ async fn guardrail_executor_grant_and_rejection_do_not_enqueue_or_replay_actions
     h.assert_no_delivery();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn guardrail_full_and_missing_review_service_do_not_approve() {
     let h = Harness::new("manual", "manual");
     assert_eq!(
@@ -684,7 +684,7 @@ async fn guardrail_full_and_missing_review_service_do_not_approve() {
     assert!(h.items().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_guardrail_assert_keeps_pending_wait_and_cancellation() {
     let h = Harness::new("manual", "manual");
     let service = h.guardrails(16, None);
@@ -700,7 +700,7 @@ async fn ordinary_guardrail_assert_keeps_pending_wait_and_cancellation() {
     assert!(h.items().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn permission_explicit_denies_precede_unconsumed_review_grants() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -735,7 +735,7 @@ async fn permission_explicit_denies_precede_unconsumed_review_grants() {
     assert_eq!(h.emitted("permission.asked"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_permissions_admit_a_request_a_human_rejected_before() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -759,7 +759,7 @@ async fn auto_permissions_admit_a_request_a_human_rejected_before() {
     assert_eq!(h.emitted("permission.asked"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn auto_permissions_admit_a_request_marked_require_explicit_decision() {
     let h = Harness::new("auto", "manual");
     let service = h.permissions(16);
@@ -775,7 +775,7 @@ async fn auto_permissions_admit_a_request_marked_require_explicit_decision() {
     assert_eq!(h.emitted("permission.asked"), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn withdrawn_executor_items_do_not_suppress_a_new_deferral() {
     let h = Harness::new("manual", "manual");
     let service = h.permissions(16);
@@ -808,7 +808,7 @@ async fn withdrawn_executor_items_do_not_suppress_a_new_deferral() {
     assert_eq!(h.items().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closed_review_store_returns_store_error_instead_of_deferral_or_approval() {
     let h = Harness::new("manual", "manual");
     let session = h.root.clone();

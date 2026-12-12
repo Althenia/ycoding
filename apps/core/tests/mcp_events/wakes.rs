@@ -17,8 +17,8 @@ use ycoding_core::{
 
 struct PausedCallback {
     callback: Arc<Callback>,
-    started: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+    started: maitake_sync::WaitQueue,
+    release: maitake_sync::WaitQueue,
     first: AtomicBool,
 }
 
@@ -32,22 +32,22 @@ impl Transport for PausedCallback {
             if !request.body.contains("\"verification\"")
                 && self.first.swap(false, Ordering::AcqRel)
             {
-                self.started.notify_one();
-                self.release.notified().await;
+                self.started.wake();
+                let _ = self.release.wait().await;
             }
             self.callback.send(request, cancellation).await
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn notifications_arriving_during_delivery_are_not_lost() {
     let fixture = Fixture::new();
     fixture.subscribe("session.completed").await;
     let callback = Arc::new(PausedCallback {
         callback: fixture.callback.clone(),
-        started: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
+        started: maitake_sync::WaitQueue::new(),
+        release: maitake_sync::WaitQueue::new(),
         first: AtomicBool::new(true),
     });
     let service = Arc::new(Service::new(Dependencies {
@@ -70,8 +70,9 @@ async fn notifications_arriving_during_delivery_are_not_lost() {
     service
         .start(Feed::attach(&fixture.store.client()))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), callback.started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(3), callback.started.wait())
         .await
+        .unwrap()
         .unwrap();
     for n in 0..2 {
         service
@@ -83,13 +84,13 @@ async fn notifications_arriving_during_delivery_are_not_lost() {
             .await
             .unwrap();
     }
-    callback.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    callback.release.wake();
+    ycoding_core::exec::timeout(Duration::from_secs(3), async {
         loop {
             if fixture.callback.deliveries().len() == 3 {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await

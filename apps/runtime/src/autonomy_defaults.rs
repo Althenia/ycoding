@@ -35,7 +35,7 @@ fn view(defaults: &Defaults) -> v5::AutonomyDefaultsInfo {
 
 async fn read(core: &Core) -> Result<Defaults, Failure> {
     let configuration = configuration(core)?;
-    tokio::task::spawn_blocking(move || configuration.autonomy_defaults())
+    ycoding_core::exec::spawn_blocking(move || configuration.autonomy_defaults())
         .await
         .map_err(|_| Failure::Unavailable("Autonomy defaults are unavailable".into()))?
         .map_err(|_| Failure::Unavailable("Global configuration is unavailable".into()))
@@ -64,7 +64,7 @@ pub async fn set(
     };
     let configuration = configuration(invocation.core()?)?;
     let written =
-        tokio::task::spawn_blocking(move || configuration.write_autonomy_defaults(change))
+        ycoding_core::exec::spawn_blocking(move || configuration.write_autonomy_defaults(change))
             .await
             .map_err(|_| Failure::Unavailable("Autonomy defaults are unavailable".into()))?
             .map_err(Failure::ConfigurationWrite)?;

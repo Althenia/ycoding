@@ -1,12 +1,13 @@
-use reqwest::header::{HeaderMap, HeaderValue};
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use http::header::{HeaderMap, HeaderName, HeaderValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
 };
 use ycoding_ai::{
     auth::Secret,
@@ -57,19 +58,19 @@ fn markers(value: &serde_json::Value) -> Vec<serde_json::Value> {
 fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() {
     let incoming = HeaderMap::from_iter([
         (
-            reqwest::header::HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("x-api-key"),
             HeaderValue::from_static("fixture-discard"),
         ),
         (
-            reqwest::header::HeaderName::from_static("anthropic-beta"),
+            HeaderName::from_static("anthropic-beta"),
             HeaderValue::from_static(" custom-feature, oauth-2025-04-20,custom-feature "),
         ),
         (
-            reqwest::header::HeaderName::from_static("x-session-id"),
+            HeaderName::from_static("x-session-id"),
             HeaderValue::from_static("ses_fixed"),
         ),
         (
-            reqwest::header::HeaderName::from_static("x-stainless-timeout"),
+            HeaderName::from_static("x-stainless-timeout"),
             HeaderValue::from_static("42"),
         ),
     ]);
@@ -153,7 +154,7 @@ fn managed_headers_required_model_betas_overrides_and_claude_code_fingerprint() 
     }
     let overrides = HeaderMap::from_iter(expected.iter().map(|(name, _)| {
         (
-            reqwest::header::HeaderName::from_static(name),
+            HeaderName::from_static(name),
             HeaderValue::from_static("explicit-value"),
         )
     }));
@@ -303,29 +304,27 @@ fn usage_headers_preserve_unreported_validate_and_normalize_only_allowed_fields(
     assert_eq!(empty.observed_at.get(), 0);
     let headers = HeaderMap::from_iter([
         (
-            reqwest::header::HeaderName::from_static("anthropic-ratelimit-unified-5h-utilization"),
+            HeaderName::from_static("anthropic-ratelimit-unified-5h-utilization"),
             HeaderValue::from_static("0.42"),
         ),
         (
-            reqwest::header::HeaderName::from_static("anthropic-ratelimit-unified-5h-reset"),
+            HeaderName::from_static("anthropic-ratelimit-unified-5h-reset"),
             HeaderValue::from_static("1767225600"),
         ),
         (
-            reqwest::header::HeaderName::from_static("anthropic-ratelimit-unified-7d-limit"),
+            HeaderName::from_static("anthropic-ratelimit-unified-7d-limit"),
             HeaderValue::from_static("100"),
         ),
         (
-            reqwest::header::HeaderName::from_static("anthropic-ratelimit-unified-7d-remaining"),
+            HeaderName::from_static("anthropic-ratelimit-unified-7d-remaining"),
             HeaderValue::from_static("25"),
         ),
         (
-            reqwest::header::HeaderName::from_static(
-                "anthropic-ratelimit-unified-overage-utilization",
-            ),
+            HeaderName::from_static("anthropic-ratelimit-unified-overage-utilization"),
             HeaderValue::from_static("0.1"),
         ),
         (
-            reqwest::header::HeaderName::from_static("private-account"),
+            HeaderName::from_static("private-account"),
             HeaderValue::from_static("fixture-private"),
         ),
     ]);
@@ -583,7 +582,7 @@ fn claude_code_server_tool_errors_are_provider_executed_results() {
 struct Fixture {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<compio::runtime::JoinHandle<()>>,
 }
 impl Fixture {
     async fn new(responses: Vec<(u16, &'static str)>) -> Self {
@@ -597,17 +596,17 @@ impl Fixture {
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let captured = requests.clone();
-        let task = tokio::spawn(async move {
+        let task = compio::runtime::spawn(async move {
             for (index, (status, response)) in responses.into_iter().enumerate() {
                 let (mut socket, _) =
-                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                    compio::time::timeout(Duration::from_secs(10), listener.accept())
                         .await
                         .unwrap()
                         .unwrap();
                 let mut bytes = Vec::new();
                 loop {
-                    let mut chunk = [0; 4096];
-                    let count = socket.read(&mut chunk).await.unwrap();
+                    let BufResult(res, chunk) = socket.read(Vec::with_capacity(4096)).await;
+                    let count = res.unwrap();
                     assert!(count > 0);
                     bytes.extend_from_slice(&chunk[..count]);
                     if let Some(end) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
@@ -627,9 +626,13 @@ impl Fixture {
                 let request = String::from_utf8(bytes).unwrap();
                 validate(index, &request);
                 captured.lock().unwrap().push(request);
-                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nanthropic-ratelimit-unified-5h-utilization: 0.42\r\nConnection: close\r\n\r\n", response.len()).as_bytes()).await.unwrap();
+                socket
+                    .write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nanthropic-ratelimit-unified-5h-utilization: 0.42\r\nConnection: close\r\n\r\n", response.len()))
+                    .await
+                    .0
+                    .unwrap();
                 for chunk in response.as_bytes().chunks(7) {
-                    socket.write_all(chunk).await.unwrap();
+                    socket.write_all(chunk.to_vec()).await.0.unwrap();
                 }
             }
         });
@@ -645,9 +648,7 @@ impl Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Some(task) = &self.task {
-            task.abort();
-        }
+        let _ = self.task.take();
     }
 }
 const SUCCESS: &str = "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":4,\"cache_read_input_tokens\":3}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"mcp_Lookup\",\"input\":{}}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"ไทย\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
@@ -674,7 +675,7 @@ fn request(fixture: &Fixture, account: Arc<FixtureAccount>) -> Request {
     request
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_signed_replay_does_not_enable_binding_controls() {
     let account = Arc::new(FixtureAccount::default());
     let mut fixture = Fixture::new(vec![(200, SUCCESS)]).await;
@@ -713,7 +714,7 @@ async fn unchanged_signed_replay_does_not_enable_binding_controls() {
     assert!(body["thinking"].get("block_binding").is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn disabled_thinking_does_not_retry_binding_rejection() {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
     let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
@@ -735,7 +736,7 @@ async fn disabled_thinking_does_not_retry_binding_rejection() {
     assert!(body["thinking"].get("block_binding").is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn between_tools_thinking_does_not_retry_binding_rejection() {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
     let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
@@ -757,7 +758,7 @@ async fn between_tools_thinking_does_not_retry_binding_rejection() {
     assert!(body["thinking"].get("block_binding").is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn manual_thinking_does_not_retry_binding_rejection() {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
     let mut fixture = Fixture::new(vec![(400, MISMATCH)]).await;
@@ -781,7 +782,7 @@ async fn manual_thinking_does_not_retry_binding_rejection() {
     assert!(body["thinking"].get("block_binding").is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn mismatch_phrase_outside_error_message_is_not_retried() {
     const INVALID: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request"},"unrelated":"The block is bound to a different conversation"}"#;
     let mut fixture = Fixture::new(vec![(400, INVALID)]).await;
@@ -797,7 +798,7 @@ async fn mismatch_phrase_outside_error_message_is_not_retried() {
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn final_input_transformations_override_stream_start() {
     const START: &str = concat!(
         "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}\n\n",
@@ -846,7 +847,7 @@ async fn final_input_transformations_override_stream_start() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unrelated_bad_request_is_not_retried() {
     const INVALID: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request body"}}"#;
     let mut fixture = Fixture::new(vec![(400, INVALID)]).await;
@@ -862,7 +863,7 @@ async fn unrelated_bad_request_is_not_retried() {
     assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn binding_rejection_is_retried_at_most_once() {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"The block is bound to a different conversation"}}"#;
     let mut fixture = Fixture::new(vec![(400, MISMATCH), (400, MISMATCH)]).await;
@@ -889,7 +890,7 @@ async fn binding_rejection_is_retried_at_most_once() {
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 #[rustfmt::skip]
 async fn binding_rejection_retries_the_real_claude_code_route_once() {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
@@ -926,7 +927,7 @@ async fn binding_rejection_retries_the_real_claude_code_route_once() {
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn binding_rejection_retries_the_real_claude_code_route_once_and_reports_input_transformations()
  {
     const MISMATCH: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation."}}"#;
@@ -1024,7 +1025,7 @@ async fn binding_rejection_retries_the_real_claude_code_route_once_and_reports_i
     assert_eq!(betas(&requests[2]), betas(&requests[1]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn signature_error_without_bound_conversation_phrase_is_not_retried() {
     const INVALID_SIGNATURE: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block."}}"#;
     let mut fixture = Fixture::new(vec![(400, INVALID_SIGNATURE)]).await;
@@ -1042,7 +1043,7 @@ async fn signature_error_without_bound_conversation_phrase_is_not_retried() {
     assert!(!requests[0].contains("thinking-binding-controls-2026-08-01"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn streaming_flow_restores_names_usage_and_best_effort_observation() {
     let account = Arc::new(FixtureAccount {
         observer_fails: true,
@@ -1090,7 +1091,7 @@ async fn streaming_flow_restores_names_usage_and_best_effort_observation() {
     assert_eq!(account.observations.lock().unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn provider_recovery_claude_code_requires_message_stop_after_delta() {
     let account = Arc::new(FixtureAccount::default());
     let incomplete = SUCCESS
@@ -1117,7 +1118,7 @@ async fn provider_recovery_claude_code_requires_message_stop_after_delta() {
     fixture.finish().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn single_changed_token_401_retry_preserves_request_and_observes_only_final_response() {
     let account = Arc::new(FixtureAccount {
         rotated: Some("fixture-rotated"),
@@ -1145,7 +1146,7 @@ async fn single_changed_token_401_retry_preserves_request_and_observes_only_fina
     assert_eq!(account.observations.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unchanged_or_failed_refresh_preserves_401_without_replay_and_redacts_credentials() {
     for rotated in [Some("fixture-first"), None] {
         let account = Arc::new(FixtureAccount {
@@ -1167,7 +1168,7 @@ async fn unchanged_or_failed_refresh_preserves_401_without_replay_and_redacts_cr
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn long_context_retries_once_without_changing_cache_markers_and_stops_on_repeat() {
     for final_reply in [
         (200, SUCCESS),
@@ -1214,7 +1215,7 @@ async fn long_context_retries_once_without_changing_cache_markers_and_stops_on_r
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unavailable_account_fails_before_http() {
     let account = Arc::new(FixtureAccount {
         unavailable: true,
@@ -1229,7 +1230,7 @@ async fn unavailable_account_fails_before_http() {
     assert!(fixture.requests.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn beta_query_preserves_explicit_values_and_only_defaults_the_messages_path() {
     for explicit in [true, false] {
         let account = Arc::new(FixtureAccount::default());
@@ -1256,7 +1257,7 @@ async fn beta_query_preserves_explicit_values_and_only_defaults_the_messages_pat
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn debug_events_exclude_credential_material_and_tighten_existing_file_permissions() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -1323,7 +1324,7 @@ async fn debug_events_exclude_credential_material_and_tighten_existing_file_perm
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn claude_code_non_interactive_helper_does_not_strip_one_hour_beta_from_interactive_step() {
     let account = Arc::new(FixtureAccount {
         profile_source: Some("fixture-one-hour-beta-source".into()),

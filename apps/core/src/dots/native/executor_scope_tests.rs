@@ -11,7 +11,8 @@ use crate::{
     resources::{config, credential},
 };
 use std::collections::BTreeMap;
-use tokio::sync::oneshot;
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use ycoding_schema::{location, model, parse_json};
 
 #[derive(Default)]
@@ -529,7 +530,7 @@ fn session_count(fixture: &Fixture) -> usize {
         .len()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_authority_is_connection_bound_without_creating_a_session() {
     let fixture = Fixture::new().await;
     let before = session_count(&fixture);
@@ -594,7 +595,7 @@ async fn direct_authority_is_connection_bound_without_creating_a_session() {
     assert!(second.current()().await.is_ok());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn direct_grant_lifecycle_preserves_create_identity_and_exact_root_scope() {
     let fixture = Fixture::new().await;
     let authority = fixture
@@ -682,7 +683,7 @@ async fn direct_grant_lifecycle_preserves_create_identity_and_exact_root_scope()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authorization_current_survives_publication_and_closes_grants_once() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
@@ -706,7 +707,7 @@ async fn authorization_current_survives_publication_and_closes_grants_once() {
     assert_eq!(fixture.backend.listeners.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn library_uses_published_entry_session_principal_and_roots() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
@@ -738,15 +739,14 @@ async fn library_uses_published_entry_session_principal_and_roots() {
     assert_eq!(fixture.library.backend.closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn library_rechecks_after_factory_and_does_not_open_a_retired_backend() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
     let factory = handle.library().unwrap();
     let (started, release) = fixture.library.factory_pause.arm();
-    let opening = factory.open(input());
-    tokio::pin!(opening);
-    tokio::select! { _ = started => {}, result = &mut opening => panic!("factory did not wait: {}", result.is_ok()) }
+    let mut opening = std::pin::pin!(factory.open(input()).fuse());
+    futures_util::select! { _ = started.fuse() => {}, result = opening => panic!("factory did not wait: {}", result.is_ok()) }
     fixture.rotate_access().await;
     release.send(()).unwrap();
     assert!(opening.await.is_err());
@@ -755,27 +755,25 @@ async fn library_rechecks_after_factory_and_does_not_open_a_retired_backend() {
     handle.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn library_rechecks_after_open_and_closes_the_retired_process() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
     let factory = handle.library().unwrap();
     let (started, release) = fixture.library.open_pause.arm();
-    let opening = factory.open(input());
-    tokio::pin!(opening);
-    tokio::select! { _ = started => {}, result = &mut opening => panic!("open did not wait: {}", result.is_ok()) }
-    let closing = handle.close();
-    tokio::pin!(closing);
-    tokio::select! { biased; _ = &mut closing => panic!("close did not retain the opening owner"), _ = std::future::ready(()) => {} }
+    let mut opening = std::pin::pin!(factory.open(input()).fuse());
+    futures_util::select! { _ = started.fuse() => {}, result = opening => panic!("open did not wait: {}", result.is_ok()) }
+    let mut closing = std::pin::pin!(handle.close().fuse());
+    futures_util::select_biased! { _ = closing => panic!("close did not retain the opening owner"), _ = std::future::ready(()).fuse() => {} }
     assert!(fixture.check()().await.is_err());
     release.send(()).unwrap();
-    let (opened, closed) = tokio::join!(opening, closing);
+    let (opened, closed) = futures_util::join!(opening, closing);
     assert!(opened.is_err());
     closed.unwrap();
     assert_eq!(fixture.library.backend.closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn library_rechecks_after_backend_check_and_call() {
     for during_call in [false, true] {
         let fixture = Fixture::new().await;
@@ -786,9 +784,8 @@ async fn library_rechecks_after_backend_check_and_call() {
         } else {
             fixture.library.backend.check_pause.arm()
         };
-        let call = process.call("synthetic", Value::Null);
-        tokio::pin!(call);
-        tokio::select! { _ = started => {}, result = &mut call => panic!("backend did not wait: {}", result.is_ok()) }
+        let mut call = std::pin::pin!(process.call("synthetic", Value::Null).fuse());
+        futures_util::select! { _ = started.fuse() => {}, result = call => panic!("backend did not wait: {}", result.is_ok()) }
         fixture.change(|row| row.time_archived = Some(2));
         release.send(()).unwrap();
         assert!(call.await.is_err());
@@ -800,7 +797,7 @@ async fn library_rechecks_after_backend_check_and_call() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn access_configuration_profile_account_and_generation_rotation_retire_currentness() {
     for rotation in 0..5 {
         let fixture = Fixture::new().await;
@@ -837,7 +834,7 @@ async fn access_configuration_profile_account_and_generation_rotation_retire_cur
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn session_location_workspace_project_archive_parent_and_replacement_reject() {
     for change in 0..6 {
         let fixture = Fixture::new().await;
@@ -858,7 +855,7 @@ async fn session_location_workspace_project_archive_parent_and_replacement_rejec
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn move_and_archive_events_do_not_revive_old_authority_after_restoration() {
     for event in ["session.moved.1", "session.archived.2", "session.deleted.2"] {
         let fixture = Fixture::new().await;
@@ -903,7 +900,7 @@ async fn move_and_archive_events_do_not_revive_old_authority_after_restoration()
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shared_handles_keep_authority_until_last_release_without_reviving_old_entries() {
     let fixture = Fixture::new().await;
     let first = fixture.scope().await;
@@ -922,18 +919,20 @@ async fn shared_handles_keep_authority_until_last_release_without_reviving_old_e
     replacement.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_authorization_and_cancelled_construction_publish_nothing() {
     for cancelled in [false, true] {
         let fixture = Fixture::new().await;
         if cancelled {
             let (started, release) = fixture.services.authorization_pause.arm();
             {
-                let constructing = fixture
-                    .scopes
-                    .scope(fixture.key.clone(), Kind::Thread, None);
-                tokio::pin!(constructing);
-                tokio::select! { _ = started => {}, result = &mut constructing => panic!("construction did not wait: {}", result.is_ok()) }
+                let mut constructing = std::pin::pin!(
+                    fixture
+                        .scopes
+                        .scope(fixture.key.clone(), Kind::Thread, None)
+                        .fuse()
+                );
+                futures_util::select! { _ = started.fuse() => {}, result = constructing => panic!("construction did not wait: {}", result.is_ok()) }
             }
             drop(release);
         } else {
@@ -952,15 +951,17 @@ async fn failed_authorization_and_cancelled_construction_publish_nothing() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rotation_during_authorization_closes_unpublished_owner() {
     let fixture = Fixture::new().await;
     let (started, release) = fixture.services.authorization_pause.arm();
-    let constructing = fixture
-        .scopes
-        .scope(fixture.key.clone(), Kind::Thread, None);
-    tokio::pin!(constructing);
-    tokio::select! { _ = started => {}, result = &mut constructing => panic!("construction did not wait: {}", result.is_ok()) }
+    let mut constructing = std::pin::pin!(
+        fixture
+            .scopes
+            .scope(fixture.key.clone(), Kind::Thread, None)
+            .fuse()
+    );
+    futures_util::select! { _ = started.fuse() => {}, result = constructing => panic!("construction did not wait: {}", result.is_ok()) }
     fixture.rotate_access().await;
     release.send(()).unwrap();
     assert!(constructing.await.is_err());
@@ -973,7 +974,7 @@ async fn rotation_during_authorization_closes_unpublished_owner() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_library_factory_and_open_publish_no_process_owner() {
     for fail_factory in [false, true] {
         let fixture = Fixture::new().await;
@@ -994,15 +995,14 @@ async fn failed_library_factory_and_open_publish_no_process_owner() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn closing_process_rejects_work_before_backend_close_settles() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
     let process = handle.library().unwrap().open(input()).await.unwrap();
     let (started, release) = fixture.library.backend.close_pause.arm();
-    let closing = process.close();
-    tokio::pin!(closing);
-    tokio::select! { _ = started => {}, _ = &mut closing => panic!("close did not wait") }
+    let mut closing = std::pin::pin!(process.close().fuse());
+    futures_util::select! { _ = started.fuse() => {}, _ = closing => panic!("close did not wait") }
     assert!(process.check().await.is_err());
     assert!(process.call("synthetic", Value::Null).await.is_err());
     release.send(()).unwrap();
@@ -1011,7 +1011,7 @@ async fn closing_process_rejects_work_before_backend_close_settles() {
     assert_eq!(fixture.library.backend.closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancelled_last_close_resumes_backend_and_authorization_cleanup_once() {
     for during_authorization in [false, true] {
         let fixture = Fixture::new().await;
@@ -1024,9 +1024,8 @@ async fn cancelled_last_close_resumes_backend_and_authorization_cleanup_once() {
             fixture.library.backend.close_pause.arm()
         };
         {
-            let closing = handle.close();
-            tokio::pin!(closing);
-            tokio::select! { _ = started => {}, _ = &mut closing => panic!("close did not wait") }
+            let mut closing = std::pin::pin!(handle.close().fuse());
+            futures_util::select! { _ = started.fuse() => {}, _ = closing => panic!("close did not wait") }
         }
         release.send(()).unwrap();
         assert!(fixture.check()().await.is_err());
@@ -1037,7 +1036,7 @@ async fn cancelled_last_close_resumes_backend_and_authorization_cleanup_once() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn library_cleanup_failure_is_reported_by_process_and_scope_close() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
@@ -1054,7 +1053,7 @@ async fn library_cleanup_failure_is_reported_by_process_and_scope_close() {
     assert_eq!(fixture.authorization().closes.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callbacks_and_library_do_not_retain_entry_or_scope_cycles() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
@@ -1084,7 +1083,7 @@ async fn callbacks_and_library_do_not_retain_entry_or_scope_cycles() {
     drop(transcript);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dropping_scope_owner_retires_callbacks_without_reference_cycles() {
     let fixture = Fixture::new().await;
     let handle = fixture.scope().await;
@@ -1102,7 +1101,7 @@ async fn dropping_scope_owner_retires_callbacks_without_reference_cycles() {
     assert!(current().await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executor_scope_created_session_emits_bound_scope() {
     let fixture = Fixture::new().await;
     let handle = fixture

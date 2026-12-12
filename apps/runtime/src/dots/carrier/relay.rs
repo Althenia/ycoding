@@ -10,6 +10,9 @@ use super::{
 #[path = "relay_shutdown_tests.rs"]
 mod shutdown_tests;
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use maitake_sync::WaitQueue;
+use see::sync as watch;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
@@ -18,12 +21,12 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
 };
-use tokio::{
-    sync::{Notify, watch},
-    task::{Id, JoinError, JoinSet},
+use ycoding_core::{
+    dots::noise,
+    exec::{TaskError, TaskHandle, spawn},
 };
-use ycoding_core::dots::noise;
 
 pub const MAX_ACTIVE_STREAMS: usize = 128;
 pub const MAX_FAILED_HANDSHAKES: u32 = 8;
@@ -163,40 +166,51 @@ impl std::fmt::Display for CloseFailed {
 
 impl std::error::Error for CloseFailed {}
 
+struct TrackedTask {
+    task: u64,
+    worker: Worker,
+    handle: TaskHandle<()>,
+}
+
+impl Future for TrackedTask {
+    type Output = (u64, Worker, Result<(), TaskError>);
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match Pin::new(&mut self.handle).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => Poll::Ready((self.task, self.worker, result)),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Tasks {
-    tasks: JoinSet<()>,
+    tasks: FuturesUnordered<TrackedTask>,
     next: u64,
-    admitted: BTreeMap<Id, (u64, Worker)>,
     failures: BTreeMap<u64, CloseFailure>,
     result: Option<Result<(), CloseFailed>>,
 }
 
 impl Tasks {
     fn spawn(&mut self, worker: Worker, future: impl Future<Output = ()> + Send + 'static) {
-        let task = self.tasks.spawn(future);
-        self.admitted.insert(task.id(), (self.next, worker));
+        let task = self.next;
         self.next += 1;
+        self.tasks.push(TrackedTask {
+            task,
+            worker,
+            handle: spawn(future),
+        });
     }
 
-    fn record(&mut self, result: Result<(Id, ()), JoinError>) {
-        match result {
-            Ok((id, ())) => {
-                self.admitted.remove(&id);
-            }
-            Err(error) => {
-                let (task, worker) = self
-                    .admitted
-                    .remove(&error.id())
-                    .expect("Relay task is owned");
-                let kind = if error.is_cancelled() {
-                    JoinFailure::Cancelled
-                } else {
-                    JoinFailure::Panic
-                };
-                self.failures
-                    .insert(task, CloseFailure { task, worker, kind });
-            }
+    fn record(&mut self, (task, worker, result): (u64, Worker, Result<(), TaskError>)) {
+        if let Err(error) = result {
+            let kind = if error.is_cancelled() {
+                JoinFailure::Cancelled
+            } else {
+                JoinFailure::Panic
+            };
+            self.failures
+                .insert(task, CloseFailure { task, worker, kind });
         }
     }
 }
@@ -219,8 +233,8 @@ struct Stream {
     closed: watch::Sender<bool>,
     inbound: Mutex<Inbound>,
     queue: Mutex<Queue>,
-    ready: Notify,
-    outbound_seq: tokio::sync::Mutex<u32>,
+    ready: WaitQueue,
+    outbound_seq: maitake_sync::Mutex<u32>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -243,7 +257,7 @@ struct Inner {
     state: Mutex<State>,
     queues: Mutex<HashMap<String, VecDeque<Frame>>>,
     tasks: Mutex<Tasks>,
-    drain: tokio::sync::Mutex<()>,
+    drain: maitake_sync::Mutex<()>,
 }
 
 pub struct Carrier {
@@ -306,9 +320,8 @@ impl Channel {
 
     pub async fn next(&self) -> Option<Vec<u8>> {
         loop {
-            let notified = self.stream.ready.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let mut notified = std::pin::pin!(self.stream.ready.wait());
+            let _ = notified.as_mut().subscribe();
             {
                 let mut queue = locked(&self.stream.queue);
                 if let Some(message) = queue.messages.pop_front() {
@@ -319,7 +332,7 @@ impl Channel {
             if *self.stream.closed.borrow() {
                 return None;
             }
-            notified.await;
+            let _ = notified.await;
         }
     }
 }
@@ -336,7 +349,7 @@ impl Carrier {
                 }),
                 queues: Mutex::new(HashMap::new()),
                 tasks: Mutex::new(Tasks::default()),
-                drain: tokio::sync::Mutex::new(()),
+                drain: maitake_sync::Mutex::new(()),
             }),
         }
     }
@@ -352,10 +365,9 @@ impl Carrier {
             return result.clone();
         }
         loop {
-            let result = std::future::poll_fn(|cx| {
-                locked(&self.inner.tasks).tasks.poll_join_next_with_id(cx)
-            })
-            .await;
+            let result =
+                std::future::poll_fn(|cx| locked(&self.inner.tasks).tasks.poll_next_unpin(cx))
+                    .await;
             let Some(result) = result else { break };
             locked(&self.inner.tasks).record(result);
         }
@@ -374,7 +386,7 @@ impl Carrier {
 impl Drop for Carrier {
     fn drop(&mut self) {
         self.inner.shutdown();
-        locked(&self.inner.tasks).tasks.abort_all();
+        locked(&self.inner.tasks).tasks = FuturesUnordered::new();
     }
 }
 
@@ -419,8 +431,8 @@ impl Inner {
         };
         if let Some(stream) = stream {
             locked(&stream.queue).bytes = 0;
-            stream.closed.send_replace(true);
-            stream.ready.notify_waiters();
+            let _ = stream.closed.send_replace(true);
+            stream.ready.wake_all();
         }
     }
 
@@ -443,10 +455,10 @@ impl Inner {
         state.pending.clear();
         let streams = std::mem::take(&mut state.streams);
         for stream in streams.into_values() {
-            stream.closed.send_replace(true);
+            let _ = stream.closed.send_replace(true);
             *locked(&stream.queue) = Queue::default();
             *locked(&stream.inbound) = Inbound::default();
-            stream.ready.notify_waiters();
+            stream.ready.wake_all();
         }
         locked(&self.queues).clear();
     }
@@ -647,8 +659,8 @@ impl Inner {
                 closed,
                 inbound: Mutex::new(Inbound::default()),
                 queue: Mutex::new(Queue::default()),
-                ready: Notify::new(),
-                outbound_seq: tokio::sync::Mutex::new(0),
+                ready: WaitQueue::new(),
+                outbound_seq: maitake_sync::Mutex::new(0),
             });
             state.next_instance += 1;
             state.streams.insert(stream_id.to_owned(), stream.clone());
@@ -742,7 +754,7 @@ impl Inner {
                 queue.bytes += message.len();
                 queue.messages.push_back(message);
                 drop(queue);
-                stream.ready.notify_waiters();
+                stream.ready.wake_all();
             }
         }
     }

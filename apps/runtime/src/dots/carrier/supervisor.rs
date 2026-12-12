@@ -27,16 +27,16 @@ pub(crate) use self::{
 
 use super::{cancelled, executor, relay};
 use futures_util::{FutureExt, future::Shared as SharedFuture};
+use see::sync as watch;
 use std::{
     panic::AssertUnwindSafe,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::{sync::watch, task::JoinHandle};
-use ycoding_core::dots::conversation::Placement;
 use ycoding_core::{
     cca::error::ExecutorError,
-    dots::{access, enrollment, native},
+    dots::{access, conversation::Placement, enrollment, native},
+    exec::{self, TaskHandle},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,7 +121,7 @@ fn off_status() -> access::TransportStatus {
 
 impl Shared {
     fn observe_connection(&self, status: access::TransportStatus) {
-        self.placement.send_replace(None);
+        let _ = self.placement.send_replace(None);
         self.publish_connection(status, None);
     }
     fn publish_connection(&self, status: access::TransportStatus, environment_id: Option<String>) {
@@ -131,13 +131,13 @@ impl Shared {
             .unwrap_or_else(|error| error.into_inner());
         connection.status = status;
         connection.environment_id = environment_id;
-        self.connection_change.send_replace(());
+        self.connection_change.send_modify(|_| {});
     }
 }
 
 struct Run {
     cancel: watch::Sender<bool>,
-    task: JoinHandle<Result<(), CleanupError>>,
+    task: TaskHandle<Result<(), CleanupError>>,
     sessions: Arc<Sessions>,
 }
 
@@ -150,7 +150,7 @@ impl Control {
     async fn halt(&mut self) -> Result<(), CleanupError> {
         let mut failures = Vec::new();
         if let Some(run) = self.run.as_mut() {
-            run.cancel.send_replace(true);
+            let _ = run.cancel.send_replace(true);
             match (&mut run.task).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => failures.extend(error.failures),
@@ -234,7 +234,7 @@ impl Supervisor {
         let (stop, stopped) = watch::channel(false);
         let final_connection = connection.clone();
         let final_change = connection_change.clone();
-        let follower = tokio::spawn(async move {
+        let follower = exec::spawn(async move {
             let mut control = Control {
                 selected: None,
                 run: None,
@@ -261,7 +261,7 @@ impl Supervisor {
                     ..off_status()
                 }
             };
-            final_change.send_replace(());
+            final_change.send_modify(|_| {});
             CleanupError::result(failures)
         });
         let completion: Boxed<Result<(), CleanupError>> = Box::pin(async move {
@@ -335,11 +335,16 @@ impl Supervisor {
             if let Some(environment_id) = self.ready_environment(expected)? {
                 return Ok(environment_id);
             }
-            tokio::select! {
-                biased;
-                _ = cancelled(&mut stopped) => return Err(access::Error::Unavailable),
-                change = changes.changed() => change.map_err(|_| access::Error::Unavailable)?,
-            }
+            let change = {
+                let mut stop = std::pin::pin!(cancelled(&mut stopped).fuse());
+                let mut changed = std::pin::pin!(changes.changed().fuse());
+                futures_util::select_biased! {
+                    _ = stop => return Err(access::Error::Unavailable),
+                    change = changed => change,
+                }
+            };
+            change.map_err(|_| access::Error::Unavailable)?;
+            changes.mark_unchanged();
         }
     }
 
@@ -350,7 +355,7 @@ impl Supervisor {
                 .unwrap_or_else(|error| error.into_inner())
                 .take(),
         );
-        self.stop.send_replace(true);
+        let _ = self.stop.send_replace(true);
         self.completion.clone().await
     }
 
@@ -365,16 +370,18 @@ impl Supervisor {
                 break;
             }
             Self::reconcile(&shared, control, &stopped).await?;
-            tokio::select! {
-                biased;
-                _ = cancelled(&mut stopped) => break,
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    changes.borrow_and_update();
+            let changed = {
+                let mut stop = std::pin::pin!(cancelled(&mut stopped).fuse());
+                let mut change = std::pin::pin!(changes.changed().fuse());
+                futures_util::select_biased! {
+                    _ = stop => break,
+                    changed = change => changed,
                 }
+            };
+            if changed.is_err() {
+                break;
             }
+            let _ = changes.borrow_and_update();
         }
         Ok(())
     }
@@ -399,7 +406,7 @@ impl Supervisor {
             connection.configuration = selected.clone();
             connection.status = off_status();
             connection.environment_id = None;
-            shared.connection_change.send_replace(());
+            shared.connection_change.send_modify(|_| {});
         }
         if *stopped.borrow() {
             return Ok(());
@@ -415,7 +422,7 @@ impl Supervisor {
             shared.detached_ttl_ms,
             shared.diagnostics.clone(),
         );
-        let task = tokio::spawn(run::serve(
+        let task = exec::spawn(run::serve(
             shared.clone(),
             configuration,
             observed,

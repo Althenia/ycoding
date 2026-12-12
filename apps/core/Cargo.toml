@@ -16,7 +16,19 @@ harness = false
 
 [dependencies]
 agent-client-protocol.workspace = true
-tokio-util.workspace = true
+async-broadcast.workspace = true
+async-channel.workspace = true
+async-lock.workspace = true
+compio = { workspace = true, features = ["ring"] }
+compio-tls.workspace = true
+compio-ws.workspace = true
+cyper.workspace = true
+cyper-axum.workspace = true
+futures-channel.workspace = true
+futures-util.workspace = true
+http = "=1.5.0"
+maitake-sync.workspace = true
+see.workspace = true
 jsonschema.workspace = true
 flate2.workspace = true
 tar.workspace = true
@@ -40,28 +52,22 @@ oxc_semantic.workspace = true
 photon-rs.workspace = true
 jpeg-decoder.workspace = true
 oxc_span.workspace = true
-reqwest.workspace = true
-rmcp.workspace = true
 ring = { workspace = true, features = ["alloc"] }
 aws-lc-rs.workspace = true
 rustls = { version = "=0.23.45", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12", "aws_lc_rs"] }
 x509-cert = { version = "=0.2.5", default-features = false, features = ["builder", "hazmat"] }
 signature = { version = "=2.2.0", default-features = false }
 pem-rfc7468 = { version = "=1.0.0", default-features = false, features = ["alloc"] }
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
-tokio.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tokio-tungstenite.workspace = true
 yaml-rust2.workspace = true
 foreign-types.workspace = true
 openssl.workspace = true
 openssl-sys.workspace = true
-tokio-openssl.workspace = true
 ycoding-ai = { path = "../ai" }
 ycoding-crash = { path = "../crash" }
 ycoding-jsonc = { path = "../jsonc" }

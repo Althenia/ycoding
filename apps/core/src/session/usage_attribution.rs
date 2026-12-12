@@ -99,7 +99,7 @@ async fn read<T: Send + 'static>(
     mut snapshot: Snapshot,
     work: impl FnOnce(&mut Snapshot) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    tokio::task::spawn_blocking(move || work(&mut snapshot))
+    crate::exec::spawn_blocking(move || work(&mut snapshot))
         .await
         .map_err(|_| Error::Domain {
             kind: "usage_attribution",

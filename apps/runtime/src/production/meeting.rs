@@ -30,7 +30,7 @@ type Key = (LosslessString, Option<LosslessString>);
 
 pub(super) struct Meetings {
     enabled: bool,
-    entries: tokio::sync::Mutex<Option<BTreeMap<Key, Meeting>>>,
+    entries: maitake_sync::Mutex<Option<BTreeMap<Key, Meeting>>>,
 }
 
 struct Meeting {
@@ -59,7 +59,7 @@ impl Meetings {
     pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            entries: tokio::sync::Mutex::new(Some(BTreeMap::new())),
+            entries: maitake_sync::Mutex::new(Some(BTreeMap::new())),
         }
     }
 

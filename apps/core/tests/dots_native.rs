@@ -27,11 +27,11 @@ use ycoding_schema::{
 };
 
 type AsyncGate = (
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<()>,
+    futures_channel::oneshot::Sender<()>,
+    futures_channel::oneshot::Receiver<()>,
 );
 type BlockingGate = (
-    tokio::sync::oneshot::Sender<()>,
+    futures_channel::oneshot::Sender<()>,
     std::sync::mpsc::Receiver<()>,
 );
 
@@ -566,11 +566,11 @@ impl ycoding_core::dots::access::Transport for ConversationTransport {
 }
 
 struct ConversationSocket {
-    incoming: tokio::sync::mpsc::UnboundedReceiver<tokio_tungstenite::tungstenite::Message>,
-    sender: tokio::sync::mpsc::UnboundedSender<tokio_tungstenite::tungstenite::Message>,
-    started: Arc<tokio::sync::Notify>,
-    received: Arc<tokio::sync::Notify>,
-    ping: Arc<tokio::sync::Notify>,
+    incoming: async_channel::Receiver<compio_ws::tungstenite::Message>,
+    sender: async_channel::Sender<compio_ws::tungstenite::Message>,
+    started: Arc<maitake_sync::WaitQueue>,
+    received: Arc<maitake_sync::WaitQueue>,
+    ping: Arc<maitake_sync::WaitQueue>,
     next_calls: Arc<AtomicUsize>,
     initialized: bool,
 }
@@ -586,10 +586,10 @@ impl ycoding_core::dots::conversation::Socket for ConversationSocket {
     }
     fn start_send(
         &mut self,
-        message: tokio_tungstenite::tungstenite::Message,
+        message: compio_ws::tungstenite::Message,
     ) -> Result<(), ycoding_core::dots::conversation::SocketError> {
-        if matches!(message, tokio_tungstenite::tungstenite::Message::Ping(_)) {
-            self.ping.notify_one();
+        if matches!(message, compio_ws::tungstenite::Message::Ping(_)) {
+            self.ping.wake();
             return Ok(());
         }
         if let Ok(text) = message.to_text()
@@ -600,7 +600,7 @@ impl ycoding_core::dots::conversation::Socket for ConversationSocket {
             };
             if fields.get(&"method".into()) == Some(&JsonValue::String("initialize".into())) {
                 self.sender
-                    .send(tokio_tungstenite::tungstenite::Message::text(
+                    .try_send(compio_ws::tungstenite::Message::text(
                         ycoding_schema::stringify_json(
                             &ObjectEncoder::new()
                                 .field("id", fields.get(&"id".into()).unwrap())
@@ -629,27 +629,24 @@ impl ycoding_core::dots::conversation::Socket for ConversationSocket {
     ) -> ycoding_core::dots::conversation::SocketFuture<
         '_,
         Option<
-            Result<
-                tokio_tungstenite::tungstenite::Message,
-                ycoding_core::dots::conversation::SocketError,
-            >,
+            Result<compio_ws::tungstenite::Message, ycoding_core::dots::conversation::SocketError>,
         >,
     > {
         if self.initialized {
             self.next_calls.fetch_add(1, Ordering::SeqCst);
-            self.started.notify_one();
+            self.started.wake();
         }
         Box::pin(async move {
-            let message = self.incoming.recv().await?;
+            let message = self.incoming.recv().await.ok()?;
             if self.initialized {
-                self.received.notify_one();
+                self.received.wake();
             }
             Some(Ok(message))
         })
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_idle_wait_does_not_poll_and_socket_wakes_promptly() {
     use std::time::{Duration, Instant};
     use ycoding_core::dots::conversation::{Connect, RestDriver, Service};
@@ -667,11 +664,11 @@ async fn conversation_idle_wait_does_not_poll_and_socket_wakes_promptly() {
         .access
         .attach_transport(Arc::new(ConversationTransport))
         .unwrap();
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
-    let received = Arc::new(tokio::sync::Notify::new());
-    let ping = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
+    let received = Arc::new(maitake_sync::WaitQueue::new());
+    let ping = Arc::new(maitake_sync::WaitQueue::new());
     let calls = Arc::new(AtomicUsize::new(0));
     let connect: Connect = {
         let socket = socket.clone();
@@ -701,32 +698,35 @@ async fn conversation_idle_wait_does_not_poll_and_socket_wakes_promptly() {
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
     let before = calls.load(Ordering::SeqCst);
     #[cfg(target_os = "macos")]
     let cpu_before = cpu_time();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    ycoding_core::exec::sleep(Duration::from_secs(2)).await;
     #[cfg(target_os = "macos")]
     eprintln!("idle_process_cpu_before={cpu_before} after={}", cpu_time());
     let idle_polls = calls.load(Ordering::SeqCst) - before;
     let sent = Instant::now();
     sender
-        .send(tokio_tungstenite::tungstenite::Message::text("{}"))
+        .try_send(compio_ws::tungstenite::Message::text("{}"))
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), received.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), received.wait())
         .await
+        .unwrap()
         .unwrap();
     let latency = sent.elapsed();
-    tokio::time::timeout(Duration::from_secs(12), ping.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(12), ping.wait())
         .await
+        .unwrap()
         .unwrap();
     attachment.release();
-    let retirement = tokio::time::timeout(Duration::from_millis(100), sender.closed()).await;
+    let retirement = ycoding_core::exec::timeout(Duration::from_millis(100), sender.closed()).await;
     service.close().await.unwrap();
     eprintln!(
         "idle_seconds=2 socket_wait_restarts={idle_polls} socket_wake_us={}",
@@ -737,7 +737,7 @@ async fn conversation_idle_wait_does_not_poll_and_socket_wakes_promptly() {
     assert!(retirement.is_ok(), "retired transport stayed connected");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_failed_dial_times_out_backs_off_and_stops_promptly() {
     use std::time::{Duration, Instant};
     use ycoding_core::dots::conversation::{Connect, RestDriver, Service};
@@ -748,13 +748,13 @@ async fn conversation_failed_dial_times_out_backs_off_and_stops_promptly() {
         .attach_transport(Arc::new(ConversationTransport))
         .unwrap();
     let attempts = Arc::new(AtomicUsize::new(0));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let connect: Connect = {
         let attempts = attempts.clone();
         let started = started.clone();
         Arc::new(move |_| {
             attempts.fetch_add(1, Ordering::SeqCst);
-            started.notify_one();
+            started.wake();
             Box::pin(std::future::pending())
         })
     };
@@ -764,25 +764,27 @@ async fn conversation_failed_dial_times_out_backs_off_and_stops_promptly() {
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
     let first = Instant::now();
-    tokio::time::timeout(Duration::from_secs(21), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(21), started.wait())
         .await
+        .unwrap()
         .unwrap();
     assert!(first.elapsed() >= Duration::from_millis(15_900));
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    tokio::time::timeout(Duration::from_secs(3), service.close())
+    ycoding_core::exec::timeout(Duration::from_secs(3), service.close())
         .await
         .unwrap()
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
     use std::time::{Duration, Instant};
     use ycoding_core::dots::conversation::{Connect, Operation, RestDriver, Service};
@@ -792,9 +794,9 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
         .access
         .attach_transport(Arc::new(ConversationTransport))
         .unwrap();
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let connect: Connect = {
         let started = started.clone();
         Arc::new(move |_| {
@@ -802,8 +804,8 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
                 incoming: socket.lock().unwrap().take().unwrap(),
                 sender: sender.clone(),
                 started: started.clone(),
-                received: Arc::new(tokio::sync::Notify::new()),
-                ping: Arc::new(tokio::sync::Notify::new()),
+                received: Arc::new(maitake_sync::WaitQueue::new()),
+                ping: Arc::new(maitake_sync::WaitQueue::new()),
                 next_calls: Arc::new(AtomicUsize::new(0)),
                 initialized: false,
             };
@@ -834,14 +836,15 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
     let before = Instant::now();
-    let reply = tokio::time::timeout(
+    let reply = ycoding_core::exec::timeout(
         Duration::from_secs(40),
         service.call(
             Operation::Interrupt,
@@ -867,7 +870,7 @@ async fn conversation_unanswered_interrupt_returns_unknown_at_its_deadline() {
     service.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_approval_preserves_exact_labels_and_rechecks_live_explicit_denies() {
     let fixture = NativeFixture::new().await;
     let request = permission::Request::decode(
@@ -933,7 +936,7 @@ async fn native_approval_preserves_exact_labels_and_rechecks_live_explicit_denie
     assert_eq!(fixture.receipts().len(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn location_generation_retirement_after_the_decision_snapshot_cannot_settle_a_native_form() {
     let fixture = NativeFixture::new().await;
     let channel = fixture.channel("stream_a");
@@ -941,19 +944,21 @@ async fn location_generation_retirement_after_the_decision_snapshot_cannot_settl
     let candidate = channel.pending(&fixture.root).await.unwrap().remove(0);
     let (release, released) = std::sync::mpsc::channel();
     fixture.checks.store(0, Ordering::Release);
-    let (notify, checked) = tokio::sync::oneshot::channel();
+    let (notify, checked) = futures_channel::oneshot::channel();
     *fixture.checked.lock().unwrap() = Some((notify, released));
-    let settling =
-        tokio::spawn(async move { channel.settle(&candidate.handle, &answer("yes")).await });
+    let pool = ycoding_core::exec::CorePool::new(2).unwrap();
+    let settling = pool
+        .spawn_round_robin(async move { channel.settle(&candidate.handle, &answer("yes")).await });
     checked.await.unwrap();
     fixture.live.store(false, Ordering::Release);
     release.send(()).unwrap();
     assert!(settling.await.unwrap().is_err());
+    pool.shutdown();
     assert_eq!(fixture.forms.state(&form.id).unwrap(), form::State::Pending);
     assert!(fixture.receipts().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn hard_guardrail_decisions_are_explicit_once_only_and_native_rejection_is_current_attribution()
  {
     let fixture = NativeFixture::new().await;
@@ -992,7 +997,7 @@ async fn hard_guardrail_decisions_are_explicit_once_only_and_native_rejection_is
     assert_eq!(fixture.receipts().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn custom_guardrail_denies_added_after_projection_cannot_be_overridden_by_native_approval() {
     let fixture = NativeFixture::new().await;
     let admission = fixture
@@ -1036,7 +1041,7 @@ async fn custom_guardrail_denies_added_after_projection_cannot_be_overridden_by_
     assert_eq!(fixture.receipts().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn current_incident_admission_rejects_historical_human_attribution_before_resolving_a_model()
 {
     let fixture = NativeFixture::new().await;
@@ -1067,7 +1072,7 @@ async fn current_incident_admission_rejects_historical_human_attribution_before_
     assert!(fixture.receipts().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_native_delivery_commits_exactly_one_claim_and_receipt() {
     let fixture = NativeFixture::new().await;
     fixture.recovery().await;
@@ -1108,17 +1113,17 @@ async fn recovery_native_delivery_commits_exactly_one_claim_and_receipt() {
     assert_eq!(fixture.recoveries.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stream_retirement_while_recovery_delivery_awaits_preserves_the_review_without_a_receipt() {
     let fixture = NativeFixture::new().await;
     fixture.recovery().await;
     let channel = fixture.channel("stream_a");
     let retiring = channel.clone();
     let candidate = channel.pending(&fixture.root).await.unwrap().remove(0);
-    let (entered_send, entered) = tokio::sync::oneshot::channel();
-    let (release, held) = tokio::sync::oneshot::channel();
+    let (entered_send, entered) = futures_channel::oneshot::channel();
+    let (release, held) = futures_channel::oneshot::channel();
     *fixture.recovery_gate.lock().unwrap() = Some((entered_send, held));
-    let settling = tokio::spawn(async move {
+    let settling = ycoding_core::exec::spawn(async move {
         channel
             .settle(
                 &candidate.handle,
@@ -1142,7 +1147,7 @@ fn answer(value: &str) -> BTreeMap<String, Vec<String>> {
     ])
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_handles_reject_foreign_invalid_replayed_and_retired_candidates_without_consuming_the_owner()
  {
     let fixture = NativeFixture::new().await;
@@ -1213,7 +1218,7 @@ async fn native_handles_reject_foreign_invalid_replayed_and_retired_candidates_w
     assert_eq!(source.root_session_id, fixture.root);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn off_then_on_profile_replacement_and_archive_retire_old_authority_without_interrupting_admitted_work()
  {
     let fixture = NativeFixture::new().await;
@@ -1274,7 +1279,7 @@ async fn off_then_on_profile_replacement_and_archive_retire_old_authority_withou
     assert_eq!(fixture.forms.state(&form.id).unwrap(), form::State::Pending);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalogs_do_not_initialize_decision_services_and_roots_exclude_children_archives_and_foreign_ownership()
  {
     let fixture = NativeFixture::new().await;
@@ -1290,7 +1295,7 @@ async fn catalogs_do_not_initialize_decision_services_and_roots_exclude_children
     assert_eq!(roots[0].session.id, fixture.root);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_tools_catalog_and_calls_use_eligible_targets_without_a_source_session() {
     let fixture = NativeFixture::new().await;
     let other = fixture.fixture.session("ses_other", None, 0, false, None);
@@ -1409,7 +1414,7 @@ async fn controller_tools_catalog_and_calls_use_eligible_targets_without_a_sourc
     assert_eq!(fixture.backend.interrupted.load(Ordering::Relaxed), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_tools_list_pages_without_loading_root_snapshots() {
     let fixture = NativeFixture::new().await;
     for index in 0..49 {
@@ -1449,7 +1454,7 @@ async fn controller_tools_list_pages_without_loading_root_snapshots() {
     assert_eq!(fixture.backend.calls.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_tools_validate_arguments_and_use_normal_native_creation() {
     let fixture = NativeFixture::new().await;
     let channel = fixture.channel("stream_controller_create");
@@ -1502,7 +1507,7 @@ async fn controller_tools_validate_arguments_and_use_normal_native_creation() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_tools_apply_global_capabilities_to_discovery_and_invocation() {
     let fixture = NativeFixture::new().await;
     let channel = fixture.channel("stream_controller_policy");
@@ -1530,7 +1535,7 @@ async fn controller_tools_apply_global_capabilities_to_discovery_and_invocation(
     assert_eq!(fixture.backend.interrupted.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_tools_fail_closed_when_channel_retires_or_access_is_turned_off() {
     let fixture = NativeFixture::new().await;
     let retired = fixture.channel("stream_controller_retired");
@@ -1573,7 +1578,7 @@ async fn controller_tools_fail_closed_when_channel_retires_or_access_is_turned_o
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_root_listing_isolates_snapshot_failures_and_keeps_other_roots_readable() {
     let fixture = NativeFixture::new().await;
     fixture
@@ -1623,7 +1628,7 @@ async fn native_root_listing_isolates_snapshot_failures_and_keeps_other_roots_re
     assert!(channel.read_root(&fixture.root).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_root_listing_revalidates_roots_whose_snapshots_fail() {
     let fixture = NativeFixture::new().await;
     fixture
@@ -1648,7 +1653,7 @@ async fn native_root_listing_revalidates_roots_whose_snapshots_fail() {
     assert!(!roots[0].snapshot_error);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn prompt_and_create_retries_share_durable_identity_and_native_source_is_pinned() {
     let fixture = NativeFixture::new().await;
     let channel = fixture.channel("stream_a");
@@ -1715,7 +1720,7 @@ async fn prompt_and_create_retries_share_durable_identity_and_native_source_is_p
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_root_creation_marks_the_executor_origin_on_the_event_row_and_info_and_retries_keep_it()
  {
     let fixture = NativeFixture::new().await;
@@ -1785,7 +1790,7 @@ async fn native_root_creation_marks_the_executor_origin_on_the_event_row_and_inf
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trusted_global_configuration_cannot_be_replaced_by_location_documents_or_caller_profile_fallback()
  {
     let fixture = NativeFixture::new().await;
@@ -1814,7 +1819,7 @@ async fn trusted_global_configuration_cannot_be_replaced_by_location_documents_o
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn catalogs_merge_each_eligible_location_and_recheck_root_authority_after_waiting() {
     let fixture = NativeFixture::new().await;
     let other = fixture
@@ -1843,11 +1848,11 @@ async fn catalogs_merge_each_eligible_location_and_recheck_root_authority_after_
     assert!(models.iter().any(|model| model.id == "/workspace/another"));
     assert!(models.iter().any(|model| model.id == "/workspace/project"));
     assert_eq!(fixture.backend.calls.load(Ordering::Relaxed), 0);
-    let (started, waiting) = tokio::sync::oneshot::channel();
-    let (release, released) = tokio::sync::oneshot::channel();
+    let (started, waiting) = futures_channel::oneshot::channel();
+    let (release, released) = futures_channel::oneshot::channel();
     *fixture.backend.pause_catalog.lock().unwrap() = Some((started, released));
     let reading = channel.clone();
-    let result = tokio::spawn(async move { reading.models().await });
+    let result = ycoding_core::exec::spawn(async move { reading.models().await });
     waiting.await.unwrap();
     let root = fixture.root.clone();
     fixture
@@ -1873,7 +1878,7 @@ async fn catalogs_merge_each_eligible_location_and_recheck_root_authority_after_
     assert_eq!(fixture.backend.calls.load(Ordering::Relaxed), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replacing_the_selected_account_invalidates_pinned_candidates_without_consuming_the_form() {
     let fixture = NativeFixture::new().await;
     let channel = fixture.channel("stream_a");
@@ -1911,7 +1916,7 @@ async fn replacing_the_selected_account_invalidates_pinned_candidates_without_co
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deferred_review_reply_commits_its_decision_continuation_and_native_receipt_together() {
     let fixture = NativeFixture::new().await;
     let item = fixture
@@ -1994,7 +1999,7 @@ async fn deferred_review_reply_commits_its_decision_continuation_and_native_rece
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_unreusable_browser_identity_does_not_consume_a_review_grant() {
     use ycoding_core::tools::{
         context::{Context, policy::LeafPolicy},
@@ -2089,7 +2094,7 @@ async fn an_unreusable_browser_identity_does_not_consume_a_review_grant() {
     assert_eq!(permissions.for_session(&fixture.root).len(), 1);
     drop(pending);
     assert!(permissions.for_session(&fixture.root).is_empty());
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(3),
         policy.assert_with_review(
             &context,
@@ -2118,7 +2123,7 @@ async fn an_unreusable_browser_identity_does_not_consume_a_review_grant() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn child_question_reply_preserves_direct_parent_ownership_and_admits_exactly_one_continuation()
  {
     let fixture = NativeFixture::new().await;
@@ -2235,7 +2240,7 @@ fn notified() -> (
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_appends_one_gated_event_and_refuses_blank_titles_children_and_retired_authority() {
     let fixture = NativeFixture::new().await;
     let child =
@@ -2290,7 +2295,7 @@ async fn rename_appends_one_gated_event_and_refuses_blank_titles_children_and_re
     assert_eq!(fixture.event_count("session.renamed.1", &fixture.root), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn archive_retires_its_subscription_hides_the_root_and_unarchive_restores_it_once() {
     let fixture = NativeFixture::new().await;
     let child =
@@ -2351,7 +2356,7 @@ async fn archive_retires_its_subscription_hides_the_root_and_unarchive_restores_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn remove_deletes_the_whole_family_atomically_and_refuses_foreign_owned_descendants() {
     let fixture = NativeFixture::new().await;
     let child =
@@ -2421,7 +2426,7 @@ async fn remove_deletes_the_whole_family_atomically_and_refuses_foreign_owned_de
     assert!(channel.remove_root(&fixture.root).await.is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_host_close_notifies_configuration_subscribers() {
     let fixture = NativeFixture::new().await;
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2433,7 +2438,7 @@ async fn native_host_close_notifies_configuration_subscribers() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalations_reconcile_roots_after_a_snapshot_failure() {
     let fixture = NativeFixture::new().await;
     fixture.form("frm_snapshot_failure");
@@ -2452,7 +2457,7 @@ async fn escalations_reconcile_roots_after_a_snapshot_failure() {
     subscription.stop();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn escalations_report_roots_with_pending_decisions_and_only_for_current_authority() {
     let fixture = NativeFixture::new().await;
     let child =
@@ -2502,7 +2507,7 @@ async fn escalations_report_roots_with_pending_decisions_and_only_for_current_au
 }
 
 #[cfg(target_os = "linux")]
-#[tokio::test]
+#[compio::test]
 async fn conversation_global_off_parks_until_access_changes() {
     use notify::{EventKindMask, RecursiveMode, Watcher};
     use std::time::{Duration, Instant};
@@ -2514,10 +2519,10 @@ async fn conversation_global_off_parks_until_access_changes() {
         .access
         .attach_transport(Arc::new(ConversationTransport))
         .unwrap();
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let signal = started.clone();
     let connect: Connect = Arc::new(move |_| {
-        signal.notify_one();
+        signal.wake();
         Box::pin(std::future::pending())
     });
     let rest: RestDriver = Arc::new(|_, _| Box::pin(async { panic!("unexpected REST request") }));
@@ -2526,15 +2531,15 @@ async fn conversation_global_off_parks_until_access_changes() {
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
     // Let the worker read its initial preference and park before observing file opens.
-    tokio::task::yield_now().await;
-    let (opened, mut events) = tokio::sync::mpsc::unbounded_channel();
+    ycoding_core::exec::yield_now().await;
+    let (opened, events) = async_channel::unbounded();
     let mut watcher = notify::RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| {
-            opened.send(event.unwrap()).unwrap();
+            opened.try_send(event.unwrap()).unwrap();
         },
         notify::Config::default().with_event_kinds(EventKindMask::ACCESS_OPEN),
     )
@@ -2542,11 +2547,12 @@ async fn conversation_global_off_parks_until_access_changes() {
     watcher
         .watch(&fixture.profile_file, RecursiveMode::NonRecursive)
         .unwrap();
-    let idle = tokio::time::timeout(Duration::from_millis(2300), events.recv()).await;
+    let idle = ycoding_core::exec::timeout(Duration::from_millis(2300), events.recv()).await;
     let enabled = Instant::now();
     fixture.access.set(true, 2).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(3), started.wait())
         .await
+        .unwrap()
         .unwrap();
     eprintln!(
         "global_off_profile_reopened={} enable_to_dial_us={}",
@@ -2561,7 +2567,7 @@ async fn conversation_global_off_parks_until_access_changes() {
         "global Off reread the trusted profile without a change"
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn signed_dots_can_answer_an_informational_sibling_but_cannot_acquire_the_payment() {
     use ycoding_core::tools::policy::questions::{Admission, spending::SpendingAction};
     use ycoding_schema::question;
@@ -2615,11 +2621,11 @@ async fn signed_dots_can_answer_an_informational_sibling_but_cannot_acquire_the_
     assert_eq!(effects.load(Ordering::SeqCst), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_foreign_threads_rejected()
  {
+    use compio_ws::tungstenite::Message;
     use std::time::Duration;
-    use tokio_tungstenite::tungstenite::Message;
     use ycoding_core::dots::{
         access::ConversationErrorCode,
         conversation::{Connect, Operation, RestDriver, Service},
@@ -2632,9 +2638,9 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
         .attach_transport(Arc::new(ConversationTransport))
         .unwrap();
     struct SubagentTestSocket {
-        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        replies: tokio::sync::mpsc::UnboundedSender<Message>,
-        started: Arc<tokio::sync::Notify>,
+        incoming: async_channel::Receiver<Message>,
+        replies: async_channel::Sender<Message>,
+        started: Arc<maitake_sync::WaitQueue>,
         sent_methods: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
         initialized: bool,
     }
@@ -2690,7 +2696,7 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
                     .finish(),
                 _ => ObjectEncoder::new().finish(),
             };
-            let _ = self.replies.send(Message::Text(
+            let _ = self.replies.try_send(Message::Text(
                 stringify_json(
                     &ObjectEncoder::new()
                         .field("id", &id)
@@ -2716,15 +2722,15 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
             Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
         > {
             if self.initialized {
-                self.started.notify_one();
+                self.started.wake();
             }
-            Box::pin(async { self.incoming.recv().await.map(Ok) })
+            Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
         }
     }
 
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let sent_methods = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
     let connect: Connect = {
         let started = started.clone();
@@ -2785,11 +2791,12 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
 
     let direct = service
@@ -2914,10 +2921,10 @@ async fn conversation_subagent_threads_are_verified_via_parent_ancestry_and_fore
     service.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_approve_for_me() {
+    use compio_ws::tungstenite::Message;
     use std::time::Duration;
-    use tokio_tungstenite::tungstenite::Message;
     use ycoding_core::dots::conversation::{Connect, Operation, RestDriver, Service};
     use ycoding_schema::stringify_json;
 
@@ -2928,9 +2935,9 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
         .unwrap();
 
     struct DispatchSocket {
-        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        replies: tokio::sync::mpsc::UnboundedSender<Message>,
-        started: Arc<tokio::sync::Notify>,
+        incoming: async_channel::Receiver<Message>,
+        replies: async_channel::Sender<Message>,
+        started: Arc<maitake_sync::WaitQueue>,
         sent: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
         initialized: bool,
     }
@@ -3016,7 +3023,7 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
                     .finish(),
                 _ => ObjectEncoder::new().finish(),
             };
-            let _ = self.replies.send(Message::Text(
+            let _ = self.replies.try_send(Message::Text(
                 stringify_json(
                     &ObjectEncoder::new()
                         .field("id", &id)
@@ -3042,15 +3049,15 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
             Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
         > {
             if self.initialized {
-                self.started.notify_one();
+                self.started.wake();
             }
-            Box::pin(async { self.incoming.recv().await.map(Ok) })
+            Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
         }
     }
 
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
     let connect: Connect = {
         let started = started.clone();
@@ -3100,11 +3107,12 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
 
     let send_message = |thread_id: &str, client_id: &str| {
@@ -3213,10 +3221,10 @@ async fn conversation_send_dispatches_turn_start_for_non_aeon_threads_and_uses_a
     service.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_foreign_or_archived() {
+    use compio_ws::tungstenite::Message;
     use std::time::Duration;
-    use tokio_tungstenite::tungstenite::Message;
     use ycoding_core::dots::{
         access::ConversationErrorCode,
         conversation::{Connect, Operation, RestDriver, Service},
@@ -3230,9 +3238,9 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
         .unwrap();
 
     struct MultiDotSocket {
-        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        replies: tokio::sync::mpsc::UnboundedSender<Message>,
-        started: Arc<tokio::sync::Notify>,
+        incoming: async_channel::Receiver<Message>,
+        replies: async_channel::Sender<Message>,
+        started: Arc<maitake_sync::WaitQueue>,
         sent: Arc<std::sync::Mutex<Vec<(String, JsonValue)>>>,
         initialized: bool,
     }
@@ -3310,7 +3318,7 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
                     .finish(),
                 _ => ObjectEncoder::new().finish(),
             };
-            let _ = self.replies.send(Message::Text(
+            let _ = self.replies.try_send(Message::Text(
                 stringify_json(
                     &ObjectEncoder::new()
                         .field("id", &id)
@@ -3336,15 +3344,15 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
             Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
         > {
             if self.initialized {
-                self.started.notify_one();
+                self.started.wake();
             }
-            Box::pin(async { self.incoming.recv().await.map(Ok) })
+            Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
         }
     }
 
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let sent = Arc::new(std::sync::Mutex::new(Vec::<(String, JsonValue)>::new()));
     let rest_paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let connect: Connect = {
@@ -3440,11 +3448,12 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
 
     let work_root_read = service
@@ -3663,10 +3672,10 @@ async fn conversation_multi_dot_supports_secondary_dot_threads_and_rejects_forei
     service.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idle() {
+    use compio_ws::tungstenite::Message;
     use std::time::Duration;
-    use tokio_tungstenite::tungstenite::Message;
     use ycoding_core::dots::{
         access::ConversationErrorCode,
         conversation::{Connect, Operation, RestDriver, Service},
@@ -3680,9 +3689,9 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
         .unwrap();
 
     struct VerifySocket {
-        incoming: tokio::sync::mpsc::UnboundedReceiver<Message>,
-        replies: tokio::sync::mpsc::UnboundedSender<Message>,
-        started: Arc<tokio::sync::Notify>,
+        incoming: async_channel::Receiver<Message>,
+        replies: async_channel::Sender<Message>,
+        started: Arc<maitake_sync::WaitQueue>,
         resumed: Arc<std::sync::Mutex<Vec<String>>>,
         initialized: bool,
     }
@@ -3782,7 +3791,7 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
             };
             let _ = self
                 .replies
-                .send(Message::Text(stringify_json(&response).into()));
+                .try_send(Message::Text(stringify_json(&response).into()));
             Ok(())
         }
         fn flush(
@@ -3800,15 +3809,15 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
             Option<Result<Message, ycoding_core::dots::conversation::SocketError>>,
         > {
             if self.initialized {
-                self.started.notify_one();
+                self.started.wake();
             }
-            Box::pin(async { self.incoming.recv().await.map(Ok) })
+            Box::pin(async { self.incoming.recv().await.ok().map(Ok) })
         }
     }
 
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let (sender, receiver) = async_channel::unbounded();
     let socket = Arc::new(std::sync::Mutex::new(Some(receiver)));
-    let started = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(maitake_sync::WaitQueue::new());
     let resumed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let connect: Connect = {
         let sender = sender.clone();
@@ -3859,11 +3868,12 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
         &attachment,
         connect,
         rest,
-        tokio::sync::watch::channel(None).1,
+        see::sync::channel(None).1,
     )
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
+    ycoding_core::exec::timeout(Duration::from_secs(5), started.wait())
         .await
+        .unwrap()
         .unwrap();
 
     let verify = |thread_id: &str| {
@@ -3908,7 +3918,7 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
     );
 
     let mut idle_rx = service.subscribe_turn_idle();
-    let _ = sender.send(Message::Text(
+    let _ = sender.try_send(Message::Text(
         stringify_json(
             &ObjectEncoder::new()
                 .field("method", "turn/completed")
@@ -3923,14 +3933,14 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
         .into(),
     ));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), idle_rx.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(2), idle_rx.recv())
             .await
             .unwrap()
             .unwrap(),
         "thr_verify_task"
     );
 
-    let _ = sender.send(Message::Text(
+    let _ = sender.try_send(Message::Text(
         stringify_json(
             &ObjectEncoder::new()
                 .field("method", "thread/status/changed")
@@ -3949,7 +3959,7 @@ async fn conversation_verify_checks_durable_reachability_and_broadcasts_turn_idl
         .into(),
     ));
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), idle_rx.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(2), idle_rx.recv())
             .await
             .unwrap()
             .unwrap(),

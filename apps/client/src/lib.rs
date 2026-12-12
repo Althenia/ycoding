@@ -12,8 +12,10 @@ pub mod recall;
 pub mod terminal;
 mod wire;
 
+use futures_channel::oneshot;
+use futures_util::{FutureExt, pin_mut, select_biased};
+use maitake_sync::WaitQueue;
 use std::{collections::VecDeque, fmt, io, sync::Arc};
-use tokio::sync::{Notify, mpsc, oneshot};
 use wire::Request;
 use ycoding_protocol::connection::ProtocolError;
 use ycoding_schema::{JsonObject, LosslessString};
@@ -149,21 +151,24 @@ pub struct Client {
 
 impl Client {
     pub async fn connect(endpoint: Endpoint) -> Result<Self, Error> {
-        let (health, carrier) = endpoint.open().await?;
-        let mut client = Self::from_carrier(
-            carrier,
-            endpoint.origin.clone(),
-            health.source_epoch,
-            health.version,
-            health.pid,
-        )
-        .await?;
-        if let Err(error) = endpoint.verify_registration().await {
-            let _ = client.shutdown().await;
-            return Err(error);
-        }
-        client.password = endpoint.password.as_deref().map(Arc::from);
-        Ok(client)
+        Box::pin(async move {
+            let (health, carrier) = endpoint.open().await?;
+            let mut client = Self::from_carrier(
+                carrier,
+                endpoint.origin.clone(),
+                health.source_epoch,
+                health.version,
+                health.pid,
+            )
+            .await?;
+            if let Err(error) = endpoint.verify_registration().await {
+                let _ = client.shutdown().await;
+                return Err(error);
+            }
+            client.password = endpoint.password.as_deref().map(Arc::from);
+            Ok(client)
+        })
+        .await
     }
 
     async fn from_carrier(
@@ -246,7 +251,7 @@ impl Client {
         let (ready, accepted) = oneshot::channel();
         let (end, terminal) = oneshot::channel();
         let (batches, receive) =
-            mpsc::channel(ycoding_protocol::limits::EVENT_BATCH_COUNT as usize);
+            async_channel::bounded(ycoding_protocol::limits::EVENT_BATCH_COUNT as usize);
         let connected = self
             .owner
             .submit(
@@ -387,13 +392,13 @@ impl Client {
 
 pub struct Subscription {
     owner: Option<driver::Owner>,
-    receive: mpsc::Receiver<driver::Batch>,
-    deltas: Option<mpsc::Receiver<driver::Batch>>,
+    receive: async_channel::Receiver<driver::Batch>,
+    deltas: Option<async_channel::Receiver<driver::Batch>>,
     terminal: Option<oneshot::Receiver<Result<(), Error>>>,
     connected: Option<Domain>,
     batch: Option<driver::Batch>,
     cursor: Option<u64>,
-    wake: Arc<Notify>,
+    wake: Arc<WaitQueue>,
     finished: bool,
 }
 
@@ -404,7 +409,7 @@ impl Subscription {
 
     pub async fn next(&mut self) -> Result<Option<Domain>, Error> {
         enum Next {
-            Terminal(Result<Result<(), Error>, oneshot::error::RecvError>),
+            Terminal(Result<Result<(), Error>, oneshot::Canceled>),
             Durable(Option<driver::Batch>),
             Delta(Option<driver::Batch>),
         }
@@ -419,11 +424,9 @@ impl Subscription {
         loop {
             if let Some(terminal) = &mut self.terminal {
                 match terminal.try_recv() {
-                    Ok(result) => self.end(result)?,
-                    Err(oneshot::error::TryRecvError::Closed) => {
-                        self.end(Err(Error::StreamInterrupted))?
-                    }
-                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Ok(Some(result)) => self.end(result)?,
+                    Err(oneshot::Canceled) => self.end(Err(Error::StreamInterrupted))?,
+                    Ok(None) => {}
                 }
             }
             if let Some(batch) = &mut self.batch
@@ -438,21 +441,28 @@ impl Subscription {
                 return Ok(Some(event));
             }
             self.batch = None;
-            let next = tokio::select! {
-                biased;
-                result = async {
+            let next = {
+                let terminal = async {
                     match self.terminal.as_mut() {
                         Some(terminal) => terminal.await,
                         None => std::future::pending().await,
                     }
-                } => Next::Terminal(result),
-                batch = self.receive.recv() => Next::Durable(batch),
-                batch = async {
-                    match self.deltas.as_mut() {
-                        Some(deltas) => deltas.recv().await,
+                }
+                .fuse();
+                let durable = self.receive.recv().fuse();
+                let delta = async {
+                    match self.deltas.as_ref() {
+                        Some(deltas) => deltas.recv().await.ok(),
                         None => std::future::pending().await,
                     }
-                } => Next::Delta(batch),
+                }
+                .fuse();
+                pin_mut!(terminal, durable, delta);
+                select_biased! {
+                    result = terminal => Next::Terminal(result),
+                    batch = durable => Next::Durable(batch.ok()),
+                    batch = delta => Next::Delta(batch),
+                }
             };
             match next {
                 Next::Terminal(result) => {
@@ -483,7 +493,7 @@ impl Subscription {
         if result.is_err() {
             self.receive.close();
             while self.receive.try_recv().is_ok() {}
-            if let Some(deltas) = &mut self.deltas {
+            if let Some(deltas) = &self.deltas {
                 deltas.close();
                 while deltas.try_recv().is_ok() {}
             }
@@ -499,10 +509,10 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         self.receive.close();
-        if let Some(deltas) = &mut self.deltas {
+        if let Some(deltas) = &self.deltas {
             deltas.close();
         }
-        self.wake.notify_one();
+        self.wake.wake();
     }
 }
 
@@ -563,11 +573,11 @@ mod tests;
 #[cfg(test)]
 mod connect_tests {
     use super::*;
+    use compio::io::{AsyncRead, AsyncWriteExt};
     use prost::Message as _;
     use std::collections::BTreeSet;
     use std::net::Ipv4Addr;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use ycoding_moq::{Incoming, Listener};
     use ycoding_protocol::{
         OPERATIONS,
@@ -575,11 +585,11 @@ mod connect_tests {
         decode_strict, limits, v5,
     };
 
-    #[tokio::test]
+    #[compio::test]
     async fn connect_shuts_down_driver_when_final_registration_verification_fails() {
         let dir = tempfile::tempdir().unwrap();
         let registration = dir.path().join("service.json");
-        let http = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        let http = compio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
         let http_addr = http.local_addr().unwrap();
@@ -617,16 +627,15 @@ mod connect_tests {
             }
         })
         .to_string();
-        let http_task = tokio::spawn(async move {
+        let http_task = compio::runtime::spawn(async move {
             let (mut stream, _) = http.accept().await.unwrap();
-            let mut req = [0u8; 1024];
-            let _ = stream.read(&mut req).await.unwrap();
+            let _ = stream.read(Vec::with_capacity(1024)).await.0.unwrap();
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 health_body.len(),
                 health_body
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.write_all(response.into_bytes()).await.0.unwrap();
         });
 
         let reg_for_peer = registration.clone();
@@ -634,7 +643,7 @@ mod connect_tests {
             let request = moq.accept().await.unwrap();
             let mut socket = request.accept(limits::CLIENT_FRAME_BYTES).await.unwrap();
             let Incoming::Frame(bytes) =
-                tokio::time::timeout(Duration::from_secs(5), socket.recv())
+                compio::time::timeout(Duration::from_secs(5), socket.recv())
                     .await
                     .unwrap()
             else {
@@ -684,7 +693,7 @@ mod connect_tests {
             drop(connection);
 
             loop {
-                match tokio::time::timeout(Duration::from_secs(2), socket.recv())
+                match compio::time::timeout(Duration::from_secs(2), socket.recv())
                     .await
                     .expect("expected normal close from client shutdown")
                 {
@@ -695,7 +704,7 @@ mod connect_tests {
         };
 
         let endpoint = Endpoint::managed(&registration, version).unwrap();
-        let (result, closed) = tokio::join!(Client::connect(endpoint), moq_task);
+        let (result, closed) = futures_util::join!(Client::connect(endpoint), moq_task);
         assert!(matches!(result, Err(Error::IdentityMismatch)));
         http_task.await.unwrap();
         assert!(

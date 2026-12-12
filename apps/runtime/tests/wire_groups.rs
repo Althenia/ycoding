@@ -95,7 +95,7 @@ fn session_row(id: &str, project_id: &str, directory: &str, updated: i64) -> ses
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn health_stop_matches_the_declared_non_accepting_contract() {
     let (_server, mut client) = open().await;
     let result: v5::HealthStopResult = ask(
@@ -112,7 +112,7 @@ async fn health_stop_matches_the_declared_non_accepting_contract() {
     assert!(!result.data.accepted);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn project_current_uses_the_scoped_location() {
     let (_server, mut client) = open().await;
     let result: v5::ProjectCurrentResult = ask(
@@ -139,7 +139,7 @@ async fn project_current_uses_the_scoped_location() {
     assert!(!units(&error.message).is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn project_list_and_directories_return_project_records_in_contract_order() {
     seed_project(
         project_row("prj_wire_list", "/wire-list", "Wire List", 20),
@@ -202,7 +202,7 @@ async fn project_list_and_directories_return_project_records_in_contract_order()
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn project_inventory_searches_aggregates_and_pages_with_opaque_cursors() {
     seed_project(
         project_row(
@@ -288,7 +288,7 @@ async fn project_inventory_searches_aggregates_and_pages_with_opaque_cursors() {
     assert_eq!(units(&invalid_cursor.message), "Invalid cursor");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[compio::test]
 async fn project_forget_removes_the_recorded_directory() {
     seed_project(
         project_row("prj_wire_forget", "/wire-forget", "Forget", 20),

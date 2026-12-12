@@ -118,7 +118,7 @@ async fn connect_stdio(directory: &Directory, era: &str) -> Result<Vec<String>, 
     result
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_stdio_server_negotiates_2026_07_28_in_one_process() {
     let directory = Directory::new();
     let connection = connect(
@@ -137,7 +137,7 @@ async fn modern_stdio_server_negotiates_2026_07_28_in_one_process() {
     assert_eq!(directory.lines(), counts(&[("spawn", 1)]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_stdio_server_initializes_in_the_probed_process() {
     let directory = Directory::new();
     assert_eq!(connect_stdio(&directory, "legacy").await.unwrap(), [LEGACY]);
@@ -147,7 +147,7 @@ async fn legacy_stdio_server_initializes_in_the_probed_process() {
     assert_eq!(lines["initialize"], 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn known_legacy_stdio_server_reconnects_without_a_probe() {
     let directory = Directory::new();
     assert_eq!(connect_stdio(&directory, "legacy").await.unwrap(), [LEGACY]);
@@ -158,7 +158,7 @@ async fn known_legacy_stdio_server_reconnects_without_a_probe() {
     assert_eq!(lines["initialize"], 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exiting_probe_process_is_replaced_by_a_fresh_legacy_process() {
     let directory = Directory::new();
     assert_eq!(connect_stdio(&directory, "exits").await.unwrap(), [LEGACY]);
@@ -183,7 +183,7 @@ async fn exiting_probe_process_is_replaced_by_a_fresh_legacy_process() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stdio_server_supporting_only_later_revisions_does_not_fall_back() {
     let directory = Directory::new();
     let error = connect_stdio(&directory, "unsupported").await.unwrap_err();
@@ -197,7 +197,7 @@ async fn stdio_server_supporting_only_later_revisions_does_not_fall_back() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn silent_probe_is_bounded_and_a_fresh_legacy_process_starts() {
     let directory = Directory::new();
     let started = Instant::now();
@@ -214,7 +214,7 @@ async fn silent_probe_is_bounded_and_a_fresh_legacy_process_starts() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn startup_timeout_shorter_than_the_probe_bound_limits_the_silent_probe() {
     let directory = Directory::new();
     let started = Instant::now();
@@ -265,18 +265,27 @@ impl Http {
         self.url.replace("/mcp", path)
     }
     async fn received(&self) -> Vec<Value> {
-        reqwest::get(self.control("/received"))
+        let bytes = ycoding_core::exec::http_client()
+            .unwrap()
+            .get(self.control("/received"))
+            .unwrap()
+            .send()
             .await
             .unwrap()
-            .json()
+            .bytes()
             .await
-            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
     async fn post(&self, path: &str, body: Value) {
         assert!(
-            reqwest::Client::new()
+            ycoding_core::exec::http_client()
+                .unwrap()
                 .post(self.control(path))
-                .json(&body)
+                .unwrap()
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .unwrap()
+                .body(serde_json::to_vec(&body).unwrap())
                 .send()
                 .await
                 .unwrap()
@@ -292,7 +301,7 @@ impl Drop for Http {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_http_server_negotiates_2026_07_28_and_sends_it_on_every_request() {
     let server = Http::new("modern");
     let connection = connect(
@@ -336,7 +345,7 @@ async fn modern_http_server_negotiates_2026_07_28_and_sends_it_on_every_request(
     assert_eq!(call["mcpName"], "protocol");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn legacy_http_server_falls_back_to_the_2025_11_25_initialize_handshake() {
     let server = Http::new("legacy");
     let connection = connect(
@@ -367,7 +376,7 @@ async fn legacy_http_server_falls_back_to_the_2025_11_25_initialize_handshake() 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expired_legacy_http_session_is_reinitialized_and_the_request_retried() {
     let server = Http::new("legacy");
     let connection = connect(
@@ -392,7 +401,7 @@ async fn expired_legacy_http_session_is_reinitialized_and_the_request_retried() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_mcp_app_reads_are_not_replayed_into_a_renewed_legacy_session() {
     use ycoding_core::{resources::mcp::Service, tools::builtin::mcp::McpTools};
 
@@ -421,7 +430,7 @@ async fn native_mcp_app_reads_are_not_replayed_into_a_renewed_legacy_session() {
         fixture.policy.clone(),
         None,
     );
-    let materialized = tokio::time::timeout(Duration::from_secs(10), async {
+    let materialized = ycoding_core::exec::timeout(Duration::from_secs(10), async {
         loop {
             let materialized = registry.materialize(&[]);
             if materialized
@@ -431,7 +440,7 @@ async fn native_mcp_app_reads_are_not_replayed_into_a_renewed_legacy_session() {
             {
                 break materialized;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -492,7 +501,7 @@ async fn native_mcp_app_reads_are_not_replayed_into_a_renewed_legacy_session() {
     fixture.cleanup();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unsupported_modern_http_revision_fails_without_initialization() {
     let server = Http::new("unsupported");
     assert!(
@@ -515,7 +524,7 @@ async fn unsupported_modern_http_revision_fails_without_initialization() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn known_legacy_http_reconnect_skips_discovery_until_a_connection_fails() {
     let server = Http::new("legacy");
     let config = server.config(None);
@@ -556,7 +565,7 @@ async fn known_legacy_http_reconnect_skips_discovery_until_a_connection_fails() 
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_legacy_http_session_renewal_closes_the_connection() {
     let server = Http::new("legacy");
     let connection = connect(
@@ -569,7 +578,7 @@ async fn failed_legacy_http_session_renewal_closes_the_connection() {
     let mut notifications = connection.subscribe();
     server.post("/expire", json!({"refuse":true})).await;
     assert_eq!(negotiated(&connection, json!({})).await, Err(Error::Closed));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while notifications.recv().await.unwrap().method != "connection/closed" {}
     })
     .await
@@ -577,7 +586,7 @@ async fn failed_legacy_http_session_renewal_closes_the_connection() {
     assert!(connection.is_closed());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn request_abandoned_during_legacy_http_session_renewal_is_not_resent() {
     let server = Http::new("legacy");
     let connection = connect(
@@ -624,7 +633,7 @@ async fn request_abandoned_during_legacy_http_session_renewal_is_not_resent() {
     assert_eq!(attempts.last().unwrap(), "after");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn resources_list_read_and_report_changes_in_both_eras() {
     for era in ["legacy", "modern"] {
         let server = Http::new(era);
@@ -659,7 +668,7 @@ async fn resources_list_read_and_report_changes_in_both_eras() {
             json!([{"uri":"docs://readme","text":"hello","type":"text","mimeType":"text/plain"},{"uri":"docs://logo","blob":"aGVsbG8=","type":"blob","mimeType":"image/png"}])
         );
         server.post("/notify", json!({})).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        ycoding_core::exec::timeout(Duration::from_secs(5), async {
             while notifications.recv().await.unwrap().method
                 != "notifications/resources/list_changed"
             {}
@@ -690,7 +699,7 @@ fn recording(calls: Arc<Mutex<Vec<Value>>>) -> Hooks {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_input_required_elicitations_are_answered_and_retried() {
     let server = Http::new("modern");
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -727,7 +736,7 @@ async fn modern_input_required_elicitations_are_answered_and_retried() {
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_input_required_preserves_state_and_allows_ten_fulfillment_rounds() {
     let server = Http::new("modern");
     let connection = connect(
@@ -763,7 +772,7 @@ async fn modern_input_required_preserves_state_and_allows_ten_fulfillment_rounds
     connection.close().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_input_required_is_fulfilled_for_prompts_and_resource_reads() {
     let server = Http::new("modern");
     let calls = Arc::new(Mutex::new(Vec::new()));
@@ -811,7 +820,7 @@ fn mcp_tool_names_preserve_typescript_sanitization() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn modern_state_only_retry_is_paced_without_calling_the_host() {
     let server = Http::new("modern");
     let calls = Arc::new(Mutex::new(Vec::new()));

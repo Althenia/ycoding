@@ -641,7 +641,7 @@ async fn call_profile_limits_with_timeout<F>(
 where
     F: std::future::Future<Output = Result<ycoding_client::Domain, ycoding_client::Error>>,
 {
-    let result = tokio::time::timeout(limit, call)
+    let result = compio::time::timeout(limit, call)
         .await
         .map_err(|_| std::io::Error::other("model.profileLimits timed out"))?;
     profile_limits_result(result)
@@ -652,7 +652,7 @@ pub(crate) async fn refresh_provider_catalog(
     location: &ycoding_client::Location,
 ) -> std::io::Result<ProviderCatalog> {
     let read = |operation| async move {
-        let result = tokio::time::timeout(
+        let result = compio::time::timeout(
             CATALOG_TIMEOUT,
             client.call(
                 operation,
@@ -681,7 +681,7 @@ pub(crate) async fn refresh_provider_catalog(
         .await
     };
     let (mut models, providers, limits) =
-        tokio::try_join!(read("model.list"), read("provider.list"), limits)?;
+        futures_util::try_join!(read("model.list"), read("provider.list"), limits)?;
     let limits = limits
         .into_iter()
         .filter_map(|limit| {
@@ -1792,7 +1792,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn profile_limits_uses_catalog_timeout_not_read_timeout() {
         assert_eq!(PROFILE_LIMITS_TIMEOUT, CATALOG_TIMEOUT);
         assert!(PROFILE_LIMITS_TIMEOUT > crate::wire::READ_TIMEOUT);

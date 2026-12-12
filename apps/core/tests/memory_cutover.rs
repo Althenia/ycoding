@@ -451,7 +451,7 @@ fn assert_old_roots_authoritative(fixture: &Fixture, before: &BTreeMap<String, S
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_native_writer_holding_its_root_blocks_publication() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -468,7 +468,7 @@ async fn a_native_writer_holding_its_root_blocks_publication() {
     assert!(matches!(run(&fixture), Outcome::Published { .. }));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_bun_lease_with_a_fresh_heartbeat_blocks_publication() {
     let mut fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -485,7 +485,7 @@ async fn a_bun_lease_with_a_fresh_heartbeat_blocks_publication() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_paused_bun_writer_whose_lease_expired_still_blocks_publication() {
     let mut fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -502,7 +502,7 @@ async fn a_paused_bun_writer_whose_lease_expired_still_blocks_publication() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_bun_lease_owned_by_another_host_cannot_be_verified_and_blocks_publication() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -512,7 +512,7 @@ async fn a_bun_lease_owned_by_another_host_cannot_be_verified_and_blocks_publica
     assert_old_roots_authoritative(&fixture, &before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_expired_bun_lease_with_a_dead_owner_is_broken_and_cutover_proceeds() {
     let mut fixture = Fixture::new().await;
     let pid = fixture.dead_pid();
@@ -521,7 +521,7 @@ async fn an_expired_bun_lease_with_a_dead_owner_is_broken_and_cutover_proceeds()
     assert!(!fixture.lease(fixture.origin_knowledge()).exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_meeting_writer_lock_held_by_a_live_process_blocks_publication() {
     let mut fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -539,7 +539,7 @@ async fn a_meeting_writer_lock_held_by_a_live_process_blocks_publication() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_meeting_lock_with_a_dead_owner_is_reclaimed_and_cutover_proceeds() {
     let mut fixture = Fixture::new().await;
     let pid = fixture.dead_pid();
@@ -553,7 +553,7 @@ async fn a_meeting_lock_with_a_dead_owner_is_reclaimed_and_cutover_proceeds() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_second_cutover_while_one_runs_is_refused() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -592,7 +592,7 @@ fn legacy_writers_rejected_at(origin: &Path) -> (bool, bool, bool) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn drained_writers_publish_one_generation_and_every_legacy_writer_is_refused() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -657,7 +657,7 @@ async fn drained_writers_publish_one_generation_and_every_legacy_writer_is_refus
     assert_eq!(run(&fixture), Outcome::Verified { generation, digest });
 }
 
-#[tokio::test]
+#[compio::test]
 async fn after_publication_every_read_and_write_uses_only_the_generation() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -706,7 +706,7 @@ async fn after_publication_every_read_and_write_uses_only_the_generation() {
     assert!(search.hits.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_damaged_generation_is_an_error_and_never_falls_back_to_the_old_roots() {
     let fixture = Fixture::new().await;
     assert!(matches!(run(&fixture), Outcome::Published { .. }));
@@ -809,28 +809,28 @@ async fn interrupted_then_restarted(stage: Stage) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_during_backup_leaves_one_complete_generation_after_restart() {
     interrupted_then_restarted(Stage::Backup).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_during_staging_leaves_one_complete_generation_after_restart() {
     interrupted_then_restarted(Stage::Staging).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_before_the_pointer_is_published_leaves_one_complete_generation_after_restart()
 {
     interrupted_then_restarted(Stage::BeforePublish).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_right_after_the_pointer_is_published_verifies_without_importing_again() {
     interrupted_then_restarted(Stage::AfterPublish).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_backup_comparison_leaves_the_old_stores_authoritative_and_untouched() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -866,7 +866,7 @@ async fn a_failed_backup_comparison_leaves_the_old_stores_authoritative_and_unto
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_backup_is_read_only_and_outside_the_active_store() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new().await;
@@ -887,7 +887,7 @@ async fn the_backup_is_read_only_and_outside_the_active_store() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_store_that_does_not_exist_has_nothing_to_migrate_and_creates_nothing() {
     let fixture = Fixture::empty();
     assert_eq!(run(&fixture), Outcome::NothingToMigrate);
@@ -895,7 +895,7 @@ async fn a_store_that_does_not_exist_has_nothing_to_migrate_and_creates_nothing(
     assert_eq!(published(&fixture.base).unwrap(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_service_entry_point_migrates_a_disposable_store_and_a_reopened_service_reads_only_the_generation()
  {
     let fixture = Fixture::new().await;
@@ -967,7 +967,7 @@ fn second_swap_across_filesystems(first: &Path, second: &Path) -> std::io::Resul
     exchange(first, second)
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_filesystem_without_an_atomic_swap_cannot_prove_exclusion_and_keeps_the_old_roots() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -979,7 +979,7 @@ async fn a_filesystem_without_an_atomic_swap_cannot_prove_exclusion_and_keeps_th
     assert_old_roots_authoritative(&fixture, &before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_root_whose_retained_location_is_on_another_filesystem_is_refused_untouched() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -991,7 +991,7 @@ async fn a_root_whose_retained_location_is_on_another_filesystem_is_refused_unto
     assert_old_roots_authoritative(&fixture, &before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_swap_that_fails_after_the_first_root_was_fenced_gives_that_root_back() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -1035,7 +1035,7 @@ fn retained_entries(fixture: &Fixture) -> Vec<String> {
     names
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_with_the_intent_durable_and_nothing_swapped_rolls_back_and_migrates_on_restart()
  {
     let fixture = Fixture::new().await;
@@ -1065,7 +1065,7 @@ async fn an_interrupt_with_the_intent_durable_and_nothing_swapped_rolls_back_and
     assert_eq!(fixture.originals(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_right_after_the_first_swap_restores_every_root_byte_identically_before_fencing_again()
  {
     let fixture = Fixture::new().await;
@@ -1095,7 +1095,7 @@ async fn an_interrupt_right_after_the_first_swap_restores_every_root_byte_identi
     assert_eq!(fixture.originals(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupt_after_every_root_is_swapped_resumes_the_same_fence_without_fencing_again() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -1120,7 +1120,7 @@ async fn an_interrupt_after_every_root_is_swapped_resumes_the_same_fence_without
     assert_eq!(fixture.originals(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_directory_recreated_at_the_old_path_is_refused_and_nothing_is_overwritten_or_merged() {
     let fixture = Fixture::new().await;
     crash_at(&fixture, Stage::Swapped, 2);
@@ -1140,7 +1140,7 @@ async fn a_directory_recreated_at_the_old_path_is_refused_and_nothing_is_overwri
     assert!(fixture.base.join(".cutover/intent").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_replaced_stand_in_is_recognised_by_identity_and_refused() {
     let fixture = Fixture::new().await;
     crash_at(&fixture, Stage::Swapped, 2);
@@ -1158,7 +1158,7 @@ async fn a_replaced_stand_in_is_recognised_by_identity_and_refused() {
     assert!(fixture.base.join(".cutover/intent").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_retained_root_that_changed_after_the_fence_is_restored_with_its_data_and_not_published()
 {
     let fixture = Fixture::new().await;
@@ -1186,7 +1186,7 @@ async fn a_retained_root_that_changed_after_the_fence_is_restored_with_its_data_
     assert!(retained_entries(&fixture).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_writer_that_slips_in_before_the_swap_is_caught_and_its_write_is_kept_in_the_restored_root()
  {
     let fixture = Fixture::new().await;
@@ -1221,7 +1221,7 @@ async fn a_writer_that_slips_in_before_the_swap_is_caught_and_its_write_is_kept_
     assert_eq!(fixture.originals(), expected);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_writer_holding_an_open_handle_across_the_swap_is_caught_by_the_digest_check() {
     let fixture = Fixture::new().await;
     let mut handle = fs::OpenOptions::new()
@@ -1276,7 +1276,7 @@ fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sealed_backup_with_the_sealed_mode_and_unchanged_bytes_is_accepted_on_restart() {
     let fixture = Fixture::new().await;
     let backup = crashed_with_sealed_backup(&fixture).await;
@@ -1285,7 +1285,7 @@ async fn a_sealed_backup_with_the_sealed_mode_and_unchanged_bytes_is_accepted_on
     assert!(matches!(run(&fixture), Outcome::Published { .. }));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sealed_backup_with_the_sealed_mode_but_one_changed_byte_is_a_mismatch() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -1306,7 +1306,7 @@ async fn a_sealed_backup_with_the_sealed_mode_but_one_changed_byte_is_a_mismatch
     assert_old_roots_authoritative(&fixture, &before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_sealed_backup_with_unchanged_bytes_and_a_write_bit_left_set_is_a_mismatch() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -1436,19 +1436,19 @@ async fn recovery_leaves_foreign_entries(stage: Stage) {
     assert_eq!(fixture.originals(), before);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_after_an_interrupted_backup_removes_only_owned_staging_and_reports_foreign_entries()
  {
     recovery_leaves_foreign_entries(Stage::Backup).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recovery_after_an_interrupted_staging_removes_only_owned_staging_and_reports_foreign_entries()
  {
     recovery_leaves_foreign_entries(Stage::Staging).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_foreign_generation_directory_with_the_target_name_blocks_publication_without_being_touched()
  {
     let fixture = Fixture::new().await;
@@ -1687,9 +1687,7 @@ fn previous_bun_and_meeting_writers_write_before_the_fence_and_are_rejected_afte
     for writer in ["bun", "meeting"] {
         for scope in ["knowledge", "repository"] {
             let fixture = Fixture::build(".local/share/ycoding", true);
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
+            compio::runtime::Runtime::new()
                 .unwrap()
                 .block_on(fixture.populate());
             let home = fixture.path.clone();
@@ -1753,10 +1751,7 @@ fn previous_writers_racing_the_first_use_swap_never_recreate_the_old_path_or_wri
         .ok()
         .map(PathBuf::from);
     prepare_probes(&probes);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = compio::runtime::Runtime::new().unwrap();
     for round in 0..rounds {
         let fixture = Fixture::build(".local/share/ycoding", true);
         runtime.block_on(fixture.populate());
@@ -2003,7 +1998,7 @@ fn first_use_artifacts(fixture: &Fixture) -> (u64, u64, u64) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_first_use_of_a_reopened_store_migrates_and_publishes_before_serving_a_read() {
     let fixture = Fixture::new().await;
     let before = fixture.originals();
@@ -2033,7 +2028,7 @@ async fn the_first_use_of_a_reopened_store_migrates_and_publishes_before_serving
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_later_open_verifies_the_committed_generation_without_importing_again() {
     let fixture = Fixture::new().await;
     fixture
@@ -2056,7 +2051,7 @@ async fn a_later_open_verifies_the_committed_generation_without_importing_again(
     assert_eq!(again.migration_refusal(), None);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_refused_first_use_keeps_the_old_roots_readable_and_refuses_writes_with_a_typed_error() {
     let fixture = Fixture::new().await;
     let stray = fixture.base.join("repository/not-a-repository");
@@ -2104,7 +2099,7 @@ async fn a_refused_first_use_keeps_the_old_roots_readable_and_refuses_writes_wit
     assert!(!fixture.repository_root().join("build/blocked.md").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupted_first_use_rolls_back_or_resumes_on_the_next_open() {
     for (stage, occurrence) in [
         (Stage::Intent, 1),
@@ -2142,7 +2137,7 @@ async fn an_interrupted_first_use_rolls_back_or_resumes_on_the_next_open() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn first_use_never_re_enters_the_public_entry_point() {
     let fixture = Fixture::new().await;
     let opened = std::sync::Arc::new(fixture.reopen());
@@ -2285,7 +2280,7 @@ fn legacy_row() -> (String, String, String) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_trash_lists_a_released_bun_receipt_after_the_first_use_publication() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);
@@ -2307,7 +2302,7 @@ async fn native_trash_lists_a_released_bun_receipt_after_the_first_use_publicati
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_legacy_receipt_is_never_an_active_concept_before_it_is_restored() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);
@@ -2350,7 +2345,7 @@ async fn a_legacy_receipt_is_never_an_active_concept_before_it_is_restored() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_restore_recovers_a_legacy_receipt_without_touching_the_retired_originals() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);
@@ -2386,7 +2381,7 @@ async fn native_restore_recovers_a_legacy_receipt_without_touching_the_retired_o
     assert_eq!(retired_evidence(&fixture), before_retired);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_reopen_after_restoring_a_legacy_receipt_shows_one_active_concept_and_no_receipt() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);
@@ -2417,7 +2412,7 @@ async fn a_reopen_after_restoring_a_legacy_receipt_shows_one_active_concept_and_
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_damaged_or_mismatched_legacy_receipt_is_refused_without_any_write() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);
@@ -2461,7 +2456,7 @@ async fn a_damaged_or_mismatched_legacy_receipt_is_refused_without_any_write() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restoring_a_legacy_receipt_with_a_stale_digest_writes_nothing() {
     let fixture = Fixture::new().await;
     plant_legacy_receipt(&fixture);

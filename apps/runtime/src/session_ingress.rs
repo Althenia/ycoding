@@ -293,7 +293,7 @@ async fn skill(
     if request.payload.resume != Some(false) {
         let execution = core.execution;
         // Like TS, the skill load resumes the Session in the background; drain outcomes are recorded durably by the runner.
-        tokio::spawn(async move { execution.resume(&id).await });
+        ycoding_core::exec::spawn(async move { execution.resume(&id).await }).detach();
     }
     Ok(v5::SessionSkillResult { data: v5::Empty {} })
 }
@@ -701,7 +701,7 @@ async fn move_session(
             .join(expanded),
     );
     session_placement::reserved(&core.state, &path)?;
-    let stat = tokio::fs::metadata(&path)
+    let stat = ycoding_core::exec::fs::metadata(&path)
         .await
         .map_err(|_| Failure::Invalid(format!("Directory does not exist: {}", path.display())))?;
     if !stat.is_dir() {

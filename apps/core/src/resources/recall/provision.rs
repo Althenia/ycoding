@@ -1,4 +1,5 @@
 use super::error::Error;
+use futures_util::StreamExt;
 use ring::digest::{Context, SHA256};
 use std::{
     fs,
@@ -102,35 +103,60 @@ fn hex(bytes: &[u8]) -> String {
 
 pub async fn provision(root: &Path, pin: &Pin, base: Option<&str>) -> Result<PathBuf, Error> {
     let dir = directory(root, pin);
-    if is_provisioned(&dir, pin) {
+    let check_dir = dir.clone();
+    let check_pin = *pin;
+    let provisioned = crate::exec::spawn_blocking(move || is_provisioned(&check_dir, &check_pin))
+        .await
+        .map_err(|e| Error::Provision(e.to_string()))?;
+    if provisioned {
         return Ok(dir);
     }
     let fail = |e: &dyn std::fmt::Display| Error::Provision(e.to_string());
     fs::create_dir_all(&dir).map_err(|e| fail(&e))?;
-    let client = reqwest::Client::builder().build().map_err(|e| fail(&e))?;
+    let _ = compio::rustls::crypto::ring::default_provider().install_default();
+    let client = crate::exec::http_client_builder()
+        .use_rustls_default()
+        .build()
+        .map_err(|e| fail(&e))?;
     let base = base.unwrap_or(HOST);
     for artifact in pin.artifacts {
         let target = dir.join(artifact.name);
-        if fs::metadata(&target).is_ok_and(|m| m.len() == artifact.size)
-            && hash_file(&target).is_ok_and(|h| h == artifact.sha256)
-        {
+        let check_target = target.clone();
+        let expected_size = artifact.size;
+        let expected_sha = artifact.sha256;
+        let already_valid = crate::exec::spawn_blocking(move || {
+            fs::metadata(&check_target).is_ok_and(|m| m.len() == expected_size)
+                && hash_file(&check_target).is_ok_and(|h| h == expected_sha)
+        })
+        .await
+        .map_err(|e| fail(&e))?;
+        if already_valid {
             continue;
         }
         let url = format!(
             "{base}/{}/resolve/{}/{}",
             pin.repository, pin.revision, artifact.remote
         );
-        let mut response = client
+        let response = client
             .get(url)
+            .map_err(|e| fail(&e))?
             .send()
             .await
-            .and_then(|r| r.error_for_status())
             .map_err(|e| fail(&e))?;
+        if !response.status().is_success() {
+            return Err(Error::Provision(format!(
+                "HTTP status {} for {}",
+                response.status(),
+                artifact.name
+            )));
+        }
+        let mut stream = std::pin::pin!(response.bytes_stream());
         let part = dir.join(format!("{}.part", artifact.name));
         let mut file = fs::File::create(&part).map_err(|e| fail(&e))?;
         let mut context = Context::new(&SHA256);
         let mut written = 0u64;
-        while let Some(chunk) = response.chunk().await.map_err(|e| fail(&e))? {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| fail(&e))?;
             written += chunk.len() as u64;
             if written > artifact.size {
                 let _ = fs::remove_file(&part);
@@ -255,7 +281,7 @@ pub(super) mod tests {
         Scratch(path)
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn provision_downloads_only_the_pinned_revision_verifies_and_is_idempotent() {
         let (base, requests) = serve(vec![("onnx/model.onnx", b"abc"), ("config.json", b"hello")]);
         let root = scratch("install");
@@ -286,7 +312,7 @@ pub(super) mod tests {
         assert_eq!(requests.lock().unwrap().clone(), first);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn provision_refuses_a_mismatching_file_without_installing_it() {
         let (base, _) = serve(vec![("onnx/model.onnx", b"xyz"), ("config.json", b"hello")]);
         let root = scratch("mismatch");
@@ -302,7 +328,7 @@ pub(super) mod tests {
         assert!(!is_provisioned(&dir, &FIXTURE));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn provision_refuses_an_oversized_file_without_installing_it() {
         let (base, _) = serve(vec![
             ("onnx/model.onnx", b"abcd"),

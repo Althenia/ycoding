@@ -6,12 +6,12 @@ use crate::{
     event_feed::{Data, EventSource},
     tools::{context::policy::LeafPolicy, registry::Registry},
 };
+use maitake_sync::Mutex;
 use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex as SyncMutex},
 };
-use tokio::sync::Mutex;
 use ycoding_schema::{LosslessString, plugin};
 
 pub struct Activation {

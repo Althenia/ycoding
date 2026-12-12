@@ -74,12 +74,12 @@ impl Protocol for Fenced {
     fn request_headers(
         &self,
         request: &llm::Request,
-        headers: reqwest::header::HeaderMap,
-    ) -> Result<reqwest::header::HeaderMap, ycoding_ai::Error> {
+        headers: http::HeaderMap,
+    ) -> Result<http::HeaderMap, ycoding_ai::Error> {
         (self.guard)()?;
         self.protocol.request_headers(request, headers)
     }
-    fn response_headers(&self, request: &llm::Request, headers: &reqwest::header::HeaderMap) {
+    fn response_headers(&self, request: &llm::Request, headers: &http::HeaderMap) {
         self.protocol.response_headers(request, headers)
     }
     fn wire_body(
@@ -94,8 +94,7 @@ impl Protocol for Fenced {
         &'a self,
         executor: &'a Executor,
         prepared: &'a mut Prepared,
-    ) -> Pin<Box<dyn Future<Output = Result<reqwest::Response, ycoding_ai::Error>> + Send + 'a>>
-    {
+    ) -> Pin<Box<dyn Future<Output = Result<cyper::Response, ycoding_ai::Error>> + Send + 'a>> {
         Box::pin(async move {
             (self.guard)()?;
             self.protocol.dispatch(executor, prepared).await

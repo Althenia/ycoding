@@ -109,7 +109,7 @@ async fn remote_workspace(fixture: &Fixture) -> v5::LosslessString {
         .id
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn remote_list_filters_background_sessions_before_paging_and_rejects_unknown_values() {
     let fixture = Fixture::new().await;
     let other_id = LosslessString::from(fixture.other.as_str());

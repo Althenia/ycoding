@@ -95,7 +95,7 @@ fn note(body: &str) -> String {
     format!("---\ntype: Note\n---\n{body}\n")
 }
 
-#[tokio::test]
+#[compio::test]
 async fn source_without_resource_is_tolerated() {
     let f = Fixture::new();
     f.write(
@@ -104,13 +104,13 @@ async fn source_without_resource_is_tolerated() {
     )
     .await;
 }
-#[tokio::test]
+#[compio::test]
 async fn footnote_without_source_is_tolerated() {
     let f = Fixture::new();
     f.write("a", "---\ntype: Note\n---\nClaim.[^missing]\n")
         .await;
 }
-#[tokio::test]
+#[compio::test]
 async fn non_string_and_null_optional_metadata_is_tolerated() {
     let f = Fixture::new();
     f.write("a", "---\ntype: Note\ntitle: 123\n---\nBody\n")
@@ -123,7 +123,7 @@ async fn non_string_and_null_optional_metadata_is_tolerated() {
     )
     .await;
 }
-#[tokio::test]
+#[compio::test]
 async fn hand_written_concept_with_any_file_name_is_listed() {
     let f = Fixture::new();
     f.write("seed", &note("Body")).await;
@@ -135,7 +135,7 @@ async fn hand_written_concept_with_any_file_name_is_listed() {
     let listing = f.store.list(Scope::Repository, None, None).unwrap();
     assert!(listing.concepts.iter().any(|c| c.id == "Orders Table"));
 }
-#[tokio::test]
+#[compio::test]
 async fn trash_is_outside_the_bundle() {
     let f = Fixture::new();
     let first = f.write("a", &note("Body")).await;
@@ -150,7 +150,7 @@ async fn trash_is_outside_the_bundle() {
         1
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn root_index_declares_okf_version_and_hides_local_paths() {
     let f = Fixture::new();
     f.write("a", &note("Body")).await;
@@ -158,7 +158,7 @@ async fn root_index_declares_okf_version_and_hides_local_paths() {
     assert!(index.starts_with("---\n") && index.contains("okf_version: \"0.3\""));
     assert!(!index.contains(&f.path.to_string_lossy().into_owned()));
 }
-#[tokio::test]
+#[compio::test]
 async fn changes_are_logged_newest_date_first() {
     let f = Fixture::new();
     f.write("a", &note("First body")).await;
@@ -171,7 +171,7 @@ async fn changes_are_logged_newest_date_first() {
     assert!(dates[0] > dates[1], "{log}");
     assert!(!log.starts_with("---"));
 }
-#[tokio::test]
+#[compio::test]
 async fn harness_stamps_generated_and_never_verifies() {
     let f = Fixture::new();
     f.write("a", &note("Body")).await;
@@ -185,7 +185,7 @@ async fn harness_stamps_generated_and_never_verifies() {
     assert_eq!(summary.signals.trust, Trust::Unverified);
     assert_eq!(summary.signals.generated_at, Some(f.now()));
 }
-#[tokio::test]
+#[compio::test]
 async fn unchanged_rewrite_keeps_the_generation_stamp() {
     let f = Fixture::new();
     let first = f.write("a", &note("Body")).await;
@@ -205,7 +205,7 @@ async fn unchanged_rewrite_keeps_the_generation_stamp() {
     assert_eq!(second.digest, first.digest);
     assert_eq!(f.read("a"), stamped);
 }
-#[tokio::test]
+#[compio::test]
 async fn changed_content_restamps_generation_time() {
     let f = Fixture::new();
     let first = f.write("a", &note("Body")).await;
@@ -222,7 +222,7 @@ async fn changed_content_restamps_generation_time() {
         .unwrap();
     assert_eq!(f.summary("a").signals.generated_at, Some(f.now()));
 }
-#[tokio::test]
+#[compio::test]
 async fn invented_verification_is_rejected() {
     let f = Fixture::new();
     let claimed = "---\ntype: Note\nverified:\n  - by: agent:planner\n    at: 2026-11-01T00:00:00Z\n---\nBody\n";
@@ -231,7 +231,7 @@ async fn invented_verification_is_rejected() {
         Error::Rejected("verified-requires-evidence")
     ));
 }
-#[tokio::test]
+#[compio::test]
 async fn human_verification_needs_explicit_confirmation() {
     let f = Fixture::new();
     let first = f.write("a", &note("Body")).await;
@@ -254,7 +254,7 @@ async fn human_verification_needs_explicit_confirmation() {
     assert_eq!(summary.signals.trust, Trust::HumanReviewed);
     assert!(!summary.signals.verification_older_than_content);
 }
-#[tokio::test]
+#[compio::test]
 async fn editing_content_after_verification_drops_the_trust_tier() {
     let f = Fixture::new();
     let first = f.write("a", &note("Body")).await;
@@ -281,7 +281,7 @@ async fn editing_content_after_verification_drops_the_trust_tier() {
         .unwrap();
     assert_eq!(f.summary("a").signals.trust, Trust::Unverified);
 }
-#[tokio::test]
+#[compio::test]
 async fn future_human_verification_is_rejected() {
     let f = Fixture::new();
     let claimed = "---\ntype: Note\nverified:\n  - by: human:alice\n    at: 2099-01-01T00:00:00Z\n---\nBody\n";
@@ -292,7 +292,7 @@ async fn future_human_verification_is_rejected() {
             .is_err()
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn credentials_are_rejected() {
     let f = Fixture::new();
     for body in [
@@ -307,7 +307,7 @@ async fn credentials_are_rejected() {
         );
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn machine_local_paths_draw_advice_not_rejection() {
     let f = Fixture::new();
     let written = f
@@ -319,7 +319,7 @@ async fn machine_local_paths_draw_advice_not_rejection() {
         written.diagnostics
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn structural_defects_are_rejected() {
     let f = Fixture::new();
     for content in [
@@ -338,7 +338,7 @@ async fn structural_defects_are_rejected() {
         );
     }
 }
-#[tokio::test]
+#[compio::test]
 async fn near_duplicate_create_reports_the_existing_concept() {
     let f = Fixture::new();
     let body = "The release pipeline signs every artifact with the hardware key before upload to the registry";
@@ -347,7 +347,7 @@ async fn near_duplicate_create_reports_the_existing_concept() {
     assert_eq!(second.duplicate_of.as_deref(), Some("one"));
     assert!(!f.root().join("two.md").exists());
 }
-#[tokio::test]
+#[compio::test]
 async fn same_title_and_type_create_reports_duplicate() {
     let f = Fixture::new();
     f.write(
@@ -363,7 +363,7 @@ async fn same_title_and_type_create_reports_duplicate() {
         .await;
     assert_eq!(second.duplicate_of.as_deref(), Some("one"));
 }
-#[tokio::test]
+#[compio::test]
 async fn stale_after_marks_concepts_stale_once_due() {
     let f = Fixture::new();
     f.write(
@@ -383,7 +383,7 @@ async fn stale_after_marks_concepts_stale_once_due() {
             .any(|(s, reasons)| s.id == "a" && reasons.contains(&"stale"))
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn supersede_deprecates_and_links_the_replacement() {
     let f = Fixture::new();
     let old = f.write("old", &note("Old guidance about deploys")).await;
@@ -407,7 +407,7 @@ async fn supersede_deprecates_and_links_the_replacement() {
     assert!(!summary.signals.current);
     assert_eq!(summary.signals.superseded_by.as_deref(), Some("/new.md"));
 }
-#[tokio::test]
+#[compio::test]
 async fn supersede_rejects_stale_digest_and_cycles() {
     let f = Fixture::new();
     let old = f.write("old", &note("Old")).await;
@@ -424,7 +424,7 @@ async fn supersede_rejects_stale_digest_and_cycles() {
         Err(Error::StaleContent)
     ));
 }
-#[tokio::test]
+#[compio::test]
 async fn retire_deprecates_without_replacement() {
     let f = Fixture::new();
     let old = f.write("old", &note("Old")).await;
@@ -435,7 +435,7 @@ async fn retire_deprecates_without_replacement() {
     let summary = f.summary("old");
     assert!(!summary.signals.current && summary.signals.superseded_by.is_none());
 }
-#[tokio::test]
+#[compio::test]
 async fn deprecated_concepts_are_flagged_in_review() {
     let f = Fixture::new();
     let old = f.write("old", &note("Old")).await;
@@ -451,7 +451,7 @@ async fn deprecated_concepts_are_flagged_in_review() {
             .any(|(s, r)| s.id == "old" && r.contains(&"deprecated"))
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn hand_written_same_title_concepts_conflict() {
     let f = Fixture::new();
     f.write("seed", &note("Seed")).await;
@@ -464,7 +464,7 @@ async fn hand_written_same_title_concepts_conflict() {
     }
     assert_eq!(f.summary("x").signals.conflicts_with, vec!["y".to_owned()]);
 }
-#[tokio::test]
+#[compio::test]
 async fn unknown_frontmatter_fields_survive_lifecycle_edits() {
     let f = Fixture::new();
     let old = f
@@ -483,7 +483,7 @@ async fn unknown_frontmatter_fields_survive_lifecycle_edits() {
         "{text}"
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn nested_ids_get_directory_indexes() {
     let f = Fixture::new();
     f.write("ops/runbook", &note("Runbook body")).await;
@@ -492,7 +492,7 @@ async fn nested_ids_get_directory_indexes() {
     let root = fs::read_to_string(f.root().join("index.md")).unwrap();
     assert!(root.contains("ops/"));
 }
-#[tokio::test]
+#[compio::test]
 async fn hand_written_root_index_frontmatter_is_preserved() {
     let f = Fixture::new();
     f.write("a", &note("Body")).await;
@@ -504,7 +504,7 @@ async fn hand_written_root_index_frontmatter_is_preserved() {
     assert!(fs::read_to_string(&path).unwrap().contains("license: MIT"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_template_skeleton_is_a_valid_write() {
     let f = Fixture::new();
     let kinds: Vec<_> = templates::kinds().collect();
@@ -576,7 +576,7 @@ fn write_tree(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reset_purges_legacy_state_and_keeps_everything_else() {
     let f = Fixture::new();
     f.write("seed", &note("An existing concept")).await;
@@ -627,7 +627,7 @@ async fn reset_purges_legacy_state_and_keeps_everything_else() {
         "legacy content is never migrated"
     );
 }
-#[tokio::test]
+#[compio::test]
 async fn reset_refuses_a_stale_plan_digest() {
     let f = Fixture::new();
     f.write("seed", &note("An existing concept")).await;
@@ -642,7 +642,7 @@ async fn reset_refuses_a_stale_plan_digest() {
     ));
     assert!(root.join("old.md").exists());
 }
-#[tokio::test]
+#[compio::test]
 async fn reset_refuses_a_non_empty_or_inside_archive() {
     let f = Fixture::new();
     f.write("seed", &note("An existing concept")).await;
@@ -659,7 +659,7 @@ async fn reset_refuses_a_non_empty_or_inside_archive() {
     assert!(root.join("old.md").exists());
 }
 #[cfg(unix)]
-#[tokio::test]
+#[compio::test]
 async fn reset_never_follows_symlinks() {
     let f = Fixture::new();
     f.write("seed", &note("An existing concept")).await;
@@ -671,7 +671,7 @@ async fn reset_never_follows_symlinks() {
     assert!(outside.join("precious.txt").exists());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn reset_refuses_unrecognized_migration_data() {
     let f = Fixture::new();
     f.write("seed", &note("An existing concept")).await;
@@ -686,7 +686,7 @@ async fn reset_refuses_unrecognized_migration_data() {
     assert!(migration.exists());
     assert!(f.root().join("seed.md").exists());
 }
-#[tokio::test]
+#[compio::test]
 async fn reset_does_not_recur() {
     let f = Fixture::new();
     f.write("a", &note("Body")).await;
@@ -712,7 +712,7 @@ mod projection {
             .unwrap_or_else(|| panic!("{id} has no document"))
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn concepts_project_into_documents_with_source_and_fields() {
         let f = Fixture::new();
         f.write(
@@ -758,7 +758,7 @@ mod projection {
         assert_eq!(doc.lifecycle.trust, DocumentTrust::Unverified);
         assert!(doc.lifecycle.activation.is_none());
     }
-    #[tokio::test]
+    #[compio::test]
     async fn untitled_concepts_fall_back_to_their_id_and_knowledge_scope_is_distinct() {
         let f = Fixture::new();
         f.store
@@ -776,7 +776,7 @@ mod projection {
         assert_eq!(doc.scope, DocumentScope::Knowledge);
         assert!(f.store.documents(Scope::Repository).unwrap().is_empty());
     }
-    #[tokio::test]
+    #[compio::test]
     async fn lifecycle_signals_make_documents_ineligible() {
         let f = Fixture::new();
         let old = f.write("old", &note("Old guidance about deploys")).await;
@@ -825,7 +825,7 @@ mod projection {
         assert!(!expiring.lifecycle.eligible(deadline));
         assert!(expiring.lifecycle.eligible(START));
     }
-    #[tokio::test]
+    #[compio::test]
     async fn verification_projects_as_verified_trust_until_content_changes() {
         let f = Fixture::new();
         let first = f.write("a", &note("Body")).await;
@@ -854,7 +854,7 @@ mod projection {
         assert_eq!(changed.lifecycle.trust, DocumentTrust::Unverified);
         assert_ne!(changed.source.content_hash, verified.digest);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn projection_is_deterministic_and_skips_unreadable_files() {
         let f = Fixture::new();
         f.write("b", &note("Second distinct words here")).await;
@@ -917,7 +917,7 @@ mod experiences {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn recording_writes_a_canonical_unverified_concept() {
         let f = Fixture::new();
         let sample = sample_experience();
@@ -957,7 +957,7 @@ mod experiences {
                 .all(|d| !d.code.starts_with("Y30"))
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn rerecording_is_idempotent_and_variants_report_the_existing_concept() {
         let f = Fixture::new();
         let sample = sample_experience();
@@ -988,7 +988,7 @@ mod experiences {
         assert!(other.created && other.duplicate_of.is_none());
         assert_ne!(other.id, first.id);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn confidence_and_evidence_never_create_verification() {
         let f = Fixture::new();
         let mut sample = sample_experience();
@@ -1018,7 +1018,7 @@ mod experiences {
             .unwrap();
         assert_eq!(g.summary(&confirmed.id).meta.trust(), Trust::HumanReviewed);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn structural_rules_reject_incomplete_or_transient_experiences() {
         let f = Fixture::new();
         let good = experience::render(&sample_experience());
@@ -1151,7 +1151,7 @@ mod experiences {
         )
         .await;
     }
-    #[tokio::test]
+    #[compio::test]
     async fn experiences_project_cue_and_harness_change_into_retrieval_documents() {
         let f = Fixture::new();
         let sample = sample_experience();
@@ -1246,7 +1246,7 @@ mod v03 {
         text + "---\nBody\n"
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn declared_v03_bundles_ignore_the_legacy_timestamp() {
         let f = Fixture::new();
         declare(&f, "0.3");
@@ -1266,7 +1266,7 @@ mod v03 {
         assert_eq!(projected.lifecycle.trust, DocumentTrust::Verified);
         assert_eq!(projected.source.revision, projected.source.content_hash);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn eligible_legacy_bundles_keep_the_legacy_timestamp() {
         for version in [None, Some("0.2"), Some("0.1")] {
             let f = Fixture::new();
@@ -1292,7 +1292,7 @@ mod v03 {
             assert!(document(&f, "a").source.revision.starts_with("2026-10-15"));
         }
     }
-    #[tokio::test]
+    #[compio::test]
     async fn generated_always_wins_over_the_legacy_timestamp() {
         let f = Fixture::new();
         place(
@@ -1306,7 +1306,7 @@ mod v03 {
         assert_eq!(trust(&f, "a"), Trust::HumanReviewed);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn trust_comes_only_from_current_verification_events() {
         let f = Fixture::new();
         declare(&f, "0.3");
@@ -1382,7 +1382,7 @@ mod v03 {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn file_relative_and_bundle_root_links_and_path_fields_both_resolve() {
         let f = Fixture::new();
         f.write(
@@ -1416,7 +1416,7 @@ mod v03 {
                 .all(|c| !matches!(*c, "W115" | "W116"))
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn unresolved_links_and_path_fields_are_warnings_never_rejections() {
         let f = Fixture::new();
         let written = f
@@ -1443,7 +1443,7 @@ mod v03 {
         assert_eq!(f.summary("a").id, "a");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn legacy_fallback_resolves_only_eligible_legacy_inputs() {
         let content = "---\ntype: Note\nsuperseded_by: target.md\nstatus: deprecated\n---\nBody [l](target.md)\n";
         for (version, eligible) in [
@@ -1478,7 +1478,7 @@ mod v03 {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn no_read_or_write_escapes_the_bundle_root() {
         let f = Fixture::new();
         f.write("inside", &note("Inside words only")).await;
@@ -1519,7 +1519,7 @@ mod v03 {
         assert!(document(&f, "b").fields.relationships.is_empty());
     }
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn symlinks_never_carry_a_read_or_write_out_of_the_bundle() {
         use std::os::unix::fs::symlink;
         let f = Fixture::new();
@@ -1571,7 +1571,7 @@ mod v03 {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn plain_markdown_reference_files_are_not_concepts_and_stay_untouched() {
         let f = Fixture::new();
         let guide = "# Guide\n\nPlain Markdown with no frontmatter and a [link](other.md).\n";
@@ -1666,7 +1666,7 @@ mod appendix_a {
         format::parse(id, &f.read(id), f.now()).unwrap()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn the_appendix_a_bundle_validates_with_no_errors_and_no_schema_findings() {
         let f = installed();
         let found = findings(&f);
@@ -1685,7 +1685,7 @@ mod appendix_a {
             3
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn the_metric_links_both_attested_computations() {
         let f = installed();
         let metric = f
@@ -1704,7 +1704,7 @@ mod appendix_a {
             "executor, attester and link targets all resolve"
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn trust_freshness_and_attestation_follow_the_spec_table() {
         let f = installed();
         let table = [
@@ -1719,7 +1719,7 @@ mod appendix_a {
             assert_eq!(signals.attestable, attestable, "{id}");
         }
     }
-    #[tokio::test]
+    #[compio::test]
     async fn the_verified_singleton_sources_usage_window_and_parameters_parse_intact() {
         let f = installed();
         let revenue = concept(&f, REVENUE);
@@ -1772,7 +1772,7 @@ mod appendix_a {
             "process:finance-nightly"
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn read_and_identical_write_preserve_every_byte() {
         let f = installed();
         for id in [METRIC, REVENUE, PROFIT] {
@@ -1789,7 +1789,7 @@ mod appendix_a {
             assert_eq!(f.read(id), original(&name), "{id}");
         }
     }
-    #[tokio::test]
+    #[compio::test]
     async fn supersede_changes_only_the_lifecycle_keys() {
         let f = installed();
         let digest = f.summary(REVENUE).digest;
@@ -1815,7 +1815,7 @@ mod appendix_a {
             "usage_window: { from: \"2026-06-01T00:00:00Z\", to: \"2026-06-30T00:00:00Z\" }"
         ));
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_content_edit_keeps_the_family_lines_and_drops_the_stale_trust() {
         let f = installed();
         let before = original("computations/profit.md");
@@ -1846,7 +1846,7 @@ mod appendix_a {
         assert_eq!(signals.trust, Trust::Unverified);
         assert!(signals.verification_older_than_content);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn validation_never_executes_or_evaluates_the_example_computations() {
         let f = installed();
         let marker = f.path.join("EXECUTED");
@@ -1872,7 +1872,7 @@ mod appendix_a {
         assert_eq!(f.read(PROFIT), sql_before);
         assert!(f.summary(PROFIT).signals.attestable);
     }
-    #[tokio::test]
+    #[compio::test]
     async fn fixture_only_fields_are_neither_required_nor_defaulted() {
         let f = Fixture::new();
         f.write("plain", "---\ntype: Note\n---\nOnly a type and a body.\n")
@@ -1950,7 +1950,7 @@ mod content_schema {
             .collect()
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_conformant_bundle_has_no_schema_findings() {
         let f = Fixture::new();
         f.write(
@@ -1973,7 +1973,7 @@ mod content_schema {
             review.findings
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn malformed_content_under_a_declared_v03_index_is_reported_by_field() {
         let f = Fixture::new();
         declared(&f);
@@ -2084,7 +2084,7 @@ mod content_schema {
             "the declared version itself is fine"
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_malformed_root_index_is_reported_by_field() {
         let f = Fixture::new();
         place(
@@ -2143,7 +2143,7 @@ mod content_schema {
         assert_eq!(packaged, schema::SCHEMA_TEXT);
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn optional_content_defects_never_reject_a_write() {
         let f = Fixture::new();
         let written = f
@@ -2192,7 +2192,7 @@ mod acceptance {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn sources_and_claim_footnotes_are_read_preserved_and_validated() {
         let f = Fixture::new();
         let content = "---\ntype: Note\nsources:\n  - id: a\n    resource: https://example.com/a\n    title: Source A\n    author: \"team:docs\"\n    usage_count: 7\n    last_modified: \"2026-10-01T00:00:00Z\"\n  - id: b\n    resource: /other.md\nusage_window: { from: \"2026-10-01T00:00:00Z\", to: \"2026-10-31T00:00:00Z\" }\n---\nClaim one.[^a] Claim two.[^b]\n\n[^a]: Source A\n[^b]: Other\n";
@@ -2251,7 +2251,7 @@ mod acceptance {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn historical_verification_is_kept_but_never_trusted() {
         let f = Fixture::new();
         let first = f.write("a", &note("Body")).await;
@@ -2313,7 +2313,7 @@ mod acceptance {
         assert_eq!(after.meta.current_verifications()[0].by, "human:bob");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn superseded_by_resolves_from_the_file_and_from_the_bundle_root() {
         let f = Fixture::new();
         f.write(
@@ -2356,7 +2356,7 @@ mod acceptance {
         assert!(dangling.contains(&"W116"), "{dangling:?}");
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn machine_checks_are_never_human_and_no_human_review_is_fabricated() {
         let f = Fixture::new();
         let at = f.now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -2420,7 +2420,7 @@ mod acceptance {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn a_regenerated_root_index_keeps_its_metadata_and_nested_indexes_list_their_children() {
         let f = Fixture::new();
         f.write("a", &note("Body words for the root")).await;
@@ -2462,7 +2462,7 @@ mod acceptance {
             "{found:?}"
         );
     }
-    #[tokio::test]
+    #[compio::test]
     async fn a_hand_written_index_is_never_overwritten() {
         let f = Fixture::new();
         let hand = "---\nokf_version: \"0.3\"\ntitle: By hand\nlicense: MIT\n---\n\n# Contents\n\n* [a](a.md) - hand listed\n";
@@ -2485,7 +2485,7 @@ mod acceptance {
         );
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn the_upstream_consumer_scan_agrees_on_trust_freshness_and_lifecycle() {
         let Some(scan) = std::env::var_os("YCODING_OKF_SCAN").map(PathBuf::from) else {
             return;
@@ -2628,7 +2628,7 @@ mod validators {
         std::env::var("YCODING_OKF_PYTHON").unwrap_or_else(|_| "python3".into())
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn rust_written_bundles_pass_the_official_validator() {
         let Some(validator) = std::env::var_os("YCODING_OKF_OFFICIAL_VALIDATOR").map(PathBuf::from)
         else {
@@ -2687,7 +2687,7 @@ mod validators {
         }
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn official_sample_bundles_are_consumed_without_rejection() {
         let Some(samples) = std::env::var_os("YCODING_OKF_SAMPLES").map(PathBuf::from) else {
             return;

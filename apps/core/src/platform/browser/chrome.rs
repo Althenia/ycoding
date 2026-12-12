@@ -56,7 +56,7 @@ pub fn installed_availability() -> Future<'static, Availability> {
 pub(super) async fn version(
     executable: &Path,
     timeout: Duration,
-    signal: Option<tokio::sync::watch::Receiver<bool>>,
+    signal: Option<see::sync::Receiver<bool>>,
 ) -> Option<u64> {
     let program = executable.to_str()?;
     let mut command = process::Command::new(program, ["--version"]);

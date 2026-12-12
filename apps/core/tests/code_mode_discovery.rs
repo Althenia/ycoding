@@ -66,7 +66,7 @@ fn runtime(tools: Vec<ToolDescription>) -> Runtime {
     .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dotted_paths_callable_namespaces_and_collisions_keep_execution_and_discovery_consistent() {
     let runtime = runtime(vec![
         tool("issues.list", "first"),
@@ -126,7 +126,7 @@ fn runtime_for_namespace() -> Runtime {
     runtime(vec![tool("issues.list", "listed")])
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocked_tool_segments_are_callable_but_data_properties_remain_confined() {
     let runtime = runtime(vec![
         tool("prototype", "proto"),
@@ -180,7 +180,7 @@ fn empty_path_segments_are_rejected_before_runtime_construction() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unknown_namespaces_and_opaque_value_enumeration_have_actionable_diagnostics() {
     let runtime = runtime_for_namespace();
     let errors = runtime
@@ -212,7 +212,7 @@ async fn unknown_namespaces_and_opaque_value_enumeration_have_actionable_diagnos
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn enumeration_corpus_covers_tool_names_plain_keys_and_for_in_control_flow() {
     let runtime = runtime(vec![
         tool("github.list_issues", "list"),
@@ -293,7 +293,7 @@ async fn enumeration_corpus_covers_tool_names_plain_keys_and_for_in_control_flow
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn search_paging_scoping_ranked_parameters_and_invalid_limits() {
     let mut document = tool("docs.lookupDocument", "Find documents");
     document

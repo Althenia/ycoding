@@ -1,7 +1,6 @@
 include!("../policy_fixture.rs");
 
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use ycoding_core::{
     session::{review, store},
     tools::policy::{Event, Publisher, Reviews},
@@ -34,13 +33,13 @@ pub struct Harness {
     pub fixture: Fixture,
     pub reviews: review::Service,
     pub publish: Publisher,
-    _events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Event>>,
+    _events: maitake_sync::Mutex<async_channel::Receiver<Event>>,
 }
 
 impl Harness {
     pub fn new() -> Self {
         let fixture = Fixture::default();
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let publish = fixture.publisher();
         Self {
             reviews: review::Service::new(
@@ -51,10 +50,10 @@ impl Harness {
             publish: Arc::new(move |event| {
                 publish(event.clone())?;
                 sender
-                    .send(event)
+                    .try_send(event)
                     .map_err(|_| "test event receiver closed".to_owned())
             }),
-            _events: tokio::sync::Mutex::new(receiver),
+            _events: maitake_sync::Mutex::new(receiver),
         }
     }
 

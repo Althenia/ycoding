@@ -466,7 +466,7 @@ impl Service {
                             break;
                         }
                         cursor = entries.last().map(|entry| entry.cursor.clone());
-                        tokio::task::yield_now().await;
+                        crate::exec::yield_now().await;
                     }
                 }
                 self.deps
@@ -508,13 +508,13 @@ impl Service {
                     .map_err(storage)?
                     .await
                     .map_err(storage)?;
-                self.delivery_wake.notify_one();
+                self.delivery_wake.wake();
             }
             if total < 100 {
                 break;
             }
             after = next;
-            tokio::task::yield_now().await;
+            crate::exec::yield_now().await;
         }
         Ok(())
     }

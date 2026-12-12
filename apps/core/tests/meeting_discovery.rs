@@ -37,7 +37,7 @@ impl Drop for Scratch {
 }
 
 async fn timed<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(20), future)
+    ycoding_core::exec::timeout(Duration::from_secs(20), future)
         .await
         .expect("test exceeded its hard timeout")
 }
@@ -216,7 +216,7 @@ fn runtime_lock_is_exclusive_private_and_replaces_only_a_stale_owner() {
     assert!(RuntimeLock::acquire(&directory).is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_reconnects_after_the_runtime_publishes_or_replaces_its_descriptor() {
     timed(async {
         let scratch = Scratch::new();

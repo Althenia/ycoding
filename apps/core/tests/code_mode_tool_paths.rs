@@ -57,7 +57,7 @@ impl ToolHost for Host {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lossless_paths_flow_through_catalog_enumeration_search_and_real_host_calls() {
     let mut units = "raw".encode_utf16().collect::<Vec<_>>();
     units.push(0xd800);

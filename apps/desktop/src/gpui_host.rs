@@ -1,11 +1,11 @@
 use std::{cell::RefCell, collections::HashMap, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
+use async_channel::Sender;
 use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Div, FocusHandle, PathPromptOptions,
     PromptButton, PromptLevel, QuitMode, Role, ScrollHandle, TitlebarOptions, Window,
     WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
-use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::{
     appkit::{self, AttentionOutput, MenuAction, WindowServices},
@@ -211,7 +211,7 @@ struct Desktop {
     _snapshots: gpui::Task<()>,
     application: Rc<dyn Application>,
     state: Arc<State>,
-    sender: UnboundedSender<Action>,
+    sender: Sender<Action>,
     focus: FocusHandle,
     mode_focus: FocusHandle,
     composer: Input,
@@ -352,7 +352,7 @@ impl Desktop {
         cx: &mut Context<Root>,
     ) -> Result<Self, String> {
         let state = application.snapshot();
-        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = async_channel::unbounded();
         let completion_keys = Rc::new(RefCell::new(CompletionKeys::default()));
         let dispatch = sender.clone();
         let keys = completion_keys.clone();
@@ -383,7 +383,7 @@ impl Desktop {
                         return false;
                     }
                 }
-                dispatch.send(Action::Input(event)).is_ok()
+                dispatch.try_send(Action::Input(event)).is_ok()
             }),
         )?;
         let keyboard = Rc::new(RefCell::new(KeyboardState::default()));
@@ -398,7 +398,7 @@ impl Desktop {
                     MenuAction::Settings => Action::Intent(Intent::Show(Page::Settings)),
                     MenuAction::NewChat => Action::Intent(Intent::NewChat),
                 };
-                let _ = menu.send(action);
+                let _ = menu.try_send(action);
             }),
             Rc::new(move |input, editable, modal| {
                 let state = key_state.borrow();
@@ -406,7 +406,7 @@ impl Desktop {
                 let recording = state.recording && !modal;
                 if recording {
                     let traverse = matches!(input.key.as_str(), "Escape" | "Tab");
-                    return keys.send(Action::Shortcut(input)).is_ok() && !traverse;
+                    return keys.try_send(Action::Shortcut(input)).is_ok() && !traverse;
                 }
                 keyboard::desktop_shortcut(
                     &input,
@@ -417,7 +417,7 @@ impl Desktop {
                     },
                     &state.shortcuts,
                 )
-                .is_some_and(|action| keys.send(Action::RunShortcut(action)).is_ok())
+                .is_some_and(|action| keys.try_send(Action::RunShortcut(action)).is_ok())
             }),
         )?;
         let focus = cx.focus_handle();
@@ -432,7 +432,7 @@ impl Desktop {
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
         let events = cx.spawn_in(window, async move |root, cx| {
-            while let Some(action) = receiver.recv().await {
+            while let Ok(action) = receiver.recv().await {
                 if root
                     .update_in(cx, |root, window, cx| {
                         if let Some(root) = &mut root.0 {
@@ -1318,7 +1318,7 @@ impl Desktop {
             label,
             pressed,
             Rc::new(move || {
-                let _ = sender.send(action.clone());
+                let _ = sender.try_send(action.clone());
             }),
         )
     }
@@ -1342,7 +1342,9 @@ impl Desktop {
                 label,
                 matches!(id.as_str(), "request-field-child" | companion::GOAL_FIELD),
                 Rc::new(move |event| match event {
-                    InputEvent::Changed(_) => sender.send(Action::Changed(field.clone())).is_ok(),
+                    InputEvent::Changed(_) => {
+                        sender.try_send(Action::Changed(field.clone())).is_ok()
+                    }
                     InputEvent::Command {
                         command: InputCommand::Enter,
                         shift,
@@ -1352,12 +1354,12 @@ impl Desktop {
                             return false;
                         }
                         if field == "palette" {
-                            let _ = sender.send(Action::PaletteKey(InputCommand::Enter));
+                            let _ = sender.try_send(Action::PaletteKey(InputCommand::Enter));
                         } else if field == "model-search" {
-                            let _ = sender.send(Action::ModelKey(InputCommand::Enter));
+                            let _ = sender.try_send(Action::ModelKey(InputCommand::Enter));
                         }
                         if let Some(action) = enter.as_ref() {
-                            let _ = sender.send(action.clone());
+                            let _ = sender.try_send(action.clone());
                         }
                         true
                     }
@@ -1365,27 +1367,27 @@ impl Desktop {
                         command: command @ (InputCommand::Tab | InputCommand::Backtab),
                         shift,
                     } => sender
-                        .send(Action::Traverse(shift || command == InputCommand::Backtab))
+                        .try_send(Action::Traverse(shift || command == InputCommand::Backtab))
                         .is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
-                    } if field == "find" => sender.send(Action::CloseFind).is_ok(),
+                    } if field == "find" => sender.try_send(Action::CloseFind).is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
-                    } if field == "browser-url" => sender.send(Action::CloseSystem).is_ok(),
+                    } if field == "browser-url" => sender.try_send(Action::CloseSystem).is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
                     } if field == "interaction-url" => sender
-                        .send(Action::Interaction(interaction::Action::Cancel))
+                        .try_send(Action::Interaction(interaction::Action::Cancel))
                         .is_ok(),
                     InputEvent::Command {
                         command: InputCommand::Escape,
                         ..
                     } if field.starts_with("request-field-") => {
-                        sender.send(Action::CloseRequest).is_ok()
+                        sender.try_send(Action::CloseRequest).is_ok()
                     }
                     InputEvent::Command {
                         command:
@@ -1397,7 +1399,7 @@ impl Desktop {
                         ..
                     } if field == "model-search" => {
                         if let InputEvent::Command { command, .. } = event {
-                            let _ = sender.send(Action::ModelKey(command));
+                            let _ = sender.try_send(Action::ModelKey(command));
                         }
                         true
                     }
@@ -1411,7 +1413,7 @@ impl Desktop {
                         ..
                     } if field == "palette" => {
                         if let InputEvent::Command { command, .. } = event {
-                            let _ = sender.send(Action::PaletteKey(command));
+                            let _ = sender.try_send(Action::PaletteKey(command));
                         }
                         true
                     }
@@ -2953,7 +2955,7 @@ fn session_rail_frame(
     rail: Div,
     width: u16,
     palette: presentation::ShellPalette,
-    tx: UnboundedSender<Action>,
+    tx: Sender<Action>,
 ) -> impl IntoElement {
     rail.id("session-list-frame")
         .scene_probe("session-list")
@@ -2993,7 +2995,7 @@ fn session_rail_frame(
                 .on_mouse_down(gpui::MouseButton::Left, {
                     let tx = tx.clone();
                     move |event, _, _| {
-                        let _ = tx.send(Action::StartRailDrag(event.position.x));
+                        let _ = tx.try_send(Action::StartRailDrag(event.position.x));
                     }
                 })
                 .on_key_down(move |event, _, cx| {
@@ -3005,7 +3007,7 @@ fn session_rail_frame(
                         _ => return,
                     };
                     if let Some(width) = preferences::list_width_for_key(width, key) {
-                        let _ = tx.send(Action::ResizeRail(width));
+                        let _ = tx.try_send(Action::ResizeRail(width));
                         cx.stop_propagation();
                     }
                 }),
@@ -3037,11 +3039,11 @@ impl Desktop {
         let state = self.state.clone();
         let tx = self.sender.clone();
         let submit: Rc<dyn Fn(Intent)> = Rc::new(move |intent| {
-            let _ = tx.send(Action::Intent(intent));
+            let _ = tx.try_send(Action::Intent(intent));
         });
         let tx = self.sender.clone();
         let filter: Rc<dyn Fn(RailFilter)> = Rc::new(move |filter| {
-            let _ = tx.send(Action::Filter(filter));
+            let _ = tx.try_send(Action::Filter(filter));
         });
         let width = self.layout.width(window.viewport_size().width.into());
         let rail = if self.layout.list_collapsed {
@@ -3487,7 +3489,7 @@ impl Desktop {
                         });
                     let tx = self.sender.clone();
                     let open_request: Rc<dyn Fn(RequestKey)> = Rc::new(move |key| {
-                        let _ = tx.send(Action::OpenRequest(key));
+                        let _ = tx.try_send(Action::OpenRequest(key));
                     });
                     gpui_view::workspace_rows(
                         &state,
@@ -3616,12 +3618,12 @@ impl Desktop {
             .when(self.rail_drag.is_some(), |root| {
                 root.on_mouse_move(move |event, _, _| {
                     if event.dragging() {
-                        let _ = tx.send(Action::DragRail(event.position.x));
+                        let _ = tx.try_send(Action::DragRail(event.position.x));
                     }
                 })
             })
             .on_mouse_up(gpui::MouseButton::Left, move |_, _, _| {
-                let _ = release.send(Action::EndRailDrag);
+                let _ = release.try_send(Action::EndRailDrag);
             })
             .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
                 let Some(desktop) = &root.0 else {
@@ -3635,7 +3637,7 @@ impl Desktop {
                     && !modifiers.shift
                     && let Some(key) = reopen_key.clone()
                 {
-                    let _ = reopen_target.send(Action::OpenRequest(key));
+                    let _ = reopen_target.try_send(Action::OpenRequest(key));
                     cx.stop_propagation();
                     return;
                 }
@@ -3653,7 +3655,7 @@ impl Desktop {
                             ],
                         ))
                 {
-                    let _ = escape_target.send(action);
+                    let _ = escape_target.try_send(action);
                     cx.stop_propagation();
                 }
             }))
@@ -3822,7 +3824,7 @@ impl Desktop {
         }
         let tx = self.sender.clone();
         let open = Rc::new(move |key| {
-            let _ = tx.send(Action::OpenRequest(key));
+            let _ = tx.try_send(Action::OpenRequest(key));
         });
         let composer = self.composer(palette);
         if self
@@ -3859,7 +3861,7 @@ impl Desktop {
             Pane::Transcript => {
                 let tx = self.sender.clone();
                 let save = Rc::new(move |revision, session, message, digest| {
-                    let _ = tx.send(Action::Save(revision, session, message, digest));
+                    let _ = tx.try_send(Action::Save(revision, session, message, digest));
                 });
                 let animate = self.appearance.animations && !cx.reduce_motion();
                 let content = gpui_view::chat(
@@ -4492,7 +4494,7 @@ mod tests {
 
     #[gpui::test]
     fn session_list_resizes_from_its_shared_edge_and_keyboard(cx: &mut gpui::TestAppContext) {
-        struct Shell(UnboundedSender<Action>);
+        struct Shell(Sender<Action>);
 
         impl Render for Shell {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -4505,7 +4507,7 @@ mod tests {
             }
         }
 
-        let (tx, mut actions) = mpsc::unbounded_channel();
+        let (tx, actions) = async_channel::unbounded();
         let (_, cx) = cx.add_window_view(move |_, _| Shell(tx));
         cx.simulate_resize(size(px(1440.), px(900.)));
         let rail = cx.debug_bounds("session-list-frame").unwrap();

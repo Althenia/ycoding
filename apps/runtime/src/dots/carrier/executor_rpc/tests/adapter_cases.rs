@@ -294,13 +294,13 @@ fn unfinished_core_slices_keep_the_capability_gate_closed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_forwarders_end_with_their_owner() {
     let abort = Abort::new();
     let (core, bridge) = to_core_signal(&abort.signal());
     assert!(!core.is_cancelled());
     abort.abort();
-    tokio::time::timeout(Duration::from_secs(5), core.cancelled())
+    ycoding_core::exec::timeout(Duration::from_secs(5), core.cancelled())
         .await
         .expect("cancelled in time");
     drop(bridge);
@@ -309,13 +309,13 @@ async fn cancellation_forwarders_end_with_their_owner() {
     let (core, bridge) = to_core_signal(&released.signal());
     drop(bridge);
     released.abort();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    ycoding_core::exec::sleep(Duration::from_millis(50)).await;
     assert!(!core.is_cancelled());
 
     let source = ycoding_core::cca::signal::Signal::default();
     let (mine, bridge) = from_core_signal(&source);
     source.cancel();
-    tokio::time::timeout(Duration::from_secs(5), mine.aborted())
+    ycoding_core::exec::timeout(Duration::from_secs(5), mine.aborted())
         .await
         .expect("aborted in time");
     drop(bridge);
@@ -459,7 +459,7 @@ fn recording_call(calls: Arc<Mutex<Vec<(String, Value)>>>, reply: &'static str) 
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn network_policy_questions_and_decisions_keep_process_ids_and_reasons_lossless() {
     let exec = wire_base::decode_process_start(Some(&parse(PROXY_EXEC))).unwrap();
     let launch = core_exec(exec).network_proxy.unwrap();
@@ -544,7 +544,7 @@ fn audit_events_convert_without_touching_text() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn controller_failures_keep_their_text_between_core_calls_and_the_runtime_caller() {
     let message = units("denied ", &[0xd800], "");
     let failing = message.clone();

@@ -1,10 +1,9 @@
+use compio::io::{AsyncReadExt, AsyncWriteExt};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
 use ycoding_core::platform::{
     browser::{
         admission::Admission,
@@ -36,14 +35,14 @@ fn wire(value: &JsonValue) -> Value {
 }
 
 struct Extension {
-    outbox: mpsc::UnboundedSender<JsonValue>,
+    outbox: async_channel::Sender<JsonValue>,
     sent: Mutex<Vec<Value>>,
 }
 
 impl Transport for Extension {
     fn send(&self, value: JsonValue) -> bool {
         self.sent.lock().unwrap().push(wire(&value));
-        self.outbox.send(value).is_ok()
+        self.outbox.try_send(value).is_ok()
     }
 
     fn close(&self, _: u16, _: &str) {}
@@ -52,7 +51,7 @@ impl Transport for Extension {
 struct Fixture {
     bridge: Arc<Bridge>,
     extension: Arc<Extension>,
-    inbox: mpsc::UnboundedReceiver<JsonValue>,
+    inbox: async_channel::Receiver<JsonValue>,
 }
 
 impl Fixture {
@@ -61,7 +60,7 @@ impl Fixture {
     }
 
     fn with_exports(configured: bool) -> Self {
-        let (outbox, inbox) = mpsc::unbounded_channel();
+        let (outbox, inbox) = async_channel::unbounded();
         let extension = Arc::new(Extension {
             outbox,
             sent: Mutex::new(Vec::new()),
@@ -108,7 +107,7 @@ impl Fixture {
 
     async fn next(&mut self) -> Value {
         wire(
-            &tokio::time::timeout(WAIT, self.inbox.recv())
+            &ycoding_core::exec::timeout(WAIT, self.inbox.recv())
                 .await
                 .expect("Browser command must settle")
                 .expect("Browser transport must remain open"),
@@ -119,7 +118,7 @@ impl Fixture {
         let bridge = self.bridge.clone();
         let input = decode(json!({"sessionID":"ses_parity","tabID":"btab_parity",
             "generation":1,"callID":call}));
-        let task = tokio::spawn(async move { bridge.observe(input).await });
+        let task = ycoding_core::exec::spawn(async move { bridge.observe(input).await });
         let request = self.next().await;
         assert_eq!(request["callID"], call);
         self.receive(
@@ -133,7 +132,7 @@ impl Fixture {
     async fn action(&mut self, call: &str, action: Value, extra: Value) -> browser::ActionResult {
         let bridge = self.bridge.clone();
         let input = action_input(call, action);
-        let task = tokio::spawn(async move { bridge.action(input).await });
+        let task = ycoding_core::exec::spawn(async move { bridge.action(input).await });
         self.next().await;
         let mut reply = json!({"type":"result","callID":call,"tabID":"btab_parity",
             "generation":1,"documentGeneration":1,"observationRevision":0,
@@ -380,14 +379,14 @@ fn native_tool_catalog_bounds_group_control_and_carries_tab_group_ids() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn bridge_dispatches_all_twenty_typed_actions_without_changing_the_payload() {
     for action in actions() {
         let mut fixture = Fixture::new();
         fixture.observe("observe", PAGE, elements()).await;
         let bridge = fixture.bridge.clone();
         let submitted = action_input("action", action.clone());
-        let task = tokio::spawn(async move { bridge.action(submitted).await });
+        let task = ycoding_core::exec::spawn(async move { bridge.action(submitted).await });
         let command = fixture.next().await;
         assert_eq!(command["action"], action);
         fixture.receive(
@@ -401,7 +400,7 @@ async fn bridge_dispatches_all_twenty_typed_actions_without_changing_the_payload
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn peripheral_results_preserve_optional_absence_and_never_publish_mhtml() {
     let mut fixture = Fixture::new();
     fixture.observe("observe", PAGE, elements()).await;
@@ -449,7 +448,7 @@ async fn peripheral_results_preserve_optional_absence_and_never_publish_mhtml() 
     assert!(!projected[0].to_string().contains("\"data\""));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn extension_peripheral_output_is_bounded_sanitized_and_does_not_split_utf8_characters() {
     let mut fixture = Fixture::new();
     fixture.observe("observe", PAGE, elements()).await;
@@ -501,7 +500,7 @@ async fn extension_peripheral_output_is_bounded_sanitized_and_does_not_split_utf
     assert_eq!(value["download"]["mime"].as_str().unwrap().len(), 128);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_frame_reads_are_authorized_before_exposure_and_second_observation() {
     for denied in [false, true] {
         let mut fixture = Fixture::new();
@@ -549,9 +548,10 @@ async fn foreign_frame_reads_are_authorized_before_exposure_and_second_observati
                 );
             }
         };
-        let (result, ()) = tokio::time::timeout(WAIT, async { tokio::join!(result, script) })
-            .await
-            .unwrap();
+        let (result, ()) =
+            ycoding_core::exec::timeout(WAIT, async { futures_util::join!(result, script) })
+                .await
+                .unwrap();
         assert!(host.permissions.lock().unwrap().iter().any(|permission| {
             permission.action == "browser_read"
                 && permission
@@ -569,7 +569,7 @@ async fn foreign_frame_reads_are_authorized_before_exposure_and_second_observati
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn foreign_frame_click_type_and_upload_are_denied_before_mutation_dispatch() {
     for action in [
         json!({"type":"click","ref":"b1"}),
@@ -609,7 +609,7 @@ async fn foreign_frame_click_type_and_upload_are_denied_before_mutation_dispatch
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn frame_authority_does_not_grant_top_document_navigation() {
     for scenario in ["scripted-hop", "frame", "navigate"] {
         let mut fixture = Fixture::new();
@@ -648,9 +648,10 @@ async fn frame_authority_does_not_grant_top_document_navigation() {
             );
             request
         };
-        let (result, request) = tokio::time::timeout(WAIT, async { tokio::join!(execute, script) })
-            .await
-            .unwrap();
+        let (result, request) =
+            ycoding_core::exec::timeout(WAIT, async { futures_util::join!(execute, script) })
+                .await
+                .unwrap();
         let permissions = host.permissions.lock().unwrap();
         let child_navigation = permissions.iter().any(|permission| {
             permission.action == "browser_navigate"
@@ -695,7 +696,7 @@ async fn frame_authority_does_not_grant_top_document_navigation() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn every_profile_mutation_is_guarded_and_reads_have_no_mutation_review() {
     let mutations = [
         "navigate",
@@ -739,7 +740,7 @@ async fn every_profile_mutation_is_guarded_and_reads_have_no_mutation_review() {
             assert!(reviews[0].skip_review);
             assert_eq!(fixture.extension.sent.lock().unwrap().len(), 1, "{kind}");
         } else {
-            let (result, ()) = tokio::join!(execute, async {
+            let (result, ()) = futures_util::join!(execute, async {
                 fixture.next().await;
                 fixture.receive(
                     json!({"type":"result","callID":"guarded","tabID":"btab_parity",
@@ -753,7 +754,7 @@ async fn every_profile_mutation_is_guarded_and_reads_have_no_mutation_review() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn group_actions_require_every_member_site_control_permission_and_mutation_review() {
     for kind in ["group", "ungroup", "group_control"] {
         for denied in ["none", "site", "review"] {
@@ -798,7 +799,7 @@ async fn group_actions_require_every_member_site_control_permission_and_mutation
                     None
                 );
             } else {
-                let (result, command) = tokio::join!(execute, async {
+                let (result, command) = futures_util::join!(execute, async {
                     let command = fixture.next().await;
                     fixture.receive(
                         json!({"type":"result","callID":"group","tabID":"btab_parity",
@@ -858,7 +859,7 @@ async fn group_actions_require_every_member_site_control_permission_and_mutation
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn added_mutations_keep_dispatched_failures_uncertain_and_never_replay() {
     for action in actions().into_iter().filter(|action| {
         [
@@ -878,7 +879,7 @@ async fn added_mutations_keep_dispatched_failures_uncertain_and_never_replay() {
             let input = action_input("failure", action.clone());
             let bridge = fixture.bridge.clone();
             let submitted = input.clone();
-            let task = tokio::spawn(async move { bridge.action(submitted).await });
+            let task = ycoding_core::exec::spawn(async move { bridge.action(submitted).await });
             fixture.next().await;
             fixture.receive(
                 json!({"type":"error","callID":"failure","tabID":"btab_parity",
@@ -900,7 +901,7 @@ async fn added_mutations_keep_dispatched_failures_uncertain_and_never_replay() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stale_fences_and_foreign_leases_reject_new_actions_before_dispatch() {
     let mut fixture = Fixture::new();
     fixture.observe("observe", PAGE, elements()).await;
@@ -959,7 +960,7 @@ async fn approved_identity(url: &str, listed: Value, action: Value) -> (String, 
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn semantic_approval_identity_survives_ref_changes_but_not_target_payload_or_private_url_changes()
  {
     let first = approved_identity(PAGE, elements(), json!({"type":"click","ref":"b1"})).await;
@@ -1000,7 +1001,7 @@ async fn semantic_approval_identity_survives_ref_changes_but_not_target_payload_
     assert_ne!(typed_a.0, typed_b.0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ambiguous_semantic_targets_cannot_consume_once_approval() {
     let listed = json!([
         {"ref":"b1","role":"button","name":"Submit","description":"Save form"},
@@ -1014,7 +1015,7 @@ async fn ambiguous_semantic_targets_cannot_consume_once_approval() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn paired_history_and_export_use_the_existing_bridge_and_private_configured_storage() {
     use ycoding_core::{platform::browser::service, resources::credential};
     use ycoding_store::{Catalog, Metadata, Store, resources};
@@ -1046,7 +1047,7 @@ async fn paired_history_and_export_use_the_existing_bridge_and_private_configure
     );
     let session = SessionId::new("ses_parity").unwrap();
     let pairing = service.start(&session).await.unwrap();
-    let (sender, mut inbox) = mpsc::unbounded_channel();
+    let (sender, inbox) = async_channel::unbounded();
     let extension = Arc::new(Extension {
         outbox: sender,
         sent: Mutex::new(Vec::new()),
@@ -1094,7 +1095,7 @@ async fn paired_history_and_export_use_the_existing_bridge_and_private_configure
         "query":"fixture","limit":2,"startTime":0,"endTime":100}),
     );
     let worker = service.clone();
-    let history = tokio::spawn(async move { worker.history(request).await });
+    let history = ycoding_core::exec::spawn(async move { worker.history(request).await });
     let command = wire(&inbox.recv().await.unwrap());
     assert_eq!(
         command,
@@ -1130,7 +1131,7 @@ async fn paired_history_and_export_use_the_existing_bridge_and_private_configure
     assert_eq!(history["entries"][0]["lastVisitTime"], 12);
     assert_eq!(history["entries"][0]["visitCount"], 3);
     let worker = service.clone();
-    let observe = tokio::spawn(async move {
+    let observe = ycoding_core::exec::spawn(async move {
         worker
             .observe(decode(
                 json!({"sessionID":"ses_parity","tabID":"btab_parity",
@@ -1146,7 +1147,7 @@ async fn paired_history_and_export_use_the_existing_bridge_and_private_configure
     let input = action_input("export", json!({"type":"export"}));
     let repeated = input.clone();
     let worker = service.clone();
-    let export = tokio::spawn(async move { worker.action(input).await });
+    let export = ycoding_core::exec::spawn(async move { worker.action(input).await });
     let command = wire(&inbox.recv().await.unwrap());
     assert_eq!(command["action"]["type"], "export");
     let archive = "Synthetic archive 🦀\n";
@@ -1195,12 +1196,12 @@ async fn paired_history_and_export_use_the_existing_bridge_and_private_configure
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unconfigured_exports_fail_instead_of_selecting_an_ambient_directory() {
     let mut fixture = Fixture::with_exports(false);
     fixture.observe("observe", PAGE, elements()).await;
     let bridge = fixture.bridge.clone();
-    let export = tokio::spawn(async move {
+    let export = ycoding_core::exec::spawn(async move {
         bridge
             .action(action_input("export", json!({"type":"export"})))
             .await
@@ -1212,11 +1213,11 @@ async fn unconfigured_exports_fail_instead_of_selecting_an_ambient_directory() {
     assert!(export.await.unwrap().is_err());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn owned_group_actions_and_isolated_history_reject_before_permissions_or_mutation() {
     let mut fixture = Fixture::new();
     let bridge = fixture.bridge.clone();
-    let open = tokio::spawn(async move {
+    let open = ycoding_core::exec::spawn(async move {
         bridge
             .open(decode(json!({"sessionID":"ses_parity","generation":1,
         "callID":"owned-open","url":"https://example.test/owned"})))
@@ -1275,12 +1276,12 @@ async fn owned_group_actions_and_isolated_history_reject_before_permissions_or_m
     assert_eq!(fixture.extension.sent.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cdp_transports_a_large_bounded_export_response_without_a_live_browser() {
-    let (client, mut chrome) = tokio::io::duplex(8192);
-    let (read, write) = tokio::io::split(client);
+    let (client, mut chrome) = cdp::duplex(8192);
+    let (read, write) = client.into_split();
     let cdp = cdp::Client::connect(read, write, WAIT);
-    let (result, ()) = tokio::join!(
+    let (result, ()) = futures_util::join!(
         cdp.send(
             "Page.captureSnapshot",
             json!({"format":"mhtml"}),
@@ -1294,7 +1295,7 @@ async fn cdp_transports_a_large_bounded_export_response_without_a_live_browser()
             bytes.extend_from_slice(b"{\"id\":1,\"result\":{\"data\":\"");
             bytes.resize(bytes.len() + 3 * 1024 * 1024, b'x');
             bytes.extend_from_slice(b"\"}}\0");
-            chrome.write_all(&bytes).await.unwrap();
+            chrome.write_all(bytes).await.0.unwrap();
         }
     );
     assert_eq!(

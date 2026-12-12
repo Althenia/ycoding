@@ -76,7 +76,7 @@ fn auth(response: &Value) -> protocol::ClientMessage {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn same_session_repair_retains_admission_and_bridge_stop_allows_trusted_reattach() {
     let (store, root) = store();
     let credentials = credential::Service::new(store.client());
@@ -126,7 +126,7 @@ async fn same_session_repair_retains_admission_and_bridge_stop_allows_trusted_re
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn one_time_pairing_is_origin_bound_and_persists_only_digest_for_restart() {
     let (store, root) = store();
     let credentials = credential::Service::new(store.client());
@@ -229,7 +229,7 @@ async fn one_time_pairing_is_origin_bound_and_persists_only_digest_for_restart()
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn trust_survives_stop_and_isolated_rejection_but_forget_revokes_it() {
     let (store, root) = store();
     let credentials = credential::Service::new(store.client());
@@ -313,7 +313,7 @@ async fn trust_survives_stop_and_isolated_rejection_but_forget_revokes_it() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pairing_attempt_limit_expiry_and_session_switch_disarm_prior_grant() {
     let (store, root) = store();
     let credentials = credential::Service::new(store.client());

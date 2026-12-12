@@ -4,7 +4,7 @@ use ycoding_schema::{DomainDecode, JsonValue, instruction_entry, session};
 #[path = "session_support/mod.rs"]
 mod support;
 
-#[tokio::test]
+#[compio::test]
 async fn entry_limits_count_serialized_utf8_bytes_and_failed_updates_preserve_the_prior_value() {
     let store = support::store();
     let service = Service::new(store.client());

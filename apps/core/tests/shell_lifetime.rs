@@ -69,7 +69,7 @@ fn input(command: &str, timeout: u64, memory: Option<u64>) -> CreateInput {
     CreateInput::decode(&ycoding_schema::JsonValue::Object(value)).unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fast_capture_wait_event_order_remove_and_single_use_preparation() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -91,7 +91,7 @@ async fn fast_capture_wait_event_order_remove_and_single_use_preparation() {
     let created = shell.create(&mut prepared).await.unwrap();
     assert!(shell.create(&mut prepared).await.is_err());
     assert!(matches!(events.recv().await.unwrap(), Event::Created(_)));
-    let final_info = tokio::time::timeout(Duration::from_secs(5), shell.wait(&created.id))
+    let final_info = ycoding_core::exec::timeout(Duration::from_secs(5), shell.wait(&created.id))
         .await
         .unwrap()
         .unwrap();
@@ -117,7 +117,7 @@ async fn fast_capture_wait_event_order_remove_and_single_use_preparation() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_memory_and_execution_mode_preparation() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -139,7 +139,7 @@ async fn timeout_memory_and_execution_mode_preparation() {
     assert!(prepared.warnings.is_empty());
     let created = shell.create(&mut prepared).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(8), shell.wait(&created.id))
+        ycoding_core::exec::timeout(Duration::from_secs(8), shell.wait(&created.id))
             .await
             .unwrap()
             .unwrap()
@@ -161,7 +161,7 @@ async fn timeout_memory_and_execution_mode_preparation() {
     prepared.memory_limit_mb = None;
     let created = shell.create(&mut prepared).await.unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(8), shell.wait(&created.id))
+        ycoding_core::exec::timeout(Duration::from_secs(8), shell.wait(&created.id))
             .await
             .unwrap()
             .unwrap()
@@ -171,7 +171,7 @@ async fn timeout_memory_and_execution_mode_preparation() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exited_retention_evicts_oldest_after_flushed_settlement() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -195,7 +195,7 @@ async fn exited_retention_evicts_oldest_after_flushed_settlement() {
         }
         shell.wait(&created.id).await.unwrap();
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(events.recv().await.unwrap(), Event::Deleted(_)) {
                 break;
@@ -210,7 +210,7 @@ async fn exited_retention_evicts_oldest_after_flushed_settlement() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_replacement_zero_clears_and_shutdown_reaps() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\",\"shell_memory_limit_mb\":1}");
@@ -244,7 +244,7 @@ fn schema_input_is_the_boundary() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_does_not_report_a_trapped_success_exit() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -267,7 +267,7 @@ async fn timeout_does_not_report_a_trapped_success_exit() {
         )
         .unwrap();
     let created = shell.create(&mut prepared).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         loop {
             if shell
                 .output(&created.id, 0, 65536)
@@ -278,7 +278,7 @@ async fn timeout_does_not_report_a_trapped_success_exit() {
             {
                 break;
             }
-            tokio::task::yield_now().await;
+            ycoding_core::exec::yield_now().await;
         }
     })
     .await
@@ -290,7 +290,7 @@ async fn timeout_does_not_report_a_trapped_success_exit() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_settles_existing_waiters_as_killed_after_cleanup_and_publishes_only_deleted() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -311,9 +311,9 @@ async fn removal_settles_existing_waiters_as_killed_after_cleanup_and_publishes_
     let created = shell.create(&mut prepared).await.unwrap();
     let waiting_shell = shell.clone();
     let id = created.id.clone();
-    let waiter = tokio::spawn(async move { waiting_shell.wait(&id).await });
+    let waiter = ycoding_core::exec::spawn(async move { waiting_shell.wait(&id).await });
     shell.remove(&created.id).await.unwrap();
-    let settled = tokio::time::timeout(Duration::from_secs(5), waiter)
+    let settled = ycoding_core::exec::timeout(Duration::from_secs(5), waiter)
         .await
         .unwrap()
         .unwrap()
@@ -354,14 +354,14 @@ impl Escaped {
     }
 
     async fn adopt(&self, leader: &ycoding_schema::shell::Info) {
-        let writer = tokio::time::timeout(Duration::from_secs(5), async {
+        let writer = ycoding_core::exec::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(text) = fs::read_to_string(&self.marker)
                     && let Ok(pid) = text.trim().parse::<i32>()
                 {
                     break pid;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
@@ -394,7 +394,7 @@ impl Drop for Escaped {
 }
 
 async fn ready(shell: &Shell, id: &ycoding_schema::shell::Id, text: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while !shell
             .output(id, 0, 1 << 20)
             .await
@@ -402,7 +402,7 @@ async fn ready(shell: &Shell, id: &ycoding_schema::shell::Id, text: &str) {
             .output
             .contains(text)
         {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -411,16 +411,16 @@ async fn ready(shell: &Shell, id: &ycoding_schema::shell::Id, text: &str) {
 
 async fn leader_exited(info: &ycoding_schema::shell::Info) {
     let pid = info.pid.unwrap().get() as u32;
-    tokio::time::timeout(Duration::from_secs(5), async {
+    ycoding_core::exec::timeout(Duration::from_secs(5), async {
         while ycoding_core::platform::process::is_alive(pid).unwrap() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the leader never exited");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_and_memory_enforcement_bound_the_drain_of_an_escaped_writer() {
     for memory in [false, true] {
         let fixture = Fixture::new();
@@ -456,7 +456,7 @@ async fn timeout_and_memory_enforcement_bound_the_drain_of_an_escaped_writer() {
         if !memory {
             shell.timeout(&created.id, 1).await.unwrap();
         }
-        let settled = tokio::time::timeout(Duration::from_secs(4), shell.wait(&created.id))
+        let settled = ycoding_core::exec::timeout(Duration::from_secs(4), shell.wait(&created.id))
             .await
             .expect("an escaped writer held enforcement settlement past its drain bound")
             .unwrap();
@@ -473,7 +473,7 @@ async fn timeout_and_memory_enforcement_bound_the_drain_of_an_escaped_writer() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_normal_exit_cleans_up_group_members_before_settling_with_its_exit_code() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -495,7 +495,8 @@ async fn a_normal_exit_cleans_up_group_members_before_settling_with_its_exit_cod
         .await
         .unwrap();
     let group = created.pid.unwrap().get() as i32;
-    let settled = tokio::time::timeout(Duration::from_secs(5), shell.wait(&created.id)).await;
+    let settled =
+        ycoding_core::exec::timeout(Duration::from_secs(5), shell.wait(&created.id)).await;
     let member = fs::read_to_string(&marker)
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok());
@@ -525,7 +526,7 @@ async fn a_normal_exit_cleans_up_group_members_before_settling_with_its_exit_cod
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_normal_exit_retains_late_output_from_an_escaped_writer() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -547,7 +548,7 @@ async fn a_normal_exit_retains_late_output_from_an_escaped_writer() {
         .await
         .unwrap();
     escaped.adopt(&created).await;
-    let settled = tokio::time::timeout(Duration::from_secs(5), shell.wait(&created.id))
+    let settled = ycoding_core::exec::timeout(Duration::from_secs(5), shell.wait(&created.id))
         .await
         .unwrap()
         .unwrap();
@@ -562,7 +563,7 @@ async fn a_normal_exit_retains_late_output_from_an_escaped_writer() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn timeout_during_a_normal_exit_drain_bounds_it_and_keeps_the_exit_status() {
     let fixture = Fixture::new();
     let config = fixture.configuration("{\"shell\":\"/bin/sh\"}");
@@ -590,7 +591,7 @@ async fn timeout_during_a_normal_exit_drain_bounds_it_and_keeps_the_exit_status(
         Status::Running
     );
     shell.timeout(&created.id, 1).await.unwrap();
-    let settled = tokio::time::timeout(Duration::from_secs(3), shell.wait(&created.id))
+    let settled = ycoding_core::exec::timeout(Duration::from_secs(3), shell.wait(&created.id))
         .await
         .expect("enforcement did not bound an already-started normal-exit drain")
         .unwrap();
@@ -600,7 +601,7 @@ async fn timeout_during_a_normal_exit_drain_bounds_it_and_keeps_the_exit_status(
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_and_teardown_interrupt_a_pending_normal_exit_drain() {
     for teardown in [false, true] {
         let fixture = Fixture::new();
@@ -626,14 +627,14 @@ async fn removal_and_teardown_interrupt_a_pending_normal_exit_drain() {
         escaped.adopt(&created).await;
         leader_exited(&created).await;
         if teardown {
-            tokio::time::timeout(Duration::from_secs(3), shell.shutdown())
+            ycoding_core::exec::timeout(Duration::from_secs(3), shell.shutdown())
                 .await
                 .expect("teardown waited for an escaped writer")
                 .unwrap();
             drop(escaped);
             continue;
         }
-        tokio::time::timeout(Duration::from_secs(3), shell.remove(&created.id))
+        ycoding_core::exec::timeout(Duration::from_secs(3), shell.remove(&created.id))
             .await
             .expect("removal waited for an escaped writer")
             .unwrap();
@@ -644,7 +645,7 @@ async fn removal_and_teardown_interrupt_a_pending_normal_exit_drain() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_notice_admitted_while_the_command_runs_keeps_its_process_identity_row() {
     use ycoding_store::resources::ShellTable;
     let fixture = Fixture::new();
@@ -694,7 +695,7 @@ async fn a_notice_admitted_while_the_command_runs_keeps_its_process_identity_row
     assert!(rows().is_empty());
     shell.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn ledger_records_process_but_does_not_trust_session_metadata() {
     use ycoding_store::{
         Catalog, Metadata, Options, Store,
@@ -771,7 +772,7 @@ async fn ledger_records_process_but_does_not_trust_session_metadata() {
     );
     shell.shutdown().await.unwrap();
 }
-#[tokio::test]
+#[compio::test]
 async fn failed_ledger_record_joins_the_process_and_removes_its_capture() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0).unwrap();
@@ -791,7 +792,7 @@ async fn failed_ledger_record_joins_the_process_and_removes_its_capture() {
         "printf '%s' $$ > '{}'; exec yes wp009-ledger-record-failure",
         marker.display()
     );
-    let result = tokio::time::timeout(
+    let result = ycoding_core::exec::timeout(
         Duration::from_secs(5),
         shell.create(&mut shell.prepare(input(&command, 0, None), &config).unwrap()),
     )
@@ -811,7 +812,7 @@ async fn failed_ledger_record_joins_the_process_and_removes_its_capture() {
     shell.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn independent_commands_start_immediately_and_shutdown_reaps_both() {
     let fixture = Fixture::new();
     let roots = Roots::development(&fixture.0).unwrap();

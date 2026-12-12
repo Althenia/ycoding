@@ -1,3 +1,4 @@
+use futures_channel::oneshot;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -6,7 +7,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::sync::oneshot;
 use ycoding_core::{
     job,
     session::{
@@ -226,7 +226,7 @@ async fn run(world: &World, id: &session::Id) {
         )
         .await
         .unwrap();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         world.execution.await_idle(id),
     )
@@ -277,7 +277,7 @@ fn terminal_seq(world: &World, id: &session::Id, type_: &str) -> i64 {
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn verified_work_is_recorded_once_after_the_execution_succeeds() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_verified", Script::Verified);
@@ -296,7 +296,7 @@ async fn verified_work_is_recorded_once_after_the_execution_succeeds() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idle_success_is_not_verified_work() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_idle", Script::Idle);
@@ -304,7 +304,7 @@ async fn idle_success_is_not_verified_work() {
     assert!(receipts(world, &id).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn idle_success_with_a_completed_goal_is_not_verified_work() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_completed_goal", Script::Idle);
@@ -318,7 +318,7 @@ async fn idle_success_with_a_completed_goal_is_not_verified_work() {
     assert!(receipts(world, &id).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn executions_that_fail_or_are_interrupted_after_declaring_completion_are_not_verified_work()
 {
     let world = &*WORLD;
@@ -332,7 +332,7 @@ async fn executions_that_fail_or_are_interrupted_after_declaring_completion_are_
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_active_goal_keeps_declared_work_unrecorded() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_active_goal", Script::Verified);
@@ -344,7 +344,7 @@ async fn an_active_goal_keeps_declared_work_unrecorded() {
     assert!(receipts(world, &id).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_running_shell_job_of_the_session_keeps_declared_work_unrecorded() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_shell_job", Script::Verified);
@@ -370,7 +370,7 @@ async fn a_running_shell_job_of_the_session_keeps_declared_work_unrecorded() {
     drop(release);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shell_notices_are_admitted_as_steering_input_and_wake_the_session_through_the_shared_jobs()
 {
     let world = &*WORLD;
@@ -384,7 +384,7 @@ async fn shell_notices_are_admitted_as_steering_input_and_wake_the_session_throu
     let lease = shells.background(&job);
     drop(lease);
     assert!(world.jobs.outstanding_sessions().contains(&id));
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         shells.deliver(Notice::Completed {
             job,
@@ -397,7 +397,7 @@ async fn shell_notices_are_admitted_as_steering_input_and_wake_the_session_throu
     .await
     .expect("notice delivery settles")
     .unwrap();
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         world.execution.await_idle(&id),
     )
@@ -424,7 +424,7 @@ async fn shell_notices_are_admitted_as_steering_input_and_wake_the_session_throu
     assert!(!world.jobs.outstanding_sessions().contains(&id));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_quiet_shell_notice_is_admitted_without_waking_the_session() {
     let world = &*WORLD;
     let id = seed(world, "ses_exec_quiet_notice", Script::Idle);
@@ -435,7 +435,7 @@ async fn a_quiet_shell_notice_is_admitted_without_waking_the_session() {
         command: "make test".into(),
     };
     drop(shells.background(&job));
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         shells.deliver(Notice::Completed {
             job,

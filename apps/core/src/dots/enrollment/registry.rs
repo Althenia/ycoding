@@ -229,22 +229,25 @@ async fn post(
     deadline_ms: u64,
 ) -> Result<(u16, String), Error> {
     let work = async {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = crate::exec::http_client_builder()
+            .redirect(cyper::redirect::Policy::none())
             .build()
             .map_err(|_| Error::Failed("request failed"))?;
         let mut retried = false;
         loop {
             let mut builder = client
                 .post(url)
-                .bearer_auth(&credential.access_token)
-                .header("chatgpt-account-id", &credential.account_id)
-                .header("originator", EXEC_SERVER_ORIGINATOR)
-                .header(reqwest::header::USER_AGENT, user_agent())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .and_then(|builder| builder.bearer_auth(&credential.access_token))
+                .and_then(|builder| builder.header("chatgpt-account-id", &credential.account_id))
+                .and_then(|builder| builder.header("originator", EXEC_SERVER_ORIGINATOR))
+                .and_then(|builder| builder.header(http::header::USER_AGENT, user_agent()))
+                .and_then(|builder| builder.header(http::header::CONTENT_TYPE, "application/json"))
+                .map_err(|_| Error::Failed("request failed"))?
                 .body(body.to_owned());
             if let Some(stream_id) = &stream_id {
-                builder = builder.header(STREAM_HEADER, stream_id);
+                builder = builder
+                    .header(STREAM_HEADER, stream_id)
+                    .map_err(|_| Error::Failed("request failed"))?;
             }
             let mut response = builder
                 .send()
@@ -270,7 +273,7 @@ async fn post(
             return Ok::<(u16, String), Error>((status, text));
         }
     };
-    tokio::time::timeout(Duration::from_millis(deadline_ms), work)
+    crate::exec::timeout(Duration::from_millis(deadline_ms), work)
         .await
         .map_err(|_| Error::Failed("timed out or was aborted"))?
 }

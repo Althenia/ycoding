@@ -1,8 +1,8 @@
+use futures_channel::oneshot;
 use serde_json::Value;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
-use tokio::sync::oneshot;
 use ycoding_schema::{JsonValue, LosslessString, parse_json, stringify_json};
 use ycoding_store::meeting::{self as records, MeetingStore};
 use ycoding_store::{Client, Metadata, Snapshot, Write};

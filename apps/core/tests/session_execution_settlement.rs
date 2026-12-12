@@ -1,3 +1,4 @@
+use maitake_sync::Semaphore;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -7,7 +8,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use tokio::sync::Semaphore;
 use ycoding_core::{
     job,
     session::{
@@ -34,7 +34,7 @@ use ycoding_store::{
 mod support;
 
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
-static EXECUTION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static EXECUTION_TESTS: maitake_sync::Mutex<()> = maitake_sync::Mutex::new(());
 type Action = Arc<dyn Fn(DrainRequest) -> RunFuture + Send + Sync>;
 type Generate = Arc<dyn Fn(SteerRequest) -> SteerFuture<'static> + Send + Sync>;
 type Cleanup = Arc<dyn Fn() -> RunFuture + Send + Sync>;
@@ -382,7 +382,7 @@ fn completed_changes(child: &session::Id) -> usize {
         .count()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn running_managed_children_drain_only_for_matching_or_absent_process_claims() {
     let _execution = EXECUTION_TESTS.lock().await;
     let mut observed = Vec::new();
@@ -448,7 +448,7 @@ async fn running_managed_children_drain_only_for_matching_or_absent_process_clai
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_prompt_admitted_during_child_cleanup_drains_before_task_completion() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_cleanup_wake_parent");
@@ -469,7 +469,7 @@ async fn a_prompt_admitted_during_child_cleanup_drains_before_task_completion() 
             Box::pin(async move {
                 if count.fetch_add(1, Ordering::SeqCst) == 0 {
                     entered.add_permits(1);
-                    release.acquire().await.unwrap().forget();
+                    release.acquire(1).await.unwrap().forget();
                 }
                 Ok(())
             })
@@ -486,29 +486,33 @@ async fn a_prompt_admitted_during_child_cleanup_drains_before_task_completion() 
             Box::pin(async move {
                 if count.fetch_add(1, Ordering::SeqCst) == 1 {
                     entered.add_permits(1);
-                    release.acquire().await.unwrap().forget();
+                    release.acquire(1).await.unwrap().forget();
                 }
                 Ok(())
             })
         }),
     );
     let current = child.clone();
-    let running = tokio::spawn(async move { WORLD.execution.resume(&current).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), cleanup_entered.acquire())
-        .await
-        .unwrap()
-        .unwrap()
-        .forget();
+    let running = ycoding_core::exec::spawn(async move { WORLD.execution.resume(&current).await });
+    ycoding_core::exec::timeout(
+        std::time::Duration::from_secs(5),
+        cleanup_entered.acquire(1),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .forget();
     let late = child_prompt(&child, "msg_cleanup_late", true).await;
     child_prompt(&child, "msg_cleanup_late", true).await;
     cleanup_release.add_permits(1);
-    let second_started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::select! {
-            permit = second_entered.acquire() => {
+    let second_started = ycoding_core::exec::timeout(std::time::Duration::from_secs(5), async {
+        use futures_util::FutureExt;
+        futures_util::select! {
+            permit = second_entered.acquire(1).fuse() => {
                 permit.unwrap().forget();
                 true
             }
-            () = WORLD.execution.await_idle(&child) => false,
+            () = WORLD.execution.await_idle(&child).fuse() => false,
         }
     })
     .await
@@ -572,7 +576,7 @@ fn events(id: &session::Id, type_: &str) -> Vec<ycoding_store::session::Event> {
     events
 }
 async fn idle(id: &session::Id) {
-    tokio::time::timeout(
+    ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         WORLD.execution.await_idle(id),
     )
@@ -580,7 +584,7 @@ async fn idle(id: &session::Id) {
     .unwrap();
 }
 async fn run(id: &session::Id) -> Outcome {
-    let outcome = tokio::time::timeout(
+    let outcome = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         WORLD.execution.resume(id),
     )
@@ -600,7 +604,7 @@ async fn goal(id: &session::Id) {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn waiting_managed_children_do_not_invoke_the_runner_or_consume_pending_input() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_waiting_parent");
@@ -630,7 +634,7 @@ async fn waiting_managed_children_do_not_invoke_the_runner_or_consume_pending_in
     idle(&parent).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn human_recovery_holds_block_execution_without_rejecting_durable_input_or_cancellation() {
     let _execution = EXECUTION_TESTS.lock().await;
     for stopped in [false, true] {
@@ -718,7 +722,7 @@ async fn human_recovery_holds_block_execution_without_rejecting_durable_input_or
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_owned_and_active() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_recovery_active_parent");
@@ -757,7 +761,7 @@ async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_
     let owner = ycoding_core::platform::shell::ledger::identify(std::process::id())
         .await
         .unwrap();
-    let recovered = tokio::time::timeout(
+    let recovered = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(30),
         orchestration.recover_restart_with_processes(|| async { Ok(vec![owner]) }),
     )
@@ -766,7 +770,7 @@ async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_
     .unwrap();
 
     assert_eq!(recovered, 1);
-    tokio::time::timeout(std::time::Duration::from_secs(30), started.acquire())
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(30), started.acquire(1))
         .await
         .unwrap()
         .unwrap()
@@ -780,7 +784,7 @@ async fn restart_recovery_returns_after_admission_while_the_child_drain_remains_
     assert!(!WORLD.execution.active().contains(&child));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn goal_advance_precedes_terminal_and_admission_follows_it_with_latest_text_only() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_goal_order");
@@ -857,7 +861,7 @@ async fn goal_advance_precedes_terminal_and_admission_follows_it_with_latest_tex
     assert!(WORLD.sessions.pending_list(&session).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn blocker_reports_exhaust_the_goal_without_spending_budget_on_success() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_exhaustion");
@@ -888,7 +892,7 @@ async fn blocker_reports_exhaust_the_goal_without_spending_budget_on_success() {
     assert_eq!(steers(&session).len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_failed_drain_queues_one_recovery_and_stalls_on_the_same_failure() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_goal_failure");
@@ -956,7 +960,7 @@ async fn a_failed_drain_queues_one_recovery_and_stalls_on_the_same_failure() {
     assert_eq!((failure.count, failure.recovering), (2, false));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_interrupted_drain_leaves_the_goal_unchanged_and_queues_nothing() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_goal_interrupt");
@@ -980,7 +984,7 @@ async fn an_interrupted_drain_leaves_the_goal_unchanged_and_queues_nothing() {
     assert!(WORLD.sessions.pending_list(&session).unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_steer_and_stopped_goals_settle_without_continuation() {
     let _execution = EXECUTION_TESTS.lock().await;
     for suffix in ["missing", "stopped"] {
@@ -1009,7 +1013,7 @@ async fn missing_steer_and_stopped_goals_settle_without_continuation() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn stop_replace_and_resume_fence_a_steer_calculated_during_settlement() {
     let _execution = EXECUTION_TESTS.lock().await;
     for change in ["stop", "replace", "resume"] {
@@ -1024,14 +1028,15 @@ async fn stop_replace_and_resume_fence_a_steer_calculated_during_settlement() {
                 let (signal, held) = (signal.clone(), held.clone());
                 Box::pin(async move {
                     signal.add_permits(1);
-                    held.acquire().await.unwrap().forget();
+                    held.acquire(1).await.unwrap().forget();
                     Some("late".into())
                 })
             }),
         );
         let current = session.clone();
-        let running = tokio::spawn(async move { WORLD.execution.resume(&current).await });
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.acquire())
+        let running =
+            ycoding_core::exec::spawn(async move { WORLD.execution.resume(&current).await });
+        ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.acquire(1))
             .await
             .unwrap()
             .unwrap()
@@ -1057,12 +1062,12 @@ async fn stop_replace_and_resume_fence_a_steer_calculated_during_settlement() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn active_shell_blocks_goal_generation_without_advancing() {
     let _execution = EXECUTION_TESTS.lock().await;
     let session = seed("ses_settle_shell");
     goal(&session).await;
-    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let (release, held) = futures_channel::oneshot::channel::<()>();
     WORLD
         .jobs
         .start(job::StartInput {
@@ -1086,7 +1091,7 @@ async fn active_shell_blocks_goal_generation_without_advancing() {
     WORLD.jobs.wait("job_settle_shell", None).await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn completed_failed_and_lost_children_from_running_and_waiting_unblock_the_parent_goal() {
     let _execution = EXECUTION_TESTS.lock().await;
     for state in ["running", "waiting"] {
@@ -1148,7 +1153,7 @@ async fn completed_failed_and_lost_children_from_running_and_waiting_unblock_the
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn successful_child_settles_after_execution_with_bounded_latest_text_and_one_parent_notice() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_child_success_parent");
@@ -1198,7 +1203,7 @@ async fn successful_child_settles_after_execution_with_bounded_latest_text_and_o
     assert_eq!(events(&parent, "session.input.admitted.1").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn missing_assistant_and_reasoning_only_assistant_remain_distinct_for_goal_steers() {
     let _execution = EXECUTION_TESTS.lock().await;
     for kind in ["absent", "reasoning"] {
@@ -1233,7 +1238,7 @@ async fn missing_assistant_and_reasoning_only_assistant_remain_distinct_for_goal
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cancellation_wins_before_child_settlement_and_late_interrupt_does_not_override_success() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_cancel_parent");
@@ -1247,14 +1252,14 @@ async fn cancellation_wins_before_child_settlement_and_late_interrupt_does_not_o
             let (signal, held) = (signal.clone(), held.clone());
             Box::pin(async move {
                 signal.add_permits(1);
-                held.acquire().await.unwrap().forget();
+                held.acquire(1).await.unwrap().forget();
                 Ok(())
             })
         }),
     );
     let current = child.clone();
-    let running = tokio::spawn(async move { WORLD.execution.resume(&current).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.acquire())
+    let running = ycoding_core::exec::spawn(async move { WORLD.execution.resume(&current).await });
+    ycoding_core::exec::timeout(std::time::Duration::from_secs(5), entered.acquire(1))
         .await
         .unwrap()
         .unwrap()
@@ -1280,7 +1285,7 @@ async fn cancellation_wins_before_child_settlement_and_late_interrupt_does_not_o
     assert!(ycoding_schema::stringify_json(&notices[0].data).contains("cancelled"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn queued_parent_control_reactivates_a_terminal_child_and_promoted_retry_is_inert() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_queue_parent");
@@ -1309,7 +1314,7 @@ async fn queued_parent_control_reactivates_a_terminal_child_and_promoted_retry_i
     assert_eq!(events(&parent, "session.input.admitted.1").len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_child_uses_utf8_bounded_error_and_excerpt_after_execution_failure() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_child_failure_parent");
@@ -1343,7 +1348,7 @@ async fn failed_child_uses_utf8_bounded_error_and_excerpt_after_execution_failur
     assert_eq!(events(&parent, "session.input.admitted.1").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn interruption_preserves_suspension_and_never_settles_a_running_child() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_child_interrupt_parent");
@@ -1361,8 +1366,8 @@ async fn interruption_preserves_suspension_and_never_settles_a_running_child() {
         }),
     );
     let current = child.clone();
-    let running = tokio::spawn(async move { WORLD.execution.resume(&current).await });
-    entered.acquire().await.unwrap().forget();
+    let running = ycoding_core::exec::spawn(async move { WORLD.execution.resume(&current).await });
+    entered.acquire(1).await.unwrap().forget();
     WORLD.execution.suspend_active(50).await.unwrap();
     WORLD.execution.interrupt(&child).await.unwrap();
     assert!(matches!(
@@ -1375,7 +1380,7 @@ async fn interruption_preserves_suspension_and_never_settles_a_running_child() {
     assert!(events(&parent, "session.input.admitted.1").is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn restart_loss_is_delivered_at_execution_start_once_without_a_provider_wake() {
     let _execution = EXECUTION_TESTS.lock().await;
     let parent = seed("ses_settle_restart_parent");

@@ -6,9 +6,9 @@ use super::{
     isolated::{ExecutorError, Phase, Snapshot},
     payload,
 };
+use see::sync as watch;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use tokio::sync::watch;
 use url::Url;
 use ycoding_schema::{
     DomainDecode, JsonValue, LosslessString, browser, parse_json, stringify_json,

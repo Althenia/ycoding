@@ -99,7 +99,7 @@ impl Transport for Machine {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn status_exposes_readiness_task_usability_and_the_dot_environment_and_omits_them_when_absent()
  {
     let store = store();
@@ -144,7 +144,7 @@ async fn status_exposes_readiness_task_usability_and_the_dot_environment_and_omi
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn detaching_needs_a_transport_and_enabled_access_forwards_the_target_and_reports_fixed_guidance()
  {
     let store = store();
@@ -235,7 +235,7 @@ async fn detaching_needs_a_transport_and_enabled_access_forwards_the_target_and_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_turns_access_off_only_after_a_confirmed_removal_and_reports_the_removed_state() {
     let store = store();
     let access = service(&store);
@@ -310,7 +310,7 @@ async fn removal_turns_access_off_only_after_a_confirmed_removal_and_reports_the
     assert_eq!(machine.removals.lock().unwrap().len(), 3);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn removal_reports_the_removed_state_without_another_write_when_access_was_turned_off_concurrently()
  {
     let store = store();

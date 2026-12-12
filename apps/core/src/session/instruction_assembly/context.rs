@@ -14,7 +14,7 @@ pub struct Context {
     pub system_prompt_paths: Option<crate::session::generate::SystemPromptPaths>,
     pub configuration: Arc<config::Configuration>,
     pub registry: Arc<Registry>,
-    pub skills: Arc<tokio::sync::Mutex<skill::Service>>,
+    pub skills: Arc<maitake_sync::Mutex<skill::Service>>,
     pub mcp: Weak<mcp::Service>,
     pub references: DomainState<reference::Service>,
     pub coordination: crate::coordination::Service,

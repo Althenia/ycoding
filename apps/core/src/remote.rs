@@ -1,5 +1,6 @@
 use crate::resources::mcp::skills::encode_base64;
-use reqwest::header::CONTENT_TYPE;
+use futures_util::StreamExt;
+use http::header::CONTENT_TYPE;
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
@@ -83,8 +84,8 @@ pub struct Device(Arc<Inner>);
 
 struct Inner {
     path: PathBuf,
-    http: reqwest::Client,
-    writer: tokio::sync::Mutex<()>,
+    http: crate::exec::HttpClient,
+    writer: maitake_sync::Mutex<()>,
     revoked: Mutex<Option<String>>,
 }
 
@@ -140,12 +141,8 @@ impl Device {
     pub fn new(state: &Path) -> Result<Self, Error> {
         Ok(Self(Arc::new(Inner {
             path: state.join(FILE),
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .retry(reqwest::retry::never())
-                .build()
-                .map_err(|_| Error::Relay)?,
-            writer: tokio::sync::Mutex::new(()),
+            http: crate::exec::HttpClient::no_redirect(),
+            writer: maitake_sync::Mutex::new(()),
             revoked: Mutex::new(None),
         })))
     }
@@ -181,8 +178,8 @@ impl Device {
             deadline: Instant::now() + DEADLINE,
         }));
         let mut identity = self.read().await?.ok_or(Error::NotEnrolled)?;
-        let tokens = match tokio::time::timeout_at(
-            tokio::time::Instant::from_std(rotation.0.deadline),
+        let tokens = match crate::exec::timeout_at(
+            rotation.0.deadline,
             self.rotate(&identity, now, &rotation.0),
         )
         .await
@@ -235,7 +232,7 @@ impl Device {
             .or_else(hostname)
             .ok_or(EnrollError::MissingName)?;
         let (public_key, private_key) = generate().ok_or(EnrollError::KeyFailed)?;
-        let posted = tokio::time::timeout(
+        let posted = crate::exec::timeout(
             DEADLINE,
             self.post(
                 &origin,
@@ -346,15 +343,15 @@ impl Device {
         if !authentication.is_none_or(Authentication::current) {
             return Posted::Unavailable;
         }
-        let Ok(mut response) = self
+        let Ok(request) = self
             .0
             .http
             .post(format!("{origin}/api/devices/{operation}"))
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
+            .and_then(|req| req.header(CONTENT_TYPE, "application/json"))
         else {
+            return Posted::Unavailable;
+        };
+        let Ok(mut response) = request.body(body).send().await else {
             return Posted::Unavailable;
         };
         if !authentication.is_none_or(Authentication::current) {
@@ -374,9 +371,9 @@ impl Device {
             if !authentication.is_none_or(Authentication::current) {
                 return Posted::Unavailable;
             }
-            match response.chunk().await {
-                Ok(Some(chunk)) if bytes.len() + chunk.len() <= LIMIT => bytes.extend(chunk),
-                Ok(None) => break,
+            match response.next().await {
+                Some(Ok(chunk)) if bytes.len() + chunk.len() <= LIMIT => bytes.extend(chunk),
+                None => break,
                 _ => return Posted::Unavailable,
             }
         }
@@ -391,7 +388,7 @@ impl Device {
 
     async fn read(&self) -> Result<Option<Identity>, Error> {
         let path = self.0.path.clone();
-        tokio::task::spawn_blocking(move || read(&path))
+        crate::exec::spawn_blocking(move || read(&path))
             .await
             .map_err(|_| Error::Store)?
     }
@@ -532,7 +529,7 @@ async fn write(
     create: bool,
     authentication: Option<Arc<Authentication>>,
 ) -> Result<(), Error> {
-    tokio::task::spawn_blocking(move || store(&path, &bytes, create, authentication.as_deref()))
+    crate::exec::spawn_blocking(move || store(&path, &bytes, create, authentication.as_deref()))
         .await
         .map_err(|_| Error::Store)?
 }

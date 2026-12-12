@@ -125,7 +125,7 @@ pub fn combine(groups: Vec<Vec<Source>>) -> Result<Vec<Source>, Error> {
 }
 
 pub async fn read(sources: &[Source]) -> Result<Vec<Observed>, Error> {
-    let mut readers = tokio::task::JoinSet::new();
+    let mut readers = crate::exec::JoinSet::new();
     for (index, source) in sources.iter().cloned().enumerate() {
         readers.spawn(async move {
             Ok::<_, Error>((

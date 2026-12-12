@@ -371,7 +371,7 @@ fn assert_only_sessions_and_metadata_changed(before: &Dump, after: &Dump, mapped
             _ => assert_eq!(&after[name], rows, "{name}"),
         }
     }
-    assert_eq!(common::retained(before) + 7, after.len());
+    assert_eq!(common::retained(before) + 12, after.len());
 }
 
 fn stored_manifest(catalog: Catalog) -> Vec<u8> {

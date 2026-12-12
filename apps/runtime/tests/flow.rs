@@ -1,5 +1,6 @@
 mod support;
 
+use maitake_sync::WaitQueue;
 use prost::Message;
 use std::{
     sync::{
@@ -9,7 +10,7 @@ use std::{
     time::Duration,
 };
 use support::*;
-use tokio::{sync::Notify, time::timeout};
+use ycoding_core::exec::timeout;
 use ycoding_protocol::{connection::Budgets, v5};
 use ycoding_runtime::LocalAuth;
 
@@ -27,7 +28,7 @@ fn server_get_result() -> v5::ServerGetResult {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn a_consumer_that_never_returns_credit_is_disconnected_at_its_deadline_while_a_second_peer_progresses()
  {
     bounded(async {
@@ -89,12 +90,12 @@ async fn a_consumer_that_never_returns_credit_is_disconnected_at_its_deadline_wh
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn cancelling_a_queued_unstarted_mutation_prevents_it_from_ever_running() {
     bounded(async {
         let mut dispatcher = bare_dispatcher();
-        let started = Arc::new(Notify::new());
-        let gate = Arc::new(Notify::new());
+        let started = Arc::new(WaitQueue::new());
+        let gate = Arc::new(WaitQueue::new());
         let runs = Arc::new(AtomicUsize::new(0));
         let order = Arc::new(Mutex::new(Vec::<String>::new()));
         let (handler_started, handler_gate, handler_runs, handler_order) =
@@ -116,8 +117,8 @@ async fn cancelling_a_queued_unstarted_mutation_prevents_it_from_ever_running() 
                             .unwrap()
                             .push(format!("{}:{run}", units(&request.params.session_id)));
                         if run == 0 {
-                            started.notify_one();
-                            gate.notified().await;
+                            started.wake();
+                            let _ = gate.wait().await;
                         }
                         Ok(v5::SessionInterruptResult { data: v5::Empty {} })
                     }
@@ -144,7 +145,7 @@ async fn cancelling_a_queued_unstarted_mutation_prevents_it_from_ever_running() 
                 request(),
             )
             .await;
-        started.notified().await;
+        let _ = started.wait().await;
         let queued = client
             .send(
                 "session.interrupt",
@@ -172,7 +173,7 @@ async fn cancelling_a_queued_unstarted_mutation_prevents_it_from_ever_running() 
         client.pump().await;
         client.run_for(Duration::from_millis(100)).await;
 
-        gate.notify_one();
+        gate.wake();
         let _: v5::SessionInterruptResult = success(client.settle(&running).await);
         let _: v5::SessionInterruptResult = success(client.settle(&after).await);
         assert_eq!(

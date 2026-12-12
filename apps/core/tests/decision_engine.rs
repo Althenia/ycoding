@@ -1,3 +1,10 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use futures_util::FutureExt;
+use maitake_sync::WaitQueue;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -7,13 +14,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::Notify,
-    task::{JoinHandle, JoinSet},
-};
 use ycoding_ai::route::Executor;
+use ycoding_core::exec::{JoinSet, TaskHandle};
 use ycoding_core::{
     resources::{
         agent,
@@ -99,9 +101,9 @@ fn frames(text: &str) -> String {
 
 async fn read_request(socket: &mut TcpStream) -> Value {
     let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
     let boundary = loop {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
         if let Some(boundary) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
@@ -118,7 +120,8 @@ async fn read_request(socket: &mut TcpStream) -> Value {
         })
         .unwrap();
     while bytes.len() < boundary + length {
-        let count = socket.read(&mut buffer).await.unwrap();
+        let BufResult(res, buffer) = socket.read(Vec::with_capacity(8192)).await;
+        let count = res.unwrap();
         assert_ne!(count, 0);
         bytes.extend_from_slice(&buffer[..count]);
     }
@@ -128,14 +131,13 @@ async fn read_request(socket: &mut TcpStream) -> Value {
 struct Provider {
     seen: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<Reply>>,
-    arrived: Notify,
+    arrived: WaitQueue,
 }
 
 async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancellation) {
-    let body = tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => return,
-        body = read_request(&mut socket) => body,
+    let body = futures_util::select_biased! {
+        _ = shutdown.cancelled().fuse() => return,
+        body = read_request(&mut socket).fuse() => body,
     };
     provider.seen.lock().unwrap().push(body);
     let reply = provider
@@ -144,14 +146,13 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
         .unwrap()
         .pop_front()
         .expect("unexpected provider request");
-    provider.arrived.notify_one();
+    provider.arrived.wake();
     let (status, kind, body) = match reply {
         Reply::Stream(text) => (200, "text/event-stream", frames(&text)),
         Reply::Delayed(delay, text) => {
-            tokio::select! {
-                biased;
-                _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
+            futures_util::select_biased! {
+                _ = shutdown.cancelled().fuse() => return,
+                _ = ycoding_core::exec::sleep(delay).fuse() => {}
             }
             (200, "text/event-stream", frames(&text))
         }
@@ -161,7 +162,7 @@ async fn serve(mut socket: TcpStream, provider: Arc<Provider>, shutdown: Cancell
         "HTTP/1.1 {status} Response\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.write_all(response).await;
 }
 
 struct World {
@@ -170,13 +171,13 @@ struct World {
     engine: DecisionEngine,
     permissions: Permissions,
     shutdown: Cancellation,
-    server: Option<JoinHandle<()>>,
+    server: Option<TaskHandle<()>>,
 }
 
 impl Drop for World {
     fn drop(&mut self) {
         self.shutdown.cancel();
-        if let Some(server) = self.server.take() {
+        if let Some(mut server) = self.server.take() {
             server.abort();
         }
     }
@@ -189,26 +190,36 @@ impl World {
         let provider = Arc::new(Provider {
             seen: Mutex::new(Vec::new()),
             replies: Mutex::new(replies.into()),
-            arrived: Notify::new(),
+            arrived: WaitQueue::new(),
         });
         let shutdown = Cancellation::default();
         let server = {
             let provider = provider.clone();
             let shutdown = shutdown.clone();
-            tokio::spawn(async move {
+            ycoding_core::exec::spawn(async move {
                 let mut peers = JoinSet::new();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.cancelled() => break,
-                        result = peers.join_next(), if !peers.is_empty() => {
-                            let _ = result;
+                    let accepted = if peers.is_empty() {
+                        futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            accepted = listener.accept().fuse() => accepted,
                         }
-                        accepted = listener.accept() => {
-                            let (socket, _) = accepted.unwrap();
-                            peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
-                        }
-                    }
+                    } else {
+                        let next = futures_util::select_biased! {
+                            _ = shutdown.cancelled().fuse() => break,
+                            result = peers.join_next().fuse() => {
+                                let _ = result;
+                                None
+                            }
+                            accepted = listener.accept().fuse() => Some(accepted),
+                        };
+                        let Some(accepted) = next else {
+                            continue;
+                        };
+                        accepted
+                    };
+                    let (socket, _) = accepted.unwrap();
+                    peers.spawn(serve(socket, provider.clone(), shutdown.clone()));
                 }
             })
         };
@@ -460,7 +471,7 @@ impl World {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn all_typed_decision_kinds_and_abstention_validate_in_one_batch() {
     let batch_reply = doc(json!([
         {"name":"ok","type":"predicate","answer":true,"choice":null,"score":null,"confidence":0.92},
@@ -628,7 +639,7 @@ async fn all_typed_decision_kinds_and_abstention_validate_in_one_batch() {
     ));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn deterministic_stage0_bypasses_model_with_zero_calls() {
     let world = World::new(vec![], None, false).await;
     let session = world.session("ses_det", "/workspace/project", "reasoner");
@@ -670,7 +681,7 @@ async fn deterministic_stage0_bypasses_model_with_zero_calls() {
     assert_eq!(outcome.answers["safe"].value, TypedAnswer::Boolean(true));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn system1_settles_without_escalation_when_confident_and_escalates_to_system2_on_uncertainty()
 {
     let world = World::new(
@@ -736,7 +747,7 @@ async fn system1_settles_without_escalation_when_confident_and_escalates_to_syst
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn system2_escalates_to_higher_catalog_reasoning_variant_when_same_model() {
     let world = World::new(
         vec![grade_reply(0.52, 0.48), grade_reply(0.92, 0.08)],
@@ -789,7 +800,7 @@ async fn system2_escalates_to_higher_catalog_reasoning_variant_when_same_model()
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn schema_constraint_violations_and_prompt_injection_fail_closed() {
     let invalid_replies = vec![
         doc(
@@ -903,7 +914,7 @@ async fn schema_constraint_violations_and_prompt_injection_fail_closed() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn cache_hit_context_invalidation_inflight_dedup_and_failures() {
     let delayed_json = json!({"decisions":{"version":1,"answers":[
         {"name":"safe","type":"predicate","answer":true,"choice":null,"score":null,"confidence":0.95}
@@ -942,7 +953,7 @@ async fn cache_hit_context_invalidation_inflight_dedup_and_failures() {
 
     let c1 = Cancellation::default();
     let c2 = Cancellation::default();
-    let (r1, r2) = tokio::join!(
+    let (r1, r2) = futures_util::join!(
         world.engine.evaluate(
             make_req(CachePolicy::UseSessionCache, "dedup-key"),
             &session,
@@ -1017,7 +1028,7 @@ async fn cache_hit_context_invalidation_inflight_dedup_and_failures() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recursion_guard_blocks_nested_decision_calls() {
     struct RecursiveBackend {
         calls: Arc<AtomicUsize>,
@@ -1117,7 +1128,7 @@ async fn recursion_guard_blocks_nested_decision_calls() {
     assert!(!in_decision_call());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escalations() {
     let repo = std::env::temp_dir().join(format!(
         "ycoding-sidecar-{}-{}",
@@ -1198,15 +1209,15 @@ async fn workspace_sidecar_attaches_read_only_git_status_and_breaker_caps_escala
             escalation: None,
             coordination_escalation: None,
         };
-        let handle = tokio::spawn(async move { permissions.assert(req, None).await });
-        tokio::time::timeout(BOUND, async {
+        let handle = ycoding_core::exec::spawn(async move { permissions.assert(req, None).await });
+        ycoding_core::exec::timeout(BOUND, async {
             while !world
                 .permissions
                 .list()
                 .iter()
                 .any(|item| item.id.as_lossless().as_str() == Some(id.as_str()))
             {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                ycoding_core::exec::sleep(Duration::from_millis(5)).await;
             }
         })
         .await

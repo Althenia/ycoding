@@ -1,9 +1,9 @@
+use maitake_sync::Semaphore;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::Semaphore;
 use ycoding_core::{
     coordination::{
         self, Service as Coordination,
@@ -40,7 +40,7 @@ pub fn message(text: &str) -> session_message::Id {
 }
 
 pub async fn quiesce(execution: &Execution, session: &session::Id) {
-    tokio::time::timeout(BOUND, execution.await_idle(session))
+    ycoding_core::exec::timeout(BOUND, execution.await_idle(session))
         .await
         .expect("Session execution settles");
 }
@@ -89,7 +89,7 @@ impl Script {
         }
     }
     pub async fn wait_for_member_start(&self) {
-        tokio::time::timeout(BOUND, self.member_started.acquire())
+        ycoding_core::exec::timeout(BOUND, self.member_started.acquire(1))
             .await
             .expect("Project member reaches the runner")
             .unwrap()
@@ -126,7 +126,7 @@ impl Runner for Scripted {
                 script.member_started.add_permits(1);
             }
             if script.blocking.lock().unwrap().remove(&name) {
-                script.release.acquire().await.unwrap().forget();
+                script.release.acquire(1).await.unwrap().forget();
             }
             sessions.promote_steers(&request.session_id, 30).await?;
             sessions

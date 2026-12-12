@@ -669,3 +669,10 @@ for (const invalid of ["CLI archive present", "extra archive present", "missing 
       await fs.rm(root, { recursive: true, force: true })
     }
   })
+
+test("releases from 0.15.0 publish only the CLI archive while earlier releases keep the Desktop zip", async () => {
+  const { releaseArchives } = await import("./release-archive")
+  expect(releaseArchives("0.15.0")).toHaveLength(1)
+  expect(releaseArchives("0.15.0").some((name) => name.includes("Desktop"))).toBe(false)
+  expect(releaseArchives("0.14.1").filter((name) => name.includes("Desktop"))).toEqual(["YCoding-Desktop-v0.14.1-darwin-arm64.zip"])
+})

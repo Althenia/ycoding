@@ -94,7 +94,7 @@ fn info() -> Value {
     })
 }
 
-#[tokio::test]
+#[compio::test]
 async fn start_persists_discovered_model_and_reports_native_settings() {
     let mut info = info();
     info["model"]["profile"] = json!("fixture-profile");
@@ -127,7 +127,7 @@ async fn start_persists_discovered_model_and_reports_native_settings() {
     assert_eq!(value["thread"]["turns"], json!([]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn list_is_workspace_scoped_and_filters_archived_threads() {
     let mut archived = info();
     archived["id"] = json!("ses_archived");
@@ -156,7 +156,7 @@ async fn list_is_workspace_scoped_and_filters_archived_threads() {
     assert_eq!(value["nextCursor"], Value::Null);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn read_and_resume_reconcile_the_same_persisted_thread_without_waking() {
     let mut snapshot = session(
         "session.snapshot",
@@ -192,7 +192,7 @@ async fn read_and_resume_reconcile_the_same_persisted_thread_without_waking() {
     assert_eq!(value["thread"]["turns"], json!([]));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unpinned_threads_report_and_filter_by_the_native_workspace_default() {
     let mut unpinned = info();
     unpinned.as_object_mut().unwrap().remove("model");
@@ -247,7 +247,7 @@ async fn unpinned_threads_report_and_filter_by_the_native_workspace_default() {
     assert!(fault.message.contains("no configured model"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rename_archive_and_unarchive_keep_native_lifecycle_and_errors() {
     let runtime = Script::new(vec![(
         "session.rename",
@@ -286,7 +286,7 @@ async fn rename_archive_and_unarchive_keep_native_lifecycle_and_errors() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejects_client_workspaces_and_unrepresentable_settings_before_native_calls() {
     for (method, params, code) in [
         ("thread/start", json!({"cwd":"/outside"}), -32602),
@@ -313,7 +313,7 @@ async fn rejects_client_workspaces_and_unrepresentable_settings_before_native_ca
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn turn_controls_forward_authoritative_ids_and_never_use_session_wide_interrupt() {
     let runtime = Script::new(vec![(
         "session.turn.start",
@@ -354,7 +354,7 @@ async fn turn_controls_forward_authoritative_ids_and_never_use_session_wide_inte
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn model_discovery_reports_only_native_supported_reasoning_effort() {
     let runtime = Script::new(vec![
         catalog(
@@ -380,7 +380,7 @@ async fn model_discovery_reports_only_native_supported_reasoning_effort() {
     assert_eq!(value["data"][0]["isDefault"], true);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn read_same_workspace_child_preserves_tree_identity() {
     let mut child = info();
     child["parentID"] = json!("ses_parent");
@@ -421,7 +421,7 @@ async fn read_same_workspace_child_preserves_tree_identity() {
     assert!(runtime.0.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn lists_only_managed_children_and_descendants_in_created_order() {
     const NESTED: &str = "ses_Nested";
     let mut child = info();
@@ -500,7 +500,7 @@ async fn lists_only_managed_children_and_descendants_in_created_order() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ancestor_inventory_finds_managed_descendants_through_ordinary_sessions() {
     const ORDINARY: &str = "ses_ordinary";
     const LEAF: &str = "ses_leaf";
@@ -559,7 +559,7 @@ async fn ancestor_inventory_finds_managed_descendants_through_ordinary_sessions(
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn ordinary_child_thread_is_not_classified_as_a_subagent() {
     let root = info();
     let mut child = root.clone();
@@ -579,7 +579,7 @@ async fn ordinary_child_thread_is_not_classified_as_a_subagent() {
     assert_eq!(result["thread"]["parentThreadId"], Value::Null);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn descendant_queries_reject_conflicting_filters_and_an_outside_root() {
     let conflict = Script::new(Vec::new())
         .run(
@@ -619,7 +619,7 @@ async fn descendant_queries_reject_conflicting_filters_and_an_outside_root() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn history_recovery_loads_older_native_pages_before_projecting_turns() {
     let runtime = Script::new(vec![
         (

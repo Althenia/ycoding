@@ -1,23 +1,139 @@
 use super::Error;
+use crate::exec::TaskHandle;
+use compio::{
+    BufResult,
+    buf::{IoBuf, IoBufMut},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
+use see::sync as watch;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    io,
+    pin::pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    sync::{broadcast, oneshot, watch},
-    task::JoinHandle,
-};
 use ycoding_schema::{
     JsonPath, JsonValue, LosslessString, ObjectDecoder, ObjectEncoder, parse_json, stringify_json,
 };
 
 pub const MAX_MESSAGE_BYTES: usize = 12 * 1024 * 1024;
+
+pub struct DuplexRead {
+    rx: async_channel::Receiver<Vec<u8>>,
+    buf: VecDeque<u8>,
+}
+
+pub struct DuplexWrite {
+    tx: async_channel::Sender<Vec<u8>>,
+}
+
+pub struct DuplexStream {
+    read: DuplexRead,
+    write: DuplexWrite,
+}
+
+impl DuplexStream {
+    pub fn into_split(self) -> (DuplexRead, DuplexWrite) {
+        (self.read, self.write)
+    }
+}
+
+pub fn duplex(capacity: usize) -> (DuplexStream, DuplexStream) {
+    let slots = (capacity / 4096).max(8);
+    let (a_tx, b_rx) = async_channel::bounded(slots);
+    let (b_tx, a_rx) = async_channel::bounded(slots);
+    (
+        DuplexStream {
+            read: DuplexRead {
+                rx: a_rx,
+                buf: VecDeque::new(),
+            },
+            write: DuplexWrite { tx: a_tx },
+        },
+        DuplexStream {
+            read: DuplexRead {
+                rx: b_rx,
+                buf: VecDeque::new(),
+            },
+            write: DuplexWrite { tx: b_tx },
+        },
+    )
+}
+
+impl AsyncRead for DuplexRead {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        while self.buf.is_empty() {
+            match self.rx.recv().await {
+                Ok(chunk) if chunk.is_empty() => continue,
+                Ok(chunk) => self.buf.extend(chunk),
+                Err(_) => return BufResult(Ok(0), buf),
+            }
+        }
+        let (front, _) = self.buf.as_slices();
+        let mut slice = front;
+        let BufResult(res, out) = slice.read(buf).await;
+        if let Ok(n) = res {
+            self.buf.drain(..n);
+        }
+        BufResult(res, out)
+    }
+}
+
+impl AsyncWrite for DuplexWrite {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        let data = buf.as_init().to_vec();
+        if data.is_empty() {
+            return BufResult(Ok(0), buf);
+        }
+        let len = data.len();
+        match self.tx.send(data).await {
+            Ok(()) => BufResult(Ok(len), buf),
+            Err(_) => BufResult(
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "duplex stream closed",
+                )),
+                buf,
+            ),
+        }
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.tx.close();
+        Ok(())
+    }
+}
+
+impl AsyncRead for DuplexStream {
+    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+        self.read.read(buf).await
+    }
+}
+
+impl AsyncWrite for DuplexStream {
+    async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+        self.write.write(buf).await
+    }
+
+    async fn flush(&mut self) -> io::Result<()> {
+        self.write.flush().await
+    }
+
+    async fn shutdown(&mut self) -> io::Result<()> {
+        self.write.shutdown().await
+    }
+}
 
 pub(super) fn stale_context(message: &str) -> bool {
     [
@@ -55,7 +171,8 @@ struct State {
     pending: Mutex<HashMap<u64, Pending>>,
     closed: AtomicBool,
     sequence: AtomicU64,
-    events: broadcast::Sender<Event>,
+    events: async_broadcast::Sender<Event>,
+    _events_inactive: async_broadcast::InactiveReceiver<Event>,
     settled: watch::Sender<bool>,
 }
 impl State {
@@ -63,7 +180,7 @@ impl State {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.settled.send_replace(true);
+        let _ = self.settled.send_replace(true);
         let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         for entry in pending.into_values() {
             let _ = entry.sender.send(Err(Error::new(message)));
@@ -71,10 +188,16 @@ impl State {
     }
 }
 
+enum WriteCommand {
+    Frame(Vec<u8>, oneshot::Sender<Result<(), Error>>),
+    Shutdown(oneshot::Sender<Result<(), Error>>),
+}
+
 pub struct Client {
     state: Arc<State>,
-    writer: tokio::sync::Mutex<Box<dyn AsyncWrite + Unpin + Send>>,
-    reader: Mutex<Option<JoinHandle<()>>>,
+    writer_tx: async_channel::Sender<WriteCommand>,
+    writer: Mutex<Option<TaskHandle<()>>>,
+    reader: Mutex<Option<TaskHandle<()>>>,
     timeout: Duration,
 }
 
@@ -116,26 +239,32 @@ impl Message for Value {
 }
 
 impl Client {
-    pub fn connect<R, W>(mut readable: R, writable: W, timeout: Duration) -> Self
+    pub fn connect<R, W>(mut readable: R, mut writable: W, timeout: Duration) -> Self
     where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + 'static,
+        W: AsyncWrite + 'static,
     {
-        let (events, _) = broadcast::channel(256);
+        let (mut events, events_rx) = async_broadcast::broadcast(256);
+        events.set_overflow(true);
+        let _events_inactive = events_rx.deactivate();
         let state = Arc::new(State {
             pending: Mutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
             sequence: AtomicU64::new(0),
             events,
+            _events_inactive,
             settled: watch::channel(false).0,
         });
         let reader_state = state.clone();
-        let reader = tokio::spawn(async move {
+        let reader = crate::exec::spawn_local(async move {
             let mut buffer = Vec::new();
             let mut scanned = 0usize;
-            let mut chunk = [0; 8192];
+            let mut chunk = Vec::with_capacity(8192);
             loop {
-                let count = match readable.read(&mut chunk).await {
+                chunk.clear();
+                let BufResult(res, returned) = readable.read(chunk).await;
+                chunk = returned;
+                let count = match res {
                     Ok(0) => {
                         reader_state.fail("Chrome control pipe closed");
                         break;
@@ -217,7 +346,7 @@ impl Client {
                             return;
                         }
                     };
-                    let _ = reader_state.events.send(Event {
+                    let _ = reader_state.events.try_broadcast(Event {
                         method,
                         params: object
                             .optional::<JsonValue>("params")
@@ -238,15 +367,39 @@ impl Client {
                 }
             }
         });
+        let (writer_tx, writer_rx) = async_channel::unbounded::<WriteCommand>();
+        let writer = crate::exec::spawn_local(async move {
+            while let Ok(command) = writer_rx.recv().await {
+                match command {
+                    WriteCommand::Frame(frame, reply) => {
+                        let result = writable
+                            .write_all(frame)
+                            .await
+                            .0
+                            .map_err(|_| Error::new("Chrome control pipe write failed"));
+                        let _ = reply.send(result);
+                    }
+                    WriteCommand::Shutdown(reply) => {
+                        let result = writable
+                            .shutdown()
+                            .await
+                            .map_err(|_| Error::new("Chrome control pipe write failed"));
+                        let _ = reply.send(result);
+                        break;
+                    }
+                }
+            }
+        });
         Self {
             state,
-            writer: tokio::sync::Mutex::new(Box::new(writable)),
+            writer_tx,
+            writer: Mutex::new(Some(writer)),
             reader: Mutex::new(Some(reader)),
             timeout,
         }
     }
-    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
-        self.state.events.subscribe()
+    pub fn subscribe(&self) -> async_broadcast::Receiver<Event> {
+        self.state.events.new_receiver()
     }
     pub async fn closed(&self) {
         let mut settled = self.state.settled.subscribe();
@@ -299,19 +452,43 @@ impl Client {
         }
         frame.push(0);
         let execute = async {
-            self.writer
-                .lock()
-                .await
-                .write_all(&frame)
+            let (write_tx, write_rx) = oneshot::channel();
+            self.writer_tx
+                .send(WriteCommand::Frame(frame, write_tx))
                 .await
                 .map_err(|_| Error::new("Chrome control pipe write failed"))?;
+            write_rx
+                .await
+                .map_err(|_| Error::new("Chrome control pipe write failed"))??;
             receiver
                 .await
                 .map_err(|_| Error::new("Chrome control pipe closed"))?
         };
-        let response = tokio::select! {
-            result = tokio::time::timeout(timeout.unwrap_or(self.timeout),execute) => result.map_err(|_| Error::new(format!("Chrome command timed out: {method}")))?,
-            () = async {match cancellation.as_mut() {Some(signal)=> {while !*signal.borrow_and_update() {if signal.changed().await.is_err() {std::future::pending::<()>().await;}}},None=>std::future::pending::<()>().await}} => Err(cancelled()),
+        let response = {
+            let mut exec_fut =
+                pin!(crate::exec::timeout(timeout.unwrap_or(self.timeout), execute).fuse());
+            let mut cancel_fut = pin!(
+                async {
+                    match cancellation.as_mut() {
+                        Some(signal) => {
+                            while !*signal.borrow_and_update() {
+                                if signal.changed().await.is_err() {
+                                    if *signal.borrow_and_update() {
+                                        break;
+                                    }
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                }
+                .fuse()
+            );
+            futures_util::select! {
+                result = exec_fut => result.map_err(|_| Error::new(format!("Chrome command timed out: {method}")))?,
+                () = cancel_fut => Err(cancelled()),
+            }
         }?;
         P::decode_message(response)
     }
@@ -321,19 +498,31 @@ impl Client {
             .reader
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
+            .as_mut()
         {
             reader.abort();
         }
     }
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.close();
-        self.writer
-            .lock()
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .writer_tx
+            .send(WriteCommand::Shutdown(reply_tx))
             .await
-            .shutdown()
-            .await
-            .map_err(|_| Error::new("Chrome control pipe write failed"))?;
+            .is_ok()
+            && let Ok(result) = reply_rx.await
+        {
+            result?;
+        }
+        let writer = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(writer) = writer {
+            match writer.await {
+                Ok(()) => {}
+                Err(error) if error.is_cancelled() => {}
+                Err(_) => return Err(Error::new("Chrome control pipe write failed")),
+            }
+        }
         let reader = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(reader) = reader {
             match reader.await {

@@ -113,7 +113,7 @@ impl Runtime {
                 self.environment.services.identity.source_epoch,
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
-            authority: tokio::sync::OnceCell::new(),
+            authority: async_lock::OnceCell::new(),
             service: self.service.clone(),
             events: self
                 .events
@@ -202,7 +202,7 @@ struct Endpoint {
     environment: Arc<Environment>,
     environment_id: String,
     connection_id: String,
-    authority: tokio::sync::OnceCell<Arc<Authority>>,
+    authority: async_lock::OnceCell<Arc<Authority>>,
     service: external::Service,
     events: Option<super::native_events::Connection>,
     dot_events: Option<DotEventRouter>,
@@ -223,7 +223,7 @@ struct ActiveRequests(Mutex<BTreeMap<String, Active>>);
 struct ActiveRequest {
     active: Arc<ActiveRequests>,
     wire_id: String,
-    retirement: tokio::task::JoinHandle<()>,
+    retirement: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl ActiveRequests {
@@ -231,7 +231,7 @@ impl ActiveRequests {
         self: &Arc<Self>,
         wire_id: String,
         active: Active,
-        retirement: tokio::task::JoinHandle<()>,
+        mut retirement: ycoding_core::exec::TaskHandle<()>,
     ) -> Result<ActiveRequest, ()> {
         let mut requests = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if requests.contains_key(&wire_id) {
@@ -363,7 +363,7 @@ impl Endpoint {
         let cancellation = Cancellation::default();
         let link = grant.cancelled();
         let request = cancellation.clone();
-        let retirement = tokio::spawn(async move {
+        let retirement = ycoding_core::exec::spawn(async move {
             link.cancelled().await;
             request.cancel();
         });
@@ -1046,7 +1046,7 @@ impl DirectTools for LocalDirectTools {
                 Err(()) => return invalid("requestID must be nonempty text"),
             };
             let cancellation = Cancellation::default();
-            let retirement = tokio::spawn(std::future::pending());
+            let retirement = ycoding_core::exec::spawn(std::future::pending());
             let Ok(_active) = self.active.begin(
                 wire_id,
                 Active {
@@ -1598,17 +1598,17 @@ mod tests {
         }
     }
 
-    fn retirement() -> tokio::task::JoinHandle<()> {
-        tokio::spawn(std::future::pending())
+    fn retirement() -> ycoding_core::exec::TaskHandle<()> {
+        ycoding_core::exec::spawn(std::future::pending())
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn unknown_wire_cancellation_has_no_active_application() {
         let requests = Arc::new(ActiveRequests::default());
         assert!(requests.cancel("wire-missing").is_none());
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn dropped_request_releases_its_wire_id_for_reuse() {
         let requests = Arc::new(ActiveRequests::default());
         let request = requests
@@ -1622,7 +1622,7 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn application_ids_are_not_wire_cancellation_keys() {
         let requests = Arc::new(ActiveRequests::default());
         let _request = requests
@@ -2042,7 +2042,7 @@ mod tests {
             path.iter().try_fold(value, |value, key| field(value, key))
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[compio::test]
         async fn direct_mcp_supports_full_dot_session_lifecycle_and_enforces_security_gates() {
             let harness = Harness::new().await;
             let directory = harness.project.to_string_lossy().into_owned();
@@ -3200,7 +3200,7 @@ mod tests {
             assert!(!terminated.running);
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn builtin_ycoding_app_registration_exposes_codemode_tools_without_external_recursion()
          {
             use ycoding_core::tools::registry::Registry;
@@ -3251,7 +3251,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn local_direct_tools_list_gates_events_wait_on_dot_delivery() {
             struct DummyMessenger;
             impl dot_events::DotMessenger for DummyMessenger {
@@ -3319,7 +3319,7 @@ mod tests {
             router.shutdown().await;
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn stdio_mcp_pushes_notifications_directly_through_established_process_stdout() {
             let harness = Harness::new().await;
             let launcher = harness
@@ -3678,7 +3678,7 @@ mod tests {
             (data, executor)
         }
 
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        #[compio::test]
         async fn stdio_mcp_delivers_multi_chunk_and_concurrent_output_strictly_in_seq_order() {
             struct LargeReplyEndpoint {
                 reply_bytes: usize,
@@ -3763,9 +3763,10 @@ mod tests {
                                     _ => None,
                                 });
                                 if seq == Some(1) || method == "process/exited" {
-                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                    ycoding_core::exec::sleep(std::time::Duration::from_millis(25))
+                                        .await;
                                 } else {
-                                    tokio::task::yield_now().await;
+                                    ycoding_core::exec::yield_now().await;
                                 }
                                 delivered_sink.lock().unwrap().push((method, params));
                                 active_sink.fetch_sub(1, Ordering::SeqCst);
@@ -3833,8 +3834,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while tokio::time::Instant::now() < deadline {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
                 if push_slot.lock().unwrap().is_some()
                     && delivered
                         .lock()
@@ -3846,7 +3847,7 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
             }
             let push = push_slot
                 .lock()
@@ -3877,8 +3878,8 @@ mod tests {
                 .await
                 .unwrap();
 
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while tokio::time::Instant::now() < deadline {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
                 if delivered
                     .lock()
                     .unwrap()
@@ -3887,7 +3888,7 @@ mod tests {
                 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                ycoding_core::exec::sleep(std::time::Duration::from_millis(10)).await;
             }
 
             let events = delivered.lock().unwrap().clone();
@@ -4180,7 +4181,7 @@ mod tests {
             );
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn direct_mcp_http_body_stream_emits_ordered_deltas_and_empty_done() {
             let deltas = Arc::new(Mutex::new(Vec::<(String, JsonValue)>::new()));
             let sink = deltas.clone();

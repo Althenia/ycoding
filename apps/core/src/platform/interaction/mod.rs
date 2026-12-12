@@ -11,16 +11,16 @@ mod script;
 mod validation;
 
 use super::computer::Future;
+use crate::exec::TaskHandle;
+use futures_util::FutureExt;
+use see::sync as watch;
 pub use serde_json::Value;
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
+    pin::pin,
     sync::{Arc, Mutex, Weak},
     time::Duration,
-};
-use tokio::{
-    sync::{broadcast, watch},
-    task::JoinHandle,
 };
 use url::Url;
 pub use validation::{uuid, valid};
@@ -136,12 +136,12 @@ struct Entry {
     capturing: bool,
     calls: HashSet<String>,
     cancel: watch::Sender<bool>,
-    timer: Option<JoinHandle<()>>,
+    timer: Option<TaskHandle<()>>,
 }
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
-        if let Some(timer) = self.timer.take() {
+        let _ = self.cancel.send_replace(true);
+        if let Some(mut timer) = self.timer.take() {
             timer.abort();
         }
     }
@@ -157,14 +157,15 @@ pub struct Authority {
     platforms: Mutex<Option<Platforms>>,
     state: Mutex<State>,
     options: Options,
-    pending: broadcast::Sender<(String, Value)>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    pending: async_broadcast::Sender<(String, Value)>,
+    _pending_inactive: async_broadcast::InactiveReceiver<(String, Value)>,
+    tasks: Mutex<Vec<TaskHandle<()>>>,
     capture: Mutex<Option<CaptureAdmission>>,
 }
 struct MacosProbe {
     ready: watch::Receiver<Option<bool>>,
     cancel: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    task: Option<TaskHandle<()>>,
 }
 struct Platforms {
     macos: Option<Arc<macos::Adapter>>,
@@ -197,11 +198,15 @@ struct Cleanup {
 
 impl Authority {
     pub fn new(options: Options) -> Arc<Self> {
+        let (mut pending, pending_rx) = async_broadcast::broadcast(128);
+        pending.set_overflow(true);
+        let _pending_inactive = pending_rx.deactivate();
         Arc::new(Self {
             platforms: Mutex::new(None),
             state: Mutex::new(State::default()),
             options,
-            pending: broadcast::channel(128).0,
+            pending,
+            _pending_inactive,
             tasks: Mutex::new(vec![]),
             capture: Mutex::new(None),
         })
@@ -238,18 +243,24 @@ impl Authority {
             let (cancel, cancelled) = watch::channel(false);
             let adapter = macos.clone();
             let timeout_cancel = cancel.clone();
-            let task = tokio::spawn(async move {
-                let probe = adapter.available(cancelled);
-                tokio::pin!(probe);
-                let available = tokio::select! {
-                    available = &mut probe => available,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                        timeout_cancel.send_replace(true);
+            let task = crate::exec::spawn(async move {
+                let mut probe = pin!(adapter.available(cancelled).fuse());
+                let available = {
+                    let mut sleep_fut = pin!(crate::exec::sleep(Duration::from_secs(10)).fuse());
+                    futures_util::select! {
+                        available = probe => Some(available),
+                        () = sleep_fut => None,
+                    }
+                };
+                let available = match available {
+                    Some(available) => available,
+                    None => {
+                        let _ = timeout_cancel.send_replace(true);
                         probe.await;
                         false
                     }
                 };
-                ready_tx.send_replace(Some(available));
+                let _ = ready_tx.send_replace(Some(available));
             });
             MacosProbe {
                 ready,
@@ -440,7 +451,7 @@ impl Authority {
             self.revoke(session);
             return Ok(self.status(session));
         }
-        let _ = self.pending.send((key, request));
+        let _ = self.pending.try_broadcast((key, request));
         Ok(status)
     }
     fn expiry(
@@ -448,12 +459,12 @@ impl Authority {
         session: &str,
         generation: &str,
         delay: Duration,
-    ) -> JoinHandle<()> {
+    ) -> TaskHandle<()> {
         let weak = Arc::downgrade(self);
         let session = session.to_owned();
         let generation = generation.to_owned();
-        tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+        crate::exec::spawn(async move {
+            crate::exec::sleep(delay).await;
             if let Some(authority) = weak.upgrade() {
                 authority.retire(&session, Some(&generation), "expired");
             }
@@ -479,10 +490,10 @@ impl Authority {
             return false;
         }
         entry.status = json!({"state":"stopped","platform":entry.driver.platform(),"generation":entry.generation,"reason":reason,"cleanup":if entry.target.is_some(){"pending"}else{"complete"}});
-        entry.cancel.send_replace(true);
+        let _ = entry.cancel.send_replace(true);
         entry.revision = None;
         entry.candidate = None;
-        if let Some(timer) = entry.timer.take() {
+        if let Some(mut timer) = entry.timer.take() {
             timer.abort();
         }
         let generation = entry.generation.clone();
@@ -521,8 +532,8 @@ impl Authority {
         } = cleanup;
         let weak = Arc::downgrade(self);
         let timeout = self.options.timeout;
-        let task = tokio::spawn(async move {
-            let result = tokio::time::timeout(
+        let task = crate::exec::spawn(async move {
+            let result = crate::exec::timeout(
                 timeout,
                 driver.call(
                     Operation::Detach,
@@ -573,7 +584,7 @@ impl Authority {
             .as_mut()
             .and_then(|p| p.macos_probe.take())
             .and_then(|mut probe| {
-                probe.cancel.send_replace(true);
+                let _ = probe.cancel.send_replace(true);
                 probe.task.take()
             });
         if let Some(chrome) = platforms.as_ref().and_then(|p| p.chrome.as_ref()) {
@@ -736,7 +747,7 @@ impl Authority {
         });
         let key = entry.key.clone();
         drop(state);
-        let _ = self.pending.send((key, request));
+        let _ = self.pending.try_broadcast((key, request));
         Ok(None)
     }
     pub async fn perform(
@@ -1053,7 +1064,14 @@ impl Call {
         if *cancel.borrow() {
             return Err(Error("stale"));
         }
-        tokio::select! {result=tokio::time::timeout(timeout,self.driver.call(op,input,cancel.clone()))=>result.map_err(|_|Error("uncertain"))?,_=cancel.wait_for(|v|*v)=>Err(Error("stale"))}
+        let mut call_fut = pin!(
+            crate::exec::timeout(timeout, self.driver.call(op, input, cancel.clone()),).fuse()
+        );
+        let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+        futures_util::select! {
+            result = call_fut => result.map_err(|_| Error("uncertain"))?,
+            _ = cancel_fut => Err(Error("stale")),
+        }
     }
 }
 impl Drop for Call {
@@ -1119,7 +1137,14 @@ impl Native {
             if !targets.is_empty() {
                 break;
             }
-            tokio::select! {_=tokio::time::sleep(Duration::from_millis(delay))=>{},_=cancel.wait_for(|v|*v)=>return,}
+            {
+                let mut sleep_fut = pin!(crate::exec::sleep(Duration::from_millis(delay)).fuse());
+                let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                futures_util::select! {
+                    () = sleep_fut => {},
+                    _ = cancel_fut => return,
+                }
+            }
             if *cancel.borrow() || !self.pending().iter().any(|c| c["candidateID"] == id) {
                 return;
             }
@@ -1160,8 +1185,8 @@ impl Native {
             })
             .map(|e| e.cancel.subscribe())
     }
-    pub fn subscribe(&self) -> Option<broadcast::Receiver<(String, Value)>> {
-        Some(self.authority.upgrade()?.pending.subscribe())
+    pub fn subscribe(&self) -> Option<async_broadcast::Receiver<(String, Value)>> {
+        Some(self.authority.upgrade()?.pending.new_receiver())
     }
     pub fn key(&self) -> &str {
         &self.key
@@ -1227,7 +1252,21 @@ impl Native {
             )
         };
         let (session, generation, request, mut cancel, pinned) = current;
-        let result = tokio::select! {r=tokio::time::timeout(authority.options.timeout,self.driver.call(Operation::Inventory,request.clone(),cancel.clone()))=>r.ok().and_then(Result::ok),_=cancel.wait_for(|v|*v)=>None};
+        let result = {
+            let mut call_fut = pin!(
+                crate::exec::timeout(
+                    authority.options.timeout,
+                    self.driver
+                        .call(Operation::Inventory, request.clone(), cancel.clone()),
+                )
+                .fuse()
+            );
+            let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+            futures_util::select! {
+                r = call_fut => r.ok().and_then(Result::ok),
+                _ = cancel_fut => None,
+            }
+        };
         let mut targets = HashMap::new();
         if let Some(Value::Array(values)) = result
             && values.len() <= 100
@@ -1342,7 +1381,24 @@ impl Native {
             (entry.generation.clone(), target, entry.cancel.subscribe())
         };
         let (generation, target, mut cancel) = prepared;
-        let attached = tokio::select! {r=tokio::time::timeout(authority.options.timeout,self.driver.call(Operation::Attach,json!({"target":target,"proof":proof}),cancel.clone()))=>r.ok().and_then(Result::ok),_=cancel.wait_for(|v|*v)=>None};
+        let attached = {
+            let mut call_fut = pin!(
+                crate::exec::timeout(
+                    authority.options.timeout,
+                    self.driver.call(
+                        Operation::Attach,
+                        json!({"target":target,"proof":proof}),
+                        cancel.clone(),
+                    ),
+                )
+                .fuse()
+            );
+            let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+            futures_util::select! {
+                r = call_fut => r.ok().and_then(Result::ok),
+                _ = cancel_fut => None,
+            }
+        };
         let lease = attached
             .as_ref()
             .and_then(|v| v["id"].as_str())
@@ -1381,7 +1437,7 @@ impl Native {
         }
         entry.lease = Some(lease);
         entry.status = json!({"state":"active","platform":self.driver.platform(),"generation":generation,"label":validation::target_label(&target)});
-        if let Some(timer) = entry.timer.take() {
+        if let Some(mut timer) = entry.timer.take() {
             timer.abort();
         }
         entry.timer = Some(authority.expiry(&session, &generation, Duration::from_secs(900)));
@@ -1530,22 +1586,27 @@ impl Native {
 }
 struct Scope {
     cancel: watch::Sender<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: TaskHandle<()>,
 }
 impl Scope {
     fn new(mut parent: watch::Receiver<bool>, timeout: Duration) -> Self {
         let (cancel, _) = watch::channel(*parent.borrow());
         let signal = cancel.clone();
-        let task = tokio::spawn(async move {
-            tokio::select! {_=tokio::time::sleep(timeout)=>{},_=parent.wait_for(|v|*v)=>{},}
-            signal.send_replace(true);
+        let task = crate::exec::spawn(async move {
+            let mut sleep_fut = pin!(crate::exec::sleep(timeout).fuse());
+            let mut parent_fut = pin!(parent.wait_for(|v| *v).fuse());
+            futures_util::select! {
+                () = sleep_fut => {},
+                _ = parent_fut => {},
+            }
+            let _ = signal.send_replace(true);
         });
         Self { cancel, task }
     }
 }
 impl Drop for Scope {
     fn drop(&mut self) {
-        self.cancel.send_replace(true);
+        let _ = self.cancel.send_replace(true);
         self.task.abort();
     }
 }
@@ -1626,8 +1687,8 @@ fn valid_action(target: &Value, action: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maitake_sync::WaitQueue;
     use std::time::Instant;
-    use tokio::sync::Notify;
 
     #[cfg(unix)]
     fn synthetic_helper(directory: &std::path::Path, verify: macos::Verify) -> Arc<macos::Adapter> {
@@ -1655,12 +1716,12 @@ done
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn mount_platforms_is_nonblocking_and_bind_chrome_async_awaits_probe() {
         let directory =
             std::env::temp_dir().join(format!("ycoding-interaction-probe-{}", uuid().unwrap()));
-        let gate = Arc::new(Notify::new());
-        let entered = Arc::new(Notify::new());
+        let gate = Arc::new(WaitQueue::new());
+        let entered = Arc::new(WaitQueue::new());
         let release = gate.clone();
         let signal_entered = entered.clone();
         let adapter = synthetic_helper(
@@ -1670,10 +1731,12 @@ done
                 let signal_entered = signal_entered.clone();
                 Box::pin(async move {
                     if subject.ends_with(macos::APPLICATION) {
-                        signal_entered.notify_one();
-                        tokio::select! {
-                            _ = release.notified() => true,
-                            _ = cancel.wait_for(|v| *v) => false,
+                        signal_entered.wake();
+                        let mut wait_fut = pin!(release.wait().fuse());
+                        let mut cancel_fut = pin!(cancel.wait_for(|v| *v).fuse());
+                        futures_util::select! {
+                            _ = wait_fut => true,
+                            _ = cancel_fut => false,
                         }
                     } else {
                         true
@@ -1689,7 +1752,7 @@ done
             .unwrap();
         assert!(started.elapsed() < Duration::from_millis(200));
 
-        entered.notified().await;
+        let _ = entered.wait().await;
         assert!(
             authority
                 .bind_chrome("http://127.0.0.1:4096")
@@ -1699,11 +1762,13 @@ done
 
         let binder = authority.clone();
         let bind_task =
-            tokio::spawn(async move { binder.bind_chrome_async("http://127.0.0.1:4096").await });
-        tokio::task::yield_now().await;
+            crate::exec::spawn(
+                async move { binder.bind_chrome_async("http://127.0.0.1:4096").await },
+            );
+        crate::exec::yield_now().await;
         assert!(!bind_task.is_finished());
 
-        gate.notify_waiters();
+        gate.wake_all();
         let transport = bind_task.await.unwrap().unwrap().unwrap();
         assert_eq!(transport.origin(), "http://127.0.0.1:4096");
         assert!(
@@ -1725,18 +1790,18 @@ done
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[compio::test]
     async fn shutdown_cancels_in_flight_macos_probe_promptly() {
         let directory =
             std::env::temp_dir().join(format!("ycoding-interaction-cancel-{}", uuid().unwrap()));
-        let entered = Arc::new(Notify::new());
+        let entered = Arc::new(WaitQueue::new());
         let signal_entered = entered.clone();
         let adapter = synthetic_helper(
             &directory,
             Arc::new(move |_, mut cancel| {
                 let signal_entered = signal_entered.clone();
                 Box::pin(async move {
-                    signal_entered.notify_one();
+                    signal_entered.wake();
                     let _ = cancel.wait_for(|v| *v).await;
                     false
                 })
@@ -1747,7 +1812,7 @@ done
             .mount_platforms(Some(adapter), directory.join("profiles.json"))
             .await
             .unwrap();
-        entered.notified().await;
+        let _ = entered.wait().await;
 
         let started = Instant::now();
         authority.shutdown().await.unwrap();

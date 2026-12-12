@@ -24,8 +24,8 @@ pub(super) struct Globals {
     pub catalog: Arc<catalog::models_dev::Service>,
     pub providers: model::ProviderContext,
     pub preparation: auth::Preparation,
-    pub accounts: tokio::sync::Mutex<catalog::AccountCatalog>,
-    pub account_discovery: tokio::sync::Mutex<()>,
+    pub accounts: maitake_sync::Mutex<catalog::AccountCatalog>,
+    pub account_discovery: maitake_sync::Mutex<()>,
     pub claude: model::ClaudeHost,
     pub wellknown: Arc<auth::integration::WellKnown>,
     pub auth: auth::integration::Draft,
@@ -42,7 +42,7 @@ pub(super) struct Globals {
     pub computer: Arc<ycoding_core::platform::computer::service::Coordinator>,
     pub locations: Arc<std::sync::OnceLock<crate::locations::WeakLocations>>,
     computer_client: Arc<ComputerClient>,
-    controls: tokio::sync::Mutex<Option<super::controls::Owner>>,
+    controls: maitake_sync::Mutex<Option<super::controls::Owner>>,
     worker: Mutex<Option<catalog::models_dev::RefreshWorker>>,
 }
 
@@ -248,8 +248,8 @@ impl Globals {
             catalog,
             providers,
             preparation,
-            accounts: tokio::sync::Mutex::new(account_catalog),
-            account_discovery: tokio::sync::Mutex::new(()),
+            accounts: maitake_sync::Mutex::new(account_catalog),
+            account_discovery: maitake_sync::Mutex::new(()),
             claude,
             wellknown,
             auth,
@@ -268,7 +268,7 @@ impl Globals {
             computer,
             locations,
             computer_client,
-            controls: tokio::sync::Mutex::new(None),
+            controls: maitake_sync::Mutex::new(None),
             worker: Mutex::new(None),
         });
         globals.composition.bind_reports(
@@ -518,7 +518,7 @@ impl browser::isolated::Executor for UnsupportedIsolated {
     fn launch(
         &self,
         _: browser::isolated::Launch,
-        _: tokio::sync::watch::Receiver<bool>,
+        _: see::sync::Receiver<bool>,
     ) -> ycoding_core::platform::computer::Future<
         '_,
         Result<Arc<dyn browser::isolated::Runtime>, browser::isolated::ExecutorError>,
@@ -774,7 +774,7 @@ impl computer::service::Invoke for ComputerClient {
     fn invoke<'a>(
         &'a self,
         request: computer::types::Request,
-        signal: tokio::sync::watch::Receiver<bool>,
+        signal: see::sync::Receiver<bool>,
     ) -> computer::Future<'a, Result<computer::types::Success, computer::types::NativeError>> {
         match self {
             Self::Ready(client) => client.invoke(request, signal),
@@ -936,6 +936,7 @@ mod frontend_helper_tests {
     #[cfg(unix)]
     mod packaged {
         use super::super::ComputerClient;
+        use compio::io::{AsyncReadExt, AsyncWriteExt};
         use std::{
             path::{Path, PathBuf},
             sync::{
@@ -943,7 +944,6 @@ mod frontend_helper_tests {
                 atomic::{AtomicUsize, Ordering},
             },
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use ycoding_core::platform::computer::{Future, boundary, macos, service, types::*};
         use ycoding_core::platform::interaction::Value;
 
@@ -981,7 +981,7 @@ mod frontend_helper_tests {
             application: PathBuf,
             reply: Option<&'static str>,
             launches: AtomicUsize,
-            task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+            task: std::sync::Mutex<Option<ycoding_core::exec::TaskHandle<()>>>,
         }
         impl macos::Launcher for Launcher {
             fn launch<'a>(
@@ -1012,7 +1012,7 @@ mod frontend_helper_tests {
                     })?;
                     assert!(response.is_none());
                     let directory = request.parent().unwrap();
-                    let launch: Value = tokio::fs::read_to_string(request)
+                    let launch: Value = ycoding_core::exec::fs::read_to_string(request)
                         .await
                         .unwrap()
                         .parse()
@@ -1020,43 +1020,57 @@ mod frontend_helper_tests {
                     assert_eq!(launch["action"], "service");
                     assert_eq!(launch["controlDirectory"], directory.to_str().unwrap());
                     assert_eq!(launch["ownerPID"], std::process::id());
-                    let listener =
-                        tokio::net::UnixListener::bind(directory.join("computer-use.sock"))
-                            .unwrap();
-                    *self.task.lock().unwrap() = Some(tokio::spawn(async move {
-                        let (mut socket, _) = listener.accept().await.unwrap();
-                        for method in ["ping", "request", "shutdown"] {
-                            let mut frame = vec![0; socket.read_u32_le().await.unwrap() as usize];
-                            socket.read_exact(&mut frame).await.unwrap();
-                            let message: Value =
-                                std::str::from_utf8(&frame).unwrap().parse().unwrap();
-                            assert_eq!(message["method"], method);
-                            let result = match method {
-                                "ping" => {
-                                    assert_eq!(message["params"]["clientApiVersion"], 1);
-                                    r#"{"serverApiVersion":1}"#
-                                }
-                                "request" => {
-                                    let expected: Value = r#"{"action":"desktop.list","owner":{"sessionID":"ses_fixture","callID":"call_fixture"}}"#.parse().unwrap();
-                                    assert_eq!(message["params"]["request"], expected);
-                                    reply
-                                }
-                                _ => r#""ok""#,
-                            };
-                            let reply = format!(
-                                r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
-                                message["id"]
-                            );
-                            socket.write_u32_le(reply.len() as u32).await.unwrap();
-                            socket.write_all(reply.as_bytes()).await.unwrap();
-                        }
-                    }));
+                    let socket_path = directory.join("computer-use.sock");
+                    let (ready_tx, ready_rx) = futures_channel::oneshot::channel();
+                    *self.task.lock().unwrap() = Some(ycoding_core::exec::spawn_local(
+                        async move {
+                            let listener =
+                                compio::net::UnixListener::bind(socket_path).await.unwrap();
+                            let _ = ready_tx.send(());
+                            let (mut socket, _) = listener.accept().await.unwrap();
+                            for method in ["ping", "request", "shutdown"] {
+                                let compio::BufResult(res, len_bytes) =
+                                    socket.read_exact([0u8; 4]).await;
+                                res.unwrap();
+                                let len = u32::from_le_bytes(len_bytes) as usize;
+                                let compio::BufResult(res, frame) =
+                                    socket.read_exact(vec![0u8; len]).await;
+                                res.unwrap();
+                                let message: Value =
+                                    std::str::from_utf8(&frame).unwrap().parse().unwrap();
+                                assert_eq!(message["method"], method);
+                                let result = match method {
+                                    "ping" => {
+                                        assert_eq!(message["params"]["clientApiVersion"], 1);
+                                        r#"{"serverApiVersion":1}"#
+                                    }
+                                    "request" => {
+                                        let expected: Value = r#"{"action":"desktop.list","owner":{"sessionID":"ses_fixture","callID":"call_fixture"}}"#.parse().unwrap();
+                                        assert_eq!(message["params"]["request"], expected);
+                                        reply
+                                    }
+                                    _ => r#""ok""#,
+                                };
+                                let reply = format!(
+                                    r#"{{"jsonrpc":"2.0","id":{},"result":{result}}}"#,
+                                    message["id"]
+                                );
+                                socket
+                                    .write_all((reply.len() as u32).to_le_bytes())
+                                    .await
+                                    .0
+                                    .unwrap();
+                                socket.write_all(reply.into_bytes()).await.0.unwrap();
+                            }
+                        },
+                    ));
+                    ready_rx.await.unwrap();
                     Ok(())
                 })
             }
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn desktop_list_uses_the_shipped_interaction_bundle() {
             let result = desktop_list(true, Some(r#"{"status":"ok","action":"desktop.list","revision":"fixture-revision","apps":[]}"#)).await;
             let output = result.unwrap();
@@ -1065,7 +1079,7 @@ mod frontend_helper_tests {
             assert!(output["apps"].as_array().unwrap().is_empty());
         }
 
-        #[tokio::test]
+        #[compio::test]
         async fn desktop_list_distinguishes_missing_helper_launch_failure_and_invalid_response() {
             for (installed, reply, error) in [
                 (
@@ -1165,11 +1179,11 @@ mod frontend_helper_tests {
         assert!(application.starts_with(Path::new(&root.join("installed"))));
     }
 
-    #[tokio::test]
+    #[compio::test]
     async fn missing_frontend_flag_reports_helper_unavailable_without_a_launch() {
         let error = helper_application(None).unwrap_err();
         let client = ComputerClient::Unavailable(error);
-        let (_, signal) = tokio::sync::watch::channel(false);
+        let (_, signal) = see::sync::channel(false);
         let result = client
             .invoke(
                 Request::list(Owner {

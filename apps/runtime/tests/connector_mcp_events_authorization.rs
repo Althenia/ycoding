@@ -58,8 +58,8 @@ struct Relay {
     requests: Mutex<Vec<authorization::Request>>,
     response: Mutex<(u16, String)>,
     blocked: AtomicBool,
-    entered: tokio::sync::Notify,
-    released: tokio::sync::Notify,
+    entered: maitake_sync::WaitQueue,
+    released: maitake_sync::WaitQueue,
 }
 impl Http for Relay {
     fn post(
@@ -69,11 +69,12 @@ impl Http for Relay {
     ) -> ResultFuture<'_, HttpResponse> {
         Box::pin(async move {
             self.requests.lock().unwrap().push(request);
-            self.entered.notify_one();
+            self.entered.wake();
             if self.blocked.load(Ordering::Acquire) {
-                tokio::select! {
-                    _ = cancellation.cancelled() => {},
-                    _ = self.released.notified() => {},
+                use futures_util::FutureExt;
+                futures_util::select! {
+                    _ = cancellation.cancelled().fuse() => {},
+                    _ = self.released.wait().fuse() => {},
                 }
             }
             let reply = self.response.lock().unwrap();
@@ -120,7 +121,7 @@ impl Fixture {
         )
         .unwrap();
         let enabled = Arc::new(AtomicBool::new(true));
-        let relay=Arc::new(Relay{requests:Mutex::new(vec![]),response:Mutex::new((200,r#"{"action":"resolve","authorized":true,"grantID":"grant_exact","expiresAt":1900001000000}"#.into())),blocked:AtomicBool::new(false),entered:tokio::sync::Notify::new(),released:tokio::sync::Notify::new()});
+        let relay=Arc::new(Relay{requests:Mutex::new(vec![]),response:Mutex::new((200,r#"{"action":"resolve","authorized":true,"grantID":"grant_exact","expiresAt":1900001000000}"#.into())),blocked:AtomicBool::new(false),entered:maitake_sync::WaitQueue::new(),released:maitake_sync::WaitQueue::new()});
         let clock = Arc::new(AtomicI64::new(NOW));
         let authorizer = Arc::new(Authorizer::new(Dependencies {
             credentials: credentials.clone(),
@@ -163,7 +164,7 @@ fn field<'a>(value: &'a JsonValue, name: &str) -> Option<&'a JsonValue> {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_capability_scope_does_not_change_relay_discovery_authority() {
     let fixture = Fixture::new();
     fixture.enabled.store(false, Ordering::Release);
@@ -204,7 +205,7 @@ async fn native_capability_scope_does_not_change_relay_discovery_authority() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn native_unsubscribe_resolution_survives_target_retirement_but_delivery_check_does_not() {
     let authorizer = Authorizer::native_only();
     let registry = authorizer.native();
@@ -262,7 +263,7 @@ async fn native_unsubscribe_resolution_survives_target_retirement_but_delivery_c
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rotating_credentials_are_acquired_once_per_authority_request() {
     let fixture = Fixture::new();
     for (index, action) in ["capabilities", "resolve", "check"].into_iter().enumerate() {
@@ -322,20 +323,21 @@ async fn rotating_credentials_are_acquired_once_per_authority_request() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn pending_authority_requests_recheck_enrollment_original_expiry_and_enabled_lease() {
     for change in ["origin", "device", "expiry", "disabled"] {
         let fixture = Fixture::new();
         fixture.relay.blocked.store(true, Ordering::Release);
-        let task = tokio::spawn({
+        let task = ycoding_core::exec::spawn({
             let authorizer = fixture.authorizer.clone();
             async move { authorizer.resolve(context(), Cancellation::default()).await }
         });
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             std::time::Duration::from_secs(3),
-            fixture.relay.entered.notified(),
+            fixture.relay.entered.wait(),
         )
         .await
+        .unwrap()
         .unwrap();
         match change {
             "origin" => {
@@ -345,9 +347,9 @@ async fn pending_authority_requests_recheck_enrollment_original_expiry_and_enabl
             "expiry" => fixture.clock.store(NOW + 600_000, Ordering::Release),
             _ => fixture.enabled.store(false, Ordering::Release),
         }
-        fixture.relay.released.notify_one();
+        fixture.relay.released.wake();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(3), task)
                 .await
                 .unwrap()
                 .unwrap()
@@ -363,7 +365,7 @@ async fn pending_authority_requests_recheck_enrollment_original_expiry_and_enabl
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn exact_grant_resolution_uses_only_the_fixed_device_authority_endpoint_and_outer_request_id()
 {
     let fixture = Fixture::new();
@@ -399,7 +401,7 @@ async fn exact_grant_resolution_uses_only_the_fixed_device_authority_endpoint_an
     assert!(!requests[0].body.contains("synthetic-bearer"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn capability_and_check_requests_preserve_the_pinned_closed_bodies_and_exact_grant() {
     let fixture = Fixture::new();
     *fixture.relay.response.lock().unwrap() =
@@ -436,7 +438,7 @@ async fn capability_and_check_requests_preserve_the_pinned_closed_bodies_and_exa
     assert!(permit.cancellation.is_cancelled());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn expired_credentials_wrong_enrollment_device_epoch_or_disabled_state_never_send_authorization()
  {
     for mode in [
@@ -466,7 +468,7 @@ async fn expired_credentials_wrong_enrollment_device_epoch_or_disabled_state_nev
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replacement_grants_malformed_responses_and_denials_never_become_active_authority() {
     for body in [
         r#"{"action":"check","authorized":true,"grantID":"grant_replacement","expiresAt":1900001000000}"#,
@@ -511,22 +513,23 @@ async fn replacement_grants_malformed_responses_and_denials_never_become_active_
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn authority_loss_or_request_cancellation_while_resolving_refuses_the_late_result() {
     for loss in ["request", "lease"] {
         let fixture = Fixture::new();
         fixture.relay.blocked.store(true, Ordering::Release);
         let cancellation = Cancellation::default();
-        let task = tokio::spawn({
+        let task = ycoding_core::exec::spawn({
             let authorizer = fixture.authorizer.clone();
             let cancellation = cancellation.clone();
             async move { authorizer.resolve(context(), cancellation).await }
         });
-        tokio::time::timeout(
+        ycoding_core::exec::timeout(
             std::time::Duration::from_secs(3),
-            fixture.relay.entered.notified(),
+            fixture.relay.entered.wait(),
         )
         .await
+        .unwrap()
         .unwrap();
         if loss == "request" {
             cancellation.cancel();
@@ -534,7 +537,7 @@ async fn authority_loss_or_request_cancellation_while_resolving_refuses_the_late
             fixture.lease.revoke();
         }
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            ycoding_core::exec::timeout(std::time::Duration::from_secs(3), task)
                 .await
                 .unwrap()
                 .unwrap()

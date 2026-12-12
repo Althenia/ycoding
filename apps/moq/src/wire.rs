@@ -1,6 +1,6 @@
+use crate::transport::TransportRecvStream;
 use crate::{MAX_PRIORITY, Mapping, REQUEST_ERROR_DOES_NOT_EXIST, REQUEST_ERROR_NOT_SUPPORTED};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use web_transport_trait::RecvStream;
 
 pub(crate) const CLIENT_SETUP: u64 = 0x20;
 pub(crate) const SERVER_SETUP: u64 = 0x21;
@@ -394,7 +394,7 @@ impl<E> From<Malformed> for ReadError<E> {
     }
 }
 
-impl<R: RecvStream> Reader<R> {
+impl<R: TransportRecvStream> Reader<R> {
     pub(crate) fn new(stream: R) -> Self {
         Self {
             stream,

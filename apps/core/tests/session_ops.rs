@@ -42,7 +42,7 @@ fn request(session: &str, message: &str, text: &str, delivery: &str) -> Request 
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn daybreak_sets_clears_and_always_records_a_fact_without_messages_or_pending() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -94,12 +94,12 @@ async fn daybreak_sets_clears_and_always_records_a_fact_without_messages_or_pend
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn synthetic_admission_is_first_wins_before_and_after_promotion_with_kind_and_owner_conflicts()
  {
     let store = support::store();
     let sessions = Service::new(store.client());
-    let (first, retry) = tokio::join!(
+    let (first, retry) = futures_util::join!(
         sessions.admit_input(request("ses_one", "msg_synthetic", "first", "steer")),
         sessions.admit_input(request("ses_one", "msg_synthetic", "first", "steer"))
     );
@@ -177,7 +177,7 @@ async fn synthetic_admission_is_first_wins_before_and_after_promotion_with_kind_
     assert_eq!(sessions.transcript(&id("ses_one")).unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn user_admission_is_idempotent_while_pending_after_promotion_and_after_consumption() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -280,7 +280,7 @@ async fn user_admission_is_idempotent_while_pending_after_promotion_and_after_co
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fork_copies_before_boundary_resets_state_and_preserves_location_selection_ceiling_and_binding()
  {
     let store = support::store();
@@ -434,7 +434,7 @@ async fn fork_copies_before_boundary_resets_state_and_preserves_location_selecti
     assert_eq!(sessions.transcript(&id("ses_one")).unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fork_rejects_missing_and_foreign_boundaries_without_creating_a_session() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -462,7 +462,7 @@ async fn fork_rejects_missing_and_foreign_boundaries_without_creating_a_session(
     assert_eq!(sessions.list(&Default::default()).unwrap().len(), 2);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fork_pages_history_and_excludes_only_running_compaction() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -496,7 +496,7 @@ async fn fork_pages_history_and_excludes_only_running_compaction() {
     assert_eq!(sessions.transcript(&fork.id).unwrap().len(), 503);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn fork_rebuilds_instruction_lineage_at_the_selected_boundary() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -555,7 +555,7 @@ async fn fork_rebuilds_instruction_lineage_at_the_selected_boundary() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn recorded_profile_bindings_replay_without_current_credentials_but_new_selection_still_validates()
  {
     let store = support::store();
@@ -595,7 +595,7 @@ async fn recorded_profile_bindings_replay_without_current_credentials_but_new_se
     assert!(sessions.profile_binding(&id("ses_two")).unwrap().is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_native_session_event_reports_its_kind_version_and_storage_boundary() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -638,7 +638,7 @@ async fn rejected_native_session_event_reports_its_kind_version_and_storage_boun
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn rejected_native_session_event_does_not_echo_malformed_identifiers() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -668,7 +668,7 @@ async fn rejected_native_session_event_does_not_echo_malformed_identifiers() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_change_event_rejects_non_string_paths_and_negative_or_unsafe_counts() {
     let store = support::store();
     let sessions = Service::new(store.client());
@@ -747,7 +747,7 @@ async fn record_change(
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn file_changes_accumulate_counts_keep_latest_patch_and_include_completed_direct_children_only()
  {
     let store = support::store();

@@ -1,3 +1,10 @@
+use compio::{
+    BufResult,
+    io::{AsyncRead, AsyncWriteExt},
+    net::TcpListener,
+};
+use futures_channel::oneshot;
+use futures_util::FutureExt;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -5,11 +12,6 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    sync::{mpsc, oneshot},
 };
 use ycoding_core::{
     generation_activity,
@@ -37,9 +39,9 @@ struct Endpoint {
     url: String,
     calls: Arc<AtomicUsize>,
     active: Arc<AtomicUsize>,
-    requests: mpsc::UnboundedReceiver<Request>,
+    requests: async_channel::Receiver<Request>,
     stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    task: ycoding_core::exec::TaskHandle<()>,
 }
 
 impl Endpoint {
@@ -48,25 +50,25 @@ impl Endpoint {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
-        let (send, requests) = mpsc::unbounded_channel();
+        let (send, requests) = async_channel::unbounded();
         let (stop, mut stopped) = oneshot::channel();
         let observed = calls.clone();
         let connections = active.clone();
-        let task = tokio::spawn(async move {
-            let mut tasks = tokio::task::JoinSet::new();
+        let task = ycoding_core::exec::spawn_local(async move {
+            let mut tasks = ycoding_core::exec::JoinSet::new();
             loop {
-                let (mut socket, _) = tokio::select! {
-                    _ = &mut stopped => break,
-                    accepted = listener.accept() => accepted.unwrap(),
+                let (mut socket, _) = futures_util::select! {
+                    _ = (&mut stopped).fuse() => break,
+                    accepted = listener.accept().fuse() => accepted.unwrap(),
                 };
                 let send = send.clone();
                 let observed = observed.clone();
                 let connections = connections.clone();
-                tasks.spawn(async move {
+                tasks.spawn_local(async move {
                     let mut bytes = Vec::new();
                     while !bytes.ends_with(b"\r\n\r\n") {
-                        let mut byte = [0];
-                        assert_eq!(socket.read(&mut byte).await.unwrap(), 1);
+                        let (count, byte) = socket.read(Vec::with_capacity(1)).await.unwrap();
+                        assert_eq!(count, 1);
                         bytes.push(byte[0]);
                         assert!(bytes.len() <= 8192);
                     }
@@ -75,14 +77,31 @@ impl Endpoint {
                     connections.fetch_add(1, Ordering::SeqCst);
                     let (respond, response) = oneshot::channel();
                     let (closed, receiver) = oneshot::channel();
-                    send.send(Request { respond, closed: receiver }).unwrap();
-                    let mut eof = [0];
-                    tokio::select! {
-                        response = response => {
-                            let (status, body) = response.unwrap();
-                            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                    send.try_send(Request { respond, closed: receiver }).unwrap();
+                    let reply = {
+                        let mut read_fut =
+                            std::pin::pin!(socket.read(Vec::with_capacity(1)).fuse());
+                        let mut resp_fut = std::pin::pin!(response.fuse());
+                        futures_util::select! {
+                            response = resp_fut => Some(response.unwrap()),
+                            BufResult(read, _) = read_fut => {
+                                assert_eq!(read.unwrap(), 0);
+                                None
+                            }
                         }
-                        read = socket.read(&mut eof) => assert_eq!(read.unwrap(), 0),
+                    };
+                    if let Some((status, body)) = reply {
+                        socket
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .into_bytes(),
+                            )
+                            .await
+                            .0
+                            .unwrap();
                     }
                     connections.fetch_sub(1, Ordering::SeqCst);
                     let _ = closed.send(());
@@ -103,7 +122,7 @@ impl Endpoint {
     }
 
     async fn next(&mut self) -> Request {
-        tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
+        ycoding_core::exec::timeout(Duration::from_secs(5), self.requests.recv())
             .await
             .unwrap()
             .unwrap()
@@ -198,10 +217,10 @@ impl Fixture {
         id: &str,
         refresh: bool,
         now: i64,
-    ) -> tokio::task::JoinHandle<provider_usage::Snapshot> {
+    ) -> ycoding_core::exec::TaskHandle<provider_usage::Snapshot> {
         let quota = self.quota.clone();
         let id = id.into();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             quota
                 .get(provider::Id("openai".into()), Some(&id), refresh, now)
                 .await
@@ -231,7 +250,7 @@ impl Fixture {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn dashboard_read_does_not_retain_a_provider_execution_capability() {
     let fixture = Fixture::new().await;
     let cached = domain::Input::decode(&parse_json("{}").unwrap()).unwrap();
@@ -250,7 +269,7 @@ async fn dashboard_read_does_not_retain_a_provider_execution_capability() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn identity_and_configuration_changes_do_not_alias_publications_or_late_completions() {
     let mut fixture = Fixture::new().await;
     fixture
@@ -324,7 +343,7 @@ async fn identity_and_configuration_changes_do_not_alias_publications_or_late_co
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_absence() {
     let mut fixture = Fixture::new().await;
     let started = Instant::now();
@@ -336,7 +355,7 @@ async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_ab
             .quota
             .get(provider::Id("openai".into()), Some(&id), true, 0),
     );
-    tokio::select! { biased; _ = &mut joined => panic!("refresh must join the pending load"), _ = std::future::ready(()) => {} }
+    futures_util::select_biased! { _ = (&mut joined).fuse() => panic!("refresh must join the pending load"), _ = std::future::ready(()).fuse() => {} }
     request.respond.send((200, response(0))).unwrap();
     let initial = first.await.unwrap();
     assert_eq!(joined.await, initial);
@@ -368,7 +387,7 @@ async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_ab
         true,
         expired,
     ));
-    tokio::select! { biased; _ = &mut joined => panic!("refresh must join the pending load"), _ = std::future::ready(()) => {} }
+    futures_util::select_biased! { _ = (&mut joined).fuse() => panic!("refresh must join the pending load"), _ = std::future::ready(()).fuse() => {} }
     request.respond.send((200, response(0))).unwrap();
     assert_eq!(refresh.await.unwrap(), joined.await);
     assert_eq!(fixture.endpoint.calls.load(Ordering::SeqCst), 3);
@@ -392,7 +411,7 @@ async fn quota_ttl_refresh_and_pending_dedup_preserve_reported_zero_false_and_ab
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
     let mut fixture = Fixture::new().await;
     for (now, status, body) in [
@@ -402,7 +421,7 @@ async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
         fixture.quota.request_refresh(&location(), 7).unwrap();
         let quota = fixture.quota.clone();
         let views = fixture.views.clone();
-        let pending = tokio::spawn(async move {
+        let pending = ycoding_core::exec::spawn(async move {
             quota
                 .publish(
                     &views,
@@ -430,7 +449,7 @@ async fn malformed_or_failed_quota_producers_return_only_the_generic_failure() {
     fixture.close().await;
 }
 
-#[tokio::test]
+#[compio::test]
 async fn shutdown_cancels_and_joins_active_work_and_releases_all_connections() {
     let mut fixture = Fixture::new().await;
     fixture
@@ -458,11 +477,11 @@ async fn shutdown_cancels_and_joins_active_work_and_releases_all_connections() {
         respond: _second_response,
         closed: second_closed,
     } = second_connection;
-    tokio::time::timeout(Duration::from_secs(5), first_closed)
+    ycoding_core::exec::timeout(Duration::from_secs(5), first_closed)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), second_closed)
+    ycoding_core::exec::timeout(Duration::from_secs(5), second_closed)
         .await
         .unwrap()
         .unwrap();

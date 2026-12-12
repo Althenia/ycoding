@@ -14,9 +14,9 @@ mod staging;
 mod transaction;
 pub(crate) use install::{install, supported};
 
+use compio::{buf::BufResult, io::AsyncReadExt as _, process::Command};
 use serde::Deserialize;
 use std::{cmp::Ordering, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, process::Command};
 
 use crate::ui::DesktopUpdate;
 
@@ -201,30 +201,28 @@ async fn fetch_metadata() -> Result<Vec<u8>, Error> {
             ENDPOINT,
         ])
         .stdin(Stdio::null())
+        .unwrap()
         .stdout(Stdio::piped())
+        .unwrap()
         .stderr(Stdio::null())
-        .kill_on_drop(true)
+        .unwrap()
         .spawn()
         .map_err(|_| Error::Unavailable)?;
+    let mut guard = crate::runtime::KillOnDrop::new(child.id());
     let stdout = child.stdout.take().ok_or(Error::Unavailable)?;
-    let timeout = tokio::time::timeout(Duration::from_secs(12), async move {
-        let mut bytes = Vec::new();
+    let timeout = crate::runtime::timeout(Duration::from_secs(12), async move {
         // Keep a local bound even with curl versions that only check Content-Length.
-        stdout
+        let BufResult(res, mut bytes) = stdout
             .take((MAX_BYTES + 5) as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| Error::Unavailable)?;
+            .read_to_end(Vec::new())
+            .await;
+        res.map_err(|_| Error::Unavailable)?;
         if bytes.len() > MAX_BYTES + 4 {
             return Err(Error::InvalidMetadata);
         }
-        if !child
-            .wait()
-            .await
-            .map_err(|_| Error::Unavailable)?
-            .success()
-            || !bytes.ends_with(b"\n200")
-        {
+        let status = child.wait().await.map_err(|_| Error::Unavailable)?;
+        guard.disarm();
+        if !status.success() || !bytes.ends_with(b"\n200") {
             return Err(Error::Unavailable);
         }
         bytes.truncate(bytes.len() - 4);
@@ -325,7 +323,7 @@ mod tests {
         assert!(!metadata(&bytes, "0.14.0").unwrap().desktop_artifacts_listed);
     }
 
-    #[tokio::test]
+    #[compio::test]
     #[ignore = "makes a read-only request to the production release metadata endpoint"]
     async fn reads_release_metadata_from_the_live_public_endpoint() {
         let result = check(crate::application::APP_VERSION).await.unwrap();

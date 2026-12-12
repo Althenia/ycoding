@@ -1,4 +1,5 @@
 use super::{Cancellation, HttpResponse, ResultFuture, authorization_unavailable};
+use futures_util::{FutureExt, StreamExt};
 use std::time::Duration;
 
 pub struct Request {
@@ -10,17 +11,18 @@ pub trait Http: Send + Sync {
     fn post(&self, request: Request, cancellation: Cancellation) -> ResultFuture<'_, HttpResponse>;
 }
 pub struct RelayHttp {
-    client: reqwest::Client,
+    client: crate::exec::HttpClient,
 }
 impl RelayHttp {
     pub fn new() -> Result<Self, ycoding_schema::mcp_events::Failure> {
         Ok(Self {
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|_| authorization_unavailable())?,
+            client: crate::exec::HttpClient::new(|| {
+                crate::exec::http_client_builder()
+                    .use_rustls_default()
+                    .no_proxy()
+                    .redirect(cyper::redirect::Policy::none())
+                    .build()
+            }),
         })
     }
 }
@@ -51,11 +53,13 @@ impl Http for RelayHttp {
                 if url.origin().ascii_serialization() != origin {
                     return Err(authorization_unavailable());
                 }
-                let mut response = self
+                let built = self
                     .client
                     .post(url)
-                    .bearer_auth(request.bearer)
-                    .header("content-type", "application/json")
+                    .and_then(|req| req.bearer_auth(request.bearer))
+                    .and_then(|req| req.header("content-type", "application/json"))
+                    .map_err(|_| authorization_unavailable())?;
+                let mut response = built
                     .body(request.body)
                     .send()
                     .await
@@ -65,11 +69,8 @@ impl Http for RelayHttp {
                 }
                 let status = response.status().as_u16();
                 let mut bytes = Vec::new();
-                while let Some(chunk) = response
-                    .chunk()
-                    .await
-                    .map_err(|_| authorization_unavailable())?
-                {
+                while let Some(chunk) = response.next().await {
+                    let chunk = chunk.map_err(|_| authorization_unavailable())?;
                     if bytes.len().saturating_add(chunk.len()) > 8192 {
                         return Err(authorization_unavailable());
                     }
@@ -80,7 +81,13 @@ impl Http for RelayHttp {
                     body: String::from_utf8(bytes).map_err(|_| authorization_unavailable())?,
                 })
             };
-            tokio::select! {biased;_=cancellation.cancelled()=>Err(authorization_unavailable()),result=tokio::time::timeout(Duration::from_secs(10),work)=>result.map_err(|_|authorization_unavailable())?}
+            let cancelled = cancellation.cancelled().fuse();
+            let timed = crate::exec::timeout(Duration::from_secs(10), work).fuse();
+            futures_util::pin_mut!(cancelled, timed);
+            futures_util::select_biased! {
+                _ = cancelled => Err(authorization_unavailable()),
+                result = timed => result.map_err(|_| authorization_unavailable())?,
+            }
         })
     }
 }

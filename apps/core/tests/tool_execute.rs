@@ -52,7 +52,7 @@ fn echo(value: &'static str) -> Arc<dyn Tool> {
     ))
 }
 
-#[tokio::test]
+#[compio::test]
 async fn successful_results_retain_visible_unhandled_rejections() {
     let registry = registry();
     let _scope = registry
@@ -86,7 +86,7 @@ async fn successful_results_retain_visible_unhandled_rejections() {
     assert_eq!(output.result, ToolResultValue::Text(JsonValue::String("done\n\nWarnings:\n- [ToolFailure] Unhandled rejection from an un-awaited promise: Lookup refused".into())));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn callable_namespace_and_nested_tools_preserve_order() {
     let registry = registry();
     let _admin = registry
@@ -117,7 +117,7 @@ async fn callable_namespace_and_nested_tools_preserve_order() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_hooks_transform_input_and_wrap_each_leaf_once() {
     let registry = registry();
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -205,11 +205,11 @@ async fn nested_hooks_transform_input_and_wrap_each_leaf_once() {
     assert!(output.output_paths.is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_before_hook_cancellation_and_defect_never_invoke_leaf() {
     for defect in [false, true] {
         let registry = registry();
-        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered = Arc::new(maitake_sync::WaitQueue::new());
         let notified = entered.clone();
         let before_calls = Arc::new(AtomicU64::new(0));
         let recorded = before_calls.clone();
@@ -221,7 +221,7 @@ async fn nested_before_hook_cancellation_and_defect_never_invoke_leaf() {
                     return Ok(event);
                 }
                 recorded.fetch_add(1, Ordering::Relaxed);
-                notified.notify_one();
+                notified.wake();
                 if defect {
                     return Err(Failure::Defect("private hook failure".into()));
                 }
@@ -274,12 +274,12 @@ async fn nested_before_hook_cancellation_and_defect_never_invoke_leaf() {
             parse_json(r#"{"code":"return await tools.echo({})"}"#).unwrap(),
             context,
         );
-        tokio::pin!(pending);
+        use futures_util::FutureExt;
+        let mut pending = std::pin::pin!(pending.fuse());
         if !defect {
-            tokio::select! {
-                biased;
-                _ = entered.notified() => {},
-                result = &mut pending => panic!("Execution settled before the nested hook: {result:?}"),
+            futures_util::select_biased! {
+                _ = entered.wait().fuse() => {},
+                result = pending.as_mut() => panic!("Execution settled before the nested hook: {result:?}"),
             }
             cancellation.cancel();
         }
@@ -306,7 +306,7 @@ async fn nested_before_hook_cancellation_and_defect_never_invoke_leaf() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn files_are_collected_in_call_order_not_completion_order() {
     let registry = registry();
     let tool = Arc::new(DynamicTool::new(
@@ -320,7 +320,7 @@ async fn files_are_collected_in_call_order_not_completion_order() {
                     return Err(Failure::message("Expected name"));
                 };
                 if name.as_str() == Some("first") {
-                    tokio::task::yield_now().await;
+                    ycoding_core::exec::yield_now().await;
                 }
                 Ok(ToolOutput {
                     structured: JsonValue::Null,
@@ -358,7 +358,7 @@ async fn files_are_collected_in_call_order_not_completion_order() {
     assert_metadata(output.structured, parse_json(r#"{"toolCalls":[{"tool":"file","name":"file","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",0]","index":0,"status":"completed","input":"first","structured":null},{"tool":"file","name":"file","id":"[\"ses_execute\",\"msg_execute\",\"call_execute\",1]","index":1,"status":"completed","input":"second","structured":null}]}"#).unwrap());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_definitions_are_catalog_independent_and_strings_remain_lossless() {
     let first = registry();
     let second = registry();
@@ -434,7 +434,7 @@ fn namespaced(registry: &Registry, namespace: &str, name: &str, value: &'static 
         .unwrap()
 }
 
-#[tokio::test]
+#[compio::test]
 async fn runtime_search_follows_the_current_catalog() {
     let github = registry();
     let slack = registry();
@@ -461,7 +461,7 @@ async fn runtime_search_follows_the_current_catalog() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn execute_project_calls_and_exact_search_skip_unrelated_schema_materialization() {
     use std::time::{Duration, Instant};
 
@@ -544,7 +544,7 @@ async fn execute_project_calls_and_exact_search_skip_unrelated_schema_materializ
     assert_eq!(text(&called), "mcp fixture");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn failed_programs_flag_the_error_and_report_only_the_message() {
     let registry = registry();
     let _scope = namespaced(&registry, "github", "issue", "github");
@@ -556,7 +556,7 @@ async fn failed_programs_flag_the_error_and_report_only_the_message() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn logs_follow_the_value_and_tool_failures_are_catchable_with_their_message() {
     let registry = registry();
     let _scope = registry
@@ -582,7 +582,7 @@ async fn logs_follow_the_value_and_tool_failures_are_catchable_with_their_messag
     assert_eq!(text(&output), "Lookup refused\n\nLogs:\na 1");
 }
 
-#[tokio::test]
+#[compio::test]
 async fn nested_call_inputs_preserve_empty_objects_and_non_objects() {
     let registry = registry();
     let _scope = registry
@@ -622,7 +622,7 @@ async fn nested_call_inputs_preserve_empty_objects_and_non_objects() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn calls_still_running_when_the_program_fails_are_reported_as_errors() {
     let registry = registry();
     let _scope = registry
@@ -645,7 +645,7 @@ async fn calls_still_running_when_the_program_fails_are_reported_as_errors() {
             Options::default(),
         )
         .unwrap();
-    let output = tokio::time::timeout(
+    let output = ycoding_core::exec::timeout(
         std::time::Duration::from_secs(10),
         execute(&registry, "tools.pending({}); throw new Error(\"stop\")"),
     )
@@ -657,7 +657,7 @@ async fn calls_still_running_when_the_program_fails_are_reported_as_errors() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn builtin_search_and_a_registered_search_tool_are_each_recorded_once() {
     let registry = registry();
     let _scope = registry

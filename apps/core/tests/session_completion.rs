@@ -1,9 +1,9 @@
+use futures_channel::oneshot;
 use serde_json::json;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use tokio::sync::oneshot;
 use ycoding_core::{
     job,
     session::{
@@ -90,7 +90,7 @@ fn record(store: &Client, id: &str, session: &str, type_: &str, data: serde_json
 fn admit(store: &Client, session: &str, input: &str) {
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            compio::runtime::Runtime::new().unwrap().block_on(async {
                 Service::new(store.clone()).admit_input(pending::Request {
                     id: session_message::Id::new(input).unwrap(),
                     session_id: session::Id::new(session).unwrap(),
@@ -107,16 +107,12 @@ fn promote(store: &Client, session: &str, input: &str) {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(async {
-                        Service::new(store.clone())
-                            .promote_input(&session::Id::new(session).unwrap(), &input.into(), 10)
-                            .await
-                            .unwrap();
-                    });
+                compio::runtime::Runtime::new().unwrap().block_on(async {
+                    Service::new(store.clone())
+                        .promote_input(&session::Id::new(session).unwrap(), &input.into(), 10)
+                        .await
+                        .unwrap();
+                });
             })
             .join()
             .unwrap();
@@ -286,13 +282,13 @@ fn child(store: &Client, id: &str, parent: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn verified_work_is_recorded_once_after_the_declaration_and_final_response_settle() {
     let store = support::store();
     let jobs = job::Jobs::new();
     settled(&store, "ses_one", &Exchange::default());
 
-    tokio::join!(
+    futures_util::join!(
         complete(&store, &jobs, "ses_one", &["ses_one"]),
         complete(&store, &jobs, "ses_one", &["ses_one"]),
     );
@@ -326,7 +322,7 @@ async fn verified_work_is_recorded_once_after_the_declaration_and_final_response
     assert!(completed[0].1 > last("session.execution.succeeded.1"));
 }
 
-#[tokio::test]
+#[compio::test]
 async fn replies_without_an_explicit_final_declaration_are_not_verified_work() {
     let scenarios = [
         (
@@ -394,7 +390,7 @@ async fn replies_without_an_explicit_final_declaration_are_not_verified_work() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_declaration() {
     let admitted_after: &dyn Fn(&Client) = &|store| admit(store, "ses_one", "msg_new_work");
     let removed_after: &dyn Fn(&Client) = &|store| {
@@ -402,21 +398,17 @@ async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_decl
         std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                        .block_on(async {
-                            Service::new(store.clone())
-                                .control_pending(
-                                    &session::Id::new("ses_one").unwrap(),
-                                    &session_message::Id::new("msg_removed_work").unwrap(),
-                                    pending::Control::Remove,
-                                    10,
-                                )
-                                .await
-                                .unwrap();
-                        });
+                    compio::runtime::Runtime::new().unwrap().block_on(async {
+                        Service::new(store.clone())
+                            .control_pending(
+                                &session::Id::new("ses_one").unwrap(),
+                                &session_message::Id::new("msg_removed_work").unwrap(),
+                                pending::Control::Remove,
+                                10,
+                            )
+                            .await
+                            .unwrap();
+                    });
                 })
                 .join()
                 .unwrap();
@@ -467,7 +459,7 @@ async fn work_admitted_during_or_before_the_declaring_step_requires_a_fresh_decl
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_revert_committed_after_the_declaring_step_discards_the_completion_but_an_older_one_does_not()
  {
     let store = support::store();
@@ -504,7 +496,7 @@ async fn a_revert_committed_after_the_declaring_step_discards_the_completion_but
     assert_eq!(receipts(&store, "ses_one"), []);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_change_racing_the_publication_rejects_the_completion_atomically() {
     for change in ["admission", "revert"] {
         let store = support::store();
@@ -537,7 +529,7 @@ async fn a_change_racing_the_publication_rejects_the_completion_atomically() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_old_declaration_is_not_backfilled_after_a_newer_execution_starts() {
     let store = support::store();
     let jobs = job::Jobs::new();
@@ -563,7 +555,7 @@ async fn an_old_declaration_is_not_backfilled_after_a_newer_execution_starts() {
     assert_eq!(receipts(&store, "ses_one"), completed);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn work_is_not_certified_outside_the_settling_execution() {
     let store = support::store();
     settled(&store, "ses_one", &Exchange::default());
@@ -572,7 +564,7 @@ async fn work_is_not_certified_outside_the_settling_execution() {
     assert_eq!(receipts(&store, "ses_one"), []);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_child_declaration_never_certifies_the_parent() {
     let store = support::store();
     child(&store, "ses_child", "ses_one");
@@ -701,7 +693,7 @@ fn blocker_goal(store: &Client, session: &str) {
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn unfinished_family_work_refuses_completion() {
     for blocker in [
         "goal",
@@ -763,7 +755,7 @@ fn review_event(store: &Client, session: &str, type_: &str, data: serde_json::Va
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_open_review_item_anywhere_in_the_family_refuses_completion_until_it_settles() {
     let store = support::store();
     child(&store, "ses_child", "ses_one");
@@ -812,7 +804,7 @@ async fn started_job(jobs: &job::Jobs, kind: &str, session: &str) -> oneshot::Se
     release
 }
 
-#[tokio::test]
+#[compio::test]
 async fn running_jobs_and_unadmitted_shell_notices_in_the_family_refuse_completion() {
     let store = support::store();
     child(&store, "ses_child", "ses_one");
@@ -844,7 +836,7 @@ async fn running_jobs_and_unadmitted_shell_notices_in_the_family_refuse_completi
     assert_eq!(receipts(&store, "ses_one").len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_latest_receipt_of_each_root_session_pages_by_session_id() {
     let store = support::store();
     child(&store, "ses_child", "ses_one");

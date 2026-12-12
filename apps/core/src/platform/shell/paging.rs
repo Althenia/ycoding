@@ -76,7 +76,6 @@ pub async fn read(
     size: usize,
     settled: bool,
 ) -> std::io::Result<Page> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let cursor = cursor.min(size);
     if cursor == size || limit == 0 {
         return Ok(Page {
@@ -86,18 +85,29 @@ pub async fn read(
             truncated: false,
         });
     }
-    let mut file = tokio::fs::File::open(file).await?;
-    file.seek(std::io::SeekFrom::Start(cursor as u64)).await?;
-    let mut bytes = vec![0; limit.saturating_add(3).min(size - cursor)];
-    let mut read = 0;
-    while read < bytes.len() {
-        let count = file.read(&mut bytes[read..]).await?;
-        if count == 0 {
-            break;
+    let path = file.to_path_buf();
+    let target = limit.saturating_add(3).min(size - cursor);
+    let bytes = crate::exec::spawn_local(async move {
+        use compio::io::AsyncReadAt;
+        let file = compio::fs::File::open(&path).await?;
+        let mut bytes = Vec::with_capacity(target);
+        let mut offset = cursor as u64;
+        while bytes.len() < target {
+            let remaining = target - bytes.len();
+            let compio::BufResult(res, chunk) =
+                file.read_at(Vec::with_capacity(remaining), offset).await;
+            let count = res?;
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            offset += count as u64;
         }
-        read += count;
-    }
-    bytes.truncate(read);
+        std::io::Result::Ok(bytes)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    let read = bytes.len();
     let end = page_end(&bytes, limit.min(read), settled && read == size - cursor);
     Ok(Page {
         output: String::from_utf8_lossy(&bytes[..end]).into_owned(),

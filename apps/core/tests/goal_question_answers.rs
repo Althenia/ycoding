@@ -286,7 +286,7 @@ impl Harness {
         id: &str,
         question: &str,
         options: &str,
-    ) -> tokio::task::JoinHandle<Option<Vec<question::Answer>>> {
+    ) -> ycoding_core::exec::TaskHandle<Option<Vec<question::Answer>>> {
         let request = question::Request::decode(
             &parse_json(&format!(
                 r#"{{"id":"{id}","sessionID":"{}","questions":[{{"header":"Branch","question":"{question}","options":{options}}}]}}"#,
@@ -300,7 +300,7 @@ impl Harness {
         else {
             panic!("a manual answers mode leaves the question pending");
         };
-        tokio::spawn(async move { wait.await.ok().and_then(Result::ok) })
+        ycoding_core::exec::spawn(async move { wait.await.ok().and_then(Result::ok) })
     }
 
     fn ask_form(
@@ -320,7 +320,7 @@ impl Harness {
         self.forms.ask(info).unwrap()
     }
 
-    fn ask_permission(&self, owner: &session::Id) -> tokio::task::JoinHandle<()> {
+    fn ask_permission(&self, owner: &session::Id) -> ycoding_core::exec::TaskHandle<()> {
         let request = permission::Request {
             id: permission::Id::new("per_goal").unwrap(),
             session_id: owner.clone(),
@@ -333,7 +333,7 @@ impl Harness {
             coordination_escalation: None,
         };
         let permissions = self.permissions.clone();
-        tokio::spawn(async move {
+        ycoding_core::exec::spawn(async move {
             let _ = permissions.assert(request, None).await;
         })
     }
@@ -445,7 +445,7 @@ fn answer_of(state: form::State) -> JsonValue {
 }
 
 async fn settled<T>(wait: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(BOUND, wait)
+    ycoding_core::exec::timeout(BOUND, wait)
         .await
         .expect("the request settles")
 }
@@ -458,7 +458,7 @@ fn coordinator(source: &JsonValue) -> (String, String) {
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_agent_answers_an_ordinary_free_text_question_under_manual_answers() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -484,7 +484,7 @@ async fn the_goal_agent_answers_an_ordinary_free_text_question_under_manual_answ
     assert!(harness.wakes.0.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_agent_answers_an_ordinary_free_text_form_and_attributes_the_reply_to_the_goal() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -508,7 +508,7 @@ async fn the_goal_agent_answers_an_ordinary_free_text_form_and_attributes_the_re
     assert_eq!(harness.synth.calls(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_agent_answers_an_ordinary_free_text_child_question() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -535,7 +535,7 @@ async fn the_goal_agent_answers_an_ordinary_free_text_child_question() {
     assert_eq!(harness.synth.calls(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_recommended_option_settles_deterministically_without_the_goal_agent() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -555,7 +555,7 @@ async fn a_recommended_option_settles_deterministically_without_the_goal_agent()
     assert_eq!(harness.synth.calls(), 0);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_synthesis_the_goal_agent_cannot_settle_leaves_questions_and_forms_pending() {
     for (reply, reason) in [
         (Err("refused"), "refused"),
@@ -598,7 +598,7 @@ fn a_multiselect_with_multiple_recommendations_has_no_deterministic_answer() {
     assert!(ycoding_core::tools::policy::questions::deterministic_goal_answers(&request).is_none());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn sensitive_questions_forms_and_child_questions_reach_the_goal_agent() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -641,7 +641,7 @@ async fn sensitive_questions_forms_and_child_questions_reach_the_goal_agent() {
     );
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_agent_settles_a_hard_review_under_manual_guardrails() {
     for (answer, expected) in [
         ("approve", "settled:allowed"),
@@ -668,7 +668,10 @@ async fn the_goal_agent_settles_a_hard_review_under_manual_guardrails() {
 
         assert_eq!(harness.outcomes(&owner), vec![expected], "{answer}");
         assert_eq!(harness.synth.calls(), 1);
-        let result = tokio::time::timeout(BOUND, wait).await.unwrap().unwrap();
+        let result = ycoding_core::exec::timeout(BOUND, wait)
+            .await
+            .unwrap()
+            .unwrap();
         if answer == "approve" {
             result.unwrap().release();
         } else {
@@ -677,15 +680,15 @@ async fn the_goal_agent_settles_a_hard_review_under_manual_guardrails() {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_loop_settles_a_permission_ask_under_manual_permissions() {
     let harness = Harness::new();
     harness.synth.answer_with(Ok("approve"));
     let owner = harness.owner("manual");
     let waiting = harness.ask_permission(&owner);
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while harness.permissions.list().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -697,21 +700,21 @@ async fn the_goal_loop_settles_a_permission_ask_under_manual_permissions() {
     assert_eq!(harness.synth.calls(), 1);
     let prompts = harness.synth.prompts.lock().unwrap().clone();
     assert!(prompts[0].contains("read") && prompts[0].contains("notes/plan.md"));
-    tokio::time::timeout(BOUND, waiting)
+    ycoding_core::exec::timeout(BOUND, waiting)
         .await
         .expect("the ask is answered")
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_invalid_goal_decision_does_not_approve_a_permission() {
     let harness = Harness::new();
     harness.synth.answer_with(Ok("not a decision"));
     let owner = harness.owner("manual");
     let _waiting = harness.ask_permission(&owner);
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while harness.permissions.list().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -723,15 +726,15 @@ async fn an_invalid_goal_decision_does_not_approve_a_permission() {
     assert_eq!(harness.synth.calls(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn the_goal_agent_can_decline_a_permission_ask_under_manual_permissions() {
     let harness = Harness::new();
     harness.synth.answer_with(Ok("decline"));
     let owner = harness.owner("manual");
     let waiting = harness.ask_permission(&owner);
-    tokio::time::timeout(BOUND, async {
+    ycoding_core::exec::timeout(BOUND, async {
         while harness.permissions.list().is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            ycoding_core::exec::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
@@ -741,13 +744,13 @@ async fn the_goal_agent_can_decline_a_permission_ask_under_manual_permissions() 
     assert_eq!(harness.outcomes(&owner), vec!["settled:denied"]);
     assert!(harness.permissions.list().is_empty());
     assert_eq!(harness.synth.calls(), 1);
-    tokio::time::timeout(BOUND, waiting)
+    ycoding_core::exec::timeout(BOUND, waiting)
         .await
         .expect("the ask is answered")
         .unwrap();
 }
 
-#[tokio::test]
+#[compio::test]
 async fn an_explicit_user_reply_keeps_normal_attribution_and_resumes_nothing_by_the_goal_agent() {
     let harness = Harness::new();
     harness.synth.answer_with(Err("refused"));
@@ -789,7 +792,7 @@ fn goal_source(owner: &session::Id) -> Source {
     }
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_goal_reconsideration_settles_a_form_marked_require_explicit_decision() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -831,7 +834,7 @@ async fn a_goal_reconsideration_settles_a_form_marked_require_explicit_decision(
     assert!(harness.forms.snapshots(&owner, 8).is_empty());
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_goal_answer_below_the_confidence_floor_is_not_applied() {
     let harness = Harness::new();
     let owner = harness.owner("manual");
@@ -862,7 +865,7 @@ async fn a_goal_answer_below_the_confidence_floor_is_not_applied() {
     assert_eq!(harness.questions.list().len(), 1);
 }
 
-#[tokio::test]
+#[compio::test]
 async fn a_coordinator_supplied_form_answer_skips_the_deterministic_check_and_manual_modes_require_one()
  {
     let harness = Harness::new();

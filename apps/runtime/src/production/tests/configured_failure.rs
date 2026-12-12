@@ -6,36 +6,35 @@ use axum::{
     routing::post,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use ycoding_core::session::{pending, run_coordinator::Coordinator};
 use ycoding_core::ycoding_schema::{
     DomainDecode, JsonValue, event, parse_json, session, session_message, session_pending,
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[compio::test]
 async fn configured_compatible_routes_preserve_unknown_failures_and_selected_variants() {
     for package in [
         "@ai-sdk/openai-compatible",
         "aisdk:@ai-sdk/openai-compatible",
         "@ycoding-ai/ai/providers/openai-compatible",
     ] {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
-        let (requests, mut received) = mpsc::unbounded_channel::<(JsonValue, Option<String>)>();
-        let server = tokio::spawn(async move {
-            axum::serve(
+        let (requests, received) = async_channel::unbounded::<(JsonValue, Option<String>)>();
+        let mut server = ycoding_core::exec::spawn_local(async move {
+            cyper_axum::serve(
                 listener,
                 axum::Router::new()
                     .route(
                         "/v1/chat/completions",
                         post(
                             |State(requests): State<
-                                mpsc::UnboundedSender<(JsonValue, Option<String>)>,
+                                async_channel::Sender<(JsonValue, Option<String>)>,
                             >,
                              headers: HeaderMap,
                              body: Bytes| async move {
                                 requests
-                                    .send((
+                                    .try_send((
                                         parse_json(std::str::from_utf8(&body).unwrap()).unwrap(),
                                         headers
                                             .get("x-fixture-variant")
@@ -97,8 +96,9 @@ async fn configured_compatible_routes_preserve_unknown_failures_and_selected_var
             .await
             .unwrap();
         let coordinator = Coordinator::new(Arc::new(composed.runner.clone()));
-        let result = tokio::time::timeout(Duration::from_secs(15), coordinator.run(&id)).await;
-        let generated = tokio::time::timeout(
+        let result =
+            ycoding_core::exec::timeout(Duration::from_secs(15), coordinator.run(&id)).await;
+        let generated = ycoding_core::exec::timeout(
             Duration::from_secs(15),
             composed.session_generate.generate(
                 &id,

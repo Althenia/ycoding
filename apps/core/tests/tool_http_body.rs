@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use ycoding_core::tools::builtin::http_body;
 
-async fn fetch_response(wire: Vec<u8>) -> (reqwest::Response, std::thread::JoinHandle<()>) {
+async fn fetch_response(wire: Vec<u8>) -> (cyper::Response, std::thread::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -11,8 +11,10 @@ async fn fetch_response(wire: Vec<u8>) -> (reqwest::Response, std::thread::JoinH
         let _ = socket.write_all(&wire);
     });
     (
-        reqwest::Client::new()
+        ycoding_core::exec::http_client()
+            .unwrap()
             .get(format!("http://{address}/"))
+            .unwrap()
             .send()
             .await
             .unwrap(),
@@ -20,7 +22,7 @@ async fn fetch_response(wire: Vec<u8>) -> (reqwest::Response, std::thread::JoinH
     )
 }
 
-#[tokio::test]
+#[compio::test]
 async fn declared_and_streamed_byte_limits_are_enforced() {
     let (response, server) = fetch_response(
         b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n12345678".to_vec(),
